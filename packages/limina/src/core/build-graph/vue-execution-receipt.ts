@@ -27,6 +27,13 @@ export function generatedVueExecutionInputs(
   return inputs;
 }
 
+export function peekGeneratedVueExecutionInputs(
+  graph: PreparedTsconfigGraph,
+  generatedConfig: string,
+): EpochInputs | undefined {
+  return receipts.get(graph)?.get(generatedConfig);
+}
+
 export function readVueExecutionLeaf(
   target: {
     sourceConfig: string;

@@ -28,7 +28,9 @@
             "limina graph prepare",
             "limina graph export",
             "limina source",
-            "limina source check"
+            "limina source check",
+            "limina proof",
+            "limina proof check"
           ]
         },
         "result": {
@@ -1206,6 +1208,23 @@
           "items": false,
           "minItems": 1,
           "maxItems": 1
+        },
+        {
+          "type": "array",
+          "prefixItems": [
+            {
+              "type": "string",
+              "const": "daemon-request"
+            },
+            {
+              "type": "string",
+              "format": "uuid",
+              "pattern": "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12})$"
+            }
+          ],
+          "items": false,
+          "minItems": 2,
+          "maxItems": 2
         },
         {
           "type": "array",

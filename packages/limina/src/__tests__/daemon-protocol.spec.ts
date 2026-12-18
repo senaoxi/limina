@@ -1,0 +1,455 @@
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { createConnection, createServer, type Socket } from 'node:net';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { serialize } from 'node:v8';
+import { expect, it, vi } from 'vitest';
+import { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
+import { DaemonComputeClient } from '../daemon/compute-client';
+import {
+  callerIdentity,
+  clientRuntimeHello,
+  daemonEntry,
+  endpoint,
+  newToken,
+  protocol,
+  readOwner,
+} from '../daemon/endpoint';
+import {
+  frameMeasurement,
+  maxFrameBytes,
+  type Message,
+  messages,
+  send,
+} from '../daemon/protocol';
+import { DaemonComputeDisconnectedError } from '../preflight/daemon-bridge';
+
+function frame(message: Message): Buffer {
+  const bytes = serialize(message);
+  const header = Buffer.alloc(4);
+  header.writeUInt32BE(bytes.length);
+  return Buffer.concat([header, bytes]);
+}
+
+async function* split(bytes: Buffer, sizes: number[]) {
+  let offset = 0;
+  for (const size of sizes) {
+    yield bytes.subarray(offset, offset + size);
+    offset += size;
+  }
+  yield bytes.subarray(offset);
+}
+
+it.each(['NODE_OPTIONS', 'NODE_ENV', 'LIMINA_WORKFLOW'])(
+  'keeps semantic runtime variable %s in clientRuntimeHello while isolating unrelated session variables in callerIdentity',
+  (key) => {
+    try {
+      vi.stubEnv('CODEX_TOOL_CALL_ID', 'first');
+      vi.stubEnv('CODEX_TOOL_INPUT', 'first');
+      vi.stubEnv('TERM_SESSION_ID', 'first');
+      const initialRuntime = clientRuntimeHello();
+      const initialCaller = callerIdentity(process.cwd());
+      vi.stubEnv('CODEX_TOOL_CALL_ID', 'second');
+      vi.stubEnv('CODEX_TOOL_INPUT', 'second');
+      vi.stubEnv('TERM_SESSION_ID', 'second');
+      vi.stubEnv(
+        'PATH',
+        [path.resolve('extra-bin'), process.env.PATH ?? ''].join(
+          path.delimiter,
+        ),
+      );
+      expect(clientRuntimeHello().envDigest).toBe(initialRuntime.envDigest);
+      expect(callerIdentity(process.cwd()).resolution).toBe(
+        initialCaller.resolution,
+      );
+      expect(callerIdentity(process.cwd()).environment).not.toBe(
+        initialCaller.environment,
+      );
+      vi.stubEnv(key, `${process.env[key] ?? ''}-changed`);
+      expect(clientRuntimeHello().envDigest).not.toBe(initialRuntime.envDigest);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  },
+);
+
+it('decodes split headers, partial bodies and coalesced frames in order', async () => {
+  const rows: Message[] = [
+    { kind: 'ready' },
+    { id: 'a', kind: 'admitted' },
+    { kind: 'status', status: { data: 'x'.repeat(512 * 1024) } },
+    { kind: 'stopped' },
+  ];
+  const wire = Buffer.concat(rows.map(frame));
+  const fragments = split(wire, [
+    1,
+    2,
+    1,
+    3,
+    19,
+    ...Array.from({ length: 256 }, () => 1024),
+  ]);
+  const concat = vi.spyOn(Buffer, 'concat');
+  try {
+    const input = messages(fragments);
+    const decoded: Message[] = [];
+    for (const _row of rows) {
+      const frame = await input.next();
+      if (!frame.done) decoded.push(frame.value);
+    }
+    const end = await input.next();
+    const prefixCopies = concat.mock.calls.length;
+    expect(decoded).toEqual(rows);
+    expect(decoded.map((row) => frameMeasurement(row)?.bytes)).toEqual(
+      rows.map((row) => frame(row).length),
+    );
+    expect(end.done).toBe(true);
+    expect(prefixCopies).toBe(0);
+  } finally {
+    concat.mockRestore();
+  }
+});
+
+it.each([0, maxFrameBytes + 1])(
+  'rejects invalid length %d before decoding a payload',
+  async (length) => {
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(length);
+    const input = messages(split(header, [1]));
+    await expect(input.next()).rejects.toThrow('Invalid daemon frame length');
+  },
+);
+
+it.each([2, 5])('rejects a truncated frame after %d bytes', async (length) => {
+  const partial = frame({ kind: 'ready' }).subarray(0, length);
+  const input = messages(split(partial, [1]));
+  await expect(input.next()).rejects.toThrow('Truncated daemon frame');
+});
+
+it('holds command admission until disconnect and skips a cancelled waiter', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'limina-admit-'));
+  const location = endpoint(root);
+  const entry = daemonEntry()!;
+  const runtime = clientRuntimeHello();
+  const server = spawn(entry.command, [...entry.args, location.root], {
+    stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
+  });
+  const closed = once(server, 'close');
+  const sockets = new Set<Socket>();
+  const open = async (
+    operation: 'compute' | 'status' | 'stop',
+    version = protocol,
+    workspace = location.root,
+  ) => {
+    const socket = createConnection(
+      location.address(readOwner(location)!.token),
+    );
+    sockets.add(socket);
+    const input = messages(socket);
+    send(socket, {
+      kind: 'hello',
+      operation,
+      caller: callerIdentity(location.root),
+      runtime,
+      root: workspace,
+      protocol: version,
+    });
+    const response = await input.next();
+    return { socket, input, message: response.value as Message };
+  };
+  const request = async (id: string) => {
+    const channel = await open('compute');
+    expect(channel.message).toEqual({ kind: 'ready' });
+    send(channel.socket, { kind: 'acquire', id });
+    return channel;
+  };
+  const status = async () => {
+    const channel = await open('status');
+    channel.socket.destroy();
+    if (channel.message.kind !== 'status')
+      throw new Error('Missing queue status.');
+    return channel.message.status;
+  };
+  try {
+    const started = await Promise.race([once(server, 'message'), closed]);
+    expect(started[0]).toBe('ready');
+    expect((await open('stop', protocol - 1)).message.kind).toBe(
+      'incompatible',
+    );
+    expect(
+      (await open('stop', protocol, path.dirname(location.root))).message.kind,
+    ).toBe('incompatible');
+    const first = await request('first');
+    expect((await first.input.next()).value).toEqual({
+      kind: 'admitted',
+      id: 'first',
+    });
+    const cancelled = await request('cancelled');
+    const last = await request('last');
+    await vi.waitFor(async () => {
+      expect(await status()).toMatchObject({
+        active: true,
+        queued: 2,
+        requests: 1,
+      });
+    });
+    cancelled.socket.destroy();
+    await vi.waitFor(async () => {
+      expect(await status()).toMatchObject({
+        active: true,
+        queued: 1,
+        requests: 1,
+      });
+    });
+    first.socket.end();
+    expect((await last.input.next()).value).toEqual({
+      kind: 'admitted',
+      id: 'last',
+    });
+    expect(await status()).toMatchObject({
+      active: true,
+      queued: 0,
+      requests: 2,
+    });
+    const stale = await request('stale');
+    await vi.waitFor(async () => {
+      expect(await status()).toMatchObject({ queued: 1 });
+    });
+    mkdirSync(path.join(location.root, 'node_modules', 'limina'), {
+      recursive: true,
+    });
+    last.socket.end();
+    expect((await stale.input.next()).value).toMatchObject({ kind: 'failed' });
+    stale.socket.destroy();
+    await closed;
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    server.kill();
+    await closed;
+    const owner = readOwner(location);
+    if (owner !== undefined && owner.pid === server.pid) {
+      if (process.platform !== 'win32')
+        rmSync(location.address(owner.token), { force: true });
+      rmSync(location.file, { force: true });
+    }
+    rmSync(`${location.file}.exit`, { force: true });
+    rmSync(location.root, { recursive: true, force: true });
+  }
+});
+
+async function openComputeClient() {
+  const root = mkdtempSync(path.join(tmpdir(), 'limina-validation-'));
+  const address = endpoint(root).address(newToken());
+  const server = createServer();
+  const connected = Promise.withResolvers<Socket>();
+  server.once('connection', connected.resolve);
+  server.listen(address);
+  await once(server, 'listening');
+  const socket = createConnection(address);
+  const peer = await connected.promise;
+  const wire = messages(peer);
+  const client = new DaemonComputeClient(
+    socket,
+    messages(socket),
+    new AbortController().signal,
+  );
+  return {
+    client,
+    peer,
+    wire,
+    close() {
+      client.close();
+      peer.destroy();
+      server.close();
+      rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+it('transfers an unchanged execution closure once and resends any changed selection', async () => {
+  const { client, peer, wire, close } = await openComputeClient();
+  const invocation = {
+    checkerName: 'tsc',
+    configPath: 'build.json',
+    args: ['-b'],
+  };
+  const project = { checkerName: 'tsc', sourceConfigPath: 'source.json' };
+  const closure = {
+    configs: ['source.json'],
+    executedConfigs: ['build.json'],
+    inputs: ['index.ts'],
+    projects: [project],
+    references: [{ from: project, to: { ...project } }],
+  };
+  const request = { snapshotId: 'one', invocation, closure };
+  async function exchange(input: typeof request, closureId?: string) {
+    const pending = client.verifyExecution(input);
+    const frame = await wire.next();
+    if (frame.done || frame.value.kind !== 'verify-execution')
+      throw new Error('Missing execution verification.');
+    send(peer, {
+      id: frame.value.id,
+      kind: 'verify-execution-result',
+      response: {
+        verified: true,
+        closureId,
+        observations: { conflicts: [], missing: [] },
+      },
+    });
+    await pending;
+    return frame.value.request;
+  }
+  try {
+    const original = structuredClone(request);
+    const first = exchange(request, 'issued');
+    closure.inputs[0] = 'changed.ts';
+    expect(await first).toEqual(original);
+    expect(await exchange(request)).toEqual(request);
+    closure.inputs[0] = 'index.ts';
+    expect(await exchange(structuredClone(request))).toEqual({
+      snapshotId: 'one',
+      invocation,
+      closureId: 'issued',
+    });
+    const other = { ...request, snapshotId: 'two' };
+    expect(await exchange(other)).toEqual(other);
+    closure.references[0]!.to.checkerName = 'tsgo';
+    expect(await exchange(request)).toEqual(request);
+    closure.references[0]!.to.checkerName = 'tsc';
+    invocation.args.push('--watch');
+    expect(await exchange(request)).toEqual(request);
+    invocation.args.pop();
+    client.releaseSnapshot(request.snapshotId);
+    expect((await wire.next()).value).toMatchObject({
+      kind: 'release-snapshot',
+    });
+    expect(await exchange(request)).toEqual(request);
+  } finally {
+    close();
+  }
+});
+
+it('batches only strict execution checks queued together in the same read phase', async () => {
+  const { client, peer, wire, close } = await openComputeClient();
+  const snapshotId = 'snapshot';
+  try {
+    const replay = new EpochInputReplay();
+    const scope = {
+      mode: 'scope' as const,
+      snapshotId,
+      configs: ['config'],
+      executedConfigs: [],
+      paths: ['source'],
+    };
+    const selected = { mode: 'selected' as const, snapshotId, scopeId: 'a' };
+    const initial = client.validateInputs(scope, replay);
+    const known = client.validateInputs(selected, replay);
+    const batch = await wire.next();
+    if (batch.done || batch.value.kind !== 'validate-inputs')
+      throw new Error('Missing execution input batch.');
+    expect(batch.value.request).toEqual(scope);
+    expect(batch.value.peers).toEqual([selected]);
+    const late = client.validateInputs(selected, replay);
+    const fresh = client.validateInputs(selected, new EpochInputReplay());
+    const excepted = { ...selected, except: ['output'] };
+    const managed = client.validateInputs(excepted, replay);
+    send(peer, {
+      id: batch.value.id,
+      kind: 'validate-inputs-result',
+      responses: [
+        { ok: true, scopeId: 'b' },
+        { ok: false, driftPath: 'source' },
+      ],
+    });
+    await expect(Promise.all([initial, known])).resolves.toEqual([
+      { ok: true, scopeId: 'b' },
+      { ok: false, driftPath: 'source' },
+    ]);
+    for (const expected of [selected, selected, excepted]) {
+      const single = await wire.next();
+      if (single.done || single.value.kind !== 'validate-inputs')
+        throw new Error('Missing isolated execution input check.');
+      expect(single.value.request).toEqual(expected);
+      expect(single.value.peers ?? []).toEqual([]);
+      send(peer, {
+        id: single.value.id,
+        kind: 'validate-inputs-result',
+        responses: [{ ok: true }],
+      });
+    }
+    await Promise.all([late, fresh, managed]);
+  } finally {
+    close();
+  }
+});
+
+it('batches only unread plan checks and rejects queued work on disconnect', async () => {
+  const { client, peer, wire, close } = await openComputeClient();
+  const snapshotId = 'snapshot';
+  const request = (domain: 'graph' | 'proof') =>
+    client.validateInputs({
+      mode: 'governance',
+      snapshotId,
+      facts: { domain, snapshotId, generation: 1, factId: domain },
+    });
+  try {
+    const barrier = client.acquire();
+    const start = await wire.next();
+    if (start.done || start.value.kind !== 'acquire')
+      throw new Error('Missing acquire.');
+    const active = client.validateInputs({ mode: 'graph', snapshotId });
+    const activeFrame = await wire.next();
+    if (activeFrame.done || activeFrame.value.kind !== 'validate-inputs')
+      throw new Error('Missing active validation.');
+    const graph = request('graph');
+    send(peer, { kind: 'admitted', id: start.value.id });
+    await barrier;
+    // A second plan can become ready between two outstanding responses.
+    const proof = request('proof');
+    send(peer, {
+      id: activeFrame.value.id,
+      kind: 'validate-inputs-result',
+      responses: [{ ok: true }],
+    });
+    await active;
+    const next = await wire.next();
+    if (next.done || next.value.kind !== 'validate-inputs')
+      throw new Error('Missing batch.');
+    expect(next.value).toMatchObject({
+      request: { facts: { domain: 'graph' } },
+      peers: [{ mode: 'governance', facts: { domain: 'proof' } }],
+    });
+    send(peer, {
+      id: next.value.id,
+      kind: 'validate-inputs-result',
+      responses: [{ ok: true }, { ok: false, driftPath: 'changed' }],
+    });
+    await expect(Promise.all([graph, proof])).resolves.toEqual([
+      { ok: true },
+      { ok: false, driftPath: 'changed' },
+    ]);
+    const outstanding = client.validateInputs({ mode: 'graph', snapshotId });
+    const previous = request('graph');
+    client.releaseSnapshot('prior');
+    expect((await wire.next()).value).toMatchObject({
+      request: { mode: 'graph' },
+    });
+    expect((await wire.next()).value).toMatchObject({
+      request: { mode: 'governance', facts: { domain: 'graph' } },
+    });
+    expect((await wire.next()).value).toMatchObject({
+      kind: 'release-snapshot',
+      snapshotId: 'prior',
+    });
+    const queued = request('proof');
+    const disconnected = [outstanding, previous, queued].map(async (work) =>
+      expect(work).rejects.toThrow(DaemonComputeDisconnectedError),
+    );
+    client.close();
+    await Promise.all(disconnected);
+  } finally {
+    close();
+  }
+});

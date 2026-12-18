@@ -15,6 +15,7 @@ import {
   createCheckCounter,
   createCheckItemAccumulator,
 } from '../execution/stats';
+import type { ProofVerdictCacheData } from '../governance/verdict-cache';
 import { ProofLogger } from '../logger';
 import { resolvePreflight } from '../preflight';
 import type {
@@ -34,6 +35,10 @@ import {
 } from './runner-types';
 
 export interface ProofRunState {
+  coverageCounts?: Pick<
+    ProofVerdictCacheData,
+    'checkerCoverageCount' | 'expectedSourceFileCount' | 'graphCoverageCount'
+  >;
   checkerTargets: CheckerCoverageTarget[];
   checks: ReturnType<typeof createCheckCounter>;
   checkItems: ReturnType<typeof createCheckItemAccumulator>;
@@ -54,12 +59,28 @@ export interface ProofRunState {
 
 export type ProofPhase = (state: ProofRunState) => Promise<boolean>;
 
+export type ProofPhaseTarget = Pick<
+  ProofRunState,
+  | 'checks'
+  | 'checkItems'
+  | 'config'
+  | 'findings'
+  | 'options'
+  | 'preflight'
+  | 'readView'
+>;
+
+export type ProofWarningTarget = Pick<
+  ProofRunState,
+  'config' | 'findings' | 'options' | 'preflight' | 'readView'
+>;
+
 function pushOptional<T>(target: T[] | undefined, values: readonly T[]): void {
   target?.push(...values);
 }
 
 async function collectFindings(
-  state: ProofRunState,
+  state: ProofWarningTarget,
 ): Promise<LiminaCheckIssue[]> {
   state.readView?.assertCurrent();
   pushOptional(state.options.findingSink, state.findings);
@@ -86,7 +107,10 @@ async function collectFindings(
   return issues;
 }
 
-function logFailure(state: ProofRunState, issues: LiminaCheckIssue[]): void {
+function logFailure(
+  state: ProofWarningTarget,
+  issues: LiminaCheckIssue[],
+): void {
   if (state.options.report?.defer === true) {
     return;
   }
@@ -101,12 +125,14 @@ function logFailure(state: ProofRunState, issues: LiminaCheckIssue[]): void {
   );
 }
 
-export function hasBlockingProofFindings(state: ProofRunState): boolean {
+export function hasBlockingProofFindings(
+  state: Pick<ProofRunState, 'findings'>,
+): boolean {
   return state.findings.some(isBlockingProofFinding);
 }
 
 export async function publishProofWarnings(
-  state: ProofRunState,
+  state: ProofWarningTarget,
 ): Promise<void> {
   if (state.findings.length === 0) {
     return;
@@ -128,7 +154,7 @@ export async function publishProofWarnings(
 }
 
 export async function isFinishProofPhase(
-  state: ProofRunState,
+  state: ProofPhaseTarget,
 ): Promise<boolean> {
   if (!hasBlockingProofFindings(state)) {
     return true;

@@ -1,0 +1,352 @@
+import { randomUUID } from 'node:crypto';
+import { setImmediate } from 'node:timers/promises';
+import { effectiveConfigVersion } from '../config/analysis-version';
+import {
+  EpochInputReplay,
+  EpochInputs,
+} from '../core/analysis-cache/epoch-inputs';
+import { assertObservedGraphInputsStable } from '../core/analysis-cache/execution-inputs';
+import { visitGraphProjectDependencies } from '../core/facts/graph-projects';
+import {
+  collectSourceProjectFacts,
+  prepareSourceProjectEntries,
+} from '../core/facts/source-projects';
+import type { GovernanceCapabilityId } from '../core/facts/subscription';
+import { createFileOwnerLookup } from '../core/import-graph/project-lookup';
+import { graphFactDigest } from '../governance/graph-inputs';
+import {
+  projectSourceImports,
+  sourceImportDigest,
+} from '../governance/source-imports';
+import { collectGraphProjects } from '../graph-check/project-inputs';
+import type { ComputedSnapshot } from './compute-service';
+import type { GovernanceFactsResponse } from './compute-snapshot';
+import type { FactManifest, FactMetrics, FactRequest } from './fact-manifest';
+import { GovernanceEvidence, type ProjectFacts } from './governance-evidence';
+import type { WorkspaceSession } from './session';
+
+type Validate = (
+  except?: ReadonlySet<string>,
+  replay?: EpochInputReplay,
+) => Promise<void>;
+
+// The live set is scoped to one socket-owned snapshot. Only detached
+// signatures and read descriptors can outlive it.
+export class LiveFactSet {
+  readonly #snapshot: ComputedSnapshot;
+  readonly #rows: ProjectFacts[];
+  #offset = 0;
+  #state: 'reading' | 'validating' | 'completed' = 'reading';
+
+  readonly manifest: FactManifest;
+  readonly validate: Validate;
+  readonly digest: string;
+  readonly observedPaths: () => Iterable<string>;
+  validatedChangeVersion = -1;
+  constructor(
+    snapshot: ComputedSnapshot,
+    manifest: FactManifest,
+    validate: Validate,
+    rows: ProjectFacts[] = [],
+    options?: {
+      readonly digest?: string;
+      readonly observedPaths?: () => Iterable<string>;
+    },
+  ) {
+    this.#snapshot = snapshot;
+    this.manifest = manifest;
+    this.#rows = rows;
+    this.validate = validate;
+    this.digest = options?.digest ?? '';
+    this.observedPaths = options?.observedPaths ?? (() => []);
+  }
+
+  read(offset: number): GovernanceFactsResponse {
+    if (
+      this.#state !== 'reading' ||
+      offset !== this.#offset ||
+      offset >= this.#rows.length
+    )
+      throw new Error('Invalid fact page.');
+    const batch = this.#rows.slice(offset, offset + 8);
+    this.#offset += batch.length;
+    return {
+      graphFacts: batch.filter((row) => 'declaration' in row),
+      sourceFacts: batch.filter((row) => 'imports' in row),
+    };
+  }
+
+  async complete(): Promise<void> {
+    if (this.#state !== 'reading' || this.#offset !== this.#rows.length)
+      throw new Error('Incomplete or repeated fact validation.');
+    this.#state = 'validating';
+    const replay = new EpochInputReplay();
+    this.#snapshot.preflight.assertExecutionConfigurationStable();
+    await this.validate(undefined, replay);
+    await assertObservedGraphInputsStable(this.#snapshot.graph, replay);
+    this.#state = 'completed';
+  }
+}
+
+function elapsedUs(start: number): number {
+  return Math.round(1000 * (performance.now() - start));
+}
+
+export class SnapshotFacts {
+  readonly #session: WorkspaceSession;
+  readonly #stats = {
+    requests: 0,
+    collected: 0,
+    precomputed: 0,
+    adopted: 0,
+    reused: 0,
+  };
+
+  constructor(session: WorkspaceSession) {
+    this.#session = session;
+  }
+
+  status(): Record<string, number> {
+    return { ...this.#stats };
+  }
+
+  async prewarm(
+    snapshot: ComputedSnapshot,
+    capabilities: readonly GovernanceCapabilityId[],
+    signal: AbortSignal,
+  ): Promise<void> {
+    for (const domain of ['graph', 'source', 'proof'] as const) {
+      if (!capabilities.includes(`${domain}:check`)) continue;
+      await setImmediate(undefined, { signal });
+      const live = await this.prepare(
+        snapshot,
+        {
+          configVersion: effectiveConfigVersion(snapshot.config),
+          domain,
+          generation: snapshot.generation,
+          snapshotId: randomUUID(),
+        },
+        signal,
+        true,
+      );
+      if (domain === 'proof') await live.validate();
+      signal.throwIfAborted();
+      this.#stats.precomputed += live.manifest.metrics.collected;
+    }
+  }
+
+  async prepare(
+    snapshot: ComputedSnapshot,
+    request: FactRequest,
+    signal: AbortSignal,
+    isBackground = false,
+  ): Promise<LiveFactSet> {
+    signal.throwIfAborted();
+    const start = performance.now();
+    const { config, graph, preflight } = snapshot;
+    const { domain, configVersion, generation, snapshotId } = request;
+    if (
+      graph.purpose !== 'complete' ||
+      !snapshot.capabilities.includes(`${domain}:check`)
+    )
+      throw new Error('Unsubscribed governance capability.');
+    const binding = {
+      configVersion,
+      generation,
+      snapshotId,
+      changeVersion: this.#session.changes.version,
+      factId: randomUUID(),
+    };
+    if (domain === 'proof') {
+      // Routes and expected members already travelled with the prepared graph.
+      // Only the client qualifies its coverage verdict against those inputs.
+      const inputs = snapshot.proofInputs;
+      if (!inputs) throw new Error('Missing coverage observations.');
+      return new LiveFactSet(
+        snapshot,
+        {
+          ...binding,
+          domain,
+          projects: [],
+          matches: [],
+          metrics: {
+            visited: 0,
+            collected: 0,
+            reused: 0,
+            adopted: 0,
+            validationUs: elapsedUs(start),
+            collectionUs: 0,
+          },
+        },
+        (except, replay) => inputs.assertStable(except, replay),
+      );
+    }
+
+    const providers = preflight.providers;
+    const workspaceLookup = await preflight.ensureWorkspaceLookupIndex();
+    const graphRoute =
+      snapshot.graphRoute ??
+      (await preflight.ensureSourceGraphProjectExtensions());
+    const inputs = new EpochInputs(preflight.getAnalysisCache()?.cache.inputs);
+    const context =
+      domain === 'graph'
+        ? {
+            domain,
+            ...(await inputs.run(() =>
+              collectGraphProjects({
+                config,
+                graphRoute,
+                generatedGraph: graph,
+                providers,
+                workspaceLookup,
+                hydrated: false,
+              }),
+            )),
+          }
+        : {
+            domain,
+            entries: await inputs.run(async () =>
+              prepareSourceProjectEntries({
+                generatedGraph: graph,
+                graphRoute,
+                pathIndex: await preflight.ensureWorkspacePathIndex(),
+                providers,
+                rootDir: config.rootDir,
+                workspaceLookup,
+              }),
+            ),
+          };
+    const known = request.known ?? new Map<string, string>();
+    const boundary =
+      context.domain === 'graph'
+        ? context.projects.map((project) => ({
+            path: project.configPath,
+            files: project.fileNames,
+            project,
+          }))
+        : context.entries.map((entry) => ({
+            path: entry.project.configPath,
+            files: entry.fileNames,
+            project: entry.project,
+          }));
+    const factContext =
+      context.domain === 'graph'
+        ? {
+            fileOwnerLookup: createFileOwnerLookup(context.projects),
+            managedOutputLookup: context.managedOutputLookup,
+            projectCheckerNamesByPath: context.projectCheckerNamesByPath,
+          }
+        : undefined;
+    const evidence = new GovernanceEvidence(
+      this.#session,
+      snapshot,
+      domain,
+      boundary,
+      isBackground,
+      factContext,
+    );
+    await evidence.select(known);
+    signal.throwIfAborted();
+    const validationUs = elapsedUs(start);
+    const collectionStart = performance.now();
+    if (evidence.targets.size > 0) {
+      const common = {
+        generatedGraph: graph,
+        providers,
+        rootDir: config.rootDir,
+        workspaceLookup,
+        projectInputs: (path: string) => evidence.projectInputs(path),
+      };
+      if (context.domain === 'graph') {
+        const { managedOutputLookup, projects } = context;
+        await evidence.collect((targetPaths) =>
+          visitGraphProjectDependencies(
+            { ...common, managedOutputLookup, projects, targetPaths },
+            ({ declaration, project, runtime }) => {
+              signal.throwIfAborted();
+              const projectPath = project.configPath;
+              const digest = graphFactDigest(
+                factContext!,
+                projectPath,
+                declaration,
+                runtime,
+              );
+              evidence.record(
+                { declaration, digest, projectPath, runtime },
+                known,
+              );
+            },
+          ),
+        );
+      } else {
+        const pathIndex = await preflight.ensureWorkspacePathIndex();
+        await evidence.collect((targetPaths) =>
+          collectSourceProjectFacts(
+            { ...common, graphRoute, pathIndex, targetPaths },
+            context.entries,
+            (entry, facts) => {
+              signal.throwIfAborted();
+              const imports = projectSourceImports(facts);
+              evidence.record(
+                {
+                  digest: sourceImportDigest(imports),
+                  imports,
+                  projectPath: entry.project.configPath,
+                },
+                known,
+              );
+            },
+          ),
+        );
+      }
+    }
+    signal.throwIfAborted();
+    evidence.adopt(known);
+    const validate: Validate = async (
+      except,
+      replay = new EpochInputReplay(),
+    ) => {
+      await evidence.reads.assertStable(except, replay);
+      await inputs.assertStable(except, replay);
+    };
+    const rows = evidence.work.values().toArray();
+    const metrics: FactMetrics = {
+      visited: boundary.length,
+      collected: evidence.targets.size,
+      reused: evidence.matches.size,
+      adopted: evidence.adopted,
+      validationUs,
+      collectionUs: elapsedUs(collectionStart),
+    };
+    const manifest: FactManifest = {
+      ...binding,
+      domain,
+      metrics,
+      matches: [...evidence.matches].map(([projectPath, matchedDigest]) => ({
+        projectPath,
+        matchedDigest,
+      })),
+      projects: rows.map((row) => row.projectPath),
+    };
+    if (isBackground) await validate();
+    signal.throwIfAborted();
+    evidence.retain();
+    if (!isBackground) {
+      this.#stats.requests++;
+      this.#stats.collected += metrics.collected;
+      this.#stats.reused += metrics.reused;
+      this.#stats.adopted += metrics.adopted;
+    }
+    return new LiveFactSet(snapshot, manifest, validate, rows, {
+      digest: evidence.signatureDigest(),
+      *observedPaths() {
+        yield* evidence.reads.paths;
+        yield* inputs.paths;
+        for (const entry of boundary) {
+          yield entry.path;
+          yield entry.project.resolverConfigPath;
+        }
+      },
+    });
+  }
+}

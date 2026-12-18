@@ -81,15 +81,15 @@ const defaultTasks = [
   'checker:typecheck',
 ];
 const full = {
-  graph: { rules: {} },
+  graph: { rules: [] },
   source: { knip: false },
   proof: { allowlist: [] },
 };
-const scope = { source: { include: ['packages/**/*.ts'] } };
+const regions = { source: { include: ['packages/**/*.ts'] } };
 
 it('refreshes all default task inventories after governance domains are omitted', async () => {
   const f = await fixture();
-  await f.config({ ...full, scope });
+  await f.config({ ...full, regions });
   const first = await f.run(['check']);
   expect(first.code, first.stdout + first.stderr).toBe(0);
   const previous = await inventory(f);
@@ -100,7 +100,7 @@ it('refreshes all default task inventories after governance domains are omitted'
   ).toEqual(defaultTasks);
   const sourcePath = getSourceIssueSnapshotPath(f.cwd);
   const sourceBytes = await readFile(sourcePath, 'utf8');
-  await f.config({ scope });
+  await f.config({ regions });
   const second = await f.run(['check']);
   expect(second.code, second.stdout + second.stderr).toBe(0);
   const current = await inventory(f);
@@ -133,7 +133,7 @@ it.each([undefined, { knip: false }])(
       'junction',
     );
     await f.config({
-      scope,
+      regions,
       ...(sourceConfig !== undefined && { source: sourceConfig }),
     });
     const result = await f.run(['check']);
@@ -162,7 +162,7 @@ it.each([undefined, { knip: false }])(
 
 it('reports a resource collection failure only under Source in the default check', async () => {
   const f = await fixture();
-  await f.config({ scope, source: { knip: false } });
+  await f.config({ regions, source: { knip: false } });
   await writeFile(
     f.file('packages/app/package.json'),
     JSON.stringify({
@@ -217,7 +217,7 @@ it('reports a resource collection failure only under Source in the default check
 
 it('runs default governance after a compiler error on the complete graph', async () => {
   const f = await fixture();
-  await f.config({ ...full, scope });
+  await f.config({ ...full, regions });
   await writeFile(
     f.file('packages/app/src/index.ts'),
     'export const checkerBuildValue: string = 1;\n',
@@ -264,7 +264,7 @@ it('runs the installed Knip when explicitly enabled', async () => {
     f.file('node_modules/knip'),
     process.platform === 'win32' ? 'junction' : 'dir',
   );
-  await f.config({ source: { knip: true }, scope });
+  await f.config({ source: { knip: true }, regions });
   const result = await f.run(['check']);
   expect(result.code, result.stdout + result.stderr).toBe(0);
   const snapshot = await inventory(f);
@@ -282,7 +282,7 @@ it('runs the installed Knip when explicitly enabled', async () => {
 it('runs proof without a configured domain and keeps named pipelines authoritative', async () => {
   const f = await fixture('detectors/proof/coverage-missing');
   await f.config({
-    scope,
+    regions,
     pipelines: { explicit: ['proof:check', 'graph:check'] },
   });
   expect((await f.run(['check'])).code).toBe(1);
@@ -296,7 +296,7 @@ it('runs proof without a configured domain and keeps named pipelines authoritati
       .map((task) => task.label),
   ).toEqual(defaultTasks);
   await f.config({
-    scope,
+    regions,
     pipelines: { explicit: ['proof:check', 'graph:check'] },
   });
   expect((await f.run(['check', 'explicit'])).code).toBe(1);
@@ -328,7 +328,7 @@ it.each([
   'runs explicit %s governance without a configured domain',
   async (command, name, code) => {
     const f = await fixture(name);
-    await f.config({ scope });
+    await f.config({ regions });
     const result = await f.run([command, 'check']);
     expect(result.code, result.stdout + result.stderr).toBe(1);
     const records = await readdir(f.file('.limina/check/invocations'));
@@ -351,7 +351,7 @@ it.each([
 );
 
 it.each([
-  ['graph/config-invalid-rule', 'graph.rules.runtime.experimental'],
+  ['graph/config-invalid-rule', 'graph.rules[0].experimental'],
   [
     'source/knip-config-workspaces-invalid',
     'source.knip.workspaces["@fixture/source-knip-config"]',
@@ -385,7 +385,7 @@ it('records all default tasks and uncovered source with an empty config', async 
 
 it('retains the historical invocation when a later config fails to load', async () => {
   const f = await fixture();
-  await f.config({ scope });
+  await f.config({ regions });
   expect((await f.run(['check'])).code).toBe(0);
   const previous = await inventory(f);
   await f.config({ graph: {} });
@@ -395,7 +395,7 @@ it('retains the historical invocation when a later config fails to load', async 
 
 it('keeps inferred checker warnings nonblocking across cold, warm, forced and failed checks', async () => {
   const f = await fixture();
-  await f.config({ scope });
+  await f.config({ regions });
   const tsconfigPath = f.file('packages/app/tsconfig.json');
   const original = await readFile(tsconfigPath, 'utf8');
   await writeFile(

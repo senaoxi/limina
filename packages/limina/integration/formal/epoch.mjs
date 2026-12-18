@@ -22,7 +22,7 @@ for (const timing of ['serialized', 'before-identity', 'during-validation']) {
   const controller = new AnalysisCacheController(
     config,
     createLiminaArtifactNamespace({ rootDir: root, generation: 0 }),
-    { canPublish: false },
+    { publication: 'read-only' },
   );
   const captured = controller.cache;
   const enter = Promise.withResolvers();

@@ -16,6 +16,20 @@ export {
   collectSourceGraphProjectExtensions,
   projectSourceGraphProjectExtensions,
 } from './source-extension-projection';
+export {
+  collectUserTsconfigGraph,
+  type CollectUserTsconfigGraphOptions,
+  type UserTsconfigGraph,
+  type UserTsconfigNode,
+  type UserTsconfigReferenceEdge,
+  type UserTsconfigRole,
+} from './user-graph';
+export {
+  assertUserTsconfigGraphValid,
+  validateUserTsconfigGraph,
+  type UserTsconfigValidationResult,
+  type UserTsconfigViolation,
+} from './user-graph-validation';
 
 export function formatReferences(
   rootDirectory: string,

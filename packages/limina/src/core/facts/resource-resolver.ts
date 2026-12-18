@@ -2,7 +2,7 @@ import type { PackageManifest } from '#core/workspace/actions';
 import { observeAnalysisRead } from '#utils/analysis-input';
 import { normalizeAbsolutePath } from '#utils/path';
 import { workflowMode } from '#utils/workflow-mode';
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { ResolverFactory } from 'oxc-resolver';
 import type ts from 'typescript';
@@ -36,6 +36,14 @@ function getSyntaxMode(record: ImportRecord): 'import' | 'require' {
 
 function isLocalSpecifier(specifier: string): boolean {
   return specifier.startsWith('.') || path.isAbsolute(specifier);
+}
+
+function isRegularFile(file: string): boolean {
+  try {
+    return statSync(file, { throwIfNoEntry: false })?.isFile() ?? false;
+  } catch {
+    return false;
+  }
 }
 
 function resolveLocalResource(record: ImportRecord): PhysicalResourceEvidence {
@@ -148,6 +156,23 @@ export class ResourceResolver {
     key: string,
     result: PhysicalResourceEvidence,
   ): void {
+    // A local hit depends only on presence at the lexical path. Package
+    // lookups, misses and non-files still require the resolver to replay.
+    if (
+      result.kind === 'file' &&
+      result.authority === 'filesystem' &&
+      isRegularFile(result.filePath)
+    ) {
+      const { filePath } = result;
+      observeAnalysisRead({
+        key,
+        path: filePath,
+        descriptor: { kind: 'file', path: filePath },
+        value: true,
+        read: () => isRegularFile(filePath),
+      });
+      return;
+    }
     observeAnalysisRead({
       key,
       path:

@@ -1,23 +1,3 @@
-import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import {
-  chmodSync,
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from 'node:fs';
-import { tmpdir } from 'node:os';
-import path from 'node:path';
-import { test } from 'node:test';
-import { parse as parseYaml } from 'yaml';
-import { runLimina } from '../../integration/helpers/run-limina';
-import { runFixturePreparation } from '../fixture-shell';
 import {
   assertCompliantBuildOutputs,
   cleanBuildOutputs,
@@ -25,7 +5,21 @@ import {
   PNPM_BUILD_TARGET,
   resolveBaselinePath,
   verifyBuildOutputs,
-} from './baseline';
+} from '@limina/ecosystem-ci/pnpm';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { runLimina } from '../../integration/helpers/run-limina';
 
 function sha256(content: string): string {
   return createHash('sha256').update(content, 'utf8').digest('hex');
@@ -211,7 +205,7 @@ test(
   {
     skip:
       !liveFixture &&
-      'Set LIMINA_PNPM_FIXTURE to the senaoxi/pnpm checkout pinned in codspeed.yml to run live output compliance verification.',
+      'Set LIMINA_PNPM_FIXTURE to the senaoxi/pnpm checkout pinned in @limina/ecosystem-ci to run live output compliance verification.',
   },
   async () => {
     assert.ok(liveFixture);
@@ -243,301 +237,7 @@ test(
   },
 );
 
-test('codspeed pnpm fixture job consolidates check, graph prepare, and build in one prepared checkout', (t) => {
-  const workflow = parseYaml(
-    readFileSync(
-      new URL('../../../../.github/workflows/codspeed.yml', import.meta.url),
-      'utf8',
-    ),
-  ) as {
-    jobs: Record<
-      string,
-      {
-        steps?: {
-          name?: string;
-          run?: string;
-          uses?: string;
-          env?: Record<string, string>;
-          with?: Record<string, string>;
-        }[];
-      }
-    >;
-  };
-
-  assert.equal(
-    workflow.jobs['pnpm-check-walltime'],
-    undefined,
-    'pnpm-check-walltime should be consolidated into pnpm-walltime to avoid duplicate fixture installation',
-  );
-  assert.equal(
-    workflow.jobs['pnpm-build-walltime'],
-    undefined,
-    'pnpm-build-walltime should be consolidated into pnpm-walltime to avoid duplicate fixture installation',
-  );
-
-  const jobNames = ['pnpm-walltime'] as const;
-  for (const jobName of jobNames) {
-    const steps = workflow.jobs[jobName]!.steps!;
-    const paired = steps.findIndex(
-      (entry) =>
-        entry.uses === './.github/actions/paired-walltime' &&
-        entry.with?.suite === 'pnpm',
-    );
-    const compliance = steps.findIndex(
-      (entry) => entry.name === 'Run pnpm output compliance integration test',
-    );
-    assert.ok(
-      paired !== -1 && compliance > paired,
-      'check the final HEAD build after pairing',
-    );
-    assert.equal(
-      steps[compliance]!.env?.LIMINA_PNPM_FIXTURE,
-      '${{ runner.temp }}/pnpm-walltime/work/fixture',
-    );
-
-    const step = workflow.jobs[jobName]?.steps?.find(
-      (entry) =>
-        entry.name === 'Prepare pnpm benchmark fixture outside checkout',
-    );
-    assert.ok(step?.run, `${jobName} must define the fixture preparation step`);
-    assert.equal(
-      step.run.includes('--pm-on-fail=ignore'),
-      false,
-      `${jobName} must not force Limina's pnpm 12 onto the fixture lockfile`,
-    );
-  }
-
-  if (process.platform === 'win32') return;
-
-  const stepScripts = jobNames.map((jobName) => {
-    const step = workflow.jobs[jobName]?.steps?.find(
-      (entry) =>
-        entry.name === 'Prepare pnpm benchmark fixture outside checkout',
-    );
-    assert.ok(step?.run);
-    return { jobName, run: step.run };
-  });
-
-  const mvExecutable = ['/bin/mv', '/usr/bin/mv'].find((candidate) =>
-    existsSync(candidate),
-  );
-  assert.ok(mvExecutable, 'expected mv executable on POSIX host');
-
-  interface RecordedInvocation {
-    readonly args: string[];
-    readonly cwd: string;
-    readonly tool: string;
-  }
-
-  const writeStub = (filePath: string, toolName: string): void => {
-    writeFileSync(
-      filePath,
-      `#!/usr/bin/env node
-const fs = require('node:fs');
-fs.appendFileSync(
-  process.env.CAPTURE,
-  JSON.stringify({
-    tool: ${JSON.stringify(toolName)},
-    cwd: fs.realpathSync.native(process.cwd()),
-    args: process.argv.slice(2),
-  }) + '\\n',
-);
-`,
-    );
-    chmodSync(filePath, 0o755);
-  };
-
-  const writeForbiddenStub = (filePath: string, toolName: string): void => {
-    writeFileSync(
-      filePath,
-      `#!/usr/bin/env node
-process.stderr.write('unexpected invocation of ${toolName}: ' + process.argv.slice(2).join(' ') + '\\n');
-process.exit(99);
-`,
-    );
-    chmodSync(filePath, 0o755);
-  };
-
-  const runScenario = (options: {
-    readonly includeCorepack: boolean;
-    readonly packageManager?: string;
-    readonly script: string;
-    readonly storePath?: string;
-  }): {
-    readonly calls: RecordedInvocation[];
-    readonly fixtureRealpath: string;
-  } => {
-    const work = mkdtempSync(path.join(tmpdir(), 'limina-codspeed-step-'));
-    t.after(() => rmSync(work, { force: true, recursive: true }));
-
-    const workspace = path.join(work, 'workspace');
-    const fixtureCheckout = path.join(workspace, '.pnpm-benchmark-fixture');
-    const runnerTemporary = path.join(work, 'runner-temp');
-    const bin = path.join(work, 'bin');
-    const capture = path.join(work, 'calls.jsonl');
-
-    mkdirSync(fixtureCheckout, { recursive: true });
-    mkdirSync(runnerTemporary, { recursive: true });
-    mkdirSync(bin, { recursive: true });
-    writeFileSync(capture, '');
-    writeFileSync(
-      path.join(fixtureCheckout, 'package.json'),
-      JSON.stringify(
-        options.packageManager === undefined
-          ? { name: 'pnpm-fixture' }
-          : { name: 'pnpm-fixture', packageManager: options.packageManager },
-      ),
-    );
-
-    symlinkSync(process.execPath, path.join(bin, 'node'));
-    symlinkSync(mvExecutable, path.join(bin, 'mv'));
-    writeForbiddenStub(path.join(bin, 'pnpm'), 'pnpm');
-    if (options.includeCorepack) {
-      writeStub(path.join(bin, 'corepack'), 'corepack');
-      writeForbiddenStub(path.join(bin, 'npm'), 'npm');
-    } else {
-      writeStub(path.join(bin, 'npm'), 'npm');
-    }
-
-    runFixturePreparation(options.script, {
-      workspace,
-      bin,
-      capture,
-      runnerTemporary,
-      storePath: options.storePath,
-    });
-
-    const fixturePath = path.join(runnerTemporary, 'pnpm-fixture');
-    assert.equal(existsSync(fixtureCheckout), false);
-    assert.equal(existsSync(fixturePath), true);
-    const fixtureRealpath = realpathSync.native(fixturePath);
-    const calls = readFileSync(capture, 'utf8')
-      .trim()
-      .split('\n')
-      .filter(Boolean)
-      .map((line) => JSON.parse(line) as RecordedInvocation);
-    return { calls, fixtureRealpath };
-  };
-
-  for (const { jobName, run } of stepScripts) {
-    const storePath = '/tmp/limina-codspeed-store/v11';
-    const corepackRun = runScenario({
-      includeCorepack: true,
-      packageManager: 'pnpm@11.1.1+sha512.fixture',
-      script: run,
-      storePath,
-    });
-    assert.deepEqual(
-      corepackRun.calls.map(({ args, tool }) => ({ args, tool })),
-      [
-        { args: ['prepare', 'pnpm@11.1.1+sha512.fixture'], tool: 'corepack' },
-        { args: ['pnpm', '--version'], tool: 'corepack' },
-        {
-          args: [
-            'pnpm',
-            'install',
-            '--frozen-lockfile',
-            '--ignore-scripts',
-            '--config.enable-global-virtual-store=false',
-            '--store-dir',
-            storePath,
-          ],
-          tool: 'corepack',
-        },
-      ],
-      `${jobName} corepack sequence`,
-    );
-    assert.equal(
-      corepackRun.calls[1]?.cwd,
-      corepackRun.fixtureRealpath,
-      `${jobName} corepack version must run in fixture directory`,
-    );
-    assert.equal(
-      corepackRun.calls[2]?.cwd,
-      corepackRun.fixtureRealpath,
-      `${jobName} corepack install must run in fixture directory`,
-    );
-
-    const npmExecRun = runScenario({
-      includeCorepack: false,
-      packageManager: 'pnpm@11.1.1+sha512.fixture',
-      script: run,
-    });
-    assert.deepEqual(
-      npmExecRun.calls,
-      [
-        {
-          args: [
-            'exec',
-            '--yes',
-            '--package=pnpm@11.1.1',
-            '--',
-            'pnpm',
-            '--version',
-          ],
-          cwd: npmExecRun.fixtureRealpath,
-          tool: 'npm',
-        },
-        {
-          args: [
-            'exec',
-            '--yes',
-            '--package=pnpm@11.1.1',
-            '--',
-            'pnpm',
-            'install',
-            '--frozen-lockfile',
-            '--ignore-scripts',
-            '--config.enable-global-virtual-store=false',
-          ],
-          cwd: npmExecRun.fixtureRealpath,
-          tool: 'npm',
-        },
-      ],
-      `${jobName} npm exec fallback sequence`,
-    );
-
-    for (const invalidPackageManager of [undefined, 'yarn@4.0.0']) {
-      assert.throws(
-        () =>
-          runScenario({
-            includeCorepack: true,
-            packageManager: invalidPackageManager,
-            script: run,
-          }),
-        /Expected pnpm packageManager/u,
-        `${jobName} must reject invalid fixture packageManager`,
-      );
-    }
-  }
-});
-
-test('pnpm benchmark failure diagnostics surface child log tail and workflow uploads check artifacts', (t) => {
-  const workflow = parseYaml(
-    readFileSync(
-      new URL('../../../../.github/workflows/codspeed.yml', import.meta.url),
-      'utf8',
-    ),
-  ) as {
-    jobs: Record<
-      string,
-      { steps?: { uses?: string; with?: { path?: string } }[] }
-    >;
-  };
-  const uploadStep = workflow.jobs['pnpm-walltime']?.steps?.find((step) =>
-    step.uses?.startsWith('actions/upload-artifact@'),
-  );
-  assert.ok(
-    uploadStep?.with?.path,
-    'pnpm-walltime must upload benchmark artifacts',
-  );
-  assert.ok(
-    uploadStep.with.path.includes('last-run.json') &&
-      uploadStep.with.path.includes('checker-build-diagnostic.log') &&
-      uploadStep.with.path.includes('verify-build-outputs.json'),
-    'pnpm-walltime must upload last-run.json, checker-build-diagnostic.log, and verify-build-outputs.json',
-  );
-
+test('pnpm benchmark failure diagnostics surface the child log tail', (t) => {
   const work = mkdtempSync(path.join(tmpdir(), 'limina-pnpm-bench-fail-'));
   t.after(() => rmSync(work, { force: true, recursive: true }));
   const fixtureRoot = path.join(work, 'fixture');

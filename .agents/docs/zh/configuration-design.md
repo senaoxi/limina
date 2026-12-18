@@ -16,19 +16,19 @@
 
 ### 复杂选项领域化
 
-相关细节放在所属领域内部，例如 `graph.rules`、`source.knip`、`cache.dependencies`。不要只为缩短路径而把所有叶子选项提到顶层，否则会丢失归属信息并增加命名歧义。
+相关细节放在所属领域内部，例如 `graph.rules`（在已激活源码配置全集上使用显式 POSIX 文件名/通配符 glob 的集中式 `{ from, allow?, deny? }` 数组，不再在用户 `tsconfig.json` 中使用 `liminaOptions.graphRules` 标签）、`source.knip`、`cache.dependencies`。不要只为缩短路径而把所有叶子选项提到顶层，否则会丢失归属信息并增加命名歧义。
 
 作用范围与功能名称同样重要。[包配置](../../../packages/limina/src/config/package-types.ts)把 `attw` 绑定到具体产物条目；将其提升为全局开关，需要新增应用范围与覆盖语义，不只是缩短写法。只有能力本身存在明确启停契约时，才使用简单开关与详细对象并存的形式；不要强制所有配置域都支持 `boolean | object`。
 
 ### 共享职责聚合化
 
-`scope` 聚合建立治理边界及 checker 归属的输入：`scope.regions` 选择结构区域，`scope.source` 选择被治理源码，`scope.checkers` 选择 checker 入口及归属。分组说明共同职责，不意味着这些选择器的语义可以互换。
+用一个 `regions` 对象聚合所有激活包共用的治理输入。`regions.scope` 决定包是否参与、嵌套边界及精确的项目配置排除。`regions.source` 选择边界内需要获得覆盖的文件。`regions.checkers` 选择入口并指定检查器归属。将结构排除集中放在一处，方便使用者区分移除项目配置、跳过自动发现的入口和收窄源码覆盖范围。
 
-尤其要区分：`scope.source` 回答哪些源码需要获得治理覆盖，顶层 `source` 配置源码检查策略。源码选择器不能激活未受治理的区域，checker 入口排除也不会截断已经选定的引用闭包。类型、字段注释、[源码边界](../../../docs/zh/config/source-boundary.md)与[检查器](../../../docs/zh/config/checkers.md)参考都应明确这些区别。
+尤其要区分：`regions.source` 回答哪些源码需要获得治理覆盖，顶层 `source` 配置源码检查策略。源码选择器不能激活未受治理的区域，checker 入口排除也不会截断已经选定的引用闭包。类型、字段注释、[源码边界](../../../docs/zh/config/source-boundary.md)与[检查器](../../../docs/zh/config/checkers.md)参考都应明确这些区别。
 
 ### 默认行为约定化
 
-能够由已验证的项目事实和既有默认值确定的行为，不要求使用者重复声明。不要为让配置显得完整，要求重复填写工作区声明、自动 checker 发现或默认源码模式。默认行为必须受支持的语义约束，不能借此猜测缺失的治理权限。
+能够由已验证的项目事实和既有默认值确定的行为，不要求使用者重复声明。不要为让配置显得完整，要求重复填写工作区声明、自动 checker 发现或默认源码模式。默认行为必须受支持的语义约束，不能借此猜测缺失的治理权限。就 `regions.source` 而言，默认展开严格依据冻结的 `semanticAuthority` 自动追加活跃框架主后缀（`.vue`、`.svelte`、`.astro`），在已激活且未排除的边界内对已覆盖的隐藏 TypeScript 文件、隐藏框架组件、辅助 JS/JSON 与 Vue 扩展后缀按需放行，并使内置治理边界（含 `proof:check` 与 `source:check` 内置 Knip）彻底与 `.gitignore` 解耦，仅依赖确定性的依赖目录、受管框架缓存目录及显式输出根排除。
 
 只有需要定制时才暴露复杂度。省略选项应保留对应默认值，但显式空对象或空数组并不自动等价于省略。例如，[源码选择](../../../docs/zh/config/source-boundary.md)为 `...` 定义了明确的默认展开语义，[缓存 Schema](../../../packages/limina/src/config/schema/root.ts)则要求对象形式的缓存配置包含 `dependencies`。示例必须遵守这些契约，而不是为每个配置域填上 `{}`。
 
@@ -58,7 +58,7 @@
 
 ## 固定默认检查与配置
 
-independent 默认计划始终包含 `graph:check`、`source:check`、`proof:check`、`checker:build` 和 `checker:typecheck`。`scope` 提供输入和 Checker 权威；顶层治理域配置规则、例外及可选子能力，不决定任务是否存在。空配置使用默认策略，不缩减覆盖。显式流水线自行选择步骤，独立检查保留各自领域合同；package/release 不加入默认任务。
+independent 默认计划始终包含 `graph:check`、`source:check`、`proof:check`、`checker:build` 和 `checker:typecheck`。`regions` 提供输入和 Checker 权威；顶层治理域配置规则、例外及可选子能力，不决定任务是否存在。空配置使用默认策略，不缩减覆盖。显式流水线自行选择步骤，独立检查保留各自领域合同；package/release 不加入默认任务。
 
 配置域仍须遵守显式结构：配置 Graph、Proof 时分别要求 `graph.rules`、`proof.allowlist`，Source 要求至少一个支持的字段。这些输入约束不决定默认任务集合。空集合表示没有附加规则或例外，`source: { knip: false }` 仅关闭 Knip。未知字段和显式 undefined 仍无效。原始属性验证先于 Zod 形状验证，保留非枚举顶层域，同时拒绝 accessor、Proxy、继承及隐藏的嵌套字段。动态值在配置函数内计算，验证不补默认值、不替换返回数据。
 

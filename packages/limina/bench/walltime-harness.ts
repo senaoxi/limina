@@ -17,11 +17,7 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { runLimina } from '../integration/helpers/run-limina';
 import type { CheckIssueSnapshot } from '../src/check-reporting/snapshot/types';
-import {
-  createBenchmarkChildEnvironment,
-  createBenchmarkCliEntry,
-  digest,
-} from './cli-benchmark';
+import { createBenchmarkChildEnvironment, digest } from './cli-benchmark';
 
 const FAILURE_LOG_TAIL_LINES = 80;
 const FAILURE_LOG_TAIL_CHARS = 8192;
@@ -210,27 +206,25 @@ export async function formatInvokeFailureMessage(options: {
 
 export async function invokeBenchmarkLimina(options: {
   readonly args: readonly string[];
-  readonly basePath?: string;
+  readonly command?: readonly [string, ...string[]];
   readonly caseId: string;
   readonly cli: string;
   readonly dryRun: boolean;
   readonly env?: NodeJS.ProcessEnv;
   readonly fixtureRoot: string;
   readonly folder: string;
-  readonly isWalltime: boolean;
   readonly name: string;
 }): Promise<{
   readonly command: readonly string[];
   readonly elapsedMs: number;
 }> {
   const childEnvironment = options.env ?? createBenchmarkChildEnvironment();
-  const entry = createBenchmarkCliEntry(
+  const command = options.command ?? [
+    process.execPath,
     options.cli,
-    options.name,
-    options.isWalltime,
-    options.basePath,
-  );
-  const command = [entry.executable, ...entry.args, ...options.args];
+    ...options.args,
+  ];
+  const [executable, ...arguments_] = command;
   if (options.dryRun) {
     process.stdout.write(`[dry-run] ${options.name}: ${command.join(' ')}\n`);
     return { command, elapsedMs: 0 };
@@ -243,9 +237,9 @@ export async function invokeBenchmarkLimina(options: {
   let child: Awaited<ReturnType<typeof runLimina>>;
   try {
     child = await runLimina({
-      args: options.args,
+      args: arguments_,
       cwd: options.fixtureRoot,
-      entry,
+      entry: { executable, args: [] },
       env: childEnvironment,
       fixtureName: options.caseId,
       inheritParentEnv: false,

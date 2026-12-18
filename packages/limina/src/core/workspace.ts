@@ -148,6 +148,12 @@ export class WorkspaceCore {
     return mapPromise(this.getValidatedContext(), cloneWorkspaceRegionTopology);
   }
 
+  hydrateValidatedContext(context: ValidatedWorkspaceContext): void {
+    const cloned = cloneValidatedWorkspaceContext(context);
+    this.#resolvedTopology = cloned;
+    this.#topologyPromise = Promise.resolve(cloned);
+  }
+
   getValidatedContext(): Promise<ValidatedWorkspaceContext> {
     this.#topologyPromise ??= (async () => {
       const handoff = this.#handoff;

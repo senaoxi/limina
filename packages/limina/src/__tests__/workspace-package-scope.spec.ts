@@ -65,7 +65,7 @@ it('binds checker launches to the current manifest topology even for an empty pa
     const config = withFixtureGovernanceRoot({
       configPath: f.path('limina.config.mjs'),
       rootDir: f.rootDir,
-      scope: { regions: { extendNestedPackageScopes: true } },
+      regions: { scope: { extendNestedPackageScopes: true } },
     });
     const inputs = new EpochInputs();
     await inputs.run(() => getBuildGraphWorkspace({ config }));
@@ -101,8 +101,8 @@ async function createLookups(options: {
     config: withFixtureGovernanceRoot({
       configPath: `${options.rootDir}/limina.config.mjs`,
       rootDir: options.rootDir,
-      scope: {
-        regions: {
+      regions: {
+        scope: {
           extendNestedPackageScopes: options.extendNestedPackageScopes ?? false,
         },
       },

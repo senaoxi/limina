@@ -140,7 +140,7 @@ async function createCoreFixture(): Promise<{
   const config: ResolvedLiminaConfig = withFixtureGovernanceRoot({
     configPath: path.join(rootDirectory, 'limina.config.mjs'),
     rootDir: rootDirectory,
-    scope: {
+    regions: {
       checkers: {
         tsc: {
           include: ['packages/a/tsconfig.json'],
@@ -428,8 +428,8 @@ describe('AnalysisProviderSet', () => {
       const fixturePath = createFixturePathResolver(fixture.rootDir);
       const sourceConfigPath = fixturePath('packages/a/tsconfig.lib.json');
       const sourceFilePath = fixturePath(`packages/a/src/App.${family}`);
-      fixture.config.scope = {
-        ...fixture.config.scope,
+      fixture.config.regions = {
+        ...fixture.config.regions,
         checkers: {
           [family === 'astro' ? 'astro' : 'svelte-check']: {
             include: ['packages/a/tsconfig.json'],
@@ -442,7 +442,6 @@ describe('AnalysisProviderSet', () => {
         stringifyJson({
           compilerOptions: buildCompilerOptions,
           include: [`src/**/*.${family}`],
-          liminaOptions: { graphRules: ['framework'] },
         }),
       );
       await writeText(sourceFilePath, '<h1>Framework source</h1>\n');
@@ -489,7 +488,6 @@ describe('AnalysisProviderSet', () => {
 
         expect(unit?.ownedFileNames).toEqual([sourceFilePath]);
         expect(sourceProject?.ownedFileNames).toEqual([sourceFilePath]);
-        expect(sourceProject?.labels).toEqual(['framework']);
         expect(owner?.resolverConfigPath).toBe(sourceConfigPath);
         expect(
           sourceState.sourceProjectEntries.find(

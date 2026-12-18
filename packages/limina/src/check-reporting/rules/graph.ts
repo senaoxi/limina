@@ -7,8 +7,7 @@ import {
 export const graphIssueRules: readonly LiminaCheckIssueRuleDefinition[] = [
   defineIssueRule({
     code: C.graphAccessDenied,
-    description:
-      'A graph rule denied an import, reference, or dependency edge.',
+    description: 'A graph rule denied an import or project reference edge.',
     task: 'graph:check',
   }),
   defineIssueRule({

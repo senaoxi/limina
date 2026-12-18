@@ -3,6 +3,11 @@ import {
   advanceTerminalPosition,
   TerminalTextStream,
 } from './terminal-position';
+import {
+  layoutFrame,
+  type TerminalFrame,
+  updateFrame,
+} from './terminal-update';
 
 export const DEFAULT_TERMINAL_COLUMNS = 80;
 
@@ -33,6 +38,7 @@ export interface FlowWriteStream {
 
 export class TerminalFrameTracker {
   #completedLineCount = 0;
+  #rendered?: TerminalFrame;
   #currentLine = '';
   readonly #textStream = new TerminalTextStream();
   readonly #getColumns: () => number;
@@ -42,6 +48,15 @@ export class TerminalFrameTracker {
   }
 
   get lineCount(): number {
+    if (this.#rendered) {
+      const columns = this.#getColumns();
+      return this.#rendered.columns === columns
+        ? this.#rendered.height
+        : layoutFrame(
+            this.#rendered.lines.map((line) => line.text),
+            columns,
+          ).height;
+    }
     return (
       this.#completedLineCount +
       advanceTerminalPosition(
@@ -51,7 +66,27 @@ export class TerminalFrameTracker {
     );
   }
 
+  redraw(
+    lines: readonly string[],
+    write: (text: string) => void,
+    rows?: number,
+  ): void {
+    const columns = Math.max(1, this.#getColumns());
+    const height = this.lineCount;
+    const previousHeight =
+      rows === undefined ? height : Math.min(height, Math.max(1, rows - 1));
+    const previous =
+      previousHeight === height && this.#rendered?.columns === columns
+        ? this.#rendered
+        : undefined;
+    const next = layoutFrame(lines, columns, previous);
+    const output = updateFrame(previous, previousHeight, next);
+    if (output) write(output);
+    this.#rendered = next;
+  }
+
   record(chunk: FlowWritableChunk): void {
+    if (this.#rendered) this.setLineCount(this.lineCount);
     const text = this.#textStream.decode(chunk);
     const columns = Math.max(1, this.#getColumns());
     const lines = text.split('\n');
@@ -66,12 +101,11 @@ export class TerminalFrameTracker {
   }
 
   reset(): void {
-    this.#completedLineCount = 0;
-    this.#currentLine = '';
-    this.#textStream.reset();
+    this.setLineCount(0);
   }
 
   setLineCount(lineCount: number): void {
+    this.#rendered = undefined;
     this.#completedLineCount = Math.max(0, lineCount);
     this.#currentLine = '';
     this.#textStream.reset();

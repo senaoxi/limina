@@ -9,17 +9,18 @@ The default `limina check` includes source checks. Omitting `source` and setting
 | Field                                      | Purpose                                                                      | When omitted                                              |
 | ------------------------------------------ | ---------------------------------------------------------------------------- | --------------------------------------------------------- |
 | `source.importAuthority`                   | Grant selected source access to dependencies declared by the governance root | Normally, the importing package declares the dependency   |
+| `source.rules`                             | Forbid packages, `#imports`, or Node built-ins per source `tsconfig`         | No dependency deny rules are applied                      |
 | `source.runtimeModules`                    | Configure runtime environment modules exempt from bare package authorization | Node.js built-ins and unresolved runtime protocol modules |
 | `source.forbidCrossPackageRelativeImports` | Restrict relative imports to one package scope                               | `false` in releases that support the option               |
 | `source.knip`                              | Check unused workspace dependencies and unused source modules                | Disabled; enabling it requires `knip` to be installed     |
 
-These fields do not select the global source set. File scope is determined by [`scope.source`](./source-boundary.md).
+These fields do not select the global source set. File scope is determined by [`regions.source`](./source-boundary.md).
 
 ## Package Ownership and Discovery Scope
 
 Limina discovers source within the independent governance scope of each validated, activated package, including external and unnamed packages. The package root manifest determines source ownership and dependency authorization. Source selectors relative to `config.rootDir` may contain `../`, but only filter discovered candidates; they cannot add inactive directories to governance.
 
-By default, a nested `package.json` stops traversal by the outer package. With [`scope.regions.extendNestedPackageScopes`](./regions.md#extendnestedpackagescopes), eligible unnamed nested scopes can remain in the outer region. Their source uses the outer package's dependency declarations, while the nested manifest still defines the package scope for strict relative imports and `#imports`. See [Regions](./regions.md) for the full rules on nested workspace boundaries and exclusions.
+By default, a nested `package.json` stops traversal by the outer package. With [`regions.scope.extendNestedPackageScopes`](./regions.md#extendnestedpackagescopes), eligible unnamed nested scopes can remain in the outer region. Their source uses the outer package's dependency declarations, while the nested manifest still defines the package scope for strict relative imports and `#imports`. See [Regions](./regions.md) for the full rules on nested workspace boundaries and exclusions.
 
 A package can have several `tsconfig` files. To understand an ownership error, look at how the file entered the project.
 
@@ -89,11 +90,57 @@ interface SourceImportAuthorityWorkspaceRootGrant {
 }
 ```
 
-`allow` keys must match source owner identities that remain in the current governed region after `scope.regions` is applied. Named workspace packages use their package name, and nameless source owners use their config-root-relative lexical package directory, including `../` when needed. `include` is optional and config-root-relative; it may contain `../` but can only filter governed source owned by the keyed owner. When omitted, the grant applies to all governed source modules owned by that source owner.
+`allow` keys must match source owner identities that remain in the current governed region after `regions.scope` is applied. Named workspace packages use their package name, and nameless source owners use their config-root-relative lexical package directory, including `../` when needed. `include` is optional and config-root-relative; it may contain `../` but can only filter governed source owned by the keyed owner. When omitted, the grant applies to all governed source modules owned by that source owner.
 
 `workspaceRootDependencies` is not a direct import allowlist. It names package keys whose declarations may be read from the workspace root manifest when the owner grant and `include` scope match. Limina still requires the root manifest to declare the package. If an intermediate workspace package between the source owner and the root declares that same dependency, the root grant cannot bypass that declaration.
 
 For imports used at runtime by the source owner, prefer declaring the dependency in that owner's manifest.
+
+## rules
+
+- **Type:** `SourceRule[]`
+- **Entry shape:** `{ from: string | string[]; deny: Array<{ dep: string; reason: string }> }`
+
+`source.rules` forbids matching source projects from importing selected packages, `package.json#imports` specifiers, or Node.js built-in modules during `source:check`. Use `rules: []` for an empty rule list. To restrict TypeScript project references between source `tsconfig` files, use [`graph.rules`](./graph-rules.md).
+
+```js
+import { defineConfig } from 'limina';
+
+export default defineConfig({
+  source: {
+    rules: [
+      {
+        from: 'apps/web/tsconfig.json',
+        deny: [
+          {
+            dep: 'node:*',
+            reason: 'Browser code cannot depend on Node built-in modules.',
+          },
+          {
+            dep: '@acme/internal-node',
+            reason: 'Browser code cannot import the server-only package.',
+          },
+          {
+            dep: '#server/*',
+            reason: 'Browser code cannot import server-only subpath aliases.',
+          },
+        ],
+      },
+    ],
+  },
+});
+```
+
+`from` uses the same selector rules as [`graph.rules`](./graph-rules.md#rules): it matches against **activated source configs** (POSIX paths relative to `config.rootDir`, excluding solution `tsconfig.json` aggregators and `.limina/` generated files).
+
+- Always write the `tsconfig` filename or a wildcard explicitly (for example, `'apps/*/tsconfig.json'` or `'packages/**/tsconfig.*.json'`). Bare directory paths are not expanded.
+- A literal path pointing to a solution config, `.limina/`, a directory, or a missing/unreachable config—or an invalid `deny` entry—reports `LIMINA_SOURCE_RULE_INVALID`.
+- A wildcard glob that matches zero activated source configs emits a warning instead of an error.
+- When multiple rules match the same source config, all matching rules apply together (logical AND), and each violating rule is reported.
+
+Each `deny` entry's `dep` must be a package root (matching both the package root and its subpaths, such as `zod` matching `zod/v4`), a `package.json#imports` pattern such as `#server/*`, a Node built-in such as `fs` or `node:fs` (following the active Node runtime's `module.isBuiltin()` check, so prefix-only built-ins such as `node:test` require the `node:` prefix), or `node:*` for all Node built-ins. Limina checks both the raw import specifier and the resolved target's package name, so relative imports or subpath aliases targeting a denied workspace or `node_modules` package are also flagged with `LIMINA_SOURCE_DEPENDENCY_DENIED`.
+
+`source.rules` runs independently of `source.runtimeModules`: default or configured `runtimeModules` exemptions do not bypass a `source.rules` denial.
 
 ## runtimeModules
 
@@ -123,7 +170,7 @@ export default defineConfig({
 });
 ```
 
-You can also replace the defaults with `['node:*']`. This exempts `node:fs`. Bare `fs` loses this exemption and follows the other applicable rules. To prohibit Node built-ins in browser code, use `deny.deps` in [Graph Rules](./graph-rules.md).
+You can also replace the defaults with `['node:*']`. This exempts `node:fs`. Bare `fs` loses this exemption and follows the other applicable rules. To prohibit Node built-ins in browser code, use [`source.rules`](#rules).
 
 ```js
 import { defineConfig } from 'limina';
@@ -139,7 +186,7 @@ Entries must be non-empty positive bare or protocol module specifier strings (or
 
 Configured `runtimeModules` entries apply only when module resolution yields no physical file or resolves to a declaration file from a separate type package (such as `node_modules/@types/vscode/index.d.ts`). They never bypass governance boundaries, workspace packages, or installed runtime packages in `node_modules` (for example an undeclared `zod` package that bundles `.d.ts` files).
 
-Bundler and framework virtual modules (`virtual:*`, `\0*`, `astro:*`, `$app/*`, `$env/*`, `$service-worker`), `URL` / `data` / `file` specifiers, and comment-only specifiers remain excluded from bare package authorization independently of `source.runtimeModules`. `source.runtimeModules` does not affect TypeScript project-reference derivation, [`graph.rules`](./graph-rules.md) dependency denials (such as forbidding `node:*` in browser-labeled projects), [`package.entries[].boundary`](./package-checks.md), or compiler type checking.
+Bundler and framework virtual modules (`virtual:*`, `\0*`, `astro:*`, `$app/*`, `$env/*`, `$service-worker`), `URL` / `data` / `file` specifiers, and comment-only specifiers remain excluded from bare package authorization independently of `source.runtimeModules`. `source.runtimeModules` does not affect TypeScript project-reference derivation, [`source.rules`](#rules) dependency denials (such as forbidding `node:*` in browser projects), [`package.entries[].boundary`](./package-checks.md), or compiler type checking.
 
 ## knip
 
@@ -178,7 +225,7 @@ Start by checking the entry points. For instance, a test runner can discover tes
 
 `source.knip.workspaces` keys name active, non-root workspace packages, such as `@acme/app`. Unknown or excluded names fail `source check`. Configure the root package under `root`, not with `"."` or its package name in `workspaces`. Relative directories are not supported keys. Unnamed non-root packages remain source owners but cannot be configured here by package name.
 
-Limina supplies the source files to Knip automatically. You can leave out `project`. In this example, `@acme/app` needs test entries and has a reason to keep one dependency and one file. Pick the fields that fit your project.
+Limina supplies the source files to Knip automatically and invokes Knip with `--no-gitignore` so `.gitignore` rules do not hide governed files or affect Knip cache invalidation. You can leave out `project`. In this example, `@acme/app` needs test entries and has a reason to keep one dependency and one file. Pick the fields that fit your project.
 
 ```js
 import { defineConfig } from 'limina';
@@ -275,6 +322,25 @@ type SourceKnipCheckConfig =
 `source.knip` accepts only `true`, `false`, or the object form above. An empty object, `null`, arrays, scalars, unknown fields, and a non-object `root` or `workspaces` value are invalid configuration.
 
 :::
+
+### Inheriting `knip.json` from `config.rootDir`
+
+When `source.knip` is enabled, Limina also checks for a static `knip.json` directly inside `config.rootDir` (the governance root containing the nearest `package.json`). `knip.json` files in child packages or ancestor directories are ignored. If `config.rootDir/knip.json` is absent, Limina uses its generated defaults; if it exists but is unreadable, not a regular file, not valid JSON, has an invalid `workspaces` object, or has a non-string-array `ignoreWorkspaces`, `source check` fails with `LIMINA_SOURCE_KNIP_CONFIG_INVALID` before starting Knip.
+
+Limina merges configuration per activated workspace in strict priority order:
+
+1. **Fields explicitly configured in `source.knip.root` or `source.knip.workspaces[pkg]`** (`entry`, `ignoreDependencies`, `ignoreFiles`) have the highest priority and cannot be overridden by `knip.json`, including explicit empty arrays such as `ignoreDependencies: []` or `ignoreFiles: []`.
+2. **`config.rootDir/knip.json`** fills any remaining fields for that workspace (including Knip plugin configurations such as `eslint`, `prettier`, `vitest`, `paths`, `ignore`, and any of `entry`, `ignoreDependencies`, or `ignoreFiles` not set in `source.knip`). In a monorepo `knip.json`, workspace entries match exact relative paths or glob keys (such as `packages/*`) using Knip's workspace matching rules; in a single-package `knip.json` without `workspaces`, top-level workspace fields apply to the governance root.
+3. **Limina defaults** fill any remaining unset fields: derived manifest/build entries (plus virtual entries for application packages without `exports`), Limina's governed `project` source set, and empty `ignoreDependencies`.
+
+Because `source.knip` has no `project` or `ignoreWorkspaces` fields, both default to Limina semantics and are directly overridden when `config.rootDir/knip.json` configures them:
+
+- **`project`**: Limina supplies its governed source files by default; when `config.rootDir/knip.json` configures `project` for a workspace, that `project` overrides Limina's default `project`.
+- **`ignoreWorkspaces`**: Limina defaults `ignoreWorkspaces` to workspace packages excluded by `regions.scope` so Knip does not pull excluded workspaces into plugin execution; when `config.rootDir/knip.json` defines `ignoreWorkspaces` (including `[]`), that value overrides Limina's default and any matched active workspaces are omitted from Knip's `--workspace` analysis.
+
+Workspace activation and reported file boundaries still stay inside Limina's active `regions.scope`: `knip.json` cannot activate excluded workspaces or report files outside active regions.
+
+Limina tracks `config.rootDir/knip.json` in its Knip cache digest and input stability checks, so creating, editing, or deleting `knip.json` invalidates cached Knip verdicts. Third-party tool config files referenced inside Knip plugins outside governed `tsconfig` projects are not individually tracked by Limina's cache digest; run `limina check --force` after editing only those external plugin configs.
 
 ### How does Knip find the source behind a dist entry?
 

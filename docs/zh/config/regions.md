@@ -2,11 +2,11 @@
 
 仓库里既有要发布的库，也有实验包和带独立 `package.json` 的测试样例。哪些目录应该一起检查？Limina 先从工作区声明找出包，再决定从每个包往下找文件时要在哪里停下。这里把最终参与检查的范围叫作**治理区域**，把参与这次检查的包叫作**激活包**。
 
-如果所有工作区成员都应该参加，一般可以省略 `scope.regions`。要排除某些内容时，先确定你希望保留什么。
+如果所有工作区成员都应该参加，一般可以省略 `regions.scope`。要排除某些内容时，先确定你希望保留什么。
 
 | 目的                                           | 使用哪个设置                                                          |
 | ---------------------------------------------- | --------------------------------------------------------------------- |
-| 一个工作区包由另一套流程负责                   | 用 `scope.regions.exclude` 的 `workspace-package` 规则排除该包。      |
+| 一个工作区包由另一套流程负责                   | 用 `regions.scope.exclude` 的 `workspace-package` 规则排除该包。      |
 | 外层包不应进入有自己清单的子目录               | 默认会在嵌套清单处停下。需要明确排除时用 `package-scope`。            |
 | 隔离一份有问题的 TypeScript 配置，保留包和源码 | 用 `tsconfig` 规则指定确切文件，并处理其他配置中指向它的引用。        |
 | 只调整要检查的文件或自动发现的入口             | 分别看[源码边界](./source-boundary.md)和[检查器配置](./checkers.md)。 |
@@ -17,8 +17,8 @@
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
-    regions: {
+  regions: {
+    scope: {
       exclude: [
         {
           kind: 'workspace-package',
@@ -36,7 +36,7 @@ export default defineConfig({
 ::: details 配置字段类型
 
 ```ts
-interface RegionsConfig {
+interface RegionScopeConfig {
   extendNestedPackageScopes?: boolean;
   exclude?: RegionExcludeConfig[];
 }
@@ -49,6 +49,14 @@ interface RegionExcludeConfig {
 ```
 
 :::
+
+## 怎样发现点目录中的 tsconfig？
+
+Limina 从每个激活包的根目录开始查找。工作区将 `.tools` 选为独立包时，Limina 会发现 `.tools/tsconfig.json`，也会从这个包根查找源码。普通包内部的 `.tools`、`.cache` 等点目录默认跳过。单独的 `.` 仍表示当前目录。
+
+如果要检查点目录里的项目，可以用[具名检查器](./checkers.md)选中它的 `tsconfig.json`，也可以从已选中的解决方案配置通过 `references` 引用它。Limina 会沿引用继续查找，同目录下无关的配置仍不参与。嵌套工作区和包边界、精确配置排除及输出根依然有效。
+
+例如，未被选中的 `.cache/tsconfig.json` 即使把 `liminaOptions.outputs.outDir` 声明为 `../generated`，也无法让 `generated/` 中的源码消失。如果引入隐藏配置的解决方案本身落入输出目录，Limina 会重新判断隐藏配置是否仍然可达，再决定是否保留它声明的输出。
 
 ## `exclude`
 
@@ -80,8 +88,8 @@ Limina 先判断一份配置是否被精确排除，再读取其余配置中的 
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
-    regions: {
+  regions: {
+    scope: {
       exclude: [
         {
           kind: 'tsconfig',
@@ -100,7 +108,7 @@ export default defineConfig({
 
 假设你排除了 `playground`，但 `app` 仍导入其中的实现。Limina 会指出越界访问的位置，并在有记录时显示排除原因。项目引用也受这条边界约束。给检查器加 `exclude` 只改变从哪里开始找配置，已经选中的入口仍然可以通过引用找到其他配置。
 
-如果只想减少需要覆盖的文件，保留包本身，改用 [`scope.source.exclude`](./source-boundary.md)。遇到嵌套工作区时，外层包自动停止查找，无需为这个工作区根额外写排除规则。外层工作区单独选中的子包仍会从自己的目录开始检查。
+如果只想减少需要覆盖的文件，保留包本身，改用 [`regions.source.exclude`](./source-boundary.md)。遇到嵌套工作区时，外层包自动停止查找，无需为这个工作区根额外写排除规则。外层工作区单独选中的子包仍会从自己的目录开始检查。
 
 ## 为什么没有发现某个包或子目录？
 
@@ -162,7 +170,7 @@ packages/app/vendor/pkg/              不属于当前区域
 - **类型：** `boolean`
 - **默认值：** `false`
 
-当嵌套 `package.json` 只是用于解析包作用域，但其中源码仍应由外层工作区包治理时，可以把 `scope.regions.extendNestedPackageScopes` 设为 `true`。
+当嵌套 `package.json` 只是用于解析包作用域，但其中源码仍应由外层工作区包治理时，可以把 `regions.scope.extendNestedPackageScopes` 设为 `true`。
 
 只有同时满足以下条件，嵌套 `package.json` 才能被扩展：
 
@@ -180,7 +188,7 @@ packages/app/vendor/pkg/              不属于当前区域
 
 例如，`packages/app/tsconfig.json` 中的 `liminaOptions.outputs.outDir: "dist"` 和工作区根配置中的 `package.entries[].outDir: "packages/app/dist"` 可以指向同一个目录。填写路径前，先看是从哪里开始算的。
 
-- 源码选择器和所有 `scope.regions` 选择器都相对于 `config.rootDir`，可以包含 `../`；
+- 源码选择器和所有 `regions.scope` 选择器都相对于 `config.rootDir`，可以包含 `../`；
 - `package.entries[].outDir` 相对于 `config.rootDir`，可以指向外部激活包的输出；
 - `liminaOptions.outputs.outDir` 相对于声明它的源码 `tsconfig`；
 - 问题记录中的路径相对于 `config.rootDir`，必要时保留 `../`；

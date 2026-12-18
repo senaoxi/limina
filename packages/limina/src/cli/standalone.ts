@@ -20,11 +20,16 @@ import {
   createStandaloneInvocationCommand,
   renderGeneratedCommandVariants,
 } from '../check-reporting/standalone-invocation-command';
+import {
+  createTaskProgressReporter,
+  type TaskProgressReporter,
+} from '../execution/progress';
 import { runObservedTask } from '../execution/task-observers';
 import { formatErrorMessage } from '../logger';
 import { LiminaPreflightManager } from '../preflight';
 import { loadStandaloneContext } from './command-runtime';
 import { createCliFlow, runCheckWithCliFlowCleanup } from './flow';
+import { currentInvocation, finishCommand } from './invocation';
 import type { GlobalFlags, StandaloneIssueSession } from './types';
 
 interface StandaloneOptions {
@@ -33,6 +38,7 @@ interface StandaloneOptions {
   flow: ReturnType<typeof createCliFlow>;
   issues: LiminaCheckIssue[];
   preflight: LiminaPreflightManager;
+  progress?: TaskProgressReporter;
   report: { command: string; verbose?: boolean };
 }
 
@@ -107,6 +113,8 @@ async function writeStandaloneFailureSession(
     ],
     rootDir: session.config.rootDir,
   });
+  const active = currentInvocation();
+  if (active) active.result.invocationId = invocation.invocationId;
   const queryLines = formatInvocationQueryLines(
     session,
     invocation.invocationId,
@@ -162,14 +170,28 @@ async function isExecuteStandaloneCommand(
       title,
     };
     if (observer !== undefined) state.profileTaskStartedAt = performance.now();
-    return options.run(config, {
-      clearScreen: false,
-      deferSnapshot: true,
-      flow,
-      issues,
-      preflight,
-      report: { command, verbose: flags.verbose },
-    });
+    const detail =
+      flags.verbose === true &&
+      ['graph:check', 'source:check', 'proof:check'].includes(task)
+        ? flow.tree(task.replace(':', ' '))
+        : undefined;
+    detail?.start();
+    let isPassed = false;
+    try {
+      isPassed = await options.run(config, {
+        clearScreen: false,
+        deferSnapshot: true,
+        flow,
+        issues,
+        preflight,
+        progress: createTaskProgressReporter(detail),
+        report: { command, verbose: flags.verbose },
+      });
+      return isPassed;
+    } finally {
+      if (isPassed) detail?.pass();
+      else detail?.fail();
+    }
   };
   let runnerCompletedAt: number | undefined;
   try {
@@ -237,5 +259,5 @@ export async function runStandaloneCommand(
       state.session.preflight.dispose();
     }
   }
-  if (!state.commandPassed) process.exitCode = 1;
+  finishCommand(state.commandPassed, state.session?.issues ?? []);
 }

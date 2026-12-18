@@ -14,7 +14,7 @@ same-root lockfiles resolve workspace capabilities. npm, Yarn, Bun, and pnpm
 support does not imply that every manager-specific capability is interchangeable.
 
 Nested manifests and nested workspace declarations affect owner boundaries.
-`scope.regions` controls explicit exclusions and nested package-scope extension.
+`regions.scope` controls explicit exclusions and nested package-scope extension.
 Neither checker selectors nor `../` paths grant authority over unactivated owners.
 Inspect the region and resolved target when diagnosing a boundary failure.
 
@@ -34,7 +34,7 @@ be a solution member, but a named config is not a supported intermediate solutio
 Do not add ordinary source-to-source `references` indiscriminately: source edges
 are inferred; solution membership and extra implicit relations have distinct roles.
 
-`liminaOptions.graphRules` activates labels from `graph.rules`.
+`graph.rules` selects source configs centrally via `from` globs in the Limina config (there is no `liminaOptions.graphRules` field in `tsconfig`).
 `liminaOptions.implicitRefs` adds relations that static evidence cannot establish,
 using `{ path, reason }` relative to the declaring config. Do not duplicate an
 already inferred edge. `liminaOptions.outputs` declares managed artifact options

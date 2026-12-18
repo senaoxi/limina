@@ -1,8 +1,3 @@
-interface AnalysisRecordOrigin {
-  table: symbol;
-  id: string;
-}
-
 const ledgers = new WeakMap<object, Record<string, unknown>>();
 
 export function bindAnalysisLedger(
@@ -12,8 +7,9 @@ export function bindAnalysisLedger(
   ledgers.set(table, rows);
 }
 
-const origins = new WeakMap<object, AnalysisRecordOrigin>();
-const tables = new WeakMap<object, symbol>();
+// An immutable row can belong to more than one live pager. Keep identity
+// with its request-owned table, never on the shared row.
+const origins = new WeakMap<object, WeakMap<object, string>>();
 const readers = new WeakMap<object, (id: string) => unknown>();
 
 export function registerAnalysisRecordReader<T>(
@@ -28,12 +24,12 @@ export function markRestoredAnalysisRow(
   id: string,
   value: object,
 ): void {
-  let token = tables.get(table);
-  if (token === undefined) {
-    token = Symbol();
-    tables.set(table, token);
+  let rows = origins.get(table);
+  if (!rows) {
+    rows = new WeakMap();
+    origins.set(table, rows);
   }
-  origins.set(value, { table: token, id });
+  rows.set(value, id);
 }
 
 export function isPagedAnalysisTable(table: object): boolean {
@@ -49,13 +45,7 @@ export function isAnalysisRecord<T>(
   const ledger = ledgers.get(table);
   if (ledger && Object.hasOwn(ledger, id)) return ledger[id] === value;
   if (value !== null && typeof value === 'object') {
-    const origin = origins.get(value);
-    if (
-      origin !== undefined &&
-      origin.table === tables.get(table) &&
-      origin.id === id
-    )
-      return true;
+    if (origins.get(table)?.get(value) === id) return true;
   }
   return Object.getOwnPropertyDescriptor(table, id)?.value === value;
 }

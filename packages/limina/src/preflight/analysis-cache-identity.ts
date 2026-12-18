@@ -51,7 +51,6 @@ export function analysisCacheIdentity(
     implementation: ANALYSIS_ADAPTER,
     executables: tools,
     typescript: ts.version,
-    tsgo: toolVersion(config.configPath, '@typescript/native-preview'),
     resolver: toolVersion(config.configPath, 'oxc-resolver'),
     host: [
       process.platform,

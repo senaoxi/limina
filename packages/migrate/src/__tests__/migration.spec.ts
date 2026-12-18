@@ -21,11 +21,14 @@ import { promisify } from 'node:util';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createMigrationCli } from '../cli';
 import { runMigration } from '../migration/command';
+import { useBundledVerifyProcess } from './helpers/bundled-verify-process';
 import {
   createFixturePathResolver,
   toPortablePaths,
   toPortableRelativePath,
 } from './helpers/path';
+
+useBundledVerifyProcess('migration-spec');
 
 type MigrationFixture = Awaited<ReturnType<typeof createFixture>>;
 
@@ -207,11 +210,11 @@ async function collectMigrationTransactionDirectories(
 
 async function createResolvedConfig(
   rootDirectory: string,
-  scope: NonNullable<ResolvedLiminaConfig['scope']>,
+  regions: NonNullable<ResolvedLiminaConfig['regions']>,
 ): Promise<ResolvedLiminaConfig> {
   return {
     ...(await loadConfig({ command: 'migration', cwd: rootDirectory })),
-    scope,
+    regions,
   };
 }
 
@@ -226,10 +229,10 @@ function createTscConfig(
 
 async function createCommittedFixture(
   files: Record<string, string>,
-  scope: NonNullable<ResolvedLiminaConfig['scope']>,
+  regions: NonNullable<ResolvedLiminaConfig['regions']>,
 ) {
   const fixture = await createFixture(files);
-  const config = await createResolvedConfig(fixture.rootDir, scope);
+  const config = await createResolvedConfig(fixture.rootDir, regions);
   await commitFixture(fixture.rootDir);
   return { config, fixture };
 }
@@ -929,7 +932,7 @@ describe('runMigration', () => {
 
   it('splits .vue inputs selected by a named Vue checker when the default config also has downward references', async () => {
     const fixture = await createFixture({
-      'limina.config.mjs': `export default { scope: { checkers: { 'vue-tsc': { include: ['packages/app/tsconfig.json'] } } } };`,
+      'limina.config.mjs': `export default { regions: { checkers: { 'vue-tsc': { include: ['packages/app/tsconfig.json'] } } } };`,
       ...appSolutionFiles(
         {
           compilerOptions: { declarationDir: './types' },
@@ -1056,7 +1059,6 @@ describe('runMigration', () => {
           }),
           include: ['src/**/*.ts'],
           liminaOptions: {
-            graphRules: ['app'],
             implicitRefs: [{ path: './src/generated.ts', reason: 'generated' }],
             outputs: { target: 'ES2019' },
           },
@@ -1100,7 +1102,6 @@ describe('runMigration', () => {
     const library = await fixture.readJson<{
       compilerOptions?: Record<string, unknown>;
       liminaOptions?: {
-        graphRules?: string[];
         implicitRefs?: unknown[];
         outputs?: Record<string, unknown>;
       };
@@ -1128,7 +1129,6 @@ describe('runMigration', () => {
     expect(solution).not.toHaveProperty('liminaOptions.outputs');
     expect(library.compilerOptions).toEqual(originalLibrary.compilerOptions);
     expect(library.references).toBeUndefined();
-    expect(library.liminaOptions?.graphRules).toEqual(['app']);
     expect(library.liminaOptions?.implicitRefs).toEqual([]);
     expect(library).toHaveProperty('$schema', nestedPackageSchemaPath);
     expect(library.liminaOptions?.outputs).toEqual({ target: 'ES2019' });

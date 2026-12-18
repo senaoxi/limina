@@ -25,7 +25,11 @@ import {
 import { observeNativeHostInputs } from '../core/typescript-semantic/native-host-inputs';
 import { NativeIdentityObservations } from '../core/typescript-semantic/native-identity-observations';
 import { observedResolutionHost } from '../core/typescript-semantic/observed-resolution-host';
-import { withVirtualResolutionFiles } from '../core/typescript-semantic/virtual-resolution-host';
+import {
+  areVirtualResolutionInputsCurrent,
+  VirtualResolutionInputs,
+  withVirtualResolutionFiles,
+} from '../core/typescript-semantic/virtual-resolution-host';
 import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
@@ -194,6 +198,36 @@ it('keeps a copied observation bound to its own reader', async () => {
   await expect(custom.scope.assertStable(undefined, replay)).rejects.toThrow(
     target,
   );
+});
+
+it('matches unbatched root aliases and rechecks the physical parent on each boundary', async () => {
+  const { path } = await setup();
+  const alias = path('roots');
+  const names = Array.from(
+    { length: 12 },
+    (_, index) => `member ${index}#源.ts`,
+  );
+  for (const parent of ['first', 'second']) {
+    await mkdir(path(parent));
+    for (const name of names)
+      await writeFile(path(`${parent}/${name}`), 'export {};');
+  }
+  const roots = names.map((name) => path(`roots/${name}`));
+  await symlink(path('first'), alias, 'junction');
+  const first = createWorkspaceSourceBoundary(roots);
+  expect(first.identity).toBe(
+    createWorkspaceSourceBoundary(roots.values()).identity,
+  );
+  expect(first.has(path(`first/${names[0]}`))).toBe(true);
+  await unlink(alias);
+  await symlink(path('second'), alias, 'junction');
+  const second = createWorkspaceSourceBoundary(roots);
+  expect(second.identity).not.toBe(first.identity);
+  expect(second.identity).toBe(
+    createWorkspaceSourceBoundary(roots.values()).identity,
+  );
+  expect(second.has(path(`first/${names[0]}`))).toBe(false);
+  expect(second.has(path(`second/${names[0]}`))).toBe(true);
 });
 
 it('keeps replayed leaf bindings frozen and specific to the path and round', async () => {
@@ -420,6 +454,39 @@ it('preserves exact receipt order and drift checks across overlapping compacted 
     await expect(scope.assertStable(undefined, replay)).rejects.toThrow(
       changed,
     );
+});
+
+it('qualifies a staged resolution by actual reads, missing alternatives and directory probes', async () => {
+  const { path } = await setup();
+  const declaration = path('mirror/module.d.ts');
+  const source = path('mirror/module.ts');
+  const files = new Map([[declaration, 'export declare const value: 1;']]);
+  const overlay = new VirtualResolutionInputs();
+  const host = withVirtualResolutionFiles(standardHost(), files, [], {
+    overlay,
+  });
+  const resolve = (resolver: ts.ModuleResolutionHost) =>
+    ts.resolveModuleName(
+      './mirror/module',
+      path('app.ts'),
+      {
+        moduleResolution: ts.ModuleResolutionKind.Bundler,
+      },
+      resolver,
+    ).resolvedModule?.resolvedFileName;
+  expect(resolve(host)).toBe(declaration);
+  expect(host.readFile(declaration)).toBe(files.get(declaration));
+  expect(host.directoryExists!(path('other'))).toBe(false);
+
+  const isCurrent = (key: string, value: string) =>
+    areVirtualResolutionInputsCurrent(overlay, new Map(files).set(key, value));
+  expect(isCurrent(path('unused/module.ts'), 'export {}')).toBe(true);
+  expect(isCurrent(declaration, 'export declare const value: 2;')).toBe(false);
+  expect(isCurrent(path('other/new.ts'), 'export {}')).toBe(false);
+  const shadow = new Map(files).set(source, 'export const value = 2;');
+  const shadowHost = withVirtualResolutionFiles(standardHost(), shadow);
+  expect(resolve(shadowHost)).toBe(source);
+  expect(areVirtualResolutionInputsCurrent(overlay, shadow)).toBe(false);
 });
 
 it('isolates staged directory inventories from replaced keys and planned outputs', async () => {

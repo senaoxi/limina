@@ -286,6 +286,7 @@ function createIdentity(options: {
   configPath: string;
   extensions: readonly string[];
   generation: number;
+  overlayFingerprint: string;
   parsed: ts.ParsedCommandLine;
   projectRootDir: string;
   recorder: VueConfigReadRecorder;
@@ -296,7 +297,6 @@ function createIdentity(options: {
     .map(normalizeAbsolutePath)
     .sort(compareCodeUnits);
   const configClosure = getSortedConfigClosure(options.recorder);
-  const overlayFingerprint = createVueOverlayFingerprint(options.virtualFiles);
   const projectReferences = options.parsed.projectReferences;
   const profilesByFileName = createVueSourceProfiles({
     externalExtensions: options.extensions,
@@ -311,7 +311,7 @@ function createIdentity(options: {
     fileNames,
     generation: options.generation,
     options: options.parsed.options,
-    overlayFingerprint,
+    overlayFingerprint: options.overlayFingerprint,
     projectReferences,
     toolchain: options.toolchain,
   };
@@ -399,6 +399,10 @@ function parseVueProject(
     configPath,
     extensions,
     generation: options.generation ?? 0,
+    overlayFingerprint: createVueOverlayFingerprint(
+      virtualFiles,
+      options.virtualFiles,
+    ),
     parsed,
     projectRootDir: projectRootDirectory,
     recorder,

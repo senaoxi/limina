@@ -1,6 +1,27 @@
 {
   "scope": "Account for proved solutions and failed visits, freeze named or direct config authority, and preserve the source and delegated companion contexts through exact execution coloring and solution publication (I02/I07/I08).",
   "sourceMapping": {
+    "packages/limina/src/core/build-graph/checker-ownership-pages.ts": "publishColoringInputs",
+    "packages/limina/src/core/build-graph/checker-component-schedule.ts": "scheduleComponents",
+    "packages/limina/src/core/build-graph/project-schedule.ts": "projectSchedule",
+    "packages/limina/src/core/build-graph/locked-project-state.ts": "lockedProjectSlot",
+    "packages/limina/src/core/build-graph/resident-locked-project.ts": "residentLockedProject",
+    "packages/limina/src/core/project-dependencies/resident-framework.ts": "resumeFrameworkReferences",
+    "packages/limina/src/core/project-dependencies/resident-native.ts": "resumeNativeReferences",
+    "packages/limina/src/core/build-graph/checker-ownership-dependency-facts.ts": "collectAllProjectFacts",
+    "packages/limina/src/__tests__/resident-project-scheduling.spec.ts": "resident producer scheduling",
+    "packages/limina/src/core/build-graph/independent-core-work.ts": "adoptIndependentCoreWork",
+    "packages/limina/src/core/build-graph/producer-handoff.ts": "inheritFrameworkDigest",
+    "packages/limina/src/core/build-graph/evidence-reader.ts": "publishedDigest",
+    "packages/limina/src/core/build-graph/locked-supplemental-assessment.ts": "assessMissingNativeImports",
+    "packages/limina/src/core/build-graph/checker-ownership-physical-candidate.ts": "resolveSupplementalCandidate",
+    "packages/limina/src/core/import-analysis/supplemental-resolution.ts": "discoverSupplementalTarget",
+    "packages/limina/src/core/project-dependencies/reference-purpose-index.ts": "bindResidentReferenceIndexes",
+    "packages/limina/src/core/build-graph/checker-ownership-promotion.ts": "promotionDecisions",
+    "packages/limina/src/core/project-dependencies/reference-facts.ts": "readReferenceGraphFacts",
+    "packages/limina/src/core/project-dependencies/native-reference-facts.ts": "bindImporters",
+    "packages/limina/src/core/project-dependencies/resident-collection.ts": "projectVueDependencies",
+    "packages/limina/src/__tests__/producer-handoff-reuse.spec.ts": "revalidates resident producer dependencies",
     "packages/limina/src/core/build-graph/checker-ownership-discovery.ts": "discoverCheckerOwnership",
     "packages/limina/src/core/build-graph/auto-checker-project.ts": "readSolutionRoleFileNames",
     "packages/limina/src/core/build-graph/auto-checker-scope.ts": "readSolutionRoleFileNames",
@@ -43,6 +64,11 @@
     "packages/limina/src/__tests__/core-facts-and-subscriptions.spec.ts": "without triggering Stage B2 graph preparation",
     "packages/limina/src/core/build-graph/source-completeness-seal.ts": "hasSealedSourceWork",
     "packages/limina/src/core/workspace/validated/descriptors/walk.ts": "tsconfigNamePattern",
+    "packages/limina/src/core/workspace/validated/descriptors/tsconfig-discovery.ts": "function createRegionDescriptorSelector(",
+    "packages/limina/src/core/checkers/entry-selection.ts": "function selectCheckerEntryPaths(",
+    "packages/limina/src/core/discovery-patterns.ts": "function createDiscoveryMatcher(",
+    "packages/limina/src/__tests__/workspace-validation.spec.ts": "allows transitive solution references into dot directories without admitting siblings",
+    "packages/limina/src/__tests__/checker-entry-selection.spec.ts": "matches TypeScript directory discovery for each wildcard and explicit dot segment",
     "packages/limina/src/__tests__/active-completeness.spec.ts": "requires locked source receipts before ownership can finish"
   },
   "stateVariables": {
@@ -139,11 +165,11 @@
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
   "counterexamples": "Last-wins makes implicit authority depend on order. Inherited intent changes a leaf's authority. A failed role probe drops an unenumerated scope. Generic pending collection duplicates locked collection. Detached companion analysis loses its owning framework. A shared solution can consume multiple exact checkers. Bypassing the source seal allows ownership publication after an issued source receipt is missing.",
-  "empiricalVerification": "Run generated-graph.spec.ts (direct and ambiguous intent, solution discovery, Vue promotion and shared solutions), typecheck.spec.ts (inherited named ownership), analysis-observation.spec.ts (source and companion purposes), independent-core-governance.spec.ts (scoped failure), and analysis-completion.spec.ts (Core outcome and admission boundaries). Exercise standalone Stage B1 ownership in core-facts-and-subscriptions.spec.ts. Run active-completeness.spec.ts for a missing source receipt and generated-graph.spec.ts for mixed automatic solutions after promotion and named source leaves. Run astro-semantic-toolchain.spec.ts for post-eviction fact/read replay and framework-analysis-cache.spec.ts for live Astro execution inputs.",
+  "empiricalVerification": "Run generated-graph.spec.ts (direct and ambiguous intent, solution discovery, Vue promotion and shared solutions), typecheck.spec.ts (inherited named ownership), analysis-observation.spec.ts (source and companion purposes), independent-core-governance.spec.ts (scoped failure), and analysis-completion.spec.ts (Core outcome and admission boundaries). Exercise standalone Stage B1 ownership in core-facts-and-subscriptions.spec.ts. Run active-completeness.spec.ts for a missing source receipt and generated-graph.spec.ts for mixed automatic solutions after promotion and named source leaves. Run astro-semantic-toolchain.spec.ts for post-eviction fact/read replay and framework-analysis-cache.spec.ts for live Astro execution inputs. Compare owners after a component split against forced analysis in producer-handoff-reuse.spec.ts. Compare wildcard selection with TypeScript in checker-entry-selection.spec.ts. Use workspace-validation.spec.ts to check that a referenced hidden config gains authority without admitting its siblings.",
   "driftReview": {
-    "baseline": "a1dd98d90fa0b4f3e7b95834f18f9ce3e4c8c2b1",
-    "committedSourceHash": "c93c10af624bc7b668526f32403557711e0a84df69afcd51a4f2a80b9fbdd0d6",
-    "sourceHash": "d8ae66a2be49e192b0f7ff1eecb1b3b167c4a94aad85cc47ed2375cfc7ea3e6d",
+    "baseline": "57261cbdf7f2e10dbd2a3043a1f2eaa68b5eacdb",
+    "committedSourceHash": "627725b55198a5318848c2b3045a14dcba858ecaacac9852f8665e221b41052f",
+    "sourceHash": "627725b55198a5318848c2b3045a14dcba858ecaacac9852f8665e221b41052f",
     "modelHash": "f29b2d7aaf7a171641c1467070b8d5f38fb4bcac936ccc9ddf8bc57a7a95a9a9"
   }
 }

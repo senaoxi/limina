@@ -148,7 +148,7 @@ describe('active governance task reads', () => {
   it('ignores excluded and unselected files created after Proof before cache publication', async () => {
     await fixture.write(
       'limina-exclude.config.mjs',
-      "export default { scope: { source: { exclude: ['...', '**/.svelte-kit/**'] } } };\n",
+      "export default { regions: { source: { exclude: ['...', '**/.svelte-kit/**'] } } };\n",
     );
     preflight.dispose();
     preflight = new LiminaPreflightManager({
@@ -190,18 +190,41 @@ describe('active governance task reads', () => {
     );
   });
 
-  it('rejects cache publication when root .gitignore changes after Proof', async () => {
-    await fixture.write('.gitignore', 'generated/*.ts\n');
-    await fixture.write('generated/ignored.ts', 'export const ignored = 1;\n');
+  it('rejects cache publication when a read tsconfig changes after Proof', async () => {
+    await expect(
+      isRunProofCheck(preflight.config, {
+        ...options(),
+        onStats: () =>
+          writeFileSync(
+            fixture.path('tsconfig.json'),
+            JSON.stringify({
+              compilerOptions: {
+                module: 'ESNext',
+                moduleResolution: 'Bundler',
+                noEmit: true,
+                strict: false,
+                target: 'ES2022',
+                types: [],
+              },
+              include: ['src/**/*.ts'],
+            }),
+          ),
+      }),
+    ).resolves.toBe(true);
+    await expect(preflight.publishAnalysisCache()).rejects.toThrow(
+      /Analysis input changed during analysis.*tsconfig\.json/u,
+    );
+  });
+
+  it('allows cache publication when root .gitignore changes after Proof', async () => {
+    await fixture.write('.gitignore', 'src/index.ts\n');
     await expect(
       isRunProofCheck(preflight.config, {
         ...options(),
         onStats: () => writeFileSync(fixture.path('.gitignore'), ''),
       }),
     ).resolves.toBe(true);
-    await expect(preflight.publishAnalysisCache()).rejects.toThrow(
-      /Analysis input changed during analysis.*\.gitignore/u,
-    );
+    await expect(preflight.publishAnalysisCache()).resolves.toBeUndefined();
   });
 
   it('keeps the standalone Source snapshot not-run when the token changes before replacement', async () => {

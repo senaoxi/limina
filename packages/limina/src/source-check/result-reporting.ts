@@ -15,8 +15,7 @@ type SourceCheckResultInput = Readonly<
     | 'preflight'
     | 'readView'
     | 'sourceIssues'
-    | 'sourceProjectEntries'
-  >
+  > & { projectCount: number }
 >;
 
 function collectStructuredIssues(
@@ -88,7 +87,7 @@ function logFailure(
 function isReportSuccess(state: SourceCheckResultInput): true {
   if (state.options.logSuccess !== false) {
     SourceLogger.success(
-      `Checked ${state.sourceProjectEntries.length} source project owners; package scopes are valid.`,
+      `Checked ${state.projectCount} source project owners; package scopes are valid.`,
     );
   }
 

@@ -8,6 +8,7 @@ import {
   withAdditionalAnalysisReads,
 } from './analysis-input';
 import { normalizeAbsolutePath } from './path';
+import { residentAnalysis } from './resident-analysis';
 
 interface SourceConfigTextScope {
   disk: Map<string, { input: AnalysisRead; text: string | undefined }>;
@@ -119,12 +120,19 @@ export function readRawSourceConfig(
   // preserve inherited values that structuredClone would discard.
   if (scope.snapshot === undefined && /__proto__|\\/u.test(text))
     return parse();
-  let cached = scope.raw.get(configPath);
+  const resident = residentAnalysis();
+  const key = `tsconfig:${configPath}`;
+  let cached =
+    scope.raw.get(configPath) ??
+    resident?.get<{ text: string; config: unknown }>(key);
   if (cached === undefined || cached.text !== text) {
     const result = parse();
     if (result.error !== undefined) return result;
     cached = { text, config: result.config };
-    scope.raw.set(configPath, cached);
+    if (resident && !/__proto__|\\/u.test(text)) {
+      resident.retain(key, cached, text.length * 10, [configPath]);
+    }
   }
+  scope.raw.set(configPath, cached);
   return { config: structuredClone(cached.config) };
 }

@@ -188,7 +188,7 @@ async function setup(
 
 async function analyzeWorkspaceFixture(
   files: Record<string, string>,
-  scope?: Parameters<typeof withFixtureGovernanceRoot>[0]['scope'],
+  regions?: Parameters<typeof withFixtureGovernanceRoot>[0]['regions'],
 ) {
   const manifest = { name: 'native-fixture', private: true };
   const fixture = await createManagedFixture({
@@ -199,7 +199,7 @@ async function analyzeWorkspaceFixture(
   const inputs = withFixtureGovernanceRoot({
     configPath: fixture.path('limina.config.mjs'),
     rootDir: fixture.root,
-    ...(scope && { scope }),
+    ...(regions && { regions }),
   });
   const workspace = await collectValidatedWorkspaceContext({
     config: inputs,

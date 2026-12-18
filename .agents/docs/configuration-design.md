@@ -16,19 +16,19 @@ The intended benefit is lower discovery cost: the next option should be visible 
 
 ### Nest complexity within its domain
 
-Keep related details together, for example `graph.rules`, `source.knip`, and `cache.dependencies`. Do not flatten every leaf merely to shorten its path: that loses ownership and increases top-level ambiguity.
+Keep related details together, for example `graph.rules` (a centralized array of `{ from, allow?, deny? }` rules using explicit POSIX filename/wildcard globs over activated source configs, without `liminaOptions.graphRules` labels in user `tsconfig.json`), `source.knip`, and `cache.dependencies`. Do not flatten every leaf merely to shorten its path: that loses ownership and increases top-level ambiguity.
 
 Scope matters as much as feature names. [Package options](../../packages/limina/src/config/package-types.ts) attach `attw` to an output entry; moving it to a global switch would require new application and override semantics, not just a shorter spelling. Use simple enablement plus detailed object options only where that capability already has a meaningful on/off contract; do not force every configuration domain into `boolean | object`.
 
 ### Group shared responsibilities
 
-`scope` groups the inputs that establish governance boundaries and checker ownership: `scope.regions` selects structural regions, `scope.source` selects governed source, and `scope.checkers` selects checker entries and ownership. The grouping explains their shared role without making their selection semantics interchangeable.
+Use one `regions` object for the inputs shared across active packages. `regions.scope` controls package participation, nested boundaries and exact project exclusions. `regions.source` selects files that need coverage within those boundaries. `regions.checkers` selects entries and assigns checker ownership. Keep structural exclusions together so a user can distinguish removing a project config from skipping an automatic entry or narrowing source coverage.
 
-In particular, `scope.source` answers which source needs governance coverage; top-level `source` configures source-check policy. Source selectors cannot activate an ungoverned region, and checker-entry exclusions do not truncate an already selected reference closure. Keep these distinctions visible in types, field comments, and the [source boundary](../../docs/en/config/source-boundary.md) and [checker](../../docs/en/config/checkers.md) references.
+In particular, `regions.source` answers which source needs governance coverage; top-level `source` configures source-check policy. Source selectors cannot activate an ungoverned region, and checker-entry exclusions do not truncate an already selected reference closure. Keep these distinctions visible in types, field comments, and the [source boundary](../../docs/en/config/source-boundary.md) and [checker](../../docs/en/config/checkers.md) references.
 
 ### Prefer documented defaults
 
-Use validated project facts and established defaults wherever they already determine behavior. Do not require users to repeat workspace declarations, automatic checker discovery, or default source patterns merely to make configuration look complete. Defaults are bounded by supported semantics; they are not permission to guess missing governance authority.
+Use validated project facts and established defaults wherever they already determine behavior. Do not require users to repeat workspace declarations, automatic checker discovery, or default source patterns merely to make configuration look complete. Defaults are bounded by supported semantics; they are not permission to guess missing governance authority. For `regions.source`, the default bundle derives active framework main extensions (`.vue`, `.svelte`, `.astro`) strictly from frozen `semanticAuthority`, accepts covered hidden inputs of those families and TypeScript, auxiliary JS/JSON and Vue extra extensions on demand inside activated non-excluded boundaries, and decouples built-in governance boundaries (including `proof:check` and `source:check` Knip) from `.gitignore` in favor of deterministic dependency, framework-cache, and explicit output exclusions.
 
 Expose complexity when customization becomes necessary. Omission should preserve the relevant default, but an explicit empty object or array is not automatically equivalent to omission. For example, [source selection](../../docs/en/config/source-boundary.md) gives `...` a specific default-expansion meaning, and the [cache schema](../../packages/limina/src/config/schema/root.ts) requires `dependencies` in object-form cache configuration. Examples must respect those contracts instead of filling every domain with `{}`.
 
@@ -48,7 +48,7 @@ Public grouping need not mirror internal providers, analysis phases, or cache ep
 
 ## Fixed default check and configuration
 
-The independent default plan always contains `graph:check`, `source:check`, `proof:check`, `checker:build`, and `checker:typecheck`. `scope` supplies inputs and Checker authority; top-level governance domains configure rules, exceptions, and optional capabilities rather than task activation. Empty configuration uses default policies, not reduced coverage. Explicit pipelines select their own steps; standalone checks retain their domain contract. Package/release do not join the default.
+The independent default plan always contains `graph:check`, `source:check`, `proof:check`, `checker:build`, and `checker:typecheck`. `regions` supplies inputs and Checker authority; top-level governance domains configure rules, exceptions, and optional capabilities rather than task activation. Empty configuration uses default policies, not reduced coverage. Explicit pipelines select their own steps; standalone checks retain their domain contract. Package/release do not join the default.
 
 Configured domains retain their explicit structure: `graph.rules` and `proof.allowlist` are required when their domains are present, and Source requires a supported field. These input constraints do not determine the default task set. Empty collections grant no additional rules or exceptions. `source: { knip: false }` disables only Knip. Unknown fields and explicit undefined remain invalid. Native property validation precedes Zod shape validation, preserving non-enumerable top-level domains while rejecting accessors, Proxies, inherited and hidden nested fields. Compute dynamic values in the config factory; validation does not fill defaults or replace returned values.
 

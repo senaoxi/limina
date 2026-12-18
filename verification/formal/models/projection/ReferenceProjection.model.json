@@ -1,6 +1,10 @@
 {
   "scope": "Validate a generated executable checker entry against independently required output/declaration leaves (I06–I08). Trusted facts only; no module resolution.",
   "sourceMapping": {
+    "packages/limina/src/core/build-graph/producer-reference-inputs.ts": "producerReferenceVersion",
+    "packages/limina/src/core/build-graph/reference-imports.ts": "processDeclarationProviderImport",
+    "packages/limina/src/core/build-graph/producer-references.ts": "projectProducerReferences",
+    "packages/limina/src/__tests__/producer-handoff-reuse.spec.ts": "revalidates resident producer dependencies",
     "packages/limina/src/core/build-graph/reference-validation.ts": "validateStagedReferences",
     "packages/limina/src/core/build-graph/finish-prepared-graph.ts": "finishPreparedGraph",
     "packages/limina/src/core/build-graph/reference-inference.ts": "createReferenceInference",
@@ -69,11 +73,11 @@
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
   "counterexamples": "A self-consistent omission is still missing if required by source; scheduling can conceal the loss only in a mutant.",
-  "empiricalVerification": "Run reference-validation.spec.ts and the cache bridge; inspect actual serialized files. Run external-library-checker-qualification.spec.ts for physical governed targets reached through node_modules or an escaping path and their generated references and cycle diagnostics.",
+  "empiricalVerification": "Run reference-validation.spec.ts and the cache bridge; inspect actual serialized files. Run external-library-checker-qualification.spec.ts for physical governed targets reached through node_modules or an escaping path and their generated references and cycle diagnostics. Use producer-handoff-reuse.spec.ts to check that removing an import drops the outgoing edge and matches forced generation.",
   "driftReview": {
-    "baseline": "a1dd98d90fa0b4f3e7b95834f18f9ce3e4c8c2b1",
-    "committedSourceHash": "5209905fa4a75499012ca17a7ec212c05731f3be12760ea5eaa8c39c4cf87bfe",
-    "sourceHash": "7bfecad7fc3f3b6e63e8a62a06956afab4e3053c4cc1806c78665c1feaf195b2",
+    "baseline": "57261cbdf7f2e10dbd2a3043a1f2eaa68b5eacdb",
+    "committedSourceHash": "c72ad96d8562bc891a3ca8622f8dec7dc73da39a75c5c2c79aad15059b4d32f1",
+    "sourceHash": "c72ad96d8562bc891a3ca8622f8dec7dc73da39a75c5c2c79aad15059b4d32f1",
     "modelHash": "fb529d0545c965a5ed9c82ae9df4ec8695e076430625fe99fab18e3f5e7c6283"
   }
 }

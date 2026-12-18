@@ -11,6 +11,7 @@ import {
 import os from 'node:os';
 import path from 'node:path';
 import { it } from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 import { selectArtifact } from './artifacts.ts';
@@ -45,6 +46,7 @@ import {
 } from './git.ts';
 import { GitHub } from './github.ts';
 import { History } from './history.ts';
+import { digest, hashObject } from './io.ts';
 import { finalize, prepare } from './planner.ts';
 import { validatePublication } from './status.ts';
 import type { ApiJob, ApiRun, JobReceipt, Plan, RunView } from './types.ts';
@@ -512,7 +514,10 @@ function actionOutputs(
   return result;
 }
 it('routes benchmark-only changes to repository gates and core validation', () => {
-  const paths = ['packages/limina/bench/analysis-cache-codec.bench.ts'];
+  const paths = [
+    'packages/limina/bench/analysis-cache-codec.bench.ts',
+    'packages/ecosystem-ci/src/run.ts',
+  ];
   const filters = parse(
     readFileSync(
       new URL('../../../../.github/ci/filters.yml', import.meta.url),
@@ -522,6 +527,7 @@ it('routes benchmark-only changes to repository gates and core validation', () =
   const matched = paths.filter((file) =>
     filters.limina_bench?.some((glob) => path.posix.matchesGlob(file, glob)),
   );
+  assert.deepEqual(matched, paths);
   const output = actionOutputs(paths, { limina_bench: matched });
   assert.deepEqual(classification(paths, output).affected, [
     'repository_gates',
@@ -796,6 +802,61 @@ it('closes same-SHA history without a created/success filter and keeps later fai
     rmSync(directory, { recursive: true, force: true });
   }
 });
+it('bounds concurrent history reads through body consumption and releases failed reads', async (context) => {
+  const token = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = 'local-fixture';
+  try {
+    const api = new GitHub('example/ci');
+    let active = 0;
+    let peak = 0;
+    context.mock.method(api, 'response', async (endpoint: string) => {
+      peak = Math.max(peak, ++active);
+      if (endpoint.endsWith('/zip')) {
+        await nextTurn();
+        active--;
+        throw new Error('artifact unavailable');
+      }
+      const response = Response.json({
+        total_count: 0,
+        jobs: [],
+        artifacts: [],
+      });
+      const json = response.json.bind(response);
+      response.json = async () => {
+        await nextTurn();
+        active--;
+        return json();
+      };
+      return response;
+    });
+    const runs = Array.from({ length: 4 }, (_, index) => index + 1);
+    await Promise.all(
+      runs.flatMap((id) => [
+        api.artifacts(id),
+        assert.rejects(
+          api.jsonArtifact(
+            {
+              id,
+              name: 'plan',
+              expired: false,
+              created_at: new Date().toISOString(),
+            },
+            'plan.json',
+          ),
+          /artifact unavailable/,
+        ),
+        ...Array.from({ length: 25 }, (_, index) => api.jobs(id, index + 1)),
+      ]),
+    );
+    assert.equal(active, 0);
+    assert.ok(peak > 1 && peak <= 8, `observed ${peak} concurrent reads`);
+    assert.deepEqual(await api.jobs(5, 1), []);
+  } finally {
+    if (token === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = token;
+  }
+});
+
 it('paginates API evidence and fails closed on record limits, truncation and timeouts', async (context) => {
   const token = process.env.GH_TOKEN;
   process.env.GH_TOKEN = 'local-fixture';
@@ -1155,6 +1216,201 @@ it('freezes a docs-only plan but normalizes Action failures and unknown paths to
       );
     }
   } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it('hashes control blobs identically to individual git show across duplicate and unusual paths', () => {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), 'affected-contract-hash-'));
+  const run = (...arguments_: string[]) =>
+    execFileSync('git', arguments_, { cwd, stdio: ['ignore', 'pipe', 'pipe'] })
+      .toString('utf8')
+      .trim();
+  const makeTree = (entries: string[]) =>
+    execFileSync('git', ['mktree', '-z'], {
+      cwd,
+      input: Buffer.from(entries.join('\0') + '\0'),
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+      .toString('utf8')
+      .trim();
+  const writeBlob = (content: string | Buffer) =>
+    execFileSync('git', ['hash-object', '-w', '--stdin'], {
+      cwd,
+      input: content,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    })
+      .toString('utf8')
+      .trim();
+  try {
+    run('init', '-q');
+    const sharedManifest = writeBlob('{"name":"shared","private":true}\n');
+    const configBlob = writeBlob('export default { ok: true };\n');
+    const binaryBlob = writeBlob(Buffer.from([0x00, 0xff, 0x0a, 0x41]));
+    const ignoredBlob = writeBlob('ignored readme content\n');
+    const scriptsTree = makeTree([
+      `100644 blob ${configBlob}\ta b\tline\n中文.ts`,
+      `100644 blob ${binaryBlob}\tbin.dat`,
+    ]);
+    const packageATree = makeTree([
+      `100644 blob ${sharedManifest}\tpackage.json`,
+    ]);
+    const packageBTree = makeTree([
+      `100644 blob ${sharedManifest}\tpackage.json`,
+    ]);
+    const packagesTree = makeTree([
+      `040000 tree ${packageATree}\ta`,
+      `040000 tree ${packageBTree}\tb`,
+    ]);
+    const rootTree = makeTree([
+      `100644 blob ${sharedManifest}\tpackage.json`,
+      `100644 blob ${ignoredBlob}\tREADME.md`,
+      `040000 tree ${packagesTree}\tpackages`,
+      `040000 tree ${scriptsTree}\tscripts`,
+    ]);
+    const target = run(
+      '-c',
+      'user.name=CI Test',
+      '-c',
+      'user.email=ci@example.invalid',
+      'commit-tree',
+      rootTree,
+      '-m',
+      'contract hash fixture',
+    );
+    const expectedFiles = [
+      'package.json',
+      'packages/a/package.json',
+      'packages/b/package.json',
+      'scripts/a b\tline\n中文.ts',
+      'scripts/bin.dat',
+    ].map((name) => [
+      name,
+      digest(
+        execFileSync('git', ['show', `${target}:${name}`], {
+          cwd,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        }),
+      ),
+    ]);
+    assert.equal(
+      contractHash(target, '24.22.1', cwd),
+      hashObject({ version: 1, rollingNode: '24.22.1', files: expectedFiles }),
+    );
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it('hashes distinct control blobs whose combined output exceeds one Git buffer', () => {
+  const cwd = mkdtempSync(path.join(os.tmpdir(), 'affected-large-contract-'));
+  const run = (arguments_: string[], input?: Buffer) =>
+    execFileSync('git', arguments_, { cwd, input, encoding: 'utf8' }).trim();
+  try {
+    run(['init', '-q']);
+    const content = Buffer.alloc(16 * 1024 * 1024);
+    const files = Array.from({ length: 8 }, (_, index) => {
+      content[0] = index;
+      const name = `scripts/input-${index}`;
+      const oid = run(['hash-object', '-w', '--stdin'], content);
+      run(['update-index', '--add', '--cacheinfo', '100644', oid, name]);
+      return [name, digest(content)];
+    });
+    assert.equal(
+      contractHash(run(['write-tree']), '24.22.1', cwd),
+      hashObject({ version: 1, rollingNode: '24.22.1', files }),
+    );
+  } finally {
+    rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+it('stops resolving older commits once every domain has a verified recent checkpoint', async (context) => {
+  const directory = mkdtempSync(
+    path.join(os.tmpdir(), 'affected-history-stop-'),
+  );
+  const previous = process.cwd();
+  const token = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = 'local-fixture';
+  const run = (...arguments_: string[]) =>
+    execFileSync('git', arguments_, {
+      cwd: directory,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+      .toString('utf8')
+      .trim();
+  const commit = (content: string) => {
+    writeFileSync(path.join(directory, 'file'), content);
+    run('add', '--all');
+    run(
+      '-c',
+      'user.name=CI Test',
+      '-c',
+      'user.email=ci@example.invalid',
+      'commit',
+      '-qm',
+      'fixture',
+    );
+    return run('rev-parse', 'HEAD');
+  };
+  try {
+    run('init', '-q');
+    const commits: string[] = [];
+    for (let index = 0; index < 8; index++) commits.push(commit(`v${index}`));
+    process.chdir(directory);
+    const oldest = commits[0]!;
+    const recent = commits[6]!;
+    const current = commits[7]!;
+    const make = (targetSha: string, runId: number, ordinal: number) => {
+      const value = fullPlan(
+        { ...identity, targetSha, runId },
+        contractHash(targetSha, '24.22.1'),
+        '24.22.1',
+        'fixture',
+      );
+      const view = successfulView(value);
+      const completed = new Date(
+        Date.now() - 3_600_000 + ordinal * 60_000,
+      ).toISOString();
+      for (const job of view.jobs)
+        for (const step of job.steps) step.completed_at = completed;
+      view.run.created_at = completed;
+      return view;
+    };
+    const oldView = make(oldest, 10, 0);
+    const recentView = make(recent, 11, 1);
+    const views = [oldView, recentView];
+    const target = fullPlan(
+      { ...identity, targetSha: current, runId: 99 },
+      contractHash(current, '24.22.1'),
+      '24.22.1',
+      'current',
+    );
+    const api = new GitHub('example/ci');
+    const queriedShas: string[] = [];
+    const loadedViews: number[] = [];
+    context.mock.method(api, 'runs', async (query: Record<string, string>) => {
+      if (query.head_sha) queriedShas.push(query.head_sha);
+      return views
+        .filter(
+          (view) => !query.head_sha || view.run.head_sha === query.head_sha,
+        )
+        .map((view) => view.run);
+    });
+    const history = new History(api, target);
+    context.mock.method(history, 'view', async (record: ApiRun) => {
+      loadedViews.push(record.id);
+      return views.find((view) => view.run.id === record.id)!;
+    });
+    const result = await history.resolve();
+    for (const domain of domains)
+      assert.equal(result.checkpoints[domain].successfulSha, recent);
+    assert.equal(queriedShas.includes(oldest), false);
+    assert.deepEqual(loadedViews, [recentView.run.id]);
+  } finally {
+    process.chdir(previous);
+    if (token === undefined) delete process.env.GH_TOKEN;
+    else process.env.GH_TOKEN = token;
     rmSync(directory, { recursive: true, force: true });
   }
 });

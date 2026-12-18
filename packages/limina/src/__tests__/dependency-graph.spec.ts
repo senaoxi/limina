@@ -19,12 +19,13 @@ import {
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { linkSemanticWorkspacePackages } from './helpers/semantic-repair';
 
-const defaultCheckers: NonNullable<ResolvedLiminaConfig['scope']>['checkers'] =
-  {
-    tsc: {
-      include: ['tsconfig.json', '**/tsconfig.json'],
-    },
-  };
+const defaultCheckers: NonNullable<
+  ResolvedLiminaConfig['regions']
+>['checkers'] = {
+  tsc: {
+    include: ['tsconfig.json', '**/tsconfig.json'],
+  },
+};
 
 const buildCompilerOptions = {
   composite: true,
@@ -69,7 +70,7 @@ async function createFixture(files: Record<string, string>): Promise<{
     config: withFixtureGovernanceRoot({
       configPath: path.join(rootDirectory, 'limina.config.mjs'),
       rootDir: rootDirectory,
-      scope: { checkers: defaultCheckers },
+      regions: { checkers: defaultCheckers },
     }),
     rootDir: rootDirectory,
   };

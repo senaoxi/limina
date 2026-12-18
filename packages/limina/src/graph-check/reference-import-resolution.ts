@@ -2,7 +2,7 @@ import type { ImportRecord, ProjectInfo } from '#core/import-graph/context';
 import { isDeclarationFile as isDeclarationFileFamily } from '../core/import-graph/declaration-classifier';
 import type { ManagedOutputDeclarationProvider } from '../core/import-graph/managed-output-provider';
 import type { ProjectDependency } from '../core/project-dependencies/contracts';
-import { getResolvedWorkspacePackage } from './import-resolution-utilities';
+import { getResolvedWorkspacePackage } from '../governance/import-resolution';
 import type {
   ExpectedReferenceCollectionContext,
   GraphImportResolution,

@@ -1,4 +1,5 @@
 import { normalizeAbsolutePath } from '#utils/path';
+import { notifyToolchainResolved } from '#utils/toolchain-observation';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { svelte2tsx } from 'svelte2tsx';
@@ -232,6 +233,15 @@ export function resolveSvelteSemanticToolchain(
   const typeScript = loadLeafTypeScript({
     packageRootDir: packageRootDirectory,
     requireFromLeaf,
+  });
+  notifyToolchainResolved({
+    packageNames: ['svelte', 'svelte2tsx', 'svelte-check', 'typescript'],
+    resolvedFiles: [
+      compilerPath,
+      transform.transformPath,
+      typeScript.typeScriptPath,
+    ],
+    scopeDir: packageRootDirectory,
   });
   return {
     compiler,

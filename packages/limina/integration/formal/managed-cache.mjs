@@ -376,10 +376,14 @@ async function replay() {
     ]);
   }
   // Same target, real policy selection changed: proves the runner observer works.
-  const leafFile = file('tsconfig.a.json');
-  const config = JSON.parse(readFileSync(leafFile, 'utf8'));
-  config.liminaOptions.graphRules = [];
-  writeFileSync(leafFile, JSON.stringify(config));
+  writeFileSync(
+    file('limina.config.mjs'),
+    `export default ${JSON.stringify({
+      regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+      graph: { rules: [] },
+      pipelines: { detector: ['checker:build'] },
+    })};\n`,
+  );
   const { record: allowed } = await launch('unselected-label', {
     shouldReplayPermit: true,
   });

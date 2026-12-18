@@ -1,10 +1,13 @@
 import { parseCheckerProjectConfigForContext } from '#checkers';
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { createAnalysisProviders, planCapabilitySubscriptions } from '#core';
+import { withCallerEnvironmentTracker } from '#utils/request-signal';
 import { mkdir, rm, symlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createVueOverlaySystem } from '../checker/vue-semantic-overlay';
 import {
   createUnsupportedVueToolchainCompatibilityError,
   resolveVueSemanticAdapter,
@@ -387,7 +390,7 @@ describe('Vue semantic architecture', () => {
     const liminaConfig: ResolvedLiminaConfig = withFixtureGovernanceRoot({
       configPath: fixture.path('limina.config.mjs'),
       rootDir: fixture.rootDir,
-      scope: { checkers: { 'vue-tsc': { include: ['tsconfig.json'] } } },
+      regions: { checkers: { 'vue-tsc': { include: ['tsconfig.json'] } } },
     });
     return { ...fixture, config: liminaConfig };
   }
@@ -400,7 +403,7 @@ describe('Vue semantic architecture', () => {
     async ({ entry, cache }) => {
       const request = 'void require.resolve("#condition");';
       const fixture = await createFixture({
-        'limina.config.mjs': `export default {scope:{checkers:{'vue-tsc':{include:['tsconfig.json']}}}};`,
+        'limina.config.mjs': `export default {regions:{checkers:{'vue-tsc':{include:['tsconfig.json']}}}};`,
         'pnpm-workspace.yaml': 'packages: []\n',
         'package.json': JSON.stringify({
           name: 'fixture',
@@ -717,6 +720,32 @@ describe('Vue semantic architecture', () => {
     expect(context.languageServiceHost.getProjectVersion?.()).toBe(
       `${identity.generation}:${identity.id}`,
     );
+  });
+
+  it('keeps the Vue identity sensitive to edits anywhere in a shared overlay', async () => {
+    const fixture = await createFixture({
+      'src/App.vue': '<script setup lang="ts">export {}</script>',
+      'tsconfig.json': config(),
+    });
+    const first = fixture.path('first.d.ts');
+    const second = fixture.path('second.d.ts');
+    const virtualFiles = new Map([
+      [first, 'export const a: 1;'],
+      [second, 'export const b: 1;'],
+    ]);
+    const parse = () =>
+      parseIdentity({ rootDir: fixture.rootDir, virtualFiles });
+    const initial = parse();
+    virtualFiles.delete(first);
+    virtualFiles.set(first, 'export const a: 1;');
+    expect(parse().id).toBe(initial.id);
+    virtualFiles.set(first, 'export const a: 2;');
+    const changed = parse();
+    expect(changed.id).not.toBe(initial.id);
+    expect(initial.virtualFiles.get(first)).toBe('export const a: 1;');
+    virtualFiles.delete(second);
+    virtualFiles.set(fixture.path('third.d.ts'), 'export const b: 1;');
+    expect(parse().id).not.toBe(changed.id);
   });
 
   it('reuses the finalized identity for generated overlays and keeps upstream profile precedence', async () => {
@@ -1069,5 +1098,24 @@ describe('Vue semantic architecture', () => {
     expect(() => switched.assertActive()).not.toThrow();
     secondManager.dispose();
     expect(() => switched.assertActive()).toThrow('disposed');
+  });
+
+  it('marks caller environment accessed for Vue plugins even when the initial caller matches the daemon', () => {
+    const configPath = toPortablePath(path.resolve('virtual-tsconfig.json'));
+    const system = createVueOverlaySystem({
+      observeConfigReads: true,
+      tsModule: ts,
+      virtualFiles: new Map([
+        [
+          configPath,
+          JSON.stringify({ vueCompilerOptions: { plugins: ['./plugin.cjs'] } }),
+        ],
+      ]),
+    });
+    const tracker = { accessed: false };
+    withCallerEnvironmentTracker(tracker, () => {
+      expect(system.readFile(configPath)).toBeDefined();
+    });
+    expect(tracker.accessed).toBe(true);
   });
 });

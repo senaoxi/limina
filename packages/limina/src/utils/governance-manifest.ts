@@ -2,6 +2,7 @@ import { lstatSync, readFileSync, statSync } from 'node:fs';
 import path from 'pathe';
 import type { PackageManifest } from '../core/workspace/package-types';
 import { ancestorDirectories } from './ancestor-directories';
+import { residentAnalysis } from './resident-analysis';
 
 export interface GovernanceRootBase {
   readonly rootDir: string;
@@ -105,9 +106,18 @@ function readRootManifestValue(
   try {
     if (!statSync(filePath).isFile())
       throw new Error('Expected a regular file.');
-    return JSON.parse(
-      readGovernanceText(filePath, sources).replace(/^\u{FEFF}/u, ''),
+    const text = readGovernanceText(filePath, sources).replace(
+      /^\u{FEFF}/u,
+      '',
     );
+    const resident = residentAnalysis();
+    if (!resident) return JSON.parse(text);
+    const key = `manifest:${filePath}`;
+    const previous = resident.get<{ text: string; value: unknown }>(key);
+    if (previous?.text === text) return structuredClone(previous.value);
+    const value = JSON.parse(text);
+    resident.retain(key, { text, value }, text.length * 10, [filePath]);
+    return structuredClone(value);
   } catch (error) {
     throw new Error(
       `Unable to read root package.json at ${filePath}: ${String(error)}`,

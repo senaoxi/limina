@@ -52,7 +52,7 @@ export function seed(work: string, scenario: Scenario, modules: string) {
   const concurrency = isConcurrent ? ', "concurrency": {"tasks": 4}' : '';
   writeFileSync(
     path.join(work, 'limina.config.mjs'),
-    `export default {"scope": {"checkers": {"${checker}": {"include": ["tsconfig.json"]}}${sources}}, "pipelines": {"probe": ["graph:prepare", "graph:check"]}${concurrency}};\n`,
+    `export default {"regions": {"checkers": {"${checker}": {"include": ["tsconfig.json"]}}${sources}}, "pipelines": {"probe": ["graph:prepare", "graph:check"]}${concurrency}};\n`,
   );
   if (isConcurrent) {
     const bin = path.join(work, 'node_modules/.bin');

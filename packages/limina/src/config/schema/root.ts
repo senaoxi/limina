@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { scopeConfigShapeSchema } from './checkers';
+import { regionsConfigShapeSchema } from './checkers';
 import { validateGraphConfig, validateProofConfig } from './graph-proof';
 import {
   executionConfigShapeSchema,
@@ -13,10 +13,11 @@ import {
 } from './shared';
 import { validateSourceImportAuthorityConfig } from './source-authority';
 import { validateSourceKnipConfig } from './source-knip';
+import { validateSourceRulesConfig } from './source-rules';
 import { validateSourceRuntimeModulesConfig } from './source-runtime-modules';
 
 const liminaConfigKeys = new Set([
-  'scope',
+  'regions',
   'graph',
   'source',
   'proof',
@@ -30,6 +31,7 @@ const sourceConfigKeys = new Set([
   'forbidCrossPackageRelativeImports',
   'importAuthority',
   'knip',
+  'rules',
   'runtimeModules',
 ]);
 const cacheConfigKeys = new Set<PropertyKey>(['dependencies']);
@@ -104,9 +106,10 @@ function validateSourceFields(
     addConfigIssue(
       context,
       ['source'],
-      'source config must declare knip, forbidCrossPackageRelativeImports, importAuthority, or runtimeModules.',
+      'source config must declare knip, forbidCrossPackageRelativeImports, importAuthority, rules, or runtimeModules.',
     );
   validateSourceImportAuthorityConfig(value.importAuthority, context);
+  validateSourceRulesConfig(value.rules, context);
   validateSourceRuntimeModulesConfig(value.runtimeModules, context);
   if (
     value.forbidCrossPackageRelativeImports !== undefined &&
@@ -124,7 +127,7 @@ export const liminaConfigShapeSchema: z.ZodType<Record<string, unknown>> = z
   .looseObject({
     // A rejecting field catches non-enumerable legacy declarations too.
     configDependencies: z.never().optional(),
-    scope: scopeConfigShapeSchema.optional(),
+    regions: regionsConfigShapeSchema.optional(),
     graph: z.unknown().optional(),
     source: z.unknown().optional(),
     proof: z.unknown().optional(),

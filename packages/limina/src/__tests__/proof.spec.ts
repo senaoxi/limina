@@ -309,7 +309,7 @@ async function createFixture(
     config: withFixtureGovernanceRoot({
       configPath: path.join(rootDirectory, 'limina.config.mjs'),
       rootDir: rootDirectory,
-      scope: {
+      regions: {
         checkers: {
           tsc: {
             include: ['tsconfig.json', '**/tsconfig.json'],
@@ -361,16 +361,16 @@ async function withPreflight<T>(
   }
 }
 
-function withScope(
+function withRegions(
   config: ResolvedLiminaConfig,
-  scope: Partial<NonNullable<ResolvedLiminaConfig['scope']>>,
+  regions: Partial<NonNullable<ResolvedLiminaConfig['regions']>>,
 ): ResolvedLiminaConfig {
   return {
     ...config,
-    scope: {
-      regions: config.scope?.regions,
-      ...config.scope,
-      ...scope,
+    regions: {
+      scope: config.regions?.scope,
+      ...config.regions,
+      ...regions,
     },
   };
 }
@@ -686,7 +686,7 @@ describe('runProofCheck dts config semantics', () => {
         }),
       },
       async (fixture) => {
-        const config = withScope(fixture.config, {
+        const config = withRegions(fixture.config, {
           checkers: { auto: {} },
           source: {
             include: [
@@ -771,7 +771,7 @@ describe('runProofCheck dts config semantics', () => {
         'tsconfig.json': solutionConfig(['./packages/app/tsconfig.json']),
       },
       async (fixture) => {
-        const config = withScope(fixture.config, {
+        const config = withRegions(fixture.config, {
           checkers: { auto: {} },
           source: { include: ['...', '**/*.svelte'] },
         });
@@ -1249,9 +1249,9 @@ describe('runProofCheck dts config semantics', () => {
     expected: boolean;
     files: () => Record<string, string>;
     name: string;
-    scope?: (
+    regions?: (
       config: ResolvedLiminaConfig,
-    ) => Partial<NonNullable<ResolvedLiminaConfig['scope']>>;
+    ) => Partial<NonNullable<ResolvedLiminaConfig['regions']>>;
   }>([
     {
       expected: false,
@@ -1404,7 +1404,7 @@ describe('runProofCheck dts config semantics', () => {
           ]),
         }),
       name: 'ignores inert duplicate same-family checker build owners',
-      scope: () => ({
+      regions: () => ({
         checkers: {
           tsc: { include: ['tsconfig.json'] },
           tsgo: { include: ['tsconfig.alt.json'] },
@@ -1415,10 +1415,10 @@ describe('runProofCheck dts config semantics', () => {
       expected: true,
       files: () => createPassingFiles(),
       name: 'reports missing configured checker entry configs',
-      scope: (config) => ({
+      regions: (config) => ({
         checkers: {
-          ...(typeof config.scope?.checkers === 'object' &&
-            config.scope.checkers),
+          ...(typeof config.regions?.checkers === 'object' &&
+            config.regions.checkers),
           'vue-tsc': {
             include: ['packages/pkg/tsconfig.missing.json'],
           },
@@ -1432,7 +1432,7 @@ describe('runProofCheck dts config semantics', () => {
           'packages/pkg/fixtures/uncovered.ts': 'export const value = 1;\n',
         }),
       name: 'normalizes source exclude directory shorthands after default token expansion',
-      scope: () => ({
+      regions: () => ({
         source: {
           exclude: ['...', 'fixtures'],
           include: [
@@ -1453,7 +1453,7 @@ describe('runProofCheck dts config semantics', () => {
           }),
         }),
       name: 'accepts JavaScript files included by the checker parsed project',
-      scope: () => ({
+      regions: () => ({
         source: {
           include: ['packages/pkg/src/**/*.ts', 'tools/eslint.config.mjs'],
         },
@@ -1474,12 +1474,12 @@ describe('runProofCheck dts config semantics', () => {
           'docs/page.md': '# page\n',
         }),
       name: 'uses explicit source include as the complete source boundary',
-      scope: () => ({
+      regions: () => ({
         source: { include: ['docs/*.md'] },
       }),
     },
     {
-      expected: true,
+      expected: false,
       files: () =>
         createPassingFiles({
           'tools/covered.ts': 'export const value = 1;\n',
@@ -1487,8 +1487,8 @@ describe('runProofCheck dts config semantics', () => {
           'tools/uncovered.vue':
             '<script setup lang="ts">const value = 2;</script>\n',
         }),
-      name: 'does not include unchecked Vue files in the default source boundary',
-      scope: () => ({
+      name: 'automatically includes Vue files in the default source boundary when a Vue semantic checker is active',
+      regions: () => ({
         checkers: {
           tsc: packageTscChecker,
           'vue-tsc': { include: ['tools/tsconfig.json'] },
@@ -1507,7 +1507,7 @@ describe('runProofCheck dts config semantics', () => {
           }),
         }),
       name: 'accepts Svelte source files when source include expands defaults and Svelte glob',
-      scope: () => ({
+      regions: () => ({
         checkers: {
           tsc: packageTscChecker,
           'svelte-check': { include: ['tools/tsconfig.json'] },
@@ -1522,7 +1522,7 @@ describe('runProofCheck dts config semantics', () => {
           'package.json': JSON.stringify({ name: 'fixture' }),
         }),
       name: 'does not require coverage for excluded config json files',
-      scope: () => ({
+      regions: () => ({
         source: {
           exclude: ['package.json'],
           include: ['packages/pkg/src/**/*.ts', 'package.json'],
@@ -1579,7 +1579,7 @@ describe('runProofCheck dts config semantics', () => {
           'tsconfig.build.json': solutionConfig([]),
         }),
       name: 'ignores inert shared graph root build configs',
-      scope: () => ({
+      regions: () => ({
         checkers: {
           tsc: { include: ['packages/pkg/tsconfig.json'] },
         },
@@ -1589,16 +1589,16 @@ describe('runProofCheck dts config semantics', () => {
       expected: true,
       files: () => createPassingFiles(),
       name: 'accepts a direct graph-capable checker entry',
-      scope: () => ({
+      regions: () => ({
         checkers: {
           tsc: { include: ['packages/pkg/tsconfig.json'] },
         },
       }),
     },
-  ])('$name', async ({ expected, files, scope }) => {
+  ])('$name', async ({ expected, files, regions }) => {
     await withFixture(files(), async (fixture) => {
-      const config = scope
-        ? withScope(fixture.config, scope(fixture.config))
+      const config = regions
+        ? withRegions(fixture.config, regions(fixture.config))
         : fixture.config;
       await expect(isRunProofCheck(config)).resolves.toBe(expected);
     });
@@ -1989,7 +1989,7 @@ describe('runProofCheck dts config semantics', () => {
         ]),
       },
       async (fixture) => {
-        const config = withScope(fixture.config, {
+        const config = withRegions(fixture.config, {
           checkers: {
             tsc: { include: ['tsconfig.json'] },
             'vue-tsc': { include: ['packages/pkg/tsconfig.json'] },
@@ -2150,7 +2150,7 @@ describe('runProofCheck dts config semantics', () => {
             'junction',
           );
         }
-        const config = withScope(fixture.config, {
+        const config = withRegions(fixture.config, {
           checkers: {
             astro: { include: ['packages/app/tsconfig.json'] },
           },
@@ -2218,6 +2218,169 @@ describe('runProofCheck dts config semantics', () => {
     );
   });
 
+  it('matches each explicit dot segment independently and keeps negative filters effective', async () => {
+    await withFixture(
+      createPassingFiles({
+        '.tools/task.ts': 'export {};',
+        '.tools/.cache/inner.ts': 'export {};',
+        '.other.tools/skip.ts': 'export {};',
+        'src/.helper.ts': 'export {};',
+        'src/.tools/skip.ts': 'export {};',
+      }),
+      async (fixture) => {
+        const check = async (include: string[]) =>
+          collectUncoveredSourceIssueFiles(
+            (
+              await collectProofIssues(
+                withRegions(fixture.config, { source: { include } }),
+              )
+            ).issues,
+          );
+        expect((await collectProofIssues(fixture.config)).passed).toBe(true);
+        expect(await check(['**/*.ts'])).toEqual([]);
+        expect(await check(['...', '*.tools/**/*.ts', 'src/.*.ts'])).toEqual([
+          '.tools/task.ts',
+          'src/.helper.ts',
+        ]);
+        expect(
+          await check([
+            '...',
+            '**/.tools/**/*.ts',
+            '.tools/.cache/*.ts',
+            '!**/skip.ts',
+          ]),
+        ).toEqual(['.tools/.cache/inner.ts', '.tools/task.ts']);
+      },
+    );
+  });
+
+  it('accepts covered hidden roots by default and keeps strict and negative boundaries', async () => {
+    await withFixture(
+      createPassingFiles({
+        'packages/pkg/tsconfig.json': tsConfig([
+          'src/**/*.ts',
+          '.vitepress/theme/**/*.ts',
+          '.astro/types.d.ts',
+        ]),
+        'packages/pkg/.vitepress/theme/main.ts': 'export {};',
+        'packages/pkg/.astro/types.d.ts': 'export {};',
+        'packages/pkg/src/widget.svelte/index.ts': 'export {};',
+        'packages/pkg/src/component.astro/helper.ts': 'export {};',
+      }),
+      async (fixture) => {
+        const result = await collectProofIssues(fixture.config);
+        expect(result.issues).toEqual([]);
+        expect(result.passed).toBe(true);
+        for (const source of [
+          { include: ['**/*.ts'] },
+          { include: ['...', '!**/main.ts'] },
+          { exclude: ['...', '**/main.ts'] },
+        ]) {
+          const strict = await collectProofIssues(
+            withRegions(fixture.config, { source }),
+          );
+          expect(strict.issues.map((issue) => issue.code)).toContain(
+            'LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH',
+          );
+        }
+      },
+    );
+  });
+
+  it('keeps fixed discovery ignores outside on-demand hidden coverage', async () => {
+    await withFixture(
+      createPassingFiles({
+        'packages/pkg/tsconfig.json': tsConfig([
+          'src/**/*.ts',
+          '.git/private.ts',
+          '.limina/internal.ts',
+        ]),
+        'packages/pkg/.git/private.ts': 'export {};',
+        'packages/pkg/.limina/internal.ts': 'export {};',
+      }),
+      async (fixture) => {
+        const result = await collectTypedProofFindings(fixture.config);
+        const finding = requireProofFinding(
+          result.findings,
+          LIMINA_CHECK_ISSUE_CODES.proofSourceBoundaryMismatch,
+        );
+        expect(
+          finding.facts.sources.map((source) => source.sourcePath),
+        ).toEqual([
+          fixture.path('packages/pkg/.git/private.ts'),
+          fixture.path('packages/pkg/.limina/internal.ts'),
+        ]);
+      },
+    );
+  });
+
+  it('checks duplicate ownership of covered hidden implementations', async () => {
+    await withFixture(
+      createSharedDeclarationGraphFiles({
+        extraFiles: { 'packages/pkg/.tools/shared.ts': 'export {};' },
+        libInclude: ['src/lib.ts', '.tools/shared.ts'],
+        testInclude: ['test/index.ts', '.tools/shared.ts'],
+      }),
+      async (fixture) => {
+        const result = await collectTypedProofFindings(fixture.config, {
+          deferSnapshot: true,
+          generatedGraphProvider: async () =>
+            createCheckerGraphCoverageProofGeneratedGraph(fixture.rootDir),
+        });
+        expect(result.issues).toContainEqual(
+          expect.objectContaining({
+            code: 'LIMINA_PROOF_DUPLICATE_GRAPH_COVERAGE',
+            filePath: 'packages/pkg/.tools/shared.ts',
+          }),
+        );
+      },
+    );
+  });
+
+  it('starts defaults at activated dot package roots and keeps explicit globs relative to config', async () => {
+    await withFixture(
+      {
+        '.tools/package.json': stringifyConfig({
+          name: 'tools',
+          private: true,
+        }),
+        '.tools/tsconfig.json': tsConfig(['src/**/*.ts']),
+        '.tools/src/index.ts': 'export {};',
+        '.tools/.cache/other.ts': 'export {};',
+      },
+      async (fixture) => {
+        const context = await collectValidatedWorkspaceContext({
+          config: fixture.config,
+          rawPackages: [
+            {
+              directory: fixture.path('.tools'),
+              name: 'tools',
+              manifest: { name: 'tools' },
+            },
+          ],
+        });
+        expect(context.sourceConfigPaths).toEqual([
+          fixture.path('.tools/tsconfig.json'),
+        ]);
+        const selected = async (include: string[]) => [
+          ...(await collectExpectedSourceFiles(
+            withRegions(fixture.config, { source: { include } }),
+            undefined,
+            context,
+          )),
+        ];
+        expect(await selected(['...'])).toEqual([
+          fixture.path('.tools/src/index.ts'),
+        ]);
+        expect(await selected(['**/*.ts'])).toEqual([]);
+        expect(await selected(['.tools/**/*.ts'])).toEqual([
+          fixture.path('.tools/src/index.ts'),
+        ]);
+        expect(await selected(['...', '!**/index.ts'])).toEqual([]);
+      },
+    );
+  });
+
   it('expands source include default token exactly like omitted source include at runtime', async () => {
     await withFixture(
       createPassingFiles({
@@ -2236,7 +2399,7 @@ describe('runProofCheck dts config semantics', () => {
       async (fixture) => {
         const omitted = await collectProofIssues(fixture.config);
         const ellipsis = await collectProofIssues(
-          withScope(fixture.config, { source: { include: ['...'] } }),
+          withRegions(fixture.config, { source: { include: ['...'] } }),
         );
         const ellipsisFiles = collectUncoveredSourceIssueFiles(ellipsis.issues);
 
@@ -2268,6 +2431,10 @@ describe('runProofCheck dts config semantics', () => {
     const includedPaths = [
       'packages/pkg/src/**/*.ts',
       'bower_components/**/*.ts',
+      'docs/.vitepress/cache/**/*.ts',
+      'docs/.vitepress/dist/**/*.ts',
+      'examples/app/.astro/**/*.d.ts',
+      'examples/app/.svelte-kit/**/*.d.ts',
       'ignored-default/*.ts',
       'jspm_packages/**/*.ts',
       'node_modules/**/*.ts',
@@ -2278,6 +2445,10 @@ describe('runProofCheck dts config semantics', () => {
       createPassingFiles({
         '.gitignore': 'ignored-default/*.ts\n!ignored-default/keep.ts\n',
         'bower_components/uncovered.ts': 'export const value = 1;\n',
+        'docs/.vitepress/cache/deps.ts': 'export const cached = 1;\n',
+        'docs/.vitepress/dist/client.ts': 'export const built = 1;\n',
+        'examples/app/.astro/types.d.ts': 'export {};\n',
+        'examples/app/.svelte-kit/ambient.d.ts': 'export {};\n',
         'ignored-default/hidden.ts': 'export const hidden = 1;\n',
         'ignored-default/keep.ts': 'export const keep = 1;\n',
         'jspm_packages/uncovered.ts': 'export const value = 1;\n',
@@ -2288,10 +2459,10 @@ describe('runProofCheck dts config semantics', () => {
       }),
       async (fixture) => {
         const omitted = await collectProofIssues(
-          withScope(fixture.config, { source: { include: includedPaths } }),
+          withRegions(fixture.config, { source: { include: includedPaths } }),
         );
         const ellipsis = await collectProofIssues(
-          withScope(fixture.config, {
+          withRegions(fixture.config, {
             source: { exclude: ['...'], include: includedPaths },
           }),
         );
@@ -2304,13 +2475,17 @@ describe('runProofCheck dts config semantics', () => {
         );
         expect(ellipsisFiles).toEqual(
           expect.arrayContaining([
+            'examples/app/.astro/types.d.ts',
+            'examples/app/.svelte-kit/ambient.d.ts',
+            'ignored-default/hidden.ts',
             'ignored-default/keep.ts',
             'packages/other/dist/uncovered.ts',
           ]),
         );
         for (const excluded of [
           'bower_components/uncovered.ts',
-          'ignored-default/hidden.ts',
+          'docs/.vitepress/cache/deps.ts',
+          'docs/.vitepress/dist/client.ts',
           'jspm_packages/uncovered.ts',
           'node_modules/uncovered.ts',
           'packages/pkg/dist/uncovered.ts',
@@ -2334,7 +2509,7 @@ describe('runProofCheck dts config semantics', () => {
       }),
       async (fixture) => {
         const result = await collectProofIssues(
-          withScope(fixture.config, {
+          withRegions(fixture.config, {
             source: {
               include: [
                 'packages/pkg/src/**/*.ts',
@@ -2379,7 +2554,7 @@ describe('runProofCheck dts config semantics', () => {
         ]),
       }),
       async (fixture, getErrorOutput) => {
-        const config = withScope(fixture.config, {
+        const config = withRegions(fixture.config, {
           source: { include: ['packages/pkg/src/**/*.ts'] },
         });
         const result = await collectTypedProofFindings(config);
@@ -2420,7 +2595,7 @@ describe('runProofCheck dts config semantics', () => {
         );
         expect(output).toContain('packages/pkg/fixtures/covered.ts');
         expect(output).toContain(
-          'scope.source and tsconfig*.json coverage describe different module sets',
+          'regions.source and tsconfig*.json coverage describe different module sets',
         );
       },
     );
@@ -2431,47 +2606,51 @@ describe('runProofCheck dts config semantics', () => {
     files: () => Record<string, string>;
     name: string;
     notContains?: string[];
-    scope?: Partial<NonNullable<ResolvedLiminaConfig['scope']>>;
+    regions?: Partial<NonNullable<ResolvedLiminaConfig['regions']>>;
   }>([
     {
-      contains: ['ignored-default/keep.ts'],
+      contains: ['ignored-default/hidden.ts', 'ignored-default/keep.ts'],
       files: () =>
         createPassingFiles({
           '.gitignore': 'ignored-default/*.ts\n!ignored-default/keep.ts\n',
           'ignored-default/hidden.ts': 'export const hidden = 1;\n',
           'ignored-default/keep.ts': 'export const keep = 1;\n',
         }),
-      name: 'uses root gitignore patterns in the default source exclude',
-      notContains: ['ignored-default/hidden.ts'],
-      scope: { source: { include: ['ignored-default/*.ts'] } },
+      name: 'does not apply root .gitignore patterns in the default source exclude',
+      regions: { source: { include: ['ignored-default/*.ts'] } },
     },
     {
       contains: [
         'bower_components/uncovered.ts',
-        'ignored-default/hidden.ts',
+        'docs/.vitepress/cache/deps.ts',
+        'examples/app/.astro/types.d.ts',
+        'examples/app/.svelte-kit/ambient.d.ts',
         'jspm_packages/uncovered.ts',
         'packages/pkg/dist/uncovered.ts',
       ],
       files: () =>
         createPassingFiles({
-          '.gitignore': 'ignored-default/*.ts\n',
           'bower_components/uncovered.ts': 'export const value = 1;\n',
           'custom-ignore/hidden.ts': 'export const hidden = 1;\n',
-          'ignored-default/hidden.ts': 'export const hidden = 1;\n',
+          'docs/.vitepress/cache/deps.ts': 'export const cached = 1;\n',
+          'examples/app/.astro/types.d.ts': 'export {};\n',
+          'examples/app/.svelte-kit/ambient.d.ts': 'export {};\n',
           'jspm_packages/uncovered.ts': 'export const value = 1;\n',
           'packages/pkg/dist/uncovered.ts': 'export const value = 1;\n',
           'packages/pkg/tsconfig.json': packageDistributionTsconfig(),
         }),
       name: 'does not use default source excludes when source exclude is configured without default token',
       notContains: ['custom-ignore/hidden.ts'],
-      scope: {
+      regions: {
         source: {
           exclude: ['custom-ignore/**'],
           include: [
             'packages/pkg/src/**/*.ts',
             'bower_components/**/*.ts',
             'custom-ignore/**/*.ts',
-            'ignored-default/*.ts',
+            'docs/.vitepress/cache/**/*.ts',
+            'examples/app/.astro/**/*.d.ts',
+            'examples/app/.svelte-kit/**/*.d.ts',
             'jspm_packages/**/*.ts',
             'packages/pkg/dist/**/*.ts',
           ],
@@ -2479,11 +2658,20 @@ describe('runProofCheck dts config semantics', () => {
       },
     },
     {
-      contains: ['ignored-default/keep.ts'],
+      contains: [
+        'ignored-default/hidden.ts',
+        'ignored-default/keep.ts',
+        'examples/app/.astro/types.d.ts',
+        'examples/app/.svelte-kit/ambient.d.ts',
+      ],
       files: () =>
         createPassingFiles({
           '.gitignore': 'ignored-default/*.ts\n!ignored-default/keep.ts\n',
           'custom-ignore/hidden.ts': 'export const hidden = 1;\n',
+          'docs/.vitepress/cache/deps.ts': 'export const cached = 1;\n',
+          'docs/.vitepress/dist/client.ts': 'export const built = 1;\n',
+          'examples/app/.astro/types.d.ts': 'export {};\n',
+          'examples/app/.svelte-kit/ambient.d.ts': 'export {};\n',
           'ignored-default/hidden.ts': 'export const hidden = 1;\n',
           'ignored-default/keep.ts': 'export const keep = 1;\n',
           'node_modules/uncovered.ts': 'export const value = 1;\n',
@@ -2491,15 +2679,20 @@ describe('runProofCheck dts config semantics', () => {
       name: 'expands default source exclude bundle when source exclude includes default token',
       notContains: [
         'custom-ignore/hidden.ts',
-        'ignored-default/hidden.ts',
+        'docs/.vitepress/cache/deps.ts',
+        'docs/.vitepress/dist/client.ts',
         'node_modules/uncovered.ts',
       ],
-      scope: {
+      regions: {
         source: {
           exclude: ['...', 'custom-ignore/**'],
           include: [
             'packages/pkg/src/**/*.ts',
             'custom-ignore/**/*.ts',
+            'docs/.vitepress/cache/**/*.ts',
+            'docs/.vitepress/dist/**/*.ts',
+            'examples/app/.astro/**/*.d.ts',
+            'examples/app/.svelte-kit/**/*.d.ts',
             'ignored-default/*.ts',
             'node_modules/**/*.ts',
           ],
@@ -2519,7 +2712,46 @@ describe('runProofCheck dts config semantics', () => {
             withLib: false,
           }),
         }),
-      name: 'reports checker-covered MJS files outside the default source boundary',
+      name: 'reports checker-covered MJS files when explicit source include omits the default token',
+      regions: {
+        source: { include: ['packages/pkg/src/**/*.ts'] },
+      },
+    },
+    {
+      contains: [
+        'Typecheck proof source boundary does not match tsconfig coverage',
+        'tools/eslint.config.mjs',
+      ],
+      files: () =>
+        createPassingFiles({
+          'tools/eslint.config.mjs': 'export default [];\n',
+          'tools/tsconfig.json': tsConfig(['eslint.config.mjs'], {
+            compilerOptions: { allowJs: true },
+            withLib: false,
+          }),
+        }),
+      name: 'reports checker-covered on-demand MJS files when matched by regions.source.exclude',
+      regions: {
+        source: { exclude: ['...', 'tools/eslint.config.mjs'] },
+      },
+    },
+    {
+      contains: [
+        'Typecheck proof source boundary does not match tsconfig coverage',
+        'tools/eslint.config.mjs',
+      ],
+      files: () =>
+        createPassingFiles({
+          'tools/eslint.config.mjs': 'export default [];\n',
+          'tools/tsconfig.json': tsConfig(['eslint.config.mjs'], {
+            compilerOptions: { allowJs: true },
+            withLib: false,
+          }),
+        }),
+      name: 'reports checker-covered on-demand MJS files when excluded by a negative regions.source.include pattern',
+      regions: {
+        source: { include: ['...', '!tools/**'] },
+      },
     },
     {
       contains: [
@@ -2531,7 +2763,7 @@ describe('runProofCheck dts config semantics', () => {
           'eslint.config.mjs': 'export default [];\n',
         }),
       name: 'reports JavaScript config files outside checker and allowlist coverage',
-      scope: {
+      regions: {
         source: {
           include: ['packages/pkg/src/**/*.ts', 'eslint.config.mjs'],
         },
@@ -2548,7 +2780,7 @@ describe('runProofCheck dts config semantics', () => {
           'packages/pkg/fixtures/data.json': JSON.stringify({ ok: true }),
         }),
       name: 'uses explicit JSON source include as a replacement boundary',
-      scope: { source: { include: ['**/*.json'] } },
+      regions: { source: { include: ['**/*.json'] } },
     },
     {
       contains: [
@@ -2563,52 +2795,36 @@ describe('runProofCheck dts config semantics', () => {
           'packages/pkg/fixtures/uncovered.ts': 'export const value = 1;\n',
         }),
       name: 'expands default source include when source include contains default token',
-      scope: { source: { include: ['...', '**/*.json', '**/*.mjs'] } },
+      regions: { source: { include: ['...', '**/*.json', '**/*.mjs'] } },
     },
     {
       contains: [
-        'Typecheck proof source boundary does not match tsconfig coverage',
-        'tools/covered.vue',
-      ],
-      files: () =>
-        createPassingFiles({
-          'tools/covered.vue':
-            '<script setup lang="ts">const value = 1;</script>\n',
-          'tools/tsconfig.json': tsConfig(['covered.vue'], { withLib: false }),
-        }),
-      name: 'reports checker-covered Vue source files outside the default source boundary',
-      scope: {
-        checkers: {
-          tsc: packageTscChecker,
-          'vue-tsc': { include: ['tools/tsconfig.json'] },
-        },
-      },
-    },
-    {
-      contains: [
-        'Typecheck proof source boundary does not match tsconfig coverage',
-        'tools/covered.svelte',
+        'Source file is not covered by typecheck proof',
+        'tools/uncovered.svelte',
       ],
       files: () =>
         createPassingFiles({
           ...svelteCheckerPeerFiles,
           'tools/anchor.ts': 'export {};\n',
           'tools/covered.svelte': '<script>const value = 1;</script>\n',
+          'tools/uncovered.svelte': '<script>const value = 2;</script>\n',
           'tools/tsconfig.json': tsConfig(['anchor.ts', 'covered.svelte'], {
             withLib: false,
           }),
         }),
-      name: 'reports checker-covered Svelte source files outside the default source boundary',
-      scope: {
+      name: 'automatically includes Svelte files in the default source boundary when a Svelte semantic checker is active',
+      regions: {
         checkers: {
           tsc: packageTscChecker,
           'svelte-check': { include: ['tools/tsconfig.json'] },
         },
       },
     },
-  ])('$name', async ({ contains, files, notContains = [], scope }) => {
+  ])('$name', async ({ contains, files, notContains = [], regions }) => {
     await withFixtureErrorSpy(files(), async (fixture, getErrorOutput) => {
-      const config = scope ? withScope(fixture.config, scope) : fixture.config;
+      const config = regions
+        ? withRegions(fixture.config, regions)
+        : fixture.config;
       await expect(isRunProofCheck(config)).resolves.toBe(false);
       const output = getErrorOutput();
 
@@ -2629,7 +2845,7 @@ describe('runProofCheck dts config semantics', () => {
       }),
       async (fixture) => {
         const result = await collectProofIssues(
-          withScope(fixture.config, {
+          withRegions(fixture.config, {
             source: {
               include: [
                 'packages/pkg/src/**/*.ts',
@@ -2650,20 +2866,20 @@ describe('runProofCheck dts config semantics', () => {
   it.each([
     {
       name: 'governs root source files when the root package is activated',
-      scope: undefined,
+      regions: undefined,
     },
     {
       name: 'keeps explicit root source include inside the activated root package',
-      scope: { source: { include: ['random/**/*.ts'] } },
+      regions: { source: { include: ['random/**/*.ts'] } },
     },
-  ])('$name', async ({ scope }) => {
+  ])('$name', async ({ regions }) => {
     await withFixture(
       createPassingFiles({
         'random/unowned.ts': 'export const value = 1;\n',
       }),
       async (fixture) => {
-        const config = scope
-          ? withScope(fixture.config, scope)
+        const config = regions
+          ? withRegions(fixture.config, regions)
           : fixture.config;
         const result = await collectProofIssues(config);
 
@@ -2705,7 +2921,7 @@ describe('runProofCheck dts config semantics', () => {
     );
   });
 
-  it('filters external island candidates with ../ selectors without applying root .gitignore or root-scoped directory excludes', async () => {
+  it('filters external island candidates with ../ selectors without applying root-scoped directory excludes', async () => {
     await withFixture(
       createPassingFiles({ '.gitignore': '**/*.ts\n' }),
       async (fixture) => {
@@ -2731,7 +2947,7 @@ describe('runProofCheck dts config semantics', () => {
             fixture.rootDir,
             externalRoot,
           );
-          const config = withScope(fixture.config, {
+          const config = withRegions(fixture.config, {
             source: {
               exclude: ['...', '**/.svelte-kit/**'],
               include: [
@@ -2902,6 +3118,142 @@ describe('runProofCheck dts config semantics', () => {
     );
   });
 
+  it('accepts on-demand JS/JSON and Vue extra extensions while keeping duplicate ownership and finalOwner boundaries intact', async () => {
+    await withFixture(
+      createPassingFiles({
+        'docs/Covered.vue': '<script setup lang="ts">const ok = 1;</script>\n',
+        'docs/.vitepress/theme/Panel.vue':
+          '<script setup lang="ts">const ok = 1;</script>\n',
+        'docs/.sandbox/Unused.vue': '<template>Unused</template>\n',
+        'docs/README.md': '# Uncovered docs stay optional\n',
+        'docs/guide.md':
+          '# Covered guide\n\n<script setup lang="ts">\nconst count = 1;\n</script>\n',
+        'docs/tsconfig.json': stringifyConfig({
+          compilerOptions: {
+            lib: ['ES2023', 'DOM'],
+            module: 'ESNext',
+            moduleResolution: 'Bundler',
+            noEmit: true,
+            resolveJsonModule: true,
+            strict: true,
+            target: 'ES2022',
+            types: [],
+          },
+          vueCompilerOptions: {
+            vitePressExtensions: ['.md'],
+          },
+          include: ['Covered.vue', '.vitepress/theme/Panel.vue', 'guide.md'],
+        }),
+        'tools/eslint.config.mjs': 'export default [];\n',
+        'tools/tsconfig.json': tsConfig(['eslint.config.mjs'], {
+          compilerOptions: { allowJs: true },
+          withLib: false,
+        }),
+        'packages/pkg/data.json': JSON.stringify({ ok: true }),
+        'packages/pkg/src/test.ts': 'export const testValue = 1;\n',
+        'packages/pkg/tsconfig.lib.json': tsConfig(
+          ['src/index.ts', 'data.json'],
+          { compilerOptions: { resolveJsonModule: true } },
+        ),
+        'packages/pkg/tsconfig.test.json': tsConfig(['src/test.ts']),
+        'packages/pkg/tsconfig.json': solutionConfig([
+          './tsconfig.lib.json',
+          './tsconfig.test.json',
+        ]),
+      }),
+      async (fixture) => {
+        const autoConfig: ResolvedLiminaConfig = {
+          ...fixture.config,
+          regions: undefined,
+        };
+        const result = await collectTypedProofFindings(autoConfig);
+        expect(result.passed).toBe(true);
+        expect(result.findings).toEqual([]);
+      },
+    );
+  });
+
+  it('reports duplicate checker graph coverage when two configs cover the same on-demand JS file', async () => {
+    await withFixture(
+      createPassingFiles({
+        'packages/pkg/src/shared.mjs': 'export const shared = 1;\n',
+        'packages/pkg/tsconfig.lib.json': tsConfig(
+          ['src/index.ts', 'src/shared.mjs'],
+          { compilerOptions: { allowJs: true } },
+        ),
+        'packages/pkg/tsconfig.test.json': tsConfig(['src/shared.mjs'], {
+          compilerOptions: { allowJs: true },
+        }),
+        'packages/pkg/tsconfig.json': solutionConfig([
+          './tsconfig.lib.json',
+          './tsconfig.test.json',
+        ]),
+      }),
+      async (fixture) => {
+        const result = await collectTypedProofFindings(fixture.config);
+        expect(result.passed).toBe(false);
+        expect(result.findings).toContainEqual(
+          expect.objectContaining({
+            code: LIMINA_CHECK_ISSUE_CODES.proofDuplicateGraphCoverage,
+            filePath: fixture.path('packages/pkg/src/shared.mjs'),
+          }),
+        );
+      },
+    );
+  });
+
+  it('does not derive framework main extensions from execution finalOwner when frozen semanticAuthority is typescript', async () => {
+    await withFixture(
+      createPassingFiles({
+        'packages/pkg/src/ignored.vue':
+          '<script setup lang="ts">const value = 1;</script>\n',
+      }),
+      async (fixture) => {
+        const graph = createCheckerGraphCoverageProofGeneratedGraph(
+          fixture.rootDir,
+        );
+        const configPath = fixture.path('packages/pkg/tsconfig.json');
+        graph.ownershipPlan.typeConfigs.set(configPath, {
+          configPath,
+          evidence: [],
+          finalOwner: 'vue-tsc',
+          frozenSemanticAuthority: {
+            family: 'typescript',
+            kind: 'locked',
+            source: 'baseline',
+          },
+          kind: 'type',
+          localOwner: { kind: 'pending' },
+          semanticAuthority: {
+            family: 'typescript',
+            kind: 'locked',
+            source: 'baseline',
+          },
+        });
+        const context = await collectValidatedWorkspaceContext({
+          config: fixture.config,
+          rawPackages: [
+            {
+              directory: path.join(fixture.rootDir, 'packages/pkg'),
+              manifest: { name: '@fixture/pkg', private: true },
+              name: '@fixture/pkg',
+            },
+          ],
+        });
+        const sourceFiles = await collectExpectedSourceFiles(
+          fixture.config,
+          graph,
+          context,
+        );
+        expect(
+          [...sourceFiles].map((filePath) =>
+            toPortableRelativePath(fixture.rootDir, filePath),
+          ),
+        ).not.toContain('packages/pkg/src/ignored.vue');
+      },
+    );
+  });
+
   it.each([0, 1])(
     'accepts governed Vue coverage with the provider generation %s',
     async (generation) => {
@@ -2912,12 +3264,11 @@ describe('runProofCheck dts config semantics', () => {
           'tools/tsconfig.json': tsConfig(['covered.vue'], { withLib: false }),
         }),
         async (fixture) => {
-          const config = withScope(fixture.config, {
+          const config = withRegions(fixture.config, {
             checkers: {
               tsc: packageTscChecker,
               'vue-tsc': { include: ['tools/tsconfig.json'] },
             },
-            source: { include: ['...', '**/*.vue'] },
           });
           await withPreflight(config, async (preflight) => {
             if (generation > 0) {

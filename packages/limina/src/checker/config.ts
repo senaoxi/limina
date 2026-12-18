@@ -110,8 +110,7 @@ export function getCheckerExtensions(
 function getConfiguredCheckerMode(
   config: LiminaConfig,
 ): CheckerConfigMode | undefined {
-  const shared = config.scope;
-  return shared === undefined ? undefined : shared.checkers;
+  return config.regions?.checkers;
 }
 
 function getExplicitCheckerMap(

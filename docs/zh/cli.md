@@ -50,6 +50,91 @@ limina [--config <path>] [--config-loader <loader>] [--mode <mode>] <command>
 
 配置文件可以导出对象、`Promise`，或接收 `{ command, mode }` 的函数。`command` 表示当前命令族，例如 `check`、`graph`、`source`、`package` 或 `release`；它也保留开放字符串类型，以覆盖 `build`、`migration` 等当前命令值。
 
+## 复用工作区 Daemon
+
+第一条符合条件的本地命令会自动启动工作区 Daemon，非交互终端也适用。Daemon 跟踪文件变更，找出受影响的项目并提供只读事实。前台命令求值配置，判断哪些治理结果可以复用，执行规则和 Checker，显示进度并发布文件、缓存和问题记录。
+
+```sh
+pnpm exec limina check
+pnpm exec limina graph check
+pnpm exec limina daemon status
+pnpm exec limina daemon status --json
+pnpm exec limina daemon stop
+```
+
+当 `LIMINA_DAEMON` 未设置或设为 `auto` 时，如果 `CI` 或 `CODEX_CI` 为 `true` 或 `1`，命令会独立执行。设置 `LIMINA_DAEMON=true` 可在 CI 中启用服务。设置 `LIMINA_DAEMON=false` 后，即使服务已运行，命令也会独立执行。
+
+默认情况下，文件变更后若连续 150 毫秒没有新编辑，Daemon 就会沿用上一条符合条件的命令所用的配置和订阅，在空闲时预计算影响范围和只读事实。新的编辑或前台请求可以中断预计算。下次命令会先校验当前输入，再决定是否采用预计算结果。配置变化后，需要由前台重新求值。后台不会执行配置代码、Checker 或 Knip，也不会发布工作区文件。
+
+设置 `LIMINA_DAEMON_PREWARM=false` 可保留常驻服务，将分析推迟到下一条命令。可用 `LIMINA_DAEMON_PREWARM_DEBOUNCE_MS` 调整等待时间。
+
+每次调用都按当前终端选择显示方式。在交互式终端中，`limina check` 会实时显示任务树。重定向标准输出、在 CI 中运行或设置 `TERM=dumb` 时，进度会以纯文本显示。两种输出方式可以共用同一个 Daemon。
+
+可以用 `limina daemon start` 手动启动服务。停止服务不会更改启动策略，下一条符合条件的本地命令仍可自动启动新进程。状态信息包括工作区真实路径、进程号、版本、内存、队列、监听健康度、预热统计、活跃句柄数和缓存统计。命中缓存条目后仍要校验输入。
+
+状态查询不会启动或清理服务，也不延长空闲时间。管理命令失败时，`--json` 将失败阶段、原因码、是否回退和操作建议写入标准错误流，并以非零状态退出。若失败阶段为 `probe-owner` 且原因为 `process-exited`，可执行 `limina daemon start`，也可让下一条符合条件的命令恢复服务。归属记录无法读取、损坏，或地址不可达但进程可能仍在运行时，Limina 保留原记录。请先检查报告的原因再重试。
+
+服务空闲十分钟后退出。Limina 不为进程 RSS 和常驻分析缓存设置固定的字节上限。后续分析不再使用的条目会逐步释放。工作区越大，可能占用的内存越多。RSS 偏高不会中断预热、触发退出或推迟下次启动。需要提前释放进程时，可执行 `limina daemon stop`。
+
+对比连续命令前后的 `daemon status --json` 输出，查看 `pid` 和 `requests` 即可判断是否复用了同一进程。同一工作区的服务每次只放行一条命令。`active` 覆盖前台 Checker 执行和发布阶段，`queued` 统计等待中的命令。`rss` 表示进程常驻内存字节数，`cache.bytes` 估算保留的分析数据量，`cache.evictions` 统计因后续分析不再使用而移除的条目数。`watch.limited` 表示可选的目录监听已达到预算，受管源码和配置仍优先获得监听。
+
+编辑源文件后，可以对比前后两次状态查询的 `journal.version` 和 `prewarm.completed`。前者增长表示服务观察到变更，后者增长表示已完成后台计算。`prewarm.preemptions` 统计前台请求中断预计算的次数，`governance.adopted` 统计 Graph 和 Source 实际采用预计算事实的项目数。 已监听的源码目录下新增空目录时，服务可在写入首个文件前开始监听。目录发现有额度限制，会跳过目录链接。即使没有收到事件，前台命令仍会重新校验输入。
+
+文件变动后，Daemon 先检查所属项目和直接消费者。对于 Graph 和 Source，只有订阅的依赖事实或解析目标发生变化，才会继续向后续消费者传播。事实保持稳定时，传播停止。无法可靠判断变更归属时，Limina 会检查本次订阅的完整范围。
+
+服务支持默认的 `check`、`graph prepare`、`graph check`、`graph export`、`source check` 和 `proof check`。每次完整检查都会重新求值配置、运行选定的 Checker 并发布本次结果。Daemon 和独立执行都可在校验输入后复用 `.limina/cache/governance-v1/` 中没有问题的治理检查。仅修改函数体时，项目引用和导入检查可能全部复用。修改导入时，会重新检查受影响项目的引用和导入事实变化的文件。即使导入文件没变，也会重新检查解析目标和物理资源。例如，删除被导入的样式表可能使下次检查失败。缓存损坏时会重新计算。`check --issues` 直接读取已发布的记录。如果具名流水线只含字符串步骤 `['checker:build']`，且配置能安全传给 Daemon，`limina check <name>` 也可以复用项目图。是否复用取决于步骤内容，与流水线名称无关。其他具名流水线仍独立执行。
+
+- `check --force` 跳过内存、磁盘分析和治理裁决恢复。`cache: false` 关闭跨请求分析与裁决复用。两者都保留 Checker 自己的 `.tsbuildinfo` 等记录。
+- 服务只接受本机连接。切换终端或调用标识后可以继续共用服务。图导出显式传入绝对 `--config` 路径且工具解析一致时，也可在工作区内切换目录。工具解析不同或可执行框架配置依赖当前环境时，可在前台准备输入。运行时或安装变化可能要求更换进程。
+- 只读准备期间服务不可用时，前台可以在本地完成准备。Svelte 两阶段构建由前台执行生产者构建并写入声明镜像。Daemon 核对构建回执和镜像后再分析消费者。交接时断线可在本地继续分析消费者，无需重复构建。输入或回执冲突时，交接失败。
+
+用 `--profile` 查看配置求值（`daemon.config`）、服务连接（`daemon.connect`）和等待命令放行（`daemon.queue`）的耗时。可将 `daemon.memory-restore` 与磁盘读取计数 `snapshot.read-bytes.elapsed-sum` 和 `snapshot.read-block.elapsed-sum` 对比。输入校验单独记在 `preflight.input-validation`。阶段可能重叠，端到端延迟以整个客户端进程的耗时为准。
+
+查看 IPC 耗时时，按 `invocation` 看汇总，按 `daemon-request` 看单次调用。两者相加会重复计数。往返耗时已包含服务端计算和序列化。发生本地回退时，`daemon.fallback.<stage>.<reason>` 记录阶段和原因。回退后仍然执行选定的检查。
+
+连续执行两次 `pnpm exec limina check --profile`，中间不修改文件。第二份报告中的 `daemon.restored-blocks` 统计从内存借用的块数，`daemon.decoded-blocks` 统计未命中后重新解码的块数。内存命中仍要读取并核对物理缓存，`snapshot.verify-digest` 记录摘要校验耗时。`snapshot.reused-structure` 统计复用块内结构校验的次数。`snapshot.session-candidate` 表明本次请求在已校验的磁盘基线上打开了内存差量。
+
+用 `graph.locked-projects.pending` 查看输入校验后需要处理的项目数，用 `graph.locked-projects.prepared` 查看实际准备次数，用 `daemon.locked-projects.reused` 查看通过校验的常驻项目复用次数。报告合并生产者和构建后消费者的计数。即使待处理项目为零，`graph.locked-projects.elapsed` 仍包含输入校验和项目图组装的耗时。
+
+接着修改一处导入，再运行一次命令。对于 Graph 和 Source，可对比 `governance.<domain>.plan.visited` 与同组的 `collected`（本次采集事实的项目数）、`adopted`（采用后台事实的项目数）和 `reused`（事实签名匹配的项目数）。这些计数可能重叠。`dirty-projects` 统计重新执行规则的项目数，`governance.source.dirty-import-files` 统计实际检查导入的文件数，`governance.proof.hit` 记录结构覆盖检查的复用情况。
+
+`ipc-projects` 统计跨进程传输依赖事实的项目数。可查看 `daemon.ipc.<message>.bytes` 了解实际载荷大小，对应的 `roundtrip` 包含服务端工作耗时。可通过 `daemon.consumer.prepared` 和 `daemon.consumer.fallback` 区分 Svelte 消费者分析走了哪条路径。每次完整检查仍会运行选定的 Checker。
+
+Daemon 核对本轮构建回执和声明镜像后，可以复用物理输入与虚拟文件查询结果都匹配的 Svelte 消费者组件组。用 `daemon.svelte-consumer.reused` 查看复用次数。
+
+### 连接 MCP 客户端
+
+在安装 Limina 的项目中安装可选的服务端 SDK，并让客户端在项目目录启动。以下是客户端的配置示例。
+
+```sh
+pnpm add -D @modelcontextprotocol/server@^2.5.0
+```
+
+```json
+{
+  "mcpServers": {
+    "limina": {
+      "command": "pnpm",
+      "args": ["exec", "limina", "mcp"]
+    }
+  }
+}
+```
+
+可以在启动命令中加入 `--config` 和 `--mode` 指定配置与模式。切换时需重启适配器。标准输出只传输协议消息。工具参数不能传入 shell 命令、自定义流水线、环境变量或导出路径。
+
+| 工具                   | 返回值与影响                                                      |
+| ---------------------- | ----------------------------------------------------------------- |
+| `limina_check`         | 执行 Checker，发布受管文件和问题记录。可传布尔值 `force`。        |
+| `limina_graph_prepare` | 写入受管引用和具备发布资格的分析数据。                            |
+| `limina_graph_check`   | 检查项目图并记录失败。                                            |
+| `limina_graph_export`  | 返回图数据。`view` 可选 `all`、`source` 或 `artifact`。           |
+| `limina_source_check`  | 检查源码边界并更新源码问题记录。                                  |
+| `limina_proof_check`   | 检查覆盖率并记录失败。                                            |
+| `limina_issues`        | 查询最近一次检查，或用 `invocation` UUID 查询独立命令的失败记录。 |
+
+读取摘要前先看 `structuredContent.status`。治理未通过时返回 `failed`，执行异常时设置 `isError`。不能把未完成或不可用的记录视为检查通过。单次最多返回 50 条问题明细，可结合问题总数和返回的调用标识继续查询。
+
 ## 检查和查询问题
 
 ### `limina check [pipeline]`
@@ -75,6 +160,8 @@ pnpm exec limina check --package @scope/pkg
 **读报告时先找失败的那一行。** `Preparation` 列出各任务共用的工作，例如读取工作区和生成配置。这里失败时，依赖它的检查会显示 `blocked`。`Checks` 列出各项检查的结果。如果项目没有 Astro 或 Svelte，`checker:typecheck` 显示 `disabled` 是正常的。启用缓存时还可以在 `Finalize` 看到保存分析缓存的步骤。
 
 默认检查准备好后可以并行执行，所以不能把每行耗时相加当成总时间。`--verbose` 可以展开准备、复用已有结果和运行检查器的耗时。`<1ms` 表示不到一毫秒，`outside reported phases` 是没有归入已列阶段的时间。
+
+执行 `check`、`graph check`、`source check` 或 `proof check` 时，添加 `--verbose` 即可在任务树中查看复用情况，无须开启 `--profile`。Graph 按项目、Source 按检查导入的文件统计复用和重查数量。Proof 显示 `Coverage reused` 或 `Coverage checked`。使用 Daemon 时，Graph 和 Source 还会显示本次采集事实的项目数，采用了后台事实时也会显示对应项目数。这些明细不会改变检查总数。
 
 注意命令中两个词的顺序。`limina graph check` 直接检查项目图，`limina check graph` 查找你定义的 `pipelines.graph`。命名流水线只执行声明的步骤和必要准备，按配置顺序运行。它拒绝额外的位置参数、未知选项和 `--` 透传。要给外部命令传参，在[流水线配置](./config/pipelines.md)中写 `args`。
 
@@ -147,12 +234,13 @@ pnpm exec limina check --issues --rule --help
 
 #### 分析性能报告
 
-在执行 `check [pipeline]`、`graph check`、`graph prepare`、`graph export` 或 `source check` 时，可以添加 `--profile`。Limina 会将摘要打印到 stderr，并为每次调用写入一个 JSON 报告。问题查询不会执行分析，也不接受这些选项。
+在执行 `check [pipeline]`、`graph check`、`graph prepare`、`graph export`、`source check` 或 `proof check` 时，可以添加 `--profile`。Limina 会将摘要打印到 stderr，并为每次调用写入一个 JSON 报告。问题查询不会执行分析，也不接受这些选项。
 
 ```sh
 pnpm exec limina check --profile
 pnpm exec limina check --profile --verbose
 pnpm exec limina graph prepare --profile-output ../profiles
+pnpm exec limina proof check --profile
 ```
 
 默认将报告写到治理根目录下的 `.limina/profiles/<invocation-id>.json`。默认写入成功后，Limina 会从该目录清理可识别的七天前报告。`--profile-output <dir>` 会开启性能报告，并从当前工作目录解析指定目录。请选择专用的 `.limina/profiles` 目录，或治理根目录以外的位置。如需延长保留时间，请选择单独的目录。
@@ -213,7 +301,7 @@ pnpm exec limina proof check
 pnpm exec limina proof check --verbose
 ```
 
-拿 `scripts/tool.ts` 举例。若它在 [`scope.source`](./config/source-boundary.md) 范围内，却没有检查器覆盖，先看负责脚本的 `tsconfig` 是否包含它。反过来，检查器直接包含了它，源码范围却把它排除在外，也可能报告范围不一致。
+拿 `scripts/tool.ts` 举例。若它在 [`regions.source`](./config/source-boundary.md) 范围内，却没有检查器覆盖，先看负责脚本的 `tsconfig` 是否包含它。反过来，检查器直接包含了它，源码范围却把它排除在外，也可能报告范围不一致。
 
 这一步还会检查项目归属、聚合配置、检查器目标、声明关系和 [`proof.allowlist`](./config/proof-allowlist.md)。它不会编译脚本。即使这里通过，`const n: number = 'wrong'` 仍会在 `limina checker build` 中触发类型错误。
 
@@ -244,6 +332,8 @@ pnpm exec limina build packages/app/tsconfig.raw.json --raw --preset vue-tsc
 
 托管模式会生成并运行 `.limina/tsconfig/checkers/<checker>/outputs/` 下的输出构建配置。所选目标还可沿生成的依赖边，加入具有输出构建映射的可构建产物提供方，包括由其他检查器负责的产物提供方；这不表示构建全部工作区依赖。多个构建型检查器同时匹配所选目标时，必须传 `--preset`。`--watch` 使用所选检查器适配器的监听能力；不支持时明确失败。
 
+托管的 `build --watch` 和 `checker build --watch` 将普通编辑交给检查器增量处理。Limina 还会监听工作区内的项目成员、源码配置和导入关系变化。生成配置中的文件列表或项目引用发生变化时，Limina 会用更新后的配置重启检查器。例如，新增文件只要匹配 `include`，即使还没有文件导入它，也能报出类型错误。看到 `Managed watch paused` 时，请修复提示中的输入并保存，Limina 会再次尝试。修改 `limina.config.*` 或已安装的依赖后，请重新运行命令。
+
 托管构建在非 `watch` 模式成功后，还会补充 TypeScript 输出：把输出 `rootDir` 内的本地声明输入（`.d.ts`、`.d.cts`、`.d.mts`）按相对路径复制到 `outDir`。位于 `rootDir` 外或依赖包中的声明不会被复制；需要时把声明移入 `rootDir`、扩大 `liminaOptions.outputs.rootDir`，或添加显式复制步骤。
 
 `--raw` 用于直接运行 `tsc`、`tsgo` 或 `vue-tsc` 构建用户维护的 `tsconfig`。原始模式必须传 `--preset`，不会准备生成图，不读取 `liminaOptions.outputs`，不使用 Limina 推断引用，并拒绝 `.limina` 下的生成配置。
@@ -261,7 +351,7 @@ pnpm exec limina checker build packages/app/tsconfig.json --preset vue-tsc --wat
 
 不带路径时构建所有适用的内部声明入口。指定路径可以缩小目标，但它必须指向 Limina 已管理的源码配置或聚合配置。这里无需声明 `liminaOptions.outputs`。即使已有输出配置，这条命令也只写内部声明，不会更新给使用者的 `dist`。
 
-`--watch` 只允许和配置路径一起使用。`--preset` 也需要配置路径。
+`--watch` 和 `--preset` 都需要指定配置路径。监听期间，项目成员或推断出的项目引用发生变化时，Limina 会刷新内部声明图。
 
 这个命令仍然依赖对应检查器包。缺少对等依赖时，报告会提示需要安装的包，例如 `typescript`、`vue-tsc` 或 `@typescript/native-preview`。
 
@@ -371,9 +461,9 @@ pnpm exec limina-migrate --dry-run --yes
 
 ::: details 还没有 Limina 配置，或者有配置无法读取时
 
-没有配置文件时，迁移工具在内存中使用默认值。它不会运行 `init`、添加依赖或脚本，也不会为了迁移而创建空配置。只有需要保存 `scope.regions.exclude` 来隔离有问题的配置时，才会计划在根目录创建 `limina.config.mjs`。新文件只包含必要的静态字段，不会导入 `limina`。无法读取的 `tsconfig` 留在原处。
+没有配置文件时，迁移工具在内存中使用默认值。它不会运行 `init`、添加依赖或脚本，也不会为了迁移而创建空配置。只有需要保存 `regions.scope.exclude` 来隔离有问题的配置时，才会计划在根目录创建 `limina.config.mjs`。新文件只包含必要的静态字段，不会导入 `limina`。无法读取的 `tsconfig` 留在原处。
 
-如果目标已存在、其他进程抢先创建了文件，或者相关改动没能一起完成，工具不会报告接入成功。回滚时发现目标已被其他人修改，会保留现场。`scope.checkers.auto.exclude` 只影响日常查找检查器入口，包里已启用的源码仍可能参加迁移。
+如果目标已存在、其他进程抢先创建了文件，或者相关改动没能一起完成，工具不会报告接入成功。回滚时发现目标已被其他人修改，会保留现场。`regions.checkers.auto.exclude` 只影响日常查找检查器入口，包里已启用的源码仍可能参加迁移。
 
 :::
 
@@ -387,7 +477,7 @@ pnpm exec limina-migrate --dry-run --yes
 
 Limina 对比原生配置声明的域内源码关系与独立推导的源码关系。可推导关系不重复写入 `implicitRefs`；源码配置指向聚合配置的原生 `references` 会直接移除并记录审计项，不会据此补写 `implicitRefs`，目标聚合配置本身仍通过入口发现纳入治理；检查器映射和声明项目的合法性留给核心分析。其余指向源码配置的原生声明转为 `implicitRefs` 中的显式引用，已有用户的 `reason` 保留。语义分析不完整或失败时报告无法完成比较，不将其视为空推导图。源码缺失或尚未生成，不会使可读配置成为隔离目标。
 
-无法解析的配置（包括空文件或格式损坏的 JSONC）保留在磁盘上。能安全隔离时，迁移写入 `kind: 'tsconfig'` 的精确 `scope.regions.exclude`，并移除指向它的成员关系或隐式引用，包仍保持激活。不会删除 `extends` 路径。单个隐式引用对象可以包装成数组；缺失或空白的 `reason` 会补入事实性的迁移说明。无法规范化的非法结构会被隔离，或报告未完成。
+无法解析的配置（包括空文件或格式损坏的 JSONC）保留在磁盘上。能安全隔离时，迁移写入 `kind: 'tsconfig'` 的精确 `regions.scope.exclude`，并移除指向它的成员关系或隐式引用，包仍保持激活。不会删除 `extends` 路径。单个隐式引用对象可以包装成数组；缺失或空白的 `reason` 会补入事实性的迁移说明。无法规范化的非法结构会被隔离，或报告未完成。
 
 排除项自动编辑支持直接导出的对象、调用已导入 `defineConfig` 的对象，以及可唯一追踪的不可变 `const` 对象，并要求治理区域与排除项数组可以静态编辑。函数、`Promise`、展开语法和动态组合保持原样。必要排除无法落盘时，接入仍未完成。没有安全输入基线的既有输出可见性环也需要修正；迁移不会排除正常源码来制造成功结果。
 

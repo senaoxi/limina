@@ -1,0 +1,459 @@
+import { loadConfig } from '#config/runner';
+import { ResidentAnalysis } from '#utils/resident-analysis';
+import { createHash } from 'node:crypto';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { deserialize, serialize } from 'node:v8';
+import { afterEach, expect, it } from 'vitest';
+import { analysisHash } from '../core/analysis-cache/identity';
+import {
+  createLiminaArtifactNamespace,
+  resolveArtifactNamespacePath,
+} from '../domain/artifacts/namespace';
+import {
+  canUseVerdictCache,
+  type GraphVerdictCacheData,
+  hashFileContentList,
+  type ProofVerdictCacheData,
+  readVerdictCache,
+  type SourceVerdictCacheData,
+  verdictCacheRevision,
+  writeVerdictCache,
+} from '../governance/verdict-cache';
+import { createFixturePathResolver } from './helpers/path';
+
+const roots: string[] = [];
+
+afterEach(() => {
+  for (const root of roots.splice(0)) {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function createWorkspace(
+  configBody = `export default ({ mode }) => (
+  mode === 'disabled'
+    ? { cache: false }
+    : mode === 'updated'
+      ? { source: { knip: false } }
+      : {}
+);\n`,
+) {
+  const temporary = mkdtempSync(path.join(tmpdir(), 'limina-verdict-unit-'));
+  const root = realpathSync.native(temporary);
+  const file = createFixturePathResolver(root);
+  roots.push(root);
+  mkdirSync(file('src'), { recursive: true });
+  writeFileSync(
+    file('package.json'),
+    JSON.stringify({ name: 'verdict-unit', private: true, type: 'module' }),
+  );
+  writeFileSync(file('limina.config.mjs'), configBody);
+  writeFileSync(file('src', 'index.ts'), 'export const value = 1;\n');
+  return { file, root };
+}
+
+it('gates verdict cache activation on config.cache, --force, and custom mocks', async () => {
+  const { root } = createWorkspace();
+  const config = await loadConfig({
+    command: 'check',
+    cwd: root,
+  });
+
+  expect(canUseVerdictCache({ config })).toBe(true);
+  expect(canUseVerdictCache({ config, force: true })).toBe(false);
+  expect(canUseVerdictCache({ config, hasCustomMocks: true })).toBe(false);
+
+  const disabledConfig = await loadConfig({
+    command: 'check',
+    cwd: root,
+    mode: 'disabled',
+  });
+  expect(canUseVerdictCache({ config: disabledConfig })).toBe(false);
+});
+
+it('persists graph, source, and proof verdicts in isolated domain files and invalidates on config change', async () => {
+  const { root, file } = createWorkspace();
+  const config = await loadConfig({
+    command: 'check',
+    cwd: root,
+  });
+  const namespace = createLiminaArtifactNamespace({
+    generation: 1,
+    rootDir: root,
+  });
+  const scope = { config, enabled: true, namespace };
+
+  const graphData: GraphVerdictCacheData = {
+    projects: {
+      [file('tsconfig.json')]: {
+        checks: 3,
+        completenessChecks: 4,
+        factsDigest: 'g-facts',
+        digest: 'g-1',
+        findings: [],
+      },
+    },
+  };
+  const sourceData: SourceVerdictCacheData = {
+    importAuthority: {
+      [file('tsconfig.json')]: {
+        checks: 2,
+        files: { main: { checks: 2, digest: 'f' } },
+        factsDigest: 's-facts',
+        digest: 's-1',
+        findings: [],
+      },
+    },
+    ownership: {},
+    tsconfigGovernance: { checks: 1, digest: 'ts-1', findings: [] },
+  };
+  const proofData: ProofVerdictCacheData = {
+    checkerCoverageCount: 1,
+    checks: 5,
+    digest: 'p-1',
+    dtsConfigCount: 0,
+    entryProjectCount: 1,
+    expectedSourceFileCount: 1,
+    findings: [],
+    graphCoverageCount: 1,
+    phaseChecks: {
+      'project routes and configs': 2,
+      'checker coverage targets': 1,
+      'proof allowlist': 1,
+      'source coverage': 1,
+    },
+  };
+
+  await writeVerdictCache(scope, 'proof', { ...proofData, checks: 6 });
+  await writeVerdictCache(scope, 'proof', {
+    ...proofData,
+    expectedSourceFileCount: 2,
+  });
+  expect(readVerdictCache({ ...scope }, 'proof')).toBeUndefined();
+  await Promise.all([
+    writeVerdictCache(scope, 'graph', graphData),
+    writeVerdictCache(scope, 'source', sourceData),
+    writeVerdictCache(scope, 'proof', proofData),
+  ]);
+
+  expect(readVerdictCache<GraphVerdictCacheData>(scope, 'graph')).toEqual(
+    graphData,
+  );
+  expect(readVerdictCache<SourceVerdictCacheData>(scope, 'source')).toEqual(
+    sourceData,
+  );
+  expect(readVerdictCache<ProofVerdictCacheData>(scope, 'proof')).toEqual(
+    proofData,
+  );
+
+  // Corrupting graph.v8 falls back to undefined without impacting source.v8 or proof.v8.
+  const graphFile = resolveArtifactNamespacePath(
+    namespace,
+    'cache',
+    'governance-v1',
+    analysisHash(config.configPath),
+    'graph.v8',
+  );
+  writeFileSync(graphFile, Buffer.from([0, 1, 2, 3, 4]));
+  expect(
+    readVerdictCache<GraphVerdictCacheData>(scope, 'graph'),
+  ).toBeUndefined();
+  expect(readVerdictCache<SourceVerdictCacheData>(scope, 'source')).toEqual(
+    sourceData,
+  );
+
+  // Changing effective configuration invalidates cached verdicts across all domains.
+  const updatedConfig = await loadConfig({
+    command: 'check',
+    cwd: root,
+    mode: 'updated',
+  });
+  const updatedScope = { config: updatedConfig, enabled: true, namespace };
+  expect(
+    readVerdictCache<SourceVerdictCacheData>(updatedScope, 'source'),
+  ).toBeUndefined();
+  expect(
+    readVerdictCache<ProofVerdictCacheData>(updatedScope, 'proof'),
+  ).toBeUndefined();
+});
+
+it('hashes file content lists deterministically with precomputed digest reuse and disk fallback', () => {
+  const { file } = createWorkspace();
+  const fileA = file('src', 'a.ts');
+  const fileB = file('src', 'b.ts');
+  writeFileSync(fileA, 'export const a = 1;\n');
+  writeFileSync(fileB, 'export const b = 2;\n');
+
+  const first = hashFileContentList([fileB, fileA]);
+  const second = hashFileContentList([fileA, fileB, fileA]);
+  expect(first).toEqual(second);
+
+  const withOverride = hashFileContentList(
+    [fileA, fileB],
+    new Map([[fileA, 'known-version-override']]),
+  );
+  expect(withOverride).not.toEqual(first);
+});
+
+it.each(['graph', 'source', 'proof'] as const)(
+  'rejects a bit flip and a validly encoded malformed %s verdict',
+  async (domain) => {
+    const { root } = createWorkspace();
+    const config = await loadConfig({ command: 'check', cwd: root });
+    const namespace = createLiminaArtifactNamespace({
+      generation: 1,
+      rootDir: root,
+    });
+    const scope = { config, enabled: true, namespace };
+    const cache = resolveArtifactNamespacePath(
+      namespace,
+      'cache',
+      'governance-v1',
+      analysisHash(config.configPath),
+      `${domain}.v8`,
+    );
+    const row = { checks: 1, digest: 'input-digest', findings: [] };
+    const data = {
+      graph: {
+        projects: { main: { ...row, completenessChecks: 3, factsDigest: 'g' } },
+      },
+      source: {
+        ownership: {},
+        importAuthority: {
+          main: {
+            ...row,
+            factsDigest: 's',
+            files: { f: { checks: 1, digest: 'f' } },
+          },
+        },
+      },
+      proof: {
+        ...row,
+        checkerCoverageCount: 1,
+        dtsConfigCount: 0,
+        entryProjectCount: 1,
+        expectedSourceFileCount: 1,
+        graphCoverageCount: 1,
+        phaseChecks: {
+          'project routes and configs': 0,
+          'checker coverage targets': 0,
+          'proof allowlist': 0,
+          'source coverage': 1,
+        },
+      },
+    }[domain];
+    await writeVerdictCache(scope, domain, data);
+    expect(readVerdictCache(scope, domain)).toEqual(data);
+    const valid = readFileSync(cache);
+    const flipped = Buffer.from(valid);
+    const offset = flipped.indexOf('input-digest');
+    expect(offset).toBeGreaterThan(32);
+    flipped[offset] = flipped[offset]! ^ 1;
+    writeFileSync(cache, flipped);
+    expect(readVerdictCache(scope, domain)).toBeUndefined();
+
+    const envelope = deserialize(valid.subarray(32));
+    envelope.data = {
+      graph: {
+        projects: {
+          main: { ...row, factsDigest: 'g', completenessChecks: -1 },
+        },
+      },
+      source: {
+        ownership: {},
+        importAuthority: { main: { ...row, factsDigest: 's', files: {} } },
+      },
+      proof: { ...data, graphCoverageCount: undefined },
+    }[domain];
+    const payload = serialize(envelope);
+    writeFileSync(
+      cache,
+      Buffer.concat([createHash('sha256').update(payload).digest(), payload]),
+    );
+    const recovery = { ...scope };
+    expect(readVerdictCache(recovery, domain)).toBeUndefined();
+    await writeVerdictCache(recovery, domain, data);
+    expect(readVerdictCache(scope, domain)).toEqual(data);
+  },
+);
+
+async function graphStore() {
+  const { root } = createWorkspace();
+  const config = await loadConfig({ command: 'check', cwd: root });
+  const namespace = createLiminaArtifactNamespace({
+    generation: 1,
+    rootDir: root,
+  });
+  const cachePath = resolveArtifactNamespacePath(
+    namespace,
+    'cache',
+    'governance-v1',
+    analysisHash(config.configPath),
+    'graph.v8',
+  );
+  return { cachePath, scope: { config, enabled: true, namespace } };
+}
+
+function graphVerdict(digest: string): GraphVerdictCacheData {
+  return {
+    projects: {
+      main: {
+        checks: 2,
+        completenessChecks: 1,
+        factsDigest: 'facts',
+        digest,
+        findings: [],
+      },
+    },
+  };
+}
+
+it('keeps a newer writer even when the domain transitions from A through B back to A', async () => {
+  const { scope, cachePath } = await graphStore();
+  const first = graphVerdict('A');
+  await writeVerdictCache(scope, 'graph', first);
+  const delayed = { ...scope };
+  expect(readVerdictCache(delayed, 'graph')).toEqual(first);
+  const initial = readFileSync(cachePath);
+  for (const digest of ['B', 'A']) {
+    const current = { ...scope };
+    expect(readVerdictCache(current, 'graph')).toBeDefined();
+    await writeVerdictCache(current, 'graph', graphVerdict(digest));
+  }
+  const latest = readFileSync(cachePath);
+  await writeVerdictCache(delayed, 'graph', graphVerdict('stale'));
+  expect(readVerdictCache({ ...scope }, 'graph')).toEqual(first);
+  expect(readFileSync(cachePath)).toEqual(latest);
+  expect(latest).not.toEqual(initial);
+});
+
+it('allows only the first writer to replace a missing verdict', async () => {
+  const { scope } = await graphStore();
+  const other = { ...scope };
+  expect(readVerdictCache(scope, 'graph')).toBeUndefined();
+  expect(readVerdictCache(other, 'graph')).toBeUndefined();
+  await writeVerdictCache(other, 'graph', graphVerdict('winner'));
+  await writeVerdictCache(scope, 'graph', graphVerdict('stale'));
+  expect(readVerdictCache({ ...scope }, 'graph')).toEqual(
+    graphVerdict('winner'),
+  );
+});
+
+it('checks physical bytes before borrowing an immutable resident verdict', async () => {
+  const { scope, cachePath } = await graphStore();
+  const cache = new ResidentAnalysis(() => {});
+  const data = graphVerdict('original');
+  const disabled = { ...scope, enabled: false };
+  await writeVerdictCache(disabled, 'graph', data);
+  expect(readVerdictCache({ ...scope }, 'graph')).toBeUndefined();
+  await writeVerdictCache(scope, 'graph', data);
+  expect(readVerdictCache(disabled, 'graph')).toBeUndefined();
+  const read = () =>
+    cache.run(() =>
+      readVerdictCache<GraphVerdictCacheData>({ ...scope }, 'graph'),
+    );
+  const first = read();
+  expect(first).toEqual(data);
+  expect(read()).toBe(first);
+  expect(Object.isFrozen(first?.projects.main)).toBe(true);
+  const prior = statSync(cachePath);
+  const damaged = readFileSync(cachePath);
+  const offset = damaged.indexOf('original');
+  expect(offset).toBeGreaterThan(32);
+  damaged[offset] = damaged[offset]! ^ 1;
+  writeFileSync(cachePath, damaged);
+  utimesSync(cachePath, prior.atime, prior.mtime);
+  expect(read()).toBeUndefined();
+});
+
+it('skips unchanged writes and publishes the new physical revision only after validation', async () => {
+  const { scope, cachePath } = await graphStore();
+  const events: string[] = [];
+  const writer = {
+    ...scope,
+    beforePublish: async () => {
+      events.push('validated');
+    },
+    assertCurrent: () => {
+      events.push('current');
+    },
+  };
+  const data = graphVerdict('initial');
+  const published = await writeVerdictCache(writer, 'graph', data);
+  expect(events).toEqual(['validated', 'current']);
+  expect(published).toBeDefined();
+  const current = { ...scope };
+  expect(readVerdictCache(current, 'graph')).toEqual(data);
+  expect(verdictCacheRevision(current, 'graph')).toBe(published);
+  const initial = readFileSync(cachePath);
+  events.length = 0;
+  expect(readVerdictCache(writer, 'graph')).toEqual(data);
+  await writeVerdictCache(writer, 'graph', graphVerdict('initial'));
+  expect(events).toEqual([]);
+  expect(readFileSync(cachePath)).toEqual(initial);
+});
+
+it('aborts publication on input drift and releases the per-domain lease', async () => {
+  const { scope } = await graphStore();
+  const drift = new Error('input drift');
+  const invalid = {
+    ...scope,
+    beforePublish: async () => {
+      throw drift;
+    },
+  };
+  await expect(
+    writeVerdictCache(invalid, 'graph', graphVerdict('stale')),
+  ).rejects.toBe(drift);
+  expect(readVerdictCache(scope, 'graph')).toBeUndefined();
+  await writeVerdictCache(scope, 'graph', graphVerdict('current'));
+  expect(readVerdictCache({ ...scope }, 'graph')).toEqual(
+    graphVerdict('current'),
+  );
+});
+
+it('excludes a competing publication without blocking a different domain', async () => {
+  const { scope } = await graphStore();
+  const source = { ownership: {}, importAuthority: {} };
+  const writer = {
+    ...scope,
+    beforePublish: async () => {
+      await writeVerdictCache({ ...scope }, 'graph', graphVerdict('competing'));
+      await writeVerdictCache({ ...scope }, 'source', source);
+    },
+  };
+  await writeVerdictCache(writer, 'graph', graphVerdict('first'));
+  expect(readVerdictCache(scope, 'graph')).toEqual(graphVerdict('first'));
+  expect(readVerdictCache(scope, 'source')).toEqual(source);
+});
+
+it('checks the baseline again if an independent writer replaces the file during publication', async () => {
+  const { scope, cachePath } = await graphStore();
+  await writeVerdictCache(scope, 'graph', graphVerdict('first'));
+  const original = readFileSync(cachePath);
+  const next = { ...scope };
+  readVerdictCache(next, 'graph');
+  await writeVerdictCache(next, 'graph', graphVerdict('second'));
+  const delayed = {
+    ...scope,
+    beforePublish: async () => {
+      writeFileSync(cachePath, original);
+    },
+  };
+  expect(readVerdictCache(delayed, 'graph')).toEqual(graphVerdict('second'));
+  await writeVerdictCache(delayed, 'graph', graphVerdict('stale'));
+  expect(readVerdictCache({ ...scope }, 'graph')).toEqual(
+    graphVerdict('first'),
+  );
+});

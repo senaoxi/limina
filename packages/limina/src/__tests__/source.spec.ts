@@ -1,6 +1,6 @@
 import type {
   GraphConfig,
-  RegionsConfig,
+  RegionScopeConfig,
   ResolvedLiminaConfig,
   SourceBoundaryConfig,
   SourceCheckConfig,
@@ -56,7 +56,7 @@ type SourceFixtureOptions =
   | GraphConfig
   | {
       graph?: GraphConfig;
-      regions?: RegionsConfig;
+      regionScope?: RegionScopeConfig;
       source?: SourceCheckConfig;
       sourceBoundary?: SourceBoundaryConfig;
     };
@@ -86,7 +86,7 @@ async function createFixture(
 
   const hasOptionsShape =
     Object.hasOwn(options, 'graph') ||
-    Object.hasOwn(options, 'regions') ||
+    Object.hasOwn(options, 'regionScope') ||
     Object.hasOwn(options, 'source') ||
     Object.hasOwn(options, 'sourceBoundary');
   const graph = hasOptionsShape
@@ -97,8 +97,8 @@ async function createFixture(
   const source = hasOptionsShape
     ? (options as { source?: SourceCheckConfig }).source
     : undefined;
-  const regions = hasOptionsShape
-    ? (options as { regions?: RegionsConfig }).regions
+  const regionScope = hasOptionsShape
+    ? (options as { regionScope?: RegionScopeConfig }).regionScope
     : undefined;
   const sourceBoundary = hasOptionsShape
     ? (options as { sourceBoundary?: SourceBoundaryConfig }).sourceBoundary
@@ -109,14 +109,14 @@ async function createFixture(
     config: withFixtureGovernanceRoot({
       configPath: path.join(rootDirectory, 'limina.config.mjs'),
       rootDir: rootDirectory,
-      scope: {
+      regions: {
         checkers: {
           tsc: {
             include: ['tsconfig.json', '**/tsconfig.json'],
           },
         },
         source: sourceBoundary,
-        regions,
+        scope: regionScope,
       },
       ...(graph !== undefined && { graph }),
       ...(source !== undefined && { source }),
@@ -223,15 +223,9 @@ function typecheckConfig(
 function buildConfig(options: {
   compilerOptions?: Record<string, unknown>;
   include: string[];
-  limina?: unknown;
   tsBuildInfoFile?: string;
 }): string {
   return stringifyConfig({
-    ...(options.limina !== undefined && {
-      liminaOptions: {
-        graphRules: [options.limina],
-      },
-    }),
     compilerOptions: {
       ...buildCompilerOptions,
       rootDir: '.',
@@ -243,7 +237,6 @@ function buildConfig(options: {
 }
 
 function createPackageFixture(options: {
-  graph?: { limina?: string };
   manifest?: Record<string, unknown>;
   source: string;
 }): Record<string, string> {
@@ -262,7 +255,6 @@ function createPackageFixture(options: {
     'app/tsconfig.json': solutionConfig(['./tsconfig.lib.json']),
     'app/tsconfig.lib.dts.json': buildConfig({
       include: ['src/**/*.ts'],
-      limina: options.graph?.limina,
     }),
     'app/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
     'tsconfig.build.json': solutionConfig(['./app/tsconfig.lib.dts.json']),
@@ -1312,7 +1304,7 @@ describe('runSourceCheck package authority', () => {
             path.join(fixture.rootDir, 'pnpm-workspace.yaml'),
             `packages:\n  - ${externalSelector}\n`,
           );
-          fixture.config.scope = {
+          fixture.config.regions = {
             checkers: {
               tsc: { include: [`${externalSelector}/tsconfig.json`] },
             },
@@ -1610,7 +1602,7 @@ describe('runSourceCheck package authority', () => {
       },
       name: 'rejects relative # package import targets outside the declaring package scope',
       options: {
-        regions: { extendNestedPackageScopes: true },
+        regionScope: { extendNestedPackageScopes: true },
         source: { knip: false },
       },
     },
@@ -1644,8 +1636,8 @@ describe('runSourceCheck package authority', () => {
       notContains: ['    - app/tsconfig.lib.json'],
       scopeOverride: (config) => ({
         ...config,
-        scope: {
-          ...config.scope,
+        regions: {
+          ...config.regions,
           checkers: { auto: { exclude: ['app/tsconfig.json'] } },
         },
       }),
@@ -2240,7 +2232,7 @@ describe('runSourceCheck package authority', () => {
       }),
       name: 'extends eligible nameless nested package scopes when configured',
       options: {
-        regions: { extendNestedPackageScopes: true },
+        regionScope: { extendNestedPackageScopes: true },
         source: { knip: false },
       },
     },
@@ -2295,7 +2287,7 @@ describe('runSourceCheck package authority', () => {
       }),
       name: 'uses the workspace source owner for dependency authorization across nested package scopes',
       options: {
-        regions: { extendNestedPackageScopes: true },
+        regionScope: { extendNestedPackageScopes: true },
         source: { knip: false },
       },
     },
@@ -2310,7 +2302,7 @@ describe('runSourceCheck package authority', () => {
       }),
       name: 'rejects source leaves whose file set crosses nested non-workspace package scopes',
       options: {
-        regions: { extendNestedPackageScopes: true },
+        regionScope: { extendNestedPackageScopes: true },
         source: { knip: false },
       },
     },
@@ -2328,7 +2320,7 @@ describe('runSourceCheck package authority', () => {
       }),
       name: 'rejects relative imports that cross nested package scopes',
       options: {
-        regions: { extendNestedPackageScopes: true },
+        regionScope: { extendNestedPackageScopes: true },
         source: { forbidCrossPackageRelativeImports: true, knip: false },
       },
     },
@@ -2440,7 +2432,7 @@ describe('runSourceCheck package authority', () => {
       }),
       name: 'allows # package imports declared by the nearest package scope',
       options: {
-        regions: { extendNestedPackageScopes: true },
+        regionScope: { extendNestedPackageScopes: true },
         source: { knip: false },
       },
     },
@@ -2946,37 +2938,13 @@ describe('runSourceCheck package authority', () => {
       expected: true,
       files: () =>
         createPackageFixture({
-          graph: { limina: 'runtime-client' },
-          source:
-            "import { readFileSync } from 'node:fs';\nexport const value = readFileSync;\n",
-        }),
-      name: 'leaves label-based dependency deny rules to graph check',
-      options: {
-        rules: {
-          'runtime-client': {
-            deny: {
-              deps: [
-                {
-                  name: 'node:*',
-                  reason: 'client code must not import Node builtins',
-                },
-              ],
-            },
-          },
-        },
-      },
-    },
-    {
-      expected: true,
-      files: () =>
-        createPackageFixture({
-          graph: { limina: 'runtime-client' },
           source: 'export const value = 1;\n',
         }),
-      name: 'does not validate graph-only ref or dependency deny entries',
+      name: 'does not validate graph-only ref deny entries',
       options: {
-        rules: {
-          'runtime-client': {
+        rules: [
+          {
+            from: 'app/tsconfig.lib.json',
             deny: {
               refs: [
                 {
@@ -2984,15 +2952,9 @@ describe('runSourceCheck package authority', () => {
                   reason: 'graph check owns ref deny rules',
                 },
               ],
-              deps: [
-                {
-                  name: '@example/missing',
-                  reason: 'graph check owns dependency deny rules',
-                },
-              ],
             },
           },
-        },
+        ],
       },
     },
   ])('$name', async ({ deferredReport, expected, files, options }) => {
@@ -3252,7 +3214,7 @@ describe('runSourceCheck package authority', () => {
               'junction',
             );
           }
-          fixture.config.scope!.checkers = {
+          fixture.config.regions!.checkers = {
             [checker]: { include: ['app/tsconfig.json'] },
           };
           const sourceIssues: SourceCheckIssue[] = [];
@@ -4115,7 +4077,7 @@ describe('runSourceCheck package authority', () => {
             path.join(fixture.rootDir, 'pnpm-workspace.yaml'),
             `packages:\n  - ${externalSelector}\n`,
           );
-          fixture.config.scope = {
+          fixture.config.regions = {
             checkers: {
               tsc: { include: [`${externalSelector}/tsconfig.json`] },
             },
@@ -4313,7 +4275,7 @@ describe('runSourceCheck workspace regions', () => {
   ])('$name', async ({ exclude, files }) => {
     await withSourceInfoSpy(files(), async (fixture) => {
       const issues: LiminaCheckIssue[] = [];
-      (fixture.config.scope ??= {}).regions = { exclude: [exclude] };
+      (fixture.config.regions ??= {}).scope = { exclude: [exclude] };
       await expect(
         isRunSourceCheck(fixture.config, {
           clearScreen: false,
@@ -4380,5 +4342,335 @@ describe('runSourceCheck workspace regions', () => {
         );
       },
     );
+  });
+
+  describe('source.rules dependency denials', () => {
+    it.each<{
+      denied: string;
+      files: () => Record<string, string>;
+      name: string;
+      reason: string;
+      specifier: string;
+    }>([
+      {
+        denied: 'node:*',
+        files: () =>
+          createPackageFixture({
+            source:
+              "import { readFileSync } from 'node:fs';\nexport const value = readFileSync;\n",
+          }),
+        name: 'denies Node builtins even under default runtimeModules exemption',
+        reason: 'client code must not import Node builtins',
+        specifier: 'node:fs',
+      },
+      {
+        denied: 'node:test',
+        files: () =>
+          createPackageFixture({
+            source:
+              "import test from 'node:test';\nexport const value = test;\n",
+          }),
+        name: 'denies prefix-only Node builtins',
+        reason: 'runtime code must not import test harness',
+        specifier: 'node:test',
+      },
+      {
+        denied: 'zod',
+        files: () =>
+          createPackageFixture({
+            manifest: { dependencies: { zod: '^4.0.0' } },
+            source: "import { z } from 'zod/v4';\nexport const value = z;\n",
+          }),
+        name: 'denies third-party package subpath imports by package root',
+        reason: 'runtime code must not import validation packages',
+        specifier: 'zod/v4',
+      },
+      {
+        denied: '#internal/*',
+        files: () => ({
+          ...createPackageFixture({
+            manifest: { imports: { '#internal/*': './src/internal/*.ts' } },
+            source:
+              "import { secret } from '#internal/secret';\nexport const value = secret;\n",
+          }),
+          'app/src/internal/secret.ts': 'export const secret = 1;\n',
+        }),
+        name: 'denies package.json #imports patterns',
+        reason: 'runtime code must not import internal aliases',
+        specifier: '#internal/secret',
+      },
+    ])('$name', async ({ denied, files, reason, specifier }) => {
+      await withFixture(
+        files(),
+        async (fixture) => {
+          const issues: LiminaCheckIssue[] = [];
+          const isPassed = await isRunSourceCheck(fixture.config, {
+            clearScreen: false,
+            ...DEFERRED_REPORT,
+            issues,
+          });
+          expect(isPassed).toBe(false);
+          expect(issues).toContainEqual(
+            expect.objectContaining({
+              code: LIMINA_CHECK_ISSUE_CODES.sourceDependencyDenied,
+              evidence: expect.arrayContaining([
+                { label: 'import', value: specifier },
+                { label: 'denied dependency', value: denied },
+              ]),
+              filePath: 'app/src/index.ts',
+              packageName: '@example/app',
+              reason,
+              task: 'source:check',
+            }),
+          );
+        },
+        {
+          source: {
+            rules: [
+              {
+                from: 'app/tsconfig.lib.json',
+                deny: [{ dep: denied, reason }],
+              },
+            ],
+          },
+        },
+      );
+    });
+
+    it.each<{
+      link?: boolean;
+      name: string;
+      source: string;
+      specifier: string;
+    }>([
+      {
+        link: true,
+        name: 'denies workspace package imports',
+        source:
+          "import { internalValue } from '@example/internal';\nexport const value = internalValue;\n",
+        specifier: '@example/internal',
+      },
+      {
+        name: 'denies relative imports resolving into a denied workspace package',
+        source:
+          "import { internalValue } from '../../internal/src/index';\nexport const value = internalValue;\n",
+        specifier: '../../internal/src/index',
+      },
+      {
+        link: true,
+        name: 'denies require.resolve targeting a denied workspace package',
+        source:
+          "export const internalPath = require.resolve('@example/internal');\n",
+        specifier: '@example/internal',
+      },
+    ])('$name', async ({ link, source, specifier }) => {
+      await withFixture(
+        createWorkspacePackageFiles({ appSource: source }),
+        async (fixture) => {
+          if (link) {
+            await rm(fixture.path('node_modules/@example/internal'), {
+              force: true,
+              recursive: true,
+            });
+            await mkdir(fixture.path('node_modules/@example'), {
+              recursive: true,
+            });
+            await symlink(
+              fixture.path('packages/internal'),
+              fixture.path('node_modules/@example/internal'),
+              'dir',
+            );
+          }
+          const issues: LiminaCheckIssue[] = [];
+          const isPassed = await isRunSourceCheck(fixture.config, {
+            clearScreen: false,
+            ...DEFERRED_REPORT,
+            issues,
+          });
+          expect(isPassed).toBe(false);
+          expect(issues).toContainEqual(
+            expect.objectContaining({
+              code: LIMINA_CHECK_ISSUE_CODES.sourceDependencyDenied,
+              evidence: expect.arrayContaining([
+                { label: 'import', value: specifier },
+                { label: 'denied dependency', value: '@example/internal' },
+              ]),
+              filePath: 'packages/app/src/index.ts',
+              packageName: '@example/app',
+              task: 'source:check',
+            }),
+          );
+        },
+        {
+          source: {
+            rules: [
+              {
+                from: 'packages/app/tsconfig.lib.json',
+                deny: [
+                  {
+                    dep: '@example/internal',
+                    reason: 'app must not consume internal directly',
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      );
+    });
+
+    it('scopes rules by source config selector, combines matching rules with AND, and warns on unmatched globs', async () => {
+      const warnSpy = vi
+        .spyOn(SourceLogger, 'warn')
+        .mockImplementation(() => {});
+      try {
+        await withFixture(
+          {
+            'app/package.json': stringifyConfig({
+              name: '@example/app',
+              private: true,
+              type: 'module',
+            }),
+            'app/tsconfig.json': solutionConfig([
+              './tsconfig.client.json',
+              './tsconfig.node.json',
+            ]),
+            'app/tsconfig.client.json': typecheckConfig(['src/client.ts']),
+            'app/tsconfig.node.json': typecheckConfig(['src/node.ts']),
+            'app/src/client.ts':
+              "import { readFileSync } from 'node:fs';\nexport const client = readFileSync;\n",
+            'app/src/node.ts':
+              "import { readFileSync } from 'node:fs';\nexport const server = readFileSync;\n",
+          },
+          async (fixture) => {
+            const issues: LiminaCheckIssue[] = [];
+            const isPassed = await isRunSourceCheck(fixture.config, {
+              clearScreen: false,
+              ...DEFERRED_REPORT,
+              issues,
+            });
+            expect(isPassed).toBe(false);
+            const denied = issues.filter(
+              (issue) =>
+                issue.code === LIMINA_CHECK_ISSUE_CODES.sourceDependencyDenied,
+            );
+            expect(denied).toHaveLength(2);
+            expect(
+              denied.every((issue) => issue.filePath === 'app/src/client.ts'),
+            ).toBe(true);
+            expect(warnSpy).toHaveBeenCalledWith(
+              expect.stringContaining('app/tsconfig.missing-*.json'),
+            );
+          },
+          {
+            source: {
+              rules: [
+                {
+                  from: 'app/tsconfig.client.json',
+                  deny: [{ dep: 'node:*', reason: 'no node in client' }],
+                },
+                {
+                  from: ['app/tsconfig.cli*.json'],
+                  deny: [{ dep: 'fs', reason: 'no fs in client' }],
+                },
+                {
+                  from: 'app/tsconfig.missing-*.json',
+                  deny: [{ dep: 'node:*', reason: 'unused glob' }],
+                },
+              ],
+            },
+          },
+        );
+      } finally {
+        warnSpy.mockRestore();
+      }
+    });
+
+    it('reports LIMINA_SOURCE_RULE_INVALID for invalid from literals and invalid deny entries', async () => {
+      await withFixture(
+        createPackageFixture({ source: 'export const value = 1;\n' }),
+        async (fixture) => {
+          const issues: LiminaCheckIssue[] = [];
+          const isPassed = await isRunSourceCheck(fixture.config, {
+            clearScreen: false,
+            ...DEFERRED_REPORT,
+            issues,
+          });
+          expect(isPassed).toBe(false);
+          const invalid = issues.filter(
+            (issue) =>
+              issue.code === LIMINA_CHECK_ISSUE_CODES.sourceRuleInvalid,
+          );
+          expect(invalid.map((issue) => issue.scope)).toEqual(
+            expect.arrayContaining([
+              'source.rules[0].from',
+              'source.rules[1].from',
+              'source.rules[2].from',
+              'source.rules[3].deny[0].dep',
+              'source.rules[3].deny[1].reason',
+            ]),
+          );
+        },
+        {
+          source: {
+            rules: [
+              { from: 'app/tsconfig.json', deny: [] },
+              { from: 'app', deny: [] },
+              { from: '.limina/tsconfig/x.json', deny: [] },
+              {
+                from: 'app/tsconfig.lib.json',
+                deny: [
+                  { dep: './relative', reason: 'invalid path' },
+                  { dep: 'node:fs', reason: ' ' },
+                ],
+              },
+            ],
+          },
+        },
+      );
+    });
+
+    it('invalidates the source verdict cache when source.rules changes', async () => {
+      await withFixture(
+        createPackageFixture({
+          source:
+            "import { readFileSync } from 'node:fs';\nexport const value = readFileSync;\n",
+        }),
+        async (fixture) => {
+          const initialIssues: LiminaCheckIssue[] = [];
+          await expect(
+            isRunSourceCheck(fixture.config, {
+              clearScreen: false,
+              ...DEFERRED_REPORT,
+              issues: initialIssues,
+            }),
+          ).resolves.toBe(true);
+
+          const deniedIssues: LiminaCheckIssue[] = [];
+          const updatedConfig: ResolvedLiminaConfig = {
+            ...fixture.config,
+            source: {
+              rules: [
+                {
+                  from: 'app/tsconfig.lib.json',
+                  deny: [{ dep: 'node:*', reason: 'now denied' }],
+                },
+              ],
+            },
+          };
+          await expect(
+            isRunSourceCheck(updatedConfig, {
+              clearScreen: false,
+              ...DEFERRED_REPORT,
+              issues: deniedIssues,
+            }),
+          ).resolves.toBe(false);
+          expect(deniedIssues.map((issue) => issue.code)).toContain(
+            LIMINA_CHECK_ISSUE_CODES.sourceDependencyDenied,
+          );
+        },
+        { source: { rules: [] } },
+      );
+    });
   });
 });

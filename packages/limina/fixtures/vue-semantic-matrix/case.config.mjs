@@ -1,5 +1,5 @@
 export default {
-  scope: {
+  regions: {
     checkers: {
       'vue-tsc': {
         include: ['tsconfig.json'],

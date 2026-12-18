@@ -4,6 +4,10 @@ import path from 'pathe';
 import { LiminaStructuredError } from '../../../../check-reporting/errors';
 import type { LiminaCheckIssue } from '../../../../check-reporting/snapshot';
 import { outsideOutputs } from '../descriptors/stability';
+import {
+  createRegionDescriptorSelector,
+  type RegionDescriptorSelector,
+} from '../descriptors/tsconfig-discovery';
 import { createWorkspaceIssue, displayWorkspacePath } from '../shared';
 import {
   createReadableTsconfigCandidate,
@@ -188,10 +192,10 @@ async function collectTsconfigOutput(options: {
 }
 
 async function collectTsconfigOutputs(
-  universe: readonly WorkspaceDescriptorCandidate[],
+  descriptors: readonly WorkspaceDescriptorCandidate[],
   state: OutputCollectionState,
 ): Promise<void> {
-  const candidates = outsideOutputs(universe, state.packageOutputs)
+  const candidates = descriptors
     .filter((descriptor) => descriptor.kind === 'tsconfig')
     .map((descriptor) =>
       createReadableTsconfigCandidate({
@@ -209,7 +213,9 @@ export async function collectOutputDeclarations(options: {
   activatedPackageRoots: readonly string[];
   config: ResolvedLiminaInputs;
   universe: readonly WorkspaceDescriptorCandidate[];
-}): Promise<WorkspaceOutputDeclarations> {
+}): Promise<
+  WorkspaceOutputDeclarations & { selectDescriptors: RegionDescriptorSelector }
+> {
   const state: OutputCollectionState = {
     activatedPackageRoots: options.activatedPackageRoots,
     config: options.config,
@@ -219,8 +225,14 @@ export async function collectOutputDeclarations(options: {
     packageOutputs: new Set(),
   };
   await collectPackageOutputs(state);
-  await collectTsconfigOutputs(options.universe, state);
+  const outside = outsideOutputs(options.universe, state.packageOutputs);
+  const selectDescriptors = createRegionDescriptorSelector(
+    options.config,
+    outside,
+  );
+  await collectTsconfigOutputs(selectDescriptors(outside), state);
   return {
+    selectDescriptors,
     declaredPackageOutputs: state.declaredPackageOutputs,
     explicitOutputs: state.explicitOutputs,
     packageOutputs: state.packageOutputs,

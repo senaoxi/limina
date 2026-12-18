@@ -236,6 +236,7 @@ export function createDefaultRunner(
       },
       {
         onDegraded: options.onDegraded,
+        onWatchReady: runOptions?.onWatchReady,
         prepared: options.prepared,
         signal: runOptions?.signal,
       },

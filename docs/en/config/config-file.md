@@ -54,13 +54,13 @@ The `native` loader imports the config directly through the current runtime and 
 
 ## Default checks {#default-governance}
 
-Save the file and run `pnpm exec limina check`. Even `{}` schedules the [five default tasks](../built-in-tasks.md#understand-the-default-check-first). Use `scope` to choose inputs and checkers. Omit `graph`, `source`, and `proof` to keep the base reference, dependency, and coverage checks without additional rules. Setting `source.knip: false` disables only optional Knip analysis. Run package and release checks separately.
+Save the file and run `pnpm exec limina check`. Even `{}` schedules the [five default tasks](../built-in-tasks.md#understand-the-default-check-first). Use `regions` to choose inputs and checkers. Omit `graph`, `source`, and `proof` to keep the base reference, dependency, and coverage checks without additional rules. Setting `source.knip: false` disables only optional Knip analysis. Run package and release checks separately.
 
-The outer config can be empty. Once you add a group of rules, supply its required fields. For example, to clear your graph rules, omit `graph` or write `graph: { rules: {} }`. Writing `graph: {}` fails during loading.
+The outer config can be empty. Once you add a group of rules, supply its required fields. For example, to clear your graph rules, omit `graph` or write `graph: { rules: [] }`. Writing `graph: {}` fails during loading.
 
-- `graph` requires `rules`. Use `rules: {}` when there are no additional rules.
+- `graph` requires `rules`. Use `rules: []` when there are no additional rules.
 - `proof` requires `allowlist`. Use `allowlist: []` when there are no exceptions.
-- `source` requires at least one of `knip`, `forbidCrossPackageRelativeImports`, `importAuthority`, or `runtimeModules`. `importAuthority` requires `allow` (`allow: {}` grants no root exceptions), and `runtimeModules: []` disables default runtime module exemptions. The object form of `knip` requires `root` or `workspaces`.
+- `source` requires at least one of `knip`, `forbidCrossPackageRelativeImports`, `importAuthority`, `rules`, or `runtimeModules`. `importAuthority` requires `allow` (`allow: {}` grants no root exceptions), `rules: []` declares no additional dependency deny rules, and `runtimeModules: []` disables default runtime module exemptions. The object form of `knip` requires `root` or `workspaces`.
 
 The `graph`, `source`, and `proof` domains and their nested fields do not accept an explicit `undefined`. Omit a field when you want its default. Unknown fields, invalid types, and empty domains fail at loading. Checks report paths, ownership, and coverage problems that require examining the workspace.
 
@@ -167,13 +167,12 @@ With caching enabled, a warm run can reuse a validated analysis model; a cold ru
 For example, create a `rules.json` file beside the Limina config:
 
 ```json
-{
-  "browser": {
-    "deny": {
-      "deps": [{ "name": "node:*", "reason": "Browser code cannot depend on Node built-ins" }]
-    }
+[
+  {
+    "from": "apps/web/tsconfig.json",
+    "deny": [{ "dep": "node:*", "reason": "Browser code cannot depend on Node built-ins" }]
   }
-}
+]
 ```
 
 This `limina.config.mjs` reads the file with `fs.readFileSync()` and declares it as a cache dependency:
@@ -186,11 +185,11 @@ const rules = JSON.parse(readFileSync(new URL('./rules.json', import.meta.url), 
 
 export default defineConfig({
   cache: { dependencies: ['./rules.json'] },
-  graph: { rules },
+  source: { rules },
 });
 ```
 
-Merge these fields into any existing config. The `browser` rule only applies to source configs that use that label; see [Graph Rules](./graph-rules.md) for how to apply it.
+Merge these fields into any existing config. Each rule applies to activated source configs matching `from`; see [Source Checks](./source-checks.md#rules) for details.
 
 Once you use this config, a few details matter for the next check.
 
@@ -216,6 +215,31 @@ The `limina` root entry exports `defineConfig` at runtime. Use `import type` to 
 
 ## Configuration structure {#configuration-structure}
 
-`scope` selects governance regions, source, and checker entries. `graph`, `source`, `proof`, `package`, `release`, `pipelines`, `concurrency`, and `cache` are top-level fields. Configure them as needed; omitted fields use their respective defaults.
+Use `regions` to choose the inputs to govern. Its three fields are optional and apply across the active packages.
+
+| Field                                    | What it controls                                                                          |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------- |
+| [`regions.scope`](./regions.md)          | Which packages participate, where discovery stops and which project configs are excluded. |
+| [`regions.source`](./source-boundary.md) | Which files need checker coverage inside those boundaries.                                |
+| [`regions.checkers`](./checkers.md)      | Which project entries to use and which checkers own them.                                 |
+
+For example, suppose `scripts/tsconfig.json` covers tools in `scripts/.tools/`. This config lets discovery continue through eligible nested package scopes, adds the hidden tools to the default coverage requirements and assigns the scripts project to `tsc`.
+
+```js
+import { defineConfig } from 'limina';
+
+export default defineConfig({
+  regions: {
+    scope: { extendNestedPackageScopes: true },
+    source: { include: ['...', 'scripts/.tools/**/*.ts'] },
+    checkers: { tsc: { include: ['scripts/tsconfig.json'] } },
+  },
+  source: { forbidCrossPackageRelativeImports: true },
+});
+```
+
+The top-level [`source`](./source-checks.md) sets source-check policy. Here it prohibits cross-package relative imports. Adding files to `regions.source.include` does not change the files selected by the project's `tsconfig`.
+
+The other top-level fields are `graph`, `proof`, `package`, `release`, `pipelines`, `concurrency` and `cache`. Omitted fields use their defaults.
 
 Paths do not all share the same base. Source and region selectors are relative to the governance root, `config.rootDir`, while `cache.dependencies` is relative to the config file. `package.entries[].outDir` participates in output discovery and source filtering even when package checks are not running. See the [configuration overview](./index.md) for what each field does.

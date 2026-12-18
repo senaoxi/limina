@@ -1,5 +1,5 @@
 export default {
-  scope: {},
+  regions: {},
   package: {
     entries: [
       {

@@ -1,5 +1,6 @@
 import { createTaskFailureIssue } from '../check-reporting/snapshot';
 import { formatErrorMessage } from '../logger';
+import { runBuildWithWatch } from '../typecheck/managed-watch';
 import {
   runBuildImpl,
   type RunBuildOptions,
@@ -67,7 +68,7 @@ export async function runBuild(
       });
     },
     execute: (commandOptions, preflight) =>
-      runBuildImpl({ ...commandOptions, preflight }),
+      runBuildWithWatch({ ...commandOptions, preflight }, runBuildImpl),
     label: 'build',
     options,
     reportCommand: 'limina checker build',
@@ -121,7 +122,7 @@ export async function runCheckerBuild(
       });
     },
     execute: (commandOptions, preflight) =>
-      runCheckerBuildImpl({ ...commandOptions, preflight }),
+      runBuildWithWatch({ ...commandOptions, preflight }, runCheckerBuildImpl),
     label: 'checker build',
     options,
     reportCommand: 'limina checker build',

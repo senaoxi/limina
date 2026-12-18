@@ -14,7 +14,6 @@ import {
   findGeneratedGraphProblemLineValue,
   getGeneratedGraphProblemTitle,
 } from './problem-parsing';
-
 export function stringifyJson(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
@@ -60,6 +59,22 @@ const SPECIALIZED_ISSUE_FACTORIES: ReadonlyMap<
   [
     'Source project owns files outside activated workspace package regions',
     sourcePackageScopeIssue,
+  ],
+  [
+    'Circular solution references',
+    ({ config, lines }) =>
+      createTaskFailureIssue({
+        code: LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle,
+        title: 'Circular solution references',
+        task: 'graph:check',
+        rootDir: config.rootDir,
+        detailLines: lines,
+        filePath: findGeneratedGraphProblemLineValue(lines, ['config']),
+        reason:
+          'TypeScript solution tsconfig references must be acyclic (including self-references).',
+        fix: 'Remove the cyclic reference from the solution tsconfig.json.',
+        verifyCommands: ['limina graph check'],
+      }),
   ],
   [
     'Generated project reference cycle',

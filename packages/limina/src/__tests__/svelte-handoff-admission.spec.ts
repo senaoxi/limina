@@ -84,7 +84,7 @@ async function createConsumerChain(
       rootDir: f.root,
       configPath: f.path('limina.config.mjs'),
       cache: false,
-      scope: {
+      regions: {
         checkers: {
           'svelte-check': {
             include: projects.map((name) => `${name}/tsconfig.json`),

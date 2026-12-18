@@ -1,14 +1,15 @@
 # Choose a checker and include components
 
-If you normally run `tsc -p tsconfig.json`, try `pnpm exec limina check` with `scope.checkers` omitted. Limina looks for `tsconfig.json` in active [regions](./regions.md) and uses `tsc` by default for ordinary TypeScript projects.
+If you normally run `tsc -p tsconfig.json`, try `pnpm exec limina check` with `regions.checkers` omitted. Limina looks for `tsconfig.json` in active [regions](./regions.md) and uses `tsc` by default for ordinary TypeScript projects.
 
-When you add Vue, Astro, or Svelte, follow one component, such as `apps/web/src/Button.vue`, through three decisions.
+When you add Vue, Astro, or Svelte, follow one component, such as `apps/web/src/Button.vue`, through two decisions:
 
-1. Should Limina flag it if it gets missed? Include components in [`scope.source`](./source-boundary.md).
-2. Which `tsconfig` covers it? Check that config's `files` or `include`.
-3. Which tool can read it? Writing `src/**/*.vue` directly in that config can select `vue-tsc`. You can also choose the tool explicitly through `scope.checkers` below.
+1. Which `tsconfig` covers it? Check that config's `files` or `include`.
+2. Which tool can read it? Writing `src/**/*.vue` directly in that config can select `vue-tsc`. You can also choose the tool explicitly through `regions.checkers` below.
 
-This helps distinguish a missing file from the wrong tool. Use `scope.checkers` to assign a checker, switch to `tsgo`, or exclude an entry from automatic discovery.
+Once a governed `source config` has Vue, Astro, or Svelte semantic authority, Limina automatically includes that framework's main component extension (`.vue`, `.astro`, or `.svelte`) in the default [`regions.source`](./source-boundary.md) boundary—you only need to configure `regions.source` when narrowing or overriding the defaults.
+
+This helps distinguish a missing file from the wrong tool. Use `regions.checkers` to assign a checker, switch to `tsgo`, or exclude an entry from automatic discovery.
 
 Limina supports these fixed names:
 
@@ -26,7 +27,7 @@ The example uses Vue. To change the default build tool for ordinary TypeScript, 
 
 <span id="configure-checker-ownership"></span>
 
-Selecting a framework checker and selecting files that need coverage are separate steps. The default source scope does **not** include `.vue`, `.astro`, or `.svelte` files. Add them explicitly when needed. If a managed `tsconfig` includes Vue components but Limina's source scope does not, the coverage check may report a boundary mismatch. Make the two scopes agree.
+When at least one governed `source config` has `vue-tsc`, `astro`, or `svelte-check` semantic authority, the default `regions.source` boundary automatically adds `**/*.vue`, `**/*.astro`, or `**/*.svelte` respectively. If you configure an explicit `regions.source.include` without `...`, add the framework globs explicitly so `regions.source` and your `tsconfig` agree.
 
 For example, to check `src/App.vue` in an existing single-package Vue and TypeScript project:
 
@@ -44,33 +45,17 @@ For example, to check `src/App.vue` in an existing single-package Vue and TypeSc
    }
    ```
 
-3. Add Vue files to the expected source scope in the Limina config:
-
-   `limina.config.mjs`:
-
-   ```js
-   import { defineConfig } from 'limina';
-
-   export default defineConfig({
-     scope: {
-       source: {
-         include: ['...', '**/*.vue'],
-       },
-     },
-   });
-   ```
-
-Run `pnpm exec limina check` and inspect both coverage and the `vue-tsc` build result. `...` retains the default TypeScript patterns. Vue uses `checker:build`. If there are no Astro or Svelte targets, `checker:typecheck` being `disabled` does not mean Vue was skipped.
+Run `pnpm exec limina check` and inspect both coverage and the `vue-tsc` build result. Because `src/**/*.vue` selects `vue-tsc`, Limina automatically includes `**/*.vue` in the default source boundary without requiring a `regions.source` block. Vue uses `checker:build`. If there are no Astro or Svelte targets, `checker:typecheck` being `disabled` does not mean Vue was skipped.
 
 ::: details If the Vue check fails
 
-If `proof:check` reports `App.vue` as uncovered, first check that the responsible source `tsconfig` includes it. If it reports a source-boundary mismatch instead, compare the files included by `scope.source` and the `tsconfig`. A successful coverage check alone does not mean the component passed type checking.
+If `proof:check` reports `App.vue` as uncovered, first check that the responsible source `tsconfig` includes it. If it reports a source-boundary mismatch instead, compare the files included by `regions.source` and the `tsconfig`. A successful coverage check alone does not mean the component passed type checking.
 
 If `checker:build` fails but the summary does not show the compiler error, run `pnpm exec limina checker build` to rerun the internal declaration builds and inspect their output. This can write under `.limina/`; it is not a production build. See [Troubleshooting](../troubleshooting.md#checker-build-diagnostics) for details.
 
 :::
 
-For Astro or Svelte, add `**/*.astro` or `**/*.svelte` as needed and include the files in the corresponding framework config. They require different checker dependencies, and projects that rely on framework-generated types should run their sync step before checking. See [Checker Configuration](#framework-prerequisites) for dependency locations, supported versions, and prerequisites. `scope.source` alone does not change a framework checker's own file selection.
+For Astro or Svelte, include the files in the corresponding framework config so the checker can infer or receive ownership; once active, `**/*.astro` or `**/*.svelte` enters the default source boundary automatically. They require different checker dependencies, and projects that rely on framework-generated types should run their sync step before checking. See [Checker Configuration](#framework-prerequisites) for dependency locations, supported versions, and prerequisites. `regions.source` alone does not change a framework checker's own file selection.
 
 ## Framework Prerequisites
 
@@ -110,7 +95,7 @@ The following settings express framework ownership when declared directly in the
 | `vue-tsc`      | A `vueCompilerOptions` object, including `{}`, or a `files` or `include` entry ending in `.vue`.                                                                                                                                                                                                                               |
 | `svelte-check` | An `extends` entry whose final path components are `.svelte-kit/tsconfig` or `.svelte-kit/tsconfig.json`, or a `files` or `include` entry ending in `.svelte`.                                                                                                                                                                 |
 
-If you previously relied on a component file or import to select the framework, choose a named checker or add the relevant selector to the source config. For example, keep `src/**/*` and add `src/**/*.vue` to express Vue ownership without dropping the project's other inputs. Install the [framework prerequisites](#framework-prerequisites). To include components in coverage checks, also set [the expected source scope](#components).
+If you previously relied on a component file or import to select the framework, choose a named checker or add the relevant selector to the source config. For example, keep `src/**/*` and add `src/**/*.vue` to express Vue ownership without dropping the project's other inputs. Install the [framework prerequisites](#framework-prerequisites); once the framework checker is active, its main component extension enters the default source scope automatically unless you replace `regions.source.include` without `...`.
 
 A directly named Astro preset can select `astro` in a TypeScript-only project. An unfilled `**/*.vue` selector can select `vue-tsc`. The whole selector must end in the framework suffix. Adding a component under `**/*` or `**/*.{ts,vue}`, importing a component, or installing a framework package leaves the checker choice unchanged.
 
@@ -132,7 +117,7 @@ To use `tsgo` as the default for ordinary TypeScript projects, set:
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: { checkers: { auto: { useTsgo: true } } },
+  regions: { checkers: { auto: { useTsgo: true } } },
 });
 ```
 
@@ -150,7 +135,7 @@ To exclude `packages/playground/tsconfig.json` only from automatic discovery, us
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
+  regions: {
     checkers: {
       auto: { exclude: ['packages/playground/tsconfig.json'] },
     },
@@ -170,10 +155,7 @@ To explicitly choose an entry, use the checker name as a key. This example assum
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
-    source: {
-      include: ['...', 'apps/web/**/*.vue'],
-    },
+  regions: {
     checkers: {
       'vue-tsc': {
         include: ['apps/web/tsconfig.json'],
@@ -185,7 +167,7 @@ export default defineConfig({
 
 `apps/web/tsconfig.json` is handled by `vue-tsc`. Entries not selected by a named rule remain subject to automatic discovery. If the web entry is an aggregator, the selection also applies to every terminal source config it references.
 
-The example also adds Vue components under `apps/web` to `scope.source` and retains the default TypeScript scope. It does not change the `tsconfig` file list: the source config responsible for Vue must still include the components. If the checker includes them but the source scope does not, the coverage check may report a mismatch. Merge both fields into an existing config and adjust the patterns to your project.
+Because `vue-tsc` is active, Limina automatically adds `**/*.vue` to the default `regions.source` boundary when `regions.source.include` is omitted or contains `...`. This does not change the `tsconfig` file list: the source config responsible for Vue must still include the components. If you need a narrower boundary than all `.vue` files in active packages, add an explicit [`regions.source`](./source-boundary.md) configuration.
 
 Each named checker uses the same fields:
 
@@ -195,6 +177,8 @@ Each named checker uses the same fields:
 | `exclude` | Optional string array removing entries from this checker's `include`. |
 
 For example, `include: ['apps/*/tsconfig.json']` can select several app entries, and `exclude: ['apps/playground/tsconfig.json']` removes one from that checker's selection. It may still be selected by automatic discovery or another named rule. This differs from `auto.exclude`. Neither exclusion cuts valid references from an already selected entry.
+
+For a hidden project, use `regions.checkers.tsc.include: ['.tools/**/tsconfig.json']`. This selects `.tools/tsconfig.json` and `.tools/scripts/tsconfig.json`. To also select `.tools/.cache/tsconfig.json`, add that path explicitly. Automatic discovery starts at each active package root. Named checker patterns use the same [dot segment rules as source selection](./source-boundary.md#dot-segments). A negative pattern in `include`, such as `!**/scripts/**`, removes matches from the positive selection. Both negative patterns and `exclude` can match hidden paths.
 
 Selector paths are relative to `config.rootDir`. They directly select only default-named `tsconfig.json` entries, not `tsconfig.lib.json` or `tsconfig.test.json`. Include those named configs through project references from a selected entry. Paths for external activated packages may use `../`. Selectors cannot activate a region or cross a workspace boundary.
 

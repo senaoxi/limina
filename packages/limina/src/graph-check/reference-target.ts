@@ -25,7 +25,7 @@ import type {
   ExpectedReferencesByProjectPath,
   ReferenceExpectation,
 } from './reference-types';
-import { getDeniedRefRule as getDeniedReferenceRule } from './rules';
+import { getDeniedRefRules as getDeniedReferenceRules } from './rules';
 
 function addExpectedReference(options: {
   expectedReferencesByProjectPath: ExpectedReferencesByProjectPath;
@@ -117,24 +117,26 @@ function shouldIgnoreExpectedTarget(options: ExpectedTargetOptions): boolean {
 }
 
 function isAddDeniedTargetIfNeeded(options: ExpectedTargetOptions): boolean {
-  const deniedRule = getDeniedReferenceRule(
+  const deniedRules = getDeniedReferenceRules(
     options.context.graphRules,
-    options.project.labels,
+    options.project.resolverConfigPath,
     options.targetProjectPath,
   );
-  if (!deniedRule) {
+  if (deniedRules.length === 0) {
     return false;
   }
 
-  addDeniedReferenceImportProblem({
-    config: options.context.config,
-    findings: options.context.findings,
-    importRecord: options.importRecord,
-    project: options.project,
-    projectCheckerNamesByPath: options.context.projectCheckerNamesByPath,
-    rule: deniedRule,
-    targetProjectPath: options.targetProjectPath,
-  });
+  for (const deniedRule of deniedRules) {
+    addDeniedReferenceImportProblem({
+      config: options.context.config,
+      findings: options.context.findings,
+      importRecord: options.importRecord,
+      project: options.project,
+      projectCheckerNamesByPath: options.context.projectCheckerNamesByPath,
+      rule: deniedRule,
+      targetProjectPath: options.targetProjectPath,
+    });
+  }
   return true;
 }
 

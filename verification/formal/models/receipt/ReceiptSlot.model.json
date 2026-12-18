@@ -1,6 +1,8 @@
 {
-  "scope": "Adoption in one manager materialization slot (I09). Historical callers may still receive an old Promise result.",
+  "scope": "Adoption in one manager materialization slot (I09). Historical callers may still receive an old Promise result. Dedicated producer profiles check when the complete slot can be installed after Svelte builds.",
   "sourceMapping": {
+    "packages/limina/src/core/vue-semantic/candidate-worker.ts": "overlayReads",
+    "packages/limina/src/core/analysis-cache/vue-candidate.ts": "vueCandidateHistory",
     "packages/limina/src/preflight/manager.ts": "ensureGeneratedArtifactsMaterialized",
     "packages/limina/src/preflight/materialization.ts": "isCurrentCommit",
     "packages/limina/src/execution/executor.ts": "runExecution",
@@ -8,15 +10,27 @@
     ".agents/docs/lifecycle.md": "Execution",
     ".agents/docs/invariants.md": "I09",
     "packages/limina/src/preflight/cache.ts": "this.materializationSlot = materializationSlot",
-    "packages/limina/src/__tests__/producer-handoff-reuse.spec.ts": "continues the analysis cache epoch cleanly across unchanged handoff"
+    "packages/limina/src/__tests__/producer-handoff-reuse.spec.ts": "continues the analysis cache epoch cleanly across unchanged handoff",
+    "packages/limina/src/core/build-graph/producer-receipt.ts": "issueProducerBuildReceipt(",
+    "packages/limina/src/core/vue-semantic/declaration-candidate.ts": "observeVueProducerOutputMappings(",
+    "packages/limina/src/__tests__/producer-receipt.spec.ts": "revokes a real producer receipt",
+    "packages/limina/src/typecheck/checker/build-runner.ts": "assertBuildGeneration();",
+    "packages/limina/src/daemon/compute-client.ts": "async prepareConsumer(",
+    "packages/limina/src/daemon/compute-service.ts": "async prepareConsumer(",
+    "packages/limina/src/__tests__/daemon-consumer.spec.ts": "continues only the matching Svelte producer",
+    "packages/limina/src/__tests__/helpers/producer-workspace.ts": "createSvelteProducerWorkspace(",
+    "packages/limina/integration/tests/mixed-svelte-producers.spec.ts": "daemon.consumer.prepared",
+    "packages/limina/src/core/build-graph/svelte-consumer-view.ts": "createSvelteDeclarationBindings(",
+    "packages/limina/src/daemon/compute-snapshot.ts": "interface PrepareConsumerRequest"
   },
   "stateVariables": {
     "g,slot,provider,refreshes": "Command generation, distinct complete-slot identity, provider generation, and slot-preserving refresh count.",
     "state,originSlot,originG,starts": "Per-request tokens rather than JS objects.",
     "flight,receipt,receiptG": "Current slot fields.",
-    "staleAdopted,cancelledNew": "Event monitors: commit and clear."
+    "staleAdopted,cancelledNew": "Event monitors: commit and clear.",
+    "handoff": "Foreground producer outcome, mirror materialization, declaration freshness and continuation phase."
   },
-  "initialState": "New manager, empty slot, generation zero.",
+  "initialState": "New manager, empty slot, generation zero. Producer scenarios start without a build receipt or mirrors.",
   "actions": {
     "Advance": "packages/limina/src/preflight/manager.ts::#replaceProviderGeneration",
     "Replan": "packages/limina/src/preflight/manager.ts::#refreshProviderGenerationForMaterialization",
@@ -24,14 +38,24 @@
     "Success": "packages/limina/src/preflight/materialization.ts::options.slot.receipt = receipt",
     "Failure": "packages/limina/src/preflight/materialization.ts::clearFailedInFlight",
     "Stay": "packages/limina/src/preflight/materialization.ts::ensureMaterialization",
-    "ReplaceSlot": "packages/limina/src/preflight/manager.ts::#prepareConsumerPhase"
+    "ReplaceSlot": "packages/limina/src/preflight/manager.ts::#prepareConsumerPhase",
+    "FinishProducer": "packages/limina/src/core/build-graph/producer-receipt.ts::issueProducerBuildReceipt(",
+    "MaterializeMirrors": "packages/limina/src/preflight/manager.ts::materializeProducerDeclarationMirrors(",
+    "ChangeDeclaration": "packages/limina/src/core/build-graph/producer-receipt.ts::assertProducerBuildReceipt(",
+    "RequestConsumer": "packages/limina/src/daemon/compute-client.ts::async prepareConsumer(",
+    "Disconnect": "packages/limina/src/preflight/manager.ts::error instanceof DaemonComputeDisconnectedError",
+    "AdoptConsumer": "packages/limina/src/preflight/manager.ts::prepareConsumerFromMirrors(",
+    "Reject": "packages/limina/src/preflight/manager.ts::#assertProducerCurrent("
   },
-  "assumptions": "The active complete slot may be handed across a provider-only replan or Core retry, or replaced at the same command generation during producer handoff. Commit and clear run synchronously after await. Independent producer slots and private manager publication are outside this model. Producer handoff replaces the complete slot even when it can retain the analysis cache epoch.",
+  "assumptions": "The active complete slot may be handed across a provider-only replan or Core retry, or replaced at the same command generation during producer handoff. Commit and clear run synchronously after await. Independent producer slots and private manager publication are outside this model. Producer handoff replaces the complete slot even when it can retain the analysis cache epoch. Handoff profiles exercise a distinct path into the same ReplaceSlot transition. Successful issuance includes plan and input identity. A copied receipt and a failed producer cannot authorize a continuation. Mirrors are written exactly once by the foreground. One declaration can drift before either local or remote continuation. The compiler and mirror content checks supply trusted evidence.",
   "safety": {
     "TypeOK": "Slot and request domains.",
     "ReceiptCurrentGeneration": "Stored receipt belongs to current generation.",
     "NoStaleAdoption": "An old completion cannot mutate the active slot.",
-    "OldFailureCannotClearNew": "An older rejection preserves newer work."
+    "OldFailureCannotClearNew": "An older rejection preserves newer work.",
+    "IssuedProducer": "Consumer adoption requires an issued receipt.",
+    "CurrentMirrors": "Consumer adoption requires current declarations and completed mirrors.",
+    "NoConsumer": "Reachability control for a successful consumer transition."
   },
   "liveness": "None: no caller or external-process completion guarantee.",
   "fairness": "None; terminal stuttering represents quiescence only.",
@@ -55,19 +79,39 @@
     "mutation-generation-only.cfg": {
       "breaks": ["NoStaleAdoption"],
       "stable": false
+    },
+    "handoff-current.cfg": {
+      "breaks": [],
+      "stable": true
+    },
+    "mutation-producer-only.cfg": {
+      "breaks": ["IssuedProducer"],
+      "stable": true
+    },
+    "mutation-skip-mirrors.cfg": {
+      "breaks": ["CurrentMirrors"],
+      "stable": false
+    },
+    "mutation-skip-output.cfg": {
+      "breaks": ["CurrentMirrors"],
+      "stable": true
+    },
+    "cover-consumer.cfg": {
+      "breaks": ["NoConsumer"],
+      "stable": false
     }
   },
   "bounds": {
     "maxStates": 100000,
-    "dimensions": "One command advance, one slot-preserving replan or Core retry, one same-command slot replacement, and two or three attempts.",
+    "dimensions": "One command advance, one slot-preserving replan or Core retry, one same-command slot replacement, and two or three attempts. Separate handoff profiles cover one build, an optional declaration change and at most one disconnect.",
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
-  "counterexamples": "Late-receipt removes three guards together; never infer that each is necessary.",
-  "empiricalVerification": "Run preflight.spec.ts (in-flight materialization and replacement cases). Run producer-handoff-reuse.spec.ts for the real same-command handoff with an unchanged analysis epoch.",
+  "counterexamples": "Late-receipt removes three guards together; never infer that each is necessary. A producer graph with a failed or copied receipt must be rejected. Skipping mirror publication or accepting changed declarations also breaks the consumer contract.",
+  "empiricalVerification": "Run preflight.spec.ts (in-flight materialization and replacement cases). Run producer-handoff-reuse.spec.ts for the real same-command handoff with an unchanged analysis epoch. Use daemon-consumer.spec.ts to challenge the generation, mirror contents and one-time handoff. Run mixed-svelte-producers.spec.ts to check the built CLI prepares consumers in the daemon and repairs missing output on a later command. The producer reuse witness checks pre-build mapping eligibility. Receipt issue still observes the post-build mapping independently.",
   "driftReview": {
-    "baseline": "a1dd98d90fa0b4f3e7b95834f18f9ce3e4c8c2b1",
-    "committedSourceHash": "082e96d73615eead037ef60d6544a88a305d5b9b4c4707da039b3501fe1ef7db",
-    "sourceHash": "0489cf5a1c0ad96f1c38cd7b463d8f2e979b5c1c6b926805949d1e453121ba88",
-    "modelHash": "81edc03fc10a69ab23efac09c3764e20433751922417dc811d33af6ebbb583f9"
+    "baseline": "57261cbdf7f2e10dbd2a3043a1f2eaa68b5eacdb",
+    "committedSourceHash": "e83bcb88c31034e2eb36a240ebcfc33403bebf7b565ebb789c0727b1fbf9dd85",
+    "sourceHash": "e83bcb88c31034e2eb36a240ebcfc33403bebf7b565ebb789c0727b1fbf9dd85",
+    "modelHash": "a96a8966688c2d5019be0ef9291b9af2066710dbccc4b35d0d90f87882f75971"
   }
 }

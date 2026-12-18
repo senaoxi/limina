@@ -10,6 +10,7 @@ import {
   hasActivePathBindingReplay,
   PathBindingReplay,
 } from '#utils/path-binding';
+import { residentAnalysis } from '#utils/resident-analysis';
 import { currentProfile } from '../../application/analysis/observability';
 import { summarizeCompilationObligation } from '../../domain/analysis/native-obligation';
 import { collectFrameworkExecutionInputs } from '../analysis-cache/framework-execution-inputs';
@@ -390,9 +391,21 @@ function processFrameworkSource(options: FrameworkSourceOptions): void {
         const toolchain = resolveSvelteSemanticToolchain(
           semantic.packageRootDir,
         );
+        const cache = options.context.projectDependencyCaches.analysisCache;
         const componentRequests =
           options.context.importAnalysis.observeSvelteNativeComponentRequests?.(
             semantic,
+            cache?.allowResidentReuse &&
+              residentAnalysis() &&
+              !options.context.config.virtualFiles?.size &&
+              options.context.svelteConsumerView.checkFiles.has(
+                semantic.resolverConfigPath,
+              )
+              ? {
+                  analysis: cache,
+                  boundary: options.context.workspaceSourceBoundary.identity,
+                }
+              : undefined,
           ) ?? observeSvelteNativeComponentRequests(semantic, toolchain);
         for (const request of componentRequests) {
           const target = createSvelteModuleTarget(

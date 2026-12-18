@@ -1,4 +1,6 @@
 import * as evidenceBudget from '#utils/evidence-budget';
+import { withRequestSignal } from '#utils/request-signal';
+import { ResidentAnalysis } from '#utils/resident-analysis';
 import { workflowMode } from '#utils/workflow-mode';
 import { fileURLToPath } from 'node:url';
 import { expect, it, vi } from 'vitest';
@@ -15,17 +17,25 @@ import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { materializePagedAnalysisSnapshot } from '../core/analysis-cache/paged-analysis-records';
 import { analysisRecordEntries } from '../core/analysis-cache/record-iteration';
+import {
+  readVerifiedRecords,
+  stageResidentPublication,
+} from '../core/analysis-cache/resident-block';
+import * as residentData from '../core/analysis-cache/resident-data';
 import { openStoredAnalysisSnapshot } from '../core/analysis-cache/snapshot-paged-reader';
 import { emptySnapshot } from '../core/analysis-cache/snapshot-records';
 import { hasStoredNativeBindings } from '../core/analysis-cache/snapshot-schema';
 import {
   ANALYSIS_STORAGE,
   type AnalysisBlockReference,
+  captureProjectBlocks,
+  checkBlockDigest,
   emptyRecords,
   encodeAnalysisBlocks,
   encodeScopedAnalysisBlocks,
 } from '../core/analysis-cache/snapshot-shards';
 import { refreshStoredStartup } from '../core/analysis-cache/snapshot-startup';
+import * as validation from '../core/analysis-cache/snapshot-validation';
 
 function stored(
   snapshot: AnalysisSnapshot,
@@ -152,6 +162,97 @@ it('keeps admitted bytes readable and keeps an exposed row after unrelated scope
   } finally {
     producer.dispose();
     invocation.dispose();
+  }
+});
+
+it('reuses only local structure when the decoded page cannot stay resident', () => {
+  const cache = new ResidentAnalysis(() => {});
+  const snapshot = emptySnapshot('identity', 'config-version');
+  const filePath = fileURLToPath(import.meta.url);
+  snapshot.importers.main = {
+    contextId: 'main',
+    filePath,
+    sourceVersion: 'v1',
+    membershipVersion: 'm'.repeat(40 * 1024),
+    environmentVersion: 'e',
+    queryIds: [],
+    coverage: 'unknown',
+    facts: {},
+    occurrences: [],
+    dependencies: [],
+  };
+  const fixture = stored(snapshot);
+  const detach = vi
+    .spyOn(residentData, 'detachResidentData')
+    .mockReturnValue(undefined);
+  const validate = vi.spyOn(validation, 'hasValidSnapshotRecords');
+  try {
+    const first = cache.run(fixture.open)!;
+    expect(first.importers.main!.sourceVersion).toBe('v1');
+    expect(validate).toHaveBeenCalled();
+    validate.mockClear();
+    const second = cache.run(fixture.open)!;
+    expect(second.importers.main).toStrictEqual(first.importers.main);
+    expect(second.importers.main).not.toBe(first.importers.main);
+    expect(validate).not.toHaveBeenCalled();
+    for (const bytes of fixture.disk.values()) bytes.fill(0);
+    expect(() => cache.run(fixture.open)).toThrow();
+    snapshot.importers.main!.queryIds = ['absent'];
+    expect(cache.run(stored(snapshot).open)).toBeUndefined();
+    expect(validate).toHaveBeenCalled();
+    cache.clear();
+    snapshot.importers.main!.queryIds = [];
+    validate.mockClear();
+    expect(cache.run(stored(snapshot).open)).toBeDefined();
+    expect(validate).toHaveBeenCalled();
+  } finally {
+    validate.mockRestore();
+    detach.mockRestore();
+  }
+});
+
+it('rechecks ledger joins for an unchanged project when a detached copy is unavailable', () => {
+  const cache = new ResidentAnalysis(() => {});
+  const filePath = fileURLToPath(import.meta.url);
+  const open = (version: string) => {
+    const blocks = [
+      ...encodeScopedAnalysisBlocks({
+        projectScopes: ['project'],
+        readScope(scope) {
+          const rows = emptyRecords();
+          if (scope === null)
+            rows.inputs.external = { kind: 'content', path: filePath, version };
+          else
+            rows.importers.main = {
+              contextId: 'project',
+              filePath,
+              sourceVersion: 'source',
+              membershipVersion: 'members'.repeat(6000),
+              environmentVersion: 'environment',
+              queryIds: [],
+              coverage: 'unknown',
+              facts: {},
+              occurrences: [],
+              dependencies: [{ inputId: 'external', expectedVersion: 'v1' }],
+            };
+          return rows;
+        },
+      }),
+    ];
+    return cache.run(
+      stored(emptySnapshot('identity', 'config-version'), undefined, blocks)
+        .open,
+    );
+  };
+  const detach = vi
+    .spyOn(residentData, 'detachResidentData')
+    .mockReturnValue(undefined);
+  try {
+    expect(open('v1')).toBeDefined();
+    expect(open('v2')).toBeUndefined();
+    expect(open('v1')).toBeDefined();
+  } finally {
+    detach.mockRestore();
   }
 });
 
@@ -299,3 +400,158 @@ it.each([false, true])(
     expect(() => open('ledger')).toThrow('Duplicate analysis record');
   },
 );
+
+function stageScopes(cache: ResidentAnalysis, signal?: AbortSignal) {
+  const filePath = fileURLToPath(
+    new URL('shared%20%23输入.ts', import.meta.url),
+  );
+  const shared = { path: filePath, kind: 'content' as const, version: 'v1' };
+  const scopes = ['zeta', 'alpha'];
+  return cache.run(() => {
+    const staged = stageResidentPublication()!;
+    try {
+      const blocks = captureProjectBlocks(
+        {
+          projectScopes: scopes,
+          readScope(scope) {
+            const rows = emptyRecords();
+            if (scope === null) return rows;
+            rows.inputs.shared = shared;
+            rows.inputs[scope] = {
+              ...shared,
+              path: fileURLToPath(new URL(`${scope}.ts`, import.meta.url)),
+            };
+            rows.files[filePath] = {
+              version: 1,
+              compilerVersion: 'compiler',
+              filePath,
+              sourceVersion: 'source',
+              physicalVersion: 'physical',
+              externalModule: true,
+              declaration: false,
+              containsJsx: false,
+              noDefaultLib: false,
+              jsxRuntime: undefined,
+              requests: [],
+              libraries: [],
+            };
+            return rows;
+          },
+        },
+        (block, rows) => {
+          staged.capture(block, rows!);
+          return block;
+        },
+      );
+      const stagedBytes = cache.status().stagedBytes!;
+      expect(stagedBytes).toBeGreaterThan(0);
+      expect(cache.status().entries).toBe(0);
+      shared.version = 'producer-released';
+      if (signal) withRequestSignal(signal, () => staged.commit());
+      else staged.commit();
+      // The staging estimate includes path indexes.
+      expect(cache.status().bytes).toBeLessThanOrEqual(stagedBytes);
+      return blocks;
+    } finally {
+      staged.close();
+    }
+  }, 'publication');
+}
+
+it('discards the staged publication when cancellation reaches the commit boundary', () => {
+  const cache = new ResidentAnalysis(() => {});
+  stageScopes(cache, AbortSignal.abort());
+  expect(cache.status()).toMatchObject({
+    entries: 0,
+    bytes: 0,
+    stagedBytes: 0,
+  });
+});
+
+it('matches the physical decoder across shared inputs and reloads only the evicted page', () => {
+  const cache = new ResidentAnalysis(() => {});
+  const blocks = stageScopes(cache);
+  expect(blocks).toHaveLength(3);
+  expect(cache.status()).toMatchObject({ entries: 3, stagedBytes: 0 });
+  const read = () =>
+    blocks.map(({ reference, bytes }) => {
+      checkBlockDigest(reference, bytes);
+      return readVerifiedRecords(reference, bytes);
+    });
+  const independent = read();
+  const shared = cache.run(read);
+  expect(shared).toStrictEqual(independent);
+  for (const [index, page] of shared.entries()) {
+    expect(Object.keys(page.inputs)).toEqual(
+      Object.keys(independent[index]!.inputs),
+    );
+    if (!page.inputs.shared) {
+      continue;
+    }
+
+    expect(page.inputs.shared.version).toBe('v1');
+    expect(Object.isFrozen(page.inputs.shared)).toBe(true);
+  }
+  expect(cache.status()).toMatchObject({ hits: 3, misses: 0 });
+  cache.run(() => {
+    for (const { reference, bytes } of blocks.slice(1)) {
+      checkBlockDigest(reference, bytes);
+      readVerifiedRecords(reference, bytes);
+    }
+  }, 'publication');
+  expect(cache.status()).toMatchObject({ entries: 2, evictions: 1 });
+  expect(cache.run(read)).toStrictEqual(independent);
+  expect(cache.status()).toMatchObject({ entries: 3, misses: 1, evictions: 1 });
+  const hits = cache.status().hits!;
+  expect(cache.run(read)).toStrictEqual(independent);
+  expect(cache.status()).toMatchObject({ hits: hits + 3, misses: 1 });
+  cache.clear();
+  expect(cache.status().bytes).toBe(0);
+  expect(cache.run(read)).toStrictEqual(independent);
+});
+
+it('shares a large immutable page across identical publications and reopens after eviction', () => {
+  const cache = new ResidentAnalysis(() => {});
+  const scope = fileURLToPath(new URL('项目/tsconfig.json', import.meta.url));
+  const rows = emptyRecords();
+  const longText = 'x'.repeat(40 * 1024);
+  rows.inputs.source = { path: scope, kind: 'content', version: longText };
+  const publish = () =>
+    cache.run(() => {
+      const staged = stageResidentPublication()!;
+      try {
+        const blocks = captureProjectBlocks(
+          {
+            projectScopes: [scope],
+            readScope: (key) => (key === null ? emptyRecords() : rows),
+          },
+          (block, records) => {
+            staged.capture(block, records!);
+            return block;
+          },
+        );
+        const reserved = cache.status().stagedBytes!;
+        staged.commit();
+        return { reserved, blocks };
+      } finally {
+        staged.close();
+      }
+    });
+  const { blocks, reserved } = publish();
+  expect(reserved).toBeGreaterThan(0);
+  expect(publish().reserved).toBe(0);
+  rows.inputs.source.version = 'replaced';
+  const read = () =>
+    blocks.map(({ reference, bytes }) => {
+      checkBlockDigest(reference, bytes);
+      return readVerifiedRecords(reference, bytes);
+    });
+  const expected = read();
+  expect(
+    expected.some((page) => page.inputs.source?.version === longText),
+  ).toBe(true);
+  expect(cache.run(read)).toStrictEqual(expected);
+  cache.clear();
+  expect(cache.run(read)).toStrictEqual(expected);
+  expect(cache.run(read)).toStrictEqual(expected);
+});

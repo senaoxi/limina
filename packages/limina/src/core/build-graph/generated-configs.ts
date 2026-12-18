@@ -5,7 +5,6 @@ import { compareCodeUnits } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import { createGeneratedCompilerOptionOverrides } from './compiler-overrides';
-import { readGraphRules } from './generated/config-readers';
 import {
   createRelativePath,
   getGeneratedOutDir as getGeneratedOutDirectory,
@@ -40,9 +39,6 @@ function createDtsLiminaOptions(
     checker: project.checkerName,
     sourceConfig: createRelativePath(project.dtsConfigPath, project.configPath),
   };
-  if (project.graphRules.length > 0) {
-    options.graphRules = project.graphRules;
-  }
   return options;
 }
 
@@ -257,11 +253,6 @@ function createGeneratedSolutionConfig(options: {
       options.solution.configPath,
     ),
   };
-  const graphRules = readGraphRules(
-    options.config,
-    options.solution.configPath,
-  );
-  if (graphRules.length > 0) liminaOptions.graphRules = graphRules;
   return {
     $schema: createLiminaTsconfigSchemaPath(
       options.config.rootDir,

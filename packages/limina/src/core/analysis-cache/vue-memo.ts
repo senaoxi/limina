@@ -24,6 +24,7 @@ function freezeData(data: readonly unknown[]): void {
 }
 
 export class VueAnalysisMemo {
+  readonly #decodedNodes = new WeakMap<object, unknown>();
   readonly #identities = new Map<
     VueProjectSemanticIdentity,
     QualifiedIdentity
@@ -37,7 +38,7 @@ export class VueAnalysisMemo {
     kind: K,
     record: VueQueryRecord,
   ): VueQueryResults[K] | undefined {
-    const result = decodeVueQuery(kind, record.data);
+    const result = decodeVueQuery(kind, record.data, this.#decodedNodes);
     if (result !== undefined) {
       if (!isDecodedRecord(record.data)) freezeData(record.data);
       Object.freeze(record);

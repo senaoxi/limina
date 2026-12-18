@@ -1,0 +1,97 @@
+name: Ecosystem CI trigger
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  request:
+    if: >-
+      github.repository == 'senaoxi/limina' && github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/ecosystem-ci')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: write
+    outputs:
+      candidate: ${{ steps.command.outputs.candidate }}
+      project: ${{ steps.command.outputs.project }}
+      comment: ${{ steps.command.outputs.comment }}
+    steps:
+      # Both jobs with write access use only event and API data. Never check out the PR here.
+      - id: command
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          command=$(jq -r '.comment.body | split("\n")[0] | sub("\\s+$"; "")' "$GITHUB_EVENT_PATH")
+          case "$command" in
+            '/ecosystem-ci'|'/ecosystem-ci run') project=all ;;
+            '/ecosystem-ci run pnpm'|'/ecosystem-ci run astro'|'/ecosystem-ci run xyflow'|'/ecosystem-ci run typescript')
+              project=${command##* } ;;
+            *) exit 0 ;;
+          esac
+
+          repo="repos/$GITHUB_REPOSITORY"
+          actor=$(jq -r '.comment.user.login' "$GITHUB_EVENT_PATH")
+          number=$(jq -r '.issue.number' "$GITHUB_EVENT_PATH")
+          comment=$(jq -r '.comment.id' "$GITHUB_EVENT_PATH")
+          created=$(jq -er '.comment.created_at' "$GITHUB_EVENT_PATH")
+          reaction="$repo/issues/comments/$comment/reactions"
+          if ! gh api "$repo/collaborators/$actor/permission" | jq -e '.user.permissions.triage == true' >/dev/null; then
+            gh api "$reaction" -f content=-1
+            exit 1
+          fi
+
+          pr=$(gh api "$repo/pulls/$number")
+          sha=$(jq -er 'select(.state == "open") | .head.sha | select(test("^[0-9a-f]{40}$"))' <<< "$pr")
+          updated=$(jq -er '.updated_at' <<< "$pr")
+          committed=$(gh api "$repo/commits/$sha" | jq -er '.commit.committer.date')
+          if [[ "$committed" > "$created" || "$updated" > "$created" ]]; then
+            gh api "$repo/issues/$number/comments" -f body='The PR changed after the command. Review the latest head and post `/ecosystem-ci run` again.'
+            exit 1
+          fi
+
+          gh api "$reaction" -f content=+1
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          id=$(gh api "$repo/issues/$number/comments" -f body="⏳ [Ecosystem CI]($url) · $project · $sha" | jq -er '.id')
+          printf 'candidate=%s\nproject=%s\ncomment=%s\n' "$sha" "$project" "$id" >> "$GITHUB_OUTPUT"
+
+  run:
+    needs: request
+    if: needs.request.outputs.candidate != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ecosystem-ci.yml
+    with:
+      candidate: ${{ needs.request.outputs.candidate }}
+      project: ${{ needs.request.outputs.project }}
+
+  report:
+    needs: [request, run]
+    if: always() && needs.request.result == 'success' && needs.request.outputs.comment != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      issues: write
+    steps:
+      - name: Update the PR with the tested commit and suite results
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMENT: ${{ needs.request.outputs.comment }}
+          SHA: ${{ needs.request.outputs.candidate }}
+          RESULT: ${{ needs.run.result }}
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          rows=$(gh api "$repo/actions/runs/$GITHUB_RUN_ID/jobs" | jq -r '
+            .jobs[] | select(.name | contains("Compatibility (")) |
+            "- [\(.name | split(" / ") | last)](\(.html_url)) · \(.conclusion // .status)"')
+          gh api "$repo/issues/comments/$COMMENT" -X PATCH -f body="[Ecosystem CI]($url) · $RESULT · $SHA
+
+          $rows"

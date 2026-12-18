@@ -21,6 +21,7 @@ import path from 'pathe';
 import { currentProfile } from '../application/analysis/observability';
 import { hasCode, readExactly } from '../core/analysis-cache/evidence-spool-io';
 import { analysisHash } from '../core/analysis-cache/identity';
+import type { ResidentPublication } from '../core/analysis-cache/resident-block';
 import type { SnapshotPublication } from '../core/analysis-cache/snapshot-records';
 import {
   ANALYSIS_STORAGE,
@@ -263,7 +264,91 @@ export class AnalysisCacheBlocks {
       block.bytes,
     );
   }
-  async write(snapshot: SnapshotPublication): Promise<{
+  stage(
+    snapshot: SnapshotPublication,
+    staged?: ResidentPublication,
+  ): {
+    index: AnalysisSnapshotIndex;
+    blocks: Map<string, Buffer>;
+  } {
+    const header = structuredClone(snapshot.header);
+    const configModules = structuredClone(snapshot.configModules);
+    const pendingBlocks = new Map<string, Buffer>();
+    const blocks = captureProjectBlocks(snapshot, (block, rows) => {
+      const { reference, bytes } = block;
+      if (rows) staged?.capture(block, rows);
+      if (!this.#hasContent(reference)) {
+        pendingBlocks.set(reference.digest, Buffer.from(bytes));
+      }
+      return reference;
+    });
+    return {
+      index: {
+        header,
+        configModules,
+        storage: { version: ANALYSIS_STORAGE, blocks },
+      },
+      blocks: pendingBlocks,
+    };
+  }
+  async writePreparedBlocks(
+    index: AnalysisSnapshotIndex,
+    pendingBlocks: ReadonlyMap<string, Uint8Array>,
+    readBlock?: (digest: string, size: number) => Promise<Buffer>,
+  ): Promise<{
+    writtenBytes: number;
+    writtenPaths: readonly string[];
+  }> {
+    let writtenBytes = 0;
+    const writtenPaths: string[] = [];
+    try {
+      for (const reference of index.storage.blocks) {
+        if (this.#hasContent(reference)) continue;
+        const raw =
+          pendingBlocks.get(reference.digest) ??
+          (await readBlock?.(reference.digest, reference.bytes));
+        if (raw === undefined) {
+          throw new Error(
+            `Missing prepared analysis block ${reference.digest}.`,
+          );
+        }
+        const bytes = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+        if (
+          readBlock &&
+          (bytes.length !== reference.bytes ||
+            analysisBlockDigest(bytes) !== reference.digest)
+        )
+          throw new Error(
+            `Invalid prepared analysis block ${reference.digest}.`,
+          );
+        const targetPath = this.#path(reference);
+        const reservation =
+          workflowMode() === 'active'
+            ? reserveEvidenceBytes('buffer', 2 * reference.bytes)
+            : undefined;
+        try {
+          try {
+            writeImmutableBlock(this.#namespace, targetPath, bytes);
+          } catch (error) {
+            if (isErrnoError(error)) throw new CacheStorageWriteError(error);
+            throw error;
+          }
+          writtenPaths.push(targetPath);
+          writtenBytes += reference.bytes;
+        } finally {
+          reservation?.release();
+        }
+      }
+      return { writtenBytes, writtenPaths };
+    } catch (error) {
+      this.rollbackWrittenBlocks(writtenPaths);
+      throw error;
+    }
+  }
+  async write(
+    snapshot: SnapshotPublication,
+    staged?: ResidentPublication,
+  ): Promise<{
     index: AnalysisSnapshotIndex;
     writtenBytes: number;
     writtenPaths: readonly string[];
@@ -284,7 +369,9 @@ export class AnalysisCacheBlocks {
           }
         : undefined;
     try {
-      const blocks = captureProjectBlocks(snapshot, ({ reference, bytes }) => {
+      const blocks = captureProjectBlocks(snapshot, (block, rows) => {
+        const { reference, bytes } = block;
+        if (rows) staged?.capture(block, rows);
         if (proposal !== undefined) {
           proposal.storage.blocks.push({
             scope: reference.scope,

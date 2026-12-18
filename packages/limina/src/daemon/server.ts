@@ -1,0 +1,535 @@
+import {
+  CallerEnvironmentRequired,
+  missingCallerEnvironment,
+} from '#utils/request-signal';
+import { createRequire } from 'node:module';
+import { createServer, type Socket } from 'node:net';
+import { runWithProfile } from '../application/analysis/observability';
+import { LiminaStructuredError } from '../check-reporting/errors';
+import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
+import { DaemonComputeService } from './compute-service';
+import {
+  callerIdentity,
+  claimEndpoint,
+  endpoint,
+  handshakeTimeoutMs,
+  newToken,
+  protocol,
+} from './endpoint';
+import { type ExitReason, type IncompatibleTrigger, lastExit } from './exit';
+import { prepareReply } from './ipc-profile';
+import { type Message, messages, type PrepareRequest, send } from './protocol';
+import { DaemonRuntimeMonitor } from './runtime-monitor';
+import { WorkspaceSession } from './session';
+
+function readPositiveMs(raw: string | undefined, fallback: number): number {
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+const defaultIdleMs = 3 * 60 * 60 * 1000;
+const defaultIdleCheckMs = 60_000;
+const location = endpoint(process.argv[2]!);
+const token = newToken();
+const monitor = new DaemonRuntimeMonitor(location.root, {
+  observeToolchains: true,
+});
+const address = location.address(token);
+const version = createRequire(import.meta.url)('limina/package.json').version;
+const idleMs = readPositiveMs(
+  process.env.LIMINA_DAEMON_IDLE_TIMEOUT_MS,
+  defaultIdleMs,
+);
+const idleCheckMs = readPositiveMs(
+  process.env.LIMINA_DAEMON_IDLE_CHECK_MS,
+  defaultIdleCheckMs,
+);
+const previousExit = lastExit(location);
+
+let computeService: DaemonComputeService;
+const session = new WorkspaceSession((file) => {
+  computeService?.onWorkspaceInvalidated(file);
+});
+computeService = new DaemonComputeService({
+  monitor,
+  onIncompatible: (trigger) => {
+    shutdown('incompatible', trigger);
+  },
+  root: location.root,
+  session,
+});
+
+const state = {
+  active: false,
+  clients: 0,
+  draining: undefined as ExitReason | undefined,
+  drainingTrigger: undefined as IncompatibleTrigger | undefined,
+  lastRunMs: 0,
+  release: undefined as Awaited<ReturnType<typeof claimEndpoint>>,
+  queued: 0,
+  requests: 0,
+  stopping: false,
+  tail: Promise.resolve(),
+};
+
+const server = createServer(async (socket) => {
+  socket.on('error', () => socket.destroy());
+  try {
+    await serve(socket);
+  } catch {
+    if (socket.writable) {
+      send(socket, {
+        kind: 'failed',
+        message: 'Daemon connection failed.',
+      });
+    }
+  } finally {
+    socket.end();
+  }
+});
+
+const idle = setTimeout(() => {
+  if (state.clients) idle.refresh();
+  else shutdown('idle');
+}, idleMs).unref();
+
+const idleCheck = setInterval(() => {
+  if (state.clients || state.active || state.stopping || state.draining) return;
+  const trigger = monitor.checkIdle();
+  if (trigger !== undefined) shutdown('incompatible', trigger);
+}, idleCheckMs).unref();
+
+async function shutdown(
+  reason: ExitReason,
+  trigger?: IncompatibleTrigger,
+): Promise<void> {
+  if (state.draining === undefined) {
+    state.draining = reason;
+    state.drainingTrigger = reason === 'incompatible' ? trigger : undefined;
+  }
+  if (state.clients || state.stopping) return;
+  state.stopping = true;
+  clearTimeout(idle);
+  clearInterval(idleCheck);
+  monitor.close();
+  server.close(() => session.close());
+  computeService.close();
+  // An interrupted release leaves a dead record for the next starter. Never
+  // unlink an owner from an exit callback after losing exclusion.
+  try {
+    await state.release?.(state.draining, state.drainingTrigger);
+  } catch {
+    process.exitCode = 1;
+  }
+}
+
+function status() {
+  const { rss, heapUsed, external } = process.memoryUsage();
+  return {
+    ...session.status(),
+    ...computeService.status(),
+    active: state.active,
+    drainReason: state.draining,
+    draining: Boolean(state.draining),
+    lastExit: previousExit,
+    lastRunMs: state.lastRunMs,
+    memory: { heapUsed, external },
+    pid: process.pid,
+    protocol,
+    queued: state.queued,
+    requests: state.requests,
+    root: location.root,
+    running: true,
+    uptime: process.uptime(),
+    rss,
+    version,
+  };
+}
+
+async function runSerializedCommand(
+  socket: Socket,
+  signal: AbortSignal,
+  operation: (queueUs: number) => Promise<void>,
+): Promise<void> {
+  let isWaiting = true;
+  const leaveQueue = () => {
+    if (isWaiting) state.queued--;
+    isWaiting = false;
+  };
+  const onAbort = () => leaveQueue();
+  signal.addEventListener('abort', onAbort, { once: true });
+  state.queued++;
+  const previous = state.tail;
+  const next = Promise.withResolvers<void>();
+  state.tail = next.promise;
+  const queuedAt = performance.now();
+  await previous;
+  try {
+    leaveQueue();
+    if (signal.aborted || socket.destroyed) return;
+    state.active = true;
+    state.requests++;
+    const began = performance.now();
+    try {
+      const runtimeMismatch = monitor.checkProcessRuntime();
+      if (runtimeMismatch !== undefined) {
+        await shutdown('incompatible', runtimeMismatch);
+        throw new Error('Daemon runtime changed while waiting.');
+      }
+      await operation(Math.round((began - queuedAt) * 1000));
+    } finally {
+      state.lastRunMs = performance.now() - began;
+      state.active = false;
+      signal.removeEventListener('abort', onAbort);
+      idle.refresh();
+    }
+  } finally {
+    next.resolve();
+  }
+}
+
+async function handlePrepare(options: {
+  id: string;
+  ownedSnapshots: Set<string>;
+  reply: (response: Message) => void;
+  request: PrepareRequest;
+  signal: AbortSignal;
+  socket: Socket;
+}): Promise<void> {
+  const { id, ownedSnapshots, request, signal, socket } = options;
+  try {
+    const response = await computeService.prepare(request, signal);
+    if (signal.aborted || !socket.writable) {
+      computeService.releaseSnapshot(response.snapshotId, true);
+      return;
+    }
+    if (response.dependencyGraph === undefined) {
+      ownedSnapshots.add(response.snapshotId);
+    }
+    options.reply({ id, kind: 'prepared', response });
+  } catch (error) {
+    if (signal.aborted || !socket.writable) return;
+    options.reply({
+      id,
+      kind: 'failed',
+      message: error instanceof Error ? error.message : String(error),
+      ...(error instanceof AnalysisInputDriftError && {
+        driftPath: error.inputPath,
+      }),
+      ...(error instanceof LiminaStructuredError && {
+        structuredIssues: error.issues,
+      }),
+    });
+  }
+}
+
+async function dispatchComputeMessage(options: {
+  controller: AbortController;
+  message: Message;
+  ownedSnapshots: Set<string>;
+  respond: (response: Message) => void;
+  socket: Socket;
+}): Promise<void> {
+  const { controller, message, ownedSnapshots, socket } = options;
+  if (message.kind === 'prepare') {
+    await handlePrepare({
+      id: message.id,
+      ownedSnapshots,
+      reply: options.respond,
+      request: message.request,
+      signal: controller.signal,
+      socket,
+    });
+    return;
+  }
+  const reply = (response: Message) => {
+    if (socket.writable && !controller.signal.aborted)
+      options.respond(response);
+  };
+  try {
+    const target = 'request' in message ? message.request : message;
+    if (
+      'snapshotId' in target &&
+      target.snapshotId !== undefined &&
+      !ownedSnapshots.has(target.snapshotId)
+    ) {
+      throw new Error('Daemon snapshot is not owned by this connection.');
+    }
+    switch (message.kind) {
+      case 'bind-workspace': {
+        const response = await computeService.bindWorkspace(
+          message.request,
+          controller.signal,
+        );
+        if (response.reset) ownedSnapshots.clear();
+        reply({ id: message.id, kind: 'workspace-bound', response });
+        break;
+      }
+      case 'validate-workspace': {
+        await computeService.validateWorkspace(controller.signal);
+        reply({ id: message.id, kind: 'workspace-validated' });
+        break;
+      }
+      case 'request-governance-task': {
+        const response = await computeService.requestGovernanceTask(
+          message.request,
+          controller.signal,
+        );
+        if (response.kind === 'skip') {
+          reply({
+            dataVersion: response.dataVersion,
+            id: message.id,
+            kind: 'governance-task-skip',
+            ...(response.summary !== undefined && {
+              summary: response.summary,
+            }),
+            ...(response.telemetry !== undefined && {
+              telemetry: response.telemetry,
+            }),
+          });
+        } else {
+          reply({
+            dataVersion: response.dataVersion,
+            id: message.id,
+            kind: 'governance-task-execute',
+            ...(response.payload !== undefined && {
+              payload: response.payload,
+            }),
+            ...(response.reuseClientData !== undefined && {
+              reuseClientData: response.reuseClientData,
+            }),
+            ...(response.telemetry !== undefined && {
+              telemetry: response.telemetry,
+            }),
+          });
+        }
+        break;
+      }
+      case 'report-governance-task': {
+        const isAccepted = computeService.reportGovernanceTask(message.request);
+        reply({
+          accepted: isAccepted,
+          id: message.id,
+          kind: 'governance-task-reported',
+        });
+        break;
+      }
+      case 'prepare-consumer': {
+        const response = await computeService.prepareConsumer(
+          message.request,
+          controller.signal,
+        );
+        if (!('unavailable' in response)) {
+          ownedSnapshots.delete(message.request.snapshotId);
+          ownedSnapshots.add(response.snapshotId);
+        }
+        reply({ id: message.id, kind: 'consumer-prepared', response });
+        break;
+      }
+      case 'materialize-artifacts': {
+        const response = await computeService.materializeArtifacts(
+          message.request,
+          controller.signal,
+        );
+        reply({ id: message.id, kind: 'artifacts-materialized', response });
+        break;
+      }
+      case 'open-facts': {
+        const manifest = await computeService.openFacts(
+          message.request,
+          controller.signal,
+        );
+        reply({ id: message.id, kind: 'fact-manifest', manifest });
+        break;
+      }
+      case 'read-fact-page': {
+        const response = computeService.readFactPage(message.request);
+        reply({ id: message.id, kind: 'fact-page', response });
+        break;
+      }
+      case 'validate-facts': {
+        await computeService.validateFacts(message.request, controller.signal);
+        reply({ id: message.id, kind: 'facts-validated' });
+        break;
+      }
+      case 'verify-execution': {
+        const response = await computeService.verifyExecution(message.request);
+        reply({ id: message.id, kind: 'verify-execution-result', response });
+        break;
+      }
+      case 'validate-inputs': {
+        const responses = await computeService.validateInputs(
+          message.request,
+          message.peers,
+        );
+        reply({ id: message.id, kind: 'validate-inputs-result', responses });
+        break;
+      }
+      case 'read-publication': {
+        const bytes = computeService.readPublication(message.request);
+        reply({ id: message.id, kind: 'publication-chunk', bytes });
+        break;
+      }
+      case 'commit-publication': {
+        const isRetained = computeService.commitPublication(message);
+        reply({ id: message.id, kind: 'committed', retained: isRetained });
+        break;
+      }
+      case 'release-snapshot': {
+        ownedSnapshots.delete(message.snapshotId);
+        computeService.releaseSnapshot(message.snapshotId, false);
+        break;
+      }
+    }
+  } catch (error) {
+    reply({
+      id: 'id' in message ? message.id : undefined,
+      kind: 'failed',
+      message: error instanceof Error ? error.message : String(error),
+      ...(error instanceof AnalysisInputDriftError && {
+        driftPath: error.inputPath,
+      }),
+      ...(error instanceof LiminaStructuredError && {
+        structuredIssues: error.issues,
+      }),
+    });
+  }
+}
+
+async function serve(socket: Socket) {
+  socket.setTimeout(handshakeTimeoutMs, () => socket.destroy());
+  const input = messages(socket);
+  const hello = (await input.next()).value;
+  if (
+    hello?.kind !== 'hello' ||
+    hello.root !== location.root ||
+    hello.protocol !== protocol
+  ) {
+    send(socket, { kind: 'incompatible' });
+    return;
+  }
+  if (hello.operation === 'status') {
+    send(socket, { kind: 'status', status: status() });
+    return;
+  }
+  if (hello.operation === 'stop') {
+    if (state.clients) {
+      send(socket, { kind: 'busy' });
+      return;
+    }
+    await shutdown('stop');
+    send(socket, { kind: 'stopped' });
+    return;
+  }
+  if (state.stopping || state.draining || hello.operation !== 'compute') {
+    await shutdown('incompatible');
+    send(socket, { kind: 'incompatible' });
+    return;
+  }
+  const runtimeMismatch =
+    monitor.checkClientHello(hello.runtime) ?? monitor.checkProcessRuntime();
+  if (runtimeMismatch !== undefined) {
+    await shutdown('incompatible', runtimeMismatch);
+    send(socket, { kind: 'incompatible' });
+    return;
+  }
+
+  const caller = callerIdentity(location.root);
+  if (
+    hello.caller?.resolution !== caller.resolution ||
+    (hello.caller.cwd !== caller.cwd && !hello.canShareCwd)
+  ) {
+    send(socket, { kind: 'caller-environment' });
+    return;
+  }
+  const hasCallerEnvironment = hello.caller.environment === caller.environment;
+  state.clients++;
+  computeService.setActiveClients(state.clients);
+  const controller = new AbortController();
+  const ownedSnapshots = new Set<string>();
+  const cancel = () =>
+    controller.abort(new Error('Daemon client disconnected.'));
+  socket.once('close', cancel);
+  socket.once('end', cancel);
+  try {
+    send(socket, { kind: 'ready' });
+    const admission = (await input.next()).value;
+    if (admission?.kind !== 'acquire') return;
+    // The handshake deadline must not bound queue time. Keep the permit
+    // through all replans, foreground checker execution and publication.
+    socket.setTimeout(0);
+    const admissionReply = prepareReply(socket, admission);
+    await runSerializedCommand(socket, controller.signal, async (queueUs) => {
+      if (callerIdentity(location.root).resolution !== caller.resolution) {
+        admissionReply.reply({ id: admission.id, kind: 'foreground-required' });
+        return;
+      }
+      try {
+        admissionReply.profile?.metric(
+          'daemon.ipc.acquire.server.queue',
+          ['invocation'],
+          'us',
+          queueUs,
+        );
+        admissionReply.reply({ id: admission.id, kind: 'admitted' });
+        for await (const message of input) {
+          const { profile, reply } = prepareReply(socket, message);
+          if (!controller.signal.aborted) {
+            const dispatch = () =>
+              missingCallerEnvironment.run(
+                hasCallerEnvironment ? undefined : controller,
+                () =>
+                  dispatchComputeMessage({
+                    controller,
+                    message,
+                    ownedSnapshots,
+                    respond: reply,
+                    socket,
+                  }),
+              );
+            if (profile) await runWithProfile(profile, dispatch);
+            else await dispatch();
+          }
+          if (
+            controller.signal.reason instanceof CallerEnvironmentRequired &&
+            socket.writable &&
+            'id' in message &&
+            message.id
+          )
+            reply({ kind: 'foreground-required', id: message.id });
+        }
+      } finally {
+        for (const snapshotId of ownedSnapshots) {
+          computeService.releaseSnapshot(snapshotId, true);
+        }
+      }
+    });
+  } finally {
+    socket.off('close', cancel);
+    socket.off('end', cancel);
+    state.clients--;
+    computeService.setActiveClients(state.clients);
+    if (state.draining) await shutdown(state.draining, state.drainingTrigger);
+  }
+}
+
+server.once('error', () => shutdown('error'));
+server.listen(address, async () => {
+  try {
+    state.release = await claimEndpoint(
+      location,
+      token,
+      process.argv[3] || undefined,
+      process.argv[4]
+        ? Number(process.argv[4])
+        : Date.now() + handshakeTimeoutMs,
+    );
+    if (!state.release) await shutdown('error');
+    if (process.send) process.send(state.release ? 'ready' : 'contended');
+  } catch {
+    await shutdown('error');
+    if (process.send) process.send('unavailable');
+  } finally {
+    if (process.connected) process.disconnect();
+  }
+});

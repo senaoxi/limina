@@ -1,6 +1,6 @@
 import type {
   RegionExcludeConfig,
-  RegionsConfig,
+  RegionScopeConfig,
   ResolvedLiminaInputs,
 } from '#config/runner';
 import { normalizeAbsolutePath, normalizeSlashes } from '#utils/path';
@@ -32,15 +32,15 @@ function normalizeExcludePattern(pattern: string): string {
 }
 
 function regionExclusions(
-  regions: RegionsConfig | undefined,
+  scope: RegionScopeConfig | undefined,
 ): RegionExcludeConfig[] {
-  return regions?.exclude ?? [];
+  return scope?.exclude ?? [];
 }
 
 export function compileExclusionRules(
   config: ResolvedLiminaInputs,
 ): CompiledExclusionRule[] {
-  return regionExclusions(config.scope?.regions).map((entry, index) => ({
+  return regionExclusions(config.regions?.scope).map((entry, index) => ({
     entry,
     index,
     matchers: entry.include.map((pattern) =>
@@ -112,7 +112,7 @@ function validateCandidateMatch(options: {
   });
   if (matches.length < 2) return;
   throw new Error(
-    `Multiple scope.regions.exclude rules match ${options.candidate.kind} ${displayWorkspacePath(options.config.rootDir, options.candidate.rootDir)}.`,
+    `Multiple regions.scope.exclude rules match ${options.candidate.kind} ${displayWorkspacePath(options.config.rootDir, options.candidate.rootDir)}.`,
   );
 }
 
@@ -140,7 +140,7 @@ function validateExclusionRules(options: {
   const unmatched = findUnmatchedRule(options);
   if (unmatched === undefined) return;
   throw new Error(
-    `scope.regions.exclude[${unmatched.index}] does not match an exact governance candidate.`,
+    `regions.scope.exclude[${unmatched.index}] does not match an exact governance candidate.`,
   );
 }
 
@@ -198,7 +198,7 @@ export function excludeTsconfigDescriptors(options: {
   candidates: readonly WorkspaceDescriptorCandidate[];
 }): WorkspaceDescriptorCandidate[] {
   const excluded = new Set(
-    regionExclusions(options.config.scope?.regions)
+    regionExclusions(options.config.regions?.scope)
       .filter((rule) => rule.kind === 'tsconfig')
       .flatMap((rule) =>
         rule.include.map((value) =>

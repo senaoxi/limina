@@ -11,6 +11,7 @@ import type {
   AnalysisSnapshot,
   InputDependency,
 } from './contracts';
+import { profileSnapshot } from './profile-decisions';
 import {
   type AnalysisBlockKind,
   decodeShardPayload,
@@ -433,7 +434,7 @@ function filterLedgerRecords(
  */
 export function captureProjectBlocks<T>(
   source: SnapshotScopes,
-  capture: (block: EncodedBlock) => T,
+  capture: (block: EncodedBlock, rows?: SnapshotRecordGroups) => T,
 ): T[] {
   const emittedInputs = new Set<string>();
   const emittedFiles = new Set<string>();
@@ -450,7 +451,7 @@ export function captureProjectBlocks<T>(
         for (const group of PROJ_GROUPS) proj[group] = projRows[group] as never;
         if (source.resolveInput !== undefined)
           collectProjShardEvidence(proj, source.resolveInput, emittedInputs);
-        capturedProjects.push(capture(encodeShard(scope, 'proj', proj)));
+        capturedProjects.push(capture(encodeShard(scope, 'proj', proj), proj));
       }
       continue;
     }
@@ -463,16 +464,16 @@ export function captureProjectBlocks<T>(
       emittedFiles,
     );
     if (src !== undefined)
-      capturedProjects.push(capture(encodeShard(scope, 'src', src)));
+      capturedProjects.push(capture(encodeShard(scope, 'src', src), src));
     if (proj !== undefined)
-      capturedProjects.push(capture(encodeShard(scope, 'proj', proj)));
+      capturedProjects.push(capture(encodeShard(scope, 'proj', proj), proj));
   }
   const ledger = filterLedgerRecords(
     source.readScope(null, { inputs: emittedInputs, files: emittedFiles }),
     emittedInputs,
     emittedFiles,
   );
-  const capturedLedger = capture(encodeShard(null, 'ledger', ledger));
+  const capturedLedger = capture(encodeShard(null, 'ledger', ledger), ledger);
   return [capturedLedger, ...capturedProjects];
 }
 
@@ -555,16 +556,23 @@ function mergeRecords(target: Records, source: Record<string, unknown>): void {
   }
 }
 
-function readBlock(
+export function checkBlockDigest(
   block: AnalysisBlockReference,
   bytes: Buffer,
-): Record<string, unknown> {
+): void {
   const matches = [
     bytes.length === block.bytes,
-    analysisBlockDigest(bytes) === block.digest,
+    profileSnapshot('snapshot.verify-digest', () =>
+      analysisBlockDigest(bytes),
+    ) === block.digest,
   ];
   if (!matches.every(Boolean))
     throw new Error('Analysis block content changed.');
+}
+export function decodeCheckedBlock(
+  block: AnalysisBlockReference,
+  bytes: Buffer,
+): Record<string, unknown> {
   const raw = decodeShardContainer(bytes);
   return decodeShardPayload(raw, { scope: block.scope, kind: block.kind });
 }
@@ -592,6 +600,10 @@ export interface AnalysisBlockReader {
   readonly root: Record<string, unknown>;
   readonly facts: readonly AnalysisBlockReference[];
   read(reference: AnalysisBlockReference): Record<string, unknown>;
+  withVerifiedBlock<T>(
+    reference: AnalysisBlockReference,
+    decode: (bytes: Buffer) => T,
+  ): T;
 }
 
 export function analysisBlockKey(block: AnalysisBlockReference): string | null {
@@ -630,6 +642,15 @@ export function analysisBlockReader(
     }
   }
 
+  function withVerifiedBlock<T>(
+    block: AnalysisBlockReference,
+    decode: (bytes: Buffer) => T,
+  ): T {
+    return readReserved(block, (bytes) => {
+      checkBlockDigest(block, bytes);
+      return decode(bytes);
+    });
+  }
   const allowedScopes = options?.filter?.scopes;
   return {
     root,
@@ -639,6 +660,11 @@ export function analysisBlockReader(
         scope === null ||
         allowedScopes.has(scope),
     ),
-    read: (block) => readReserved(block, (bytes) => readBlock(block, bytes)),
+    read(block) {
+      return withVerifiedBlock(block, (bytes) =>
+        decodeCheckedBlock(block, bytes),
+      );
+    },
+    withVerifiedBlock,
   };
 }

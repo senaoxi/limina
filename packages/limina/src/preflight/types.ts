@@ -12,7 +12,7 @@ import type { AnalysisBlockReadFilter } from '../core/analysis-cache/snapshot-sh
 import type { LiminaPreflightManager } from './manager';
 
 export interface LiminaPreflightManagerOptions {
-  analysisCache?: boolean | 'read-only';
+  analysisCache?: boolean | 'read-only' | 'detached';
   cacheBlockReadFilter?: AnalysisBlockReadFilter;
   forceAnalysisCache?: boolean;
   config: ResolvedLiminaConfig;

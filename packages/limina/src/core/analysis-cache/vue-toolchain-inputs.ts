@@ -1,13 +1,59 @@
-import type { VueProjectSemanticIdentity } from '#checkers';
+import type {
+  VueProjectSemanticIdentity,
+  VueSemanticToolchain,
+} from '#checkers';
+import { compareCodeUnits } from '#utils/collections';
 import { configFileStamp } from '#utils/config-file-stamp';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { canReuseConfigProjection } from '../../checker/project-base';
+import { isVueCacheTuple } from '../../checker/vue-semantic-compatibility';
 import { readAnalysisRecord } from './analysis-record-origin';
-import type { AnalysisSnapshot } from './contracts';
+import { AnalysisInputDriftError, type AnalysisSnapshot } from './contracts';
+import { analysisHash } from './identity';
 import { inputStat } from './input-state';
 import type { AnalysisInputs } from './inputs';
+import type { NativeAnalysisCache } from './native-cache';
 import { QueryTrace } from './query-trace';
 import { analysisRecordEntries } from './record-iteration';
+
+export function vueConfigProviderBinding(
+  cache: NativeAnalysisCache,
+  toolchain: VueSemanticToolchain,
+  key: string = analysisHash([
+    toolchain.adapter,
+    toolchain.paths,
+    toolchain.versions,
+  ]),
+): string | undefined {
+  if (
+    !isVueCacheTuple(toolchain.versions) ||
+    !canReuseConfigProjection(toolchain.tsModule)
+  )
+    return undefined;
+  return cache.inputs.memoizeObservation(`vue-config-provider:${key}`, () => {
+    let binding: string | undefined;
+    try {
+      const resolver = createRequire(toolchain.paths.vueTsc);
+      const entry = resolver.resolve('vue-tsc');
+      const trace = new QueryTrace(cache.inputs);
+      observeVueToolFile(entry, trace);
+      observeVueTools({ toolchain }, trace);
+      const dependencies = trace.dependencies
+        .values()
+        .toArray()
+        .sort((left, right) => compareCodeUnits(left.inputId, right.inputId));
+      cache.inputs.consume(dependencies);
+      binding = analysisHash([key, dependencies]);
+    } catch (error) {
+      if (error instanceof AnalysisInputDriftError) throw error;
+      // A runnable checker may expose only its binary. Missing implementation
+      // evidence leaves its current configuration parse authoritative.
+    }
+    return binding;
+  });
+}
+
 export function observeVueToolFile(file: string, trace: QueryTrace): void {
   const dependency = trace.inputs.memoizeObservation(`vue-tool:${file}`, () => {
     const beforeStamp = configFileStamp(file);

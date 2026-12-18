@@ -65,8 +65,9 @@ function findBlockedDependency(options: {
       blocker !== undefined &&
       (required.includes(id) ||
         conditional?.test(options.context.options.preflight))
-    )
+    ) {
       return blocker;
+    }
   }
   return missingBlocker;
 }

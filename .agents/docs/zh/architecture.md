@@ -8,7 +8,9 @@
 
 私有根包 `@limina/monorepo` 编排命令与共享工具。在这个 monorepo 中，`packages/limina` 承载公开核心包 `limina`，其中 `src`、`bin`、`schemas`、`fixtures` 和 `integration` 保留内部组织。第二个公开包 `limina-migrate` 位于 `packages/migrate`。发布目标仅为两个包生成的 `dist` 目录。迁移包仅将 `limina` 作为 workspace 开发依赖，构建时内联当前源码中需要的核心实现。两产品仍共享发布版本；发布态 migrate 没有 Limina dependency、peer 或 optional dependency，并显式声明自身运行依赖及能力 peers。核心包不反向依赖迁移包。Workspace 包通过显式映射的 `limina/internal/*` 源码入口消费核心，全部目标直接指向当前 `.ts` 源码文件；不再使用目录通配符映射，以便死代码分析检查内部模块。单文件入口 `limina/internal/flow` 单独映射到 `src/flow.ts`。这些同次发行入口仅供 workspace 使用；核心发布 hook 删除 `./internal` 及全部 `./internal/` 映射，同时保留正常 workers、公开 API、类型与 schema。Migrate 通过此 export map 解析并内联源码模块，不再依赖 migration 专用聚合入口。仅提供 CLI 的迁移包运行 publint 和运行时边界检查，安装后的 CLI 由 tarball smoke 测试覆盖；主包保留针对 TypeScript API 的 ATTW 检查。字段选择与交付验收遵循[依赖放置与打包](./dependency-placement.md)。
 
-其他私有 workspace 包括 `docs`、`smoke`、`packages/build-tools`、`packages/gates`、`packages/evals` 和[框架示例](../../../examples/README.md)。私有 `@limina/gates` 负责仓库的许可证、提交、隐私、发布与 ESLint 检查；根脚本与配置转调其明确入口，见[仓库门禁](./gates.md)。Fixture 仓库保留独立 workspace 清单和 lockfile，不纳入主 workspace。门禁包先于构建工具通过 TypeScript 自举，不调用 Limina。随后 Rolldown 构建产品，再执行治理与消费者检查。工具链与依赖版本由 [technology-stack](./technology-stack.md) 记录。
+其他私有 workspace 包括 `docs`、`smoke`、`packages/build-tools`、`packages/gates`、`packages/evals`、[`packages/ecosystem-ci`](../../../packages/ecosystem-ci/package.json) 和[框架示例](../../../examples/README.md)。私有 `@limina/gates` 负责仓库的许可证、提交、隐私、发布与 ESLint 检查；根脚本与配置转调其明确入口，见[仓库门禁](./gates.md)。门禁包先于构建工具通过 TypeScript 自举，不调用 Limina。随后 Rolldown 构建产品，再执行治理与消费者检查。工具链与依赖版本由 [technology-stack](./technology-stack.md) 记录。
+
+私有包 `@limina/ecosystem-ci` 负责下游夹具的固定版本、场景、安装和 pnpm 产物检查。Limina 将其声明为 workspace 开发依赖，供基准和集成测试使用。夹具仓库保留独立的 workspace 清单和锁文件，不纳入主 workspace。见 [Ecosystem CI](./infrastructure.md#ecosystem-ci)。
 
 根级发布脚本、产品和 build-tools 均通过 dev catalog（`^0.0.4`）消费 registry Logaria，锁定为 0.0.4，不再需要兄弟仓库的 Logaria 构建。包生成器通过 pnpm 解析 catalog，并拒绝不支持的本地协议。
 
@@ -158,7 +160,7 @@ Markdown 页面仅作为组件入口，不含结果载荷。分数和结果文�
 
 录制使用 CLI 的交互式输出。标准输出和标准错误共用 100 列、80 行 PTY，设置 `TERM=xterm-256color`，并清除 CI 和颜色覆盖变量。[终端帧提取](../../../scripts/docs/terminal-frames.ts)使用 xterm 解释光标移动、擦除与折行，并合并间隔不超过 20 ms 的写入。原始采集保留在录制工作区。屏幕帧裁去外围未使用的空白，保留内部空行、缩进、报告边框、诊断和 invocation 查询。回放打完命令后，按录制的帧间隔替换上一屏，最后一帧留在终端中。JSON 记录终端尺寸、工具链版本，以及 CLI、源码和公开输出的哈希。数量、耗时、折行和查询路径对应该次录制。CLI 输出变化时须重新录制。录制覆盖采集时的环境和终端尺寸。
 
-`@xterm/headless` 6.0.0 是仅用于录制的开发依赖，负责解释 VT 终端状态。本地去除转义序列的例程无法保留重绘语义；非正式的本地 VT parser 会增加标准维护负担。2026-10-03 的准入检查发现其 MIT 许可证一致、registry 未标记废弃、6.0.0 为持续维护的 xterm.js 项目的稳定版本，前一周 npm 下载量为 2,001,724，前一月为 6,573,679。其 buffer API 是实验性的，已固定精确版本，升级时须运行终端控制复现并重新采集 CLI 输出。选定的包没有运行时依赖，仅由录制脚本导入，不进入 docs／client 或已发布 CLI 的入口。因此该依赖不适用生产产物体积阈值；记录的屏幕帧数据仍需正常的文档构建与浏览器检查。
+`@xterm/headless` 6.0.0 是文档录制和 [Flow 渲染测试](../../../packages/limina/src/__tests__/flow-terminal.spec.ts)用于解释 VT 终端状态的开发依赖。本地去除转义序列的例程无法保留重绘语义；非正式的本地 VT parser 会增加标准维护负担。2026-10-03 的准入检查发现其 MIT 许可证一致、registry 未标记废弃、6.0.0 为持续维护的 xterm.js 项目的稳定版本，前一周 npm 下载量为 2,001,724，前一月为 6,573,679。其 buffer API 是实验性的，已固定精确版本，升级时须运行终端控制复现并重新采集 CLI 输出。仓库根目录的录制脚本和 Limina 测试通过 catalog 固定同一版本。该包没有运行时依赖，不进入文档客户端、已发布 CLI 入口或公开类型。因此该依赖不适用生产产物体积阈值；记录的屏幕帧数据仍需正常的文档构建与浏览器检查。
 
 ## 文档侧栏
 

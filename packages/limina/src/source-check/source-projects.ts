@@ -4,44 +4,11 @@ import {
   type ProjectInfo,
 } from '#core/import-graph/context';
 import { existsSync } from 'node:fs';
-import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import type { CheckCounter } from '../execution/stats';
-import { createSourceDiagnosticFinding } from './finding-utilities';
 import type { SourceFinding } from './findings';
 import { addProjectOwnerProblems } from './project-owner-findings';
 import type { SourceProjectEntry } from './source-types';
-
-function addProjectLabelFinding(options: {
-  findings: SourceFinding[];
-  project: ProjectInfo;
-}): void {
-  const diagnostic = options.project.labelDiagnostic;
-  if (!diagnostic) {
-    return;
-  }
-
-  options.findings.push(
-    createSourceDiagnosticFinding({
-      code: LIMINA_CHECK_ISSUE_CODES.sourceTsconfigGovernance,
-      facts: {
-        configPath: diagnostic.projectPath,
-        field: diagnostic.field,
-        kind: 'project-label',
-        value: diagnostic.value,
-      },
-      filePath: diagnostic.projectPath,
-      lines: diagnostic.detailLines,
-      locations: [
-        { filePath: diagnostic.projectPath, label: 'project' },
-        { label: 'field', scope: diagnostic.field },
-      ],
-      reason: diagnostic.reason,
-      scope: diagnostic.field,
-      title: diagnostic.title,
-    }),
-  );
-}
 
 interface ProjectOwnershipOptions {
   checks: CheckCounter;
@@ -77,7 +44,6 @@ function addCompanionProjectOwnership(
 }
 
 function addProjectOwnership(options: ProjectOwnershipOptions): void {
-  addProjectLabelFinding(options);
   const isDtsProject = isDtsProjectConfig(
     options.project.configPath,
     options.config.rootDir,

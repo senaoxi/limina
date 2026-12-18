@@ -14,7 +14,7 @@ it.each([
   'export default { /* keep root comment */ };',
   'import { defineConfig as define } from "limina"; export default define({ /* keep root comment */ });',
   'const config = { /* keep root comment */ }; export default config;',
-  'const rules = []; const config = {scope: {regions:{exclude:rules}}}; export default config;',
+  'const rules = []; const config = {regions: {scope:{exclude:rules}}}; export default config;',
 ])(
   'preserves module syntax while inserting one exact exclusion into %s',
   (original) => {
@@ -34,11 +34,11 @@ it.each([
 );
 
 it.each([
-  'export default { scope: { source: { include: ["src/**/*.ts"] } }, pipelines: { types: ["checker:build"] }, concurrency: { tasks: 1 } };',
-  'const boundary = { checkers: { tsc: { include: ["tsconfig.json"] } } }; export default { scope: boundary };',
-  'export default { scope: { regions: { extendNestedPackageScopes: true } } };',
+  'export default { regions: { source: { include: ["src/**/*.ts"] } }, pipelines: { types: ["checker:build"] }, concurrency: { tasks: 1 } };',
+  'const boundary = { checkers: { tsc: { include: ["tsconfig.json"] } } }; export default { regions: boundary };',
+  'export default { regions: { scope: { extendNestedPackageScopes: true } } };',
 ])(
-  'retains existing settings when adding scope exclusions: %s',
+  'retains existing settings when adding region exclusions: %s',
   async (original) => {
     const edited = addStaticConfigExclusions(
       'limina.config.mts',
@@ -53,9 +53,9 @@ it.each([
     ).default as LiminaConfig;
     expect(after).toEqual({
       ...before,
-      scope: {
-        ...before.scope,
-        regions: { ...before.scope?.regions, exclude: additions },
+      regions: {
+        ...before.regions,
+        scope: { ...before.regions?.scope, exclude: additions },
       },
     });
   },
@@ -65,7 +65,7 @@ it.each([
   'export default () => ({});',
   'export default Promise.resolve({});',
   'const base = {}; export default {...base};',
-  'const config = {}; (config.scope ??= {}).regions = {}; export default config;',
+  'const config = {}; (config.regions ??= {}).scope = {}; export default config;',
 ])(
   'preserves unsupported module rather than serializing its evaluated value: %s',
   (original) => {

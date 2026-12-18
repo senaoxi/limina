@@ -260,7 +260,9 @@ async function runConfiguredTypecheck(
   return runMaterializedTypecheck(
     context,
     targets,
-    new ExecutionAdmission(preflight, graph, targets),
+    new ExecutionAdmission(preflight, graph, targets, {
+      enforceReferencePolicy: options.enforceReferencePolicy,
+    }),
     phases,
   );
 }

@@ -17,12 +17,14 @@ import type {
 } from './targets';
 
 export interface RunCheckerBuildOptions {
+  isWatchRecovery?: boolean;
   clearScreen?: boolean;
   checker?: BuildCheckerPreset;
   configPath?: string;
   config: ResolvedLiminaConfig;
   providers?: AnalysisProviderSet;
   cwd?: string;
+  enforceReferencePolicy?: boolean;
   flow?: LiminaFlowReporter;
   flowDepth?: number;
   generatedGraphProvider?: () => Promise<GeneratedTsconfigGraphResult>;
@@ -76,12 +78,14 @@ export interface CheckerBuildExecutionResult {
 }
 
 export interface RunBuildOptions {
+  isWatchRecovery?: boolean;
   clearScreen?: boolean;
   checker?: BuildCheckerPreset;
   configPath?: string;
   config: ResolvedLiminaConfig;
   providers?: AnalysisProviderSet;
   cwd?: string;
+  enforceReferencePolicy?: boolean;
   flow?: LiminaFlowReporter;
   flowDepth?: number;
   generatedGraphProvider?: () => Promise<GeneratedTsconfigGraphResult>;
@@ -112,6 +116,7 @@ export interface RunCheckerTypecheckOptions {
   config: ResolvedLiminaConfig;
   providers?: AnalysisProviderSet;
   cwd?: string;
+  enforceReferencePolicy?: boolean;
   flow?: LiminaFlowReporter;
   flowDepth?: number;
   generatedGraphProvider?: () => Promise<GeneratedTsconfigGraphResult>;

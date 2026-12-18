@@ -97,7 +97,7 @@ function getExpectedBuildCapableProjectionKind(
 }
 
 function isUnsupportedGeneratedEntry(value: string): boolean {
-  return /\.(?:astro|svelte)(?:$|[/?#])/u.test(value);
+  return /\.(?:astro|svelte)(?:$|[?#])/u.test(value);
 }
 
 export function collectUnsupportedFrameworkEntries(configObject: {

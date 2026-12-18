@@ -19,12 +19,14 @@ import {
   currentEvidenceSpool,
   retainEvidenceReservation,
 } from './evidence-scope';
+import { bindInvalidationManifest } from './invalidation';
 import { PagedAnalysisRecords } from './paged-analysis-records';
+import { profileSnapshot } from './profile-decisions';
+import { hasValidLocalRecords, readVerifiedRecords } from './resident-block';
 import {
   freezeStoredAnalysisRecords,
   markStoredSnapshot,
   parseAnalysisSnapshotRoot,
-  parseStoredSnapshotRecords,
 } from './snapshot-schema';
 import {
   analysisBlockKey,
@@ -155,7 +157,7 @@ function hasValidPages(
     }
     startup?.collect(rows, mergedInputs);
 
-    let isValidated = hasValidSnapshotRecords(rows, rows);
+    let isValidated = hasValidLocalRecords(rows, block);
     if (!isValidated) {
       let hasOutsideLookup = false;
       const available = lookup((group, id) => {
@@ -258,8 +260,12 @@ export function openStoredAnalysisSnapshot(
   const blocks = new Map(
     source.facts.map((block) => [analysisBlockKey(block), block]),
   );
-  const load = (key: PageKey): SnapshotRecordGroups =>
-    parseStoredSnapshotRecords(source.read(blocks.get(key)!));
+  const load = (key: PageKey): SnapshotRecordGroups => {
+    const block = blocks.get(key)!;
+    return source.withVerifiedBlock(block, (bytes) =>
+      readVerifiedRecords(block, bytes),
+    );
+  };
   const pages = new PagedAnalysisRecords(load, undefined, {
     maxLoadedScopes: MAX_STORED_LOADED_SCOPES,
     maxLoadedBytes: MAX_STORED_DECODED_BYTES,
@@ -278,8 +284,10 @@ export function openStoredAnalysisSnapshot(
   let isOpen = false;
   try {
     if (
-      !withNativeFingerprintRecords(() =>
-        hasValidPages(blocks, pages, summaries, startup),
+      !profileSnapshot('snapshot.validate-pages', () =>
+        withNativeFingerprintRecords(() =>
+          hasValidPages(blocks, pages, summaries, startup),
+        ),
       )
     )
       return undefined;
@@ -287,6 +295,7 @@ export function openStoredAnalysisSnapshot(
     const snapshot = markStoredSnapshot(
       pages.snapshot(root, freezeStoredAnalysisRecords),
     );
+    bindInvalidationManifest(snapshot, source.facts);
     registerStoredSourceScopeSummaries(snapshot, summaries, readCapturedBytes);
     if (startup !== undefined)
       options?.captureStartup?.({

@@ -1,20 +1,12 @@
-export interface GraphRuleReferenceDenyEntry {
+export interface GraphRuleReferenceEntry {
   path: string;
   reason: string;
 }
 
-export interface GraphRuleReferenceAllowEntry {
-  path: string;
-  reason: string;
-}
-
-export interface GraphRuleDependencyDenyEntry {
-  name: string;
-  reason: string;
-}
+export type GraphRuleReferenceDenyEntry = GraphRuleReferenceEntry;
+export type GraphRuleReferenceAllowEntry = GraphRuleReferenceEntry;
 
 export interface GraphRuleDenyConfig {
-  deps?: GraphRuleDependencyDenyEntry[];
   refs?: GraphRuleReferenceDenyEntry[];
 }
 
@@ -23,12 +15,13 @@ export interface GraphRuleAllowConfig {
 }
 
 export interface GraphRule {
+  from: string | string[];
   allow?: GraphRuleAllowConfig;
   deny?: GraphRuleDenyConfig;
 }
 
 export interface GraphConfig {
-  rules: Record<string, GraphRule>;
+  rules: GraphRule[];
 }
 
 export interface ProofAllowlistEntry {

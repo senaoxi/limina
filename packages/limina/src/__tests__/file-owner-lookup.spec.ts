@@ -43,7 +43,6 @@ describe('analysis-local file owner identity', () => {
         context: { checkerPresets: ['vue-tsc'], extensions: [] },
         dtsConfigPath: f.path('provider.dts.json'),
         fileNames: [registered],
-        graphRules: [],
         ownedFileNames: [registered],
         outputConfigPath: f.path('output.json'),
         outputOptions: null,

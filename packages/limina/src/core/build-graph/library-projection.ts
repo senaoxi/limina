@@ -139,6 +139,7 @@ export function projectLibraryInputs(input: {
 function isValidLibraryProjection(input: {
   receipt: LibraryProjectionReceipt;
   compiler: typeof ts;
+  absentRoots: { source: Set<string>; projection: Set<string> };
 }): boolean {
   const { receipt, compiler } = input;
   if (receipt.compilerVersion !== compiler.version) return false;
@@ -155,6 +156,7 @@ function isValidLibraryProjection(input: {
     kind: 'source',
     ...base,
     configPath: receipt.sourceConfig,
+    absentRoots: input.absentRoots.source,
   });
   if (
     JSON.stringify(source.map(bindReplacement)) !==
@@ -167,6 +169,7 @@ function isValidLibraryProjection(input: {
       kind: 'projection',
       ...base,
       configPath: receipt.generatedConfig,
+      absentRoots: input.absentRoots.projection,
     }),
   );
 }
@@ -175,13 +178,19 @@ export function assertExecutionLibraryProjections(
   graph: PreparedTsconfigGraph,
   inputs: ReadonlySet<string>,
 ): void {
+  // Keep observed source reads separate from generated lookups. Neither
+  // proof survives this admission, including a later check on the same graph.
+  const absentRoots = {
+    source: new Set<string>(),
+    projection: new Set<string>(),
+  };
   const receipts = graph.libraryProjections ?? [];
   for (const receipt of receipts) {
     if (!inputs.has(receipt.generatedConfig)) continue;
     const compiler =
       graph.governedSources.get(receipt.checkerName)?.get(receipt.sourceConfig)
         ?.context.vueSemanticIdentity?.toolchain.tsModule ?? ts;
-    if (!isValidLibraryProjection({ receipt, compiler }))
+    if (!isValidLibraryProjection({ receipt, compiler, absentRoots }))
       throw new Error(
         `Compiler library selections changed: ${receipt.sourceConfig}`,
       );

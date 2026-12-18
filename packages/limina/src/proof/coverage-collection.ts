@@ -22,6 +22,7 @@ interface CoverageEntry {
 
 interface CoverageDestination {
   coverageByFile: Map<string, CoverageSource[]>;
+  isAllowedOnDemandCoverage?: (filePath: string) => boolean;
   outsideSourceCoverageByFile?: Map<string, CoverageSource[]>;
   sourceFiles: Set<string>;
 }
@@ -32,6 +33,10 @@ function recordCoverage(
 ): void {
   if (destination.sourceFiles.has(entry.filePath)) {
     addCoverage(destination.coverageByFile, entry.filePath, entry.source);
+    return;
+  }
+
+  if (destination.isAllowedOnDemandCoverage?.(entry.filePath)) {
     return;
   }
 
@@ -229,6 +234,7 @@ export function collectCoverage(options: {
   graphRoutes: CheckerGraphProjectRoute[];
   generatedGraph?: GeneratedTsconfigGraphResult;
   checkerTargets: CheckerCoverageTarget[];
+  isAllowedOnDemandCoverage?: (filePath: string) => boolean;
   outsideSourceCoverageByFile?: Map<string, CoverageSource[]>;
   projectConfigCache?: CheckerProjectConfigCache;
   sourceFiles: Set<string>;
@@ -237,6 +243,7 @@ export function collectCoverage(options: {
   const coverageByFile = new Map<string, CoverageSource[]>();
   const destination: CoverageDestination = {
     coverageByFile,
+    isAllowedOnDemandCoverage: options.isAllowedOnDemandCoverage,
     outsideSourceCoverageByFile: options.outsideSourceCoverageByFile,
     sourceFiles: options.sourceFiles,
   };

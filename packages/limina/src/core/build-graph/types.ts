@@ -186,7 +186,6 @@ export interface SourceProject {
   dtsConfigPath: string;
   fileNames: string[];
   frameworkPromotion?: TypeConfigOwnershipState['frameworkPromotion'];
-  graphRules: string[];
   ownedFileNames: string[];
   outputConfigPath: string;
   outputOptions: OutputOptions | null;

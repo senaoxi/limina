@@ -1,34 +1,19 @@
-import type {
-  ResolvedCheckerConfig,
-  ResolvedLiminaInputs,
+import {
+  getAutoCheckerConfig,
+  type ResolvedCheckerConfig,
+  type ResolvedLiminaInputs,
 } from '#config/runner';
 import {
   normalizeAbsolutePath,
   toPosixPath,
   toRelativePath,
 } from '#utils/path';
-import rawPicomatch from 'picomatch';
-import { isDefaultTsconfigPath } from '../build-graph/generated/config-readers';
+import { createDiscoveryMatcher } from '../discovery-patterns';
+import { isDefaultTsconfigPath } from '../tsconfig/config-paths';
 import {
-  expandTinyglobbyPattern,
-  normalizeTinyglobbyPattern,
-  normalizeWorkspaceGlob,
-  processExcludePatterns,
+  type ProcessedEntryPatterns,
+  processEntryPatterns,
 } from './entry-patterns';
-
-const matcherOptions = {
-  dot: false,
-  nobrace: false,
-  nocase: false,
-  noextglob: false,
-  noglobstar: false,
-  posix: true,
-} as const;
-
-const picomatch = rawPicomatch as unknown as (
-  pattern: string,
-  options: typeof matcherOptions,
-) => (value: string) => boolean;
 
 export interface CheckerEntrySelection {
   effectiveEntryPaths: string[];
@@ -48,109 +33,59 @@ export interface CheckerEntrySelectionOptions {
   matchRelativeToPackageRoot?: boolean;
 }
 
-function createMatchers(
-  patterns: readonly string[],
-): ((value: string) => boolean)[] {
-  return patterns.map((pattern) => picomatch(pattern, matcherOptions));
-}
-
-function isExcludedEntry(options: {
-  config: ResolvedLiminaInputs;
-  entryPath: string;
-  negativeMatchers: readonly ((value: string) => boolean)[];
-  positiveMatchers: readonly ((value: string) => boolean)[];
-}): boolean {
-  const relativePath = toPosixPath(
-    toRelativePath(options.config.rootDir, options.entryPath),
-  );
-  const isExcluded = options.positiveMatchers.some((matches) =>
-    matches(relativePath),
-  );
-  const isRestored = options.negativeMatchers.some((matches) =>
-    matches(relativePath),
-  );
-
-  return isExcluded && !isRestored;
-}
-
 function filterExcludedEntries(
   config: ResolvedLiminaInputs,
   includedEntryPaths: readonly string[],
   excludePatterns: readonly string[],
 ): string[] {
-  const patterns = processExcludePatterns(config.rootDir, excludePatterns);
+  const patterns = processEntryPatterns(config.rootDir, excludePatterns);
 
   if (patterns.positive.length === 0) {
     return [...includedEntryPaths];
   }
 
-  const positiveMatchers = createMatchers(patterns.positive);
-  const negativeMatchers = createMatchers(patterns.negative);
-
-  return includedEntryPaths.filter(
-    (entryPath) =>
-      !isExcludedEntry({
-        config,
-        entryPath,
-        negativeMatchers,
-        positiveMatchers,
-      }),
-  );
+  const isExcluded = createDiscoveryMatcher(patterns.positive, 'exclude');
+  const isRestored = createDiscoveryMatcher(patterns.negative, 'exclude');
+  return includedEntryPaths.filter((entryPath) => {
+    const relative = toPosixPath(toRelativePath(config.rootDir, entryPath));
+    return !isExcluded(relative) || isRestored(relative);
+  });
 }
 
-function createIncludePatterns(
-  rootDirectory: string,
-  patterns: readonly string[],
-): string[] {
-  return patterns
-    .map(normalizeWorkspaceGlob)
-    .flatMap((pattern) =>
-      expandTinyglobbyPattern(
-        normalizeTinyglobbyPattern(pattern, rootDirectory),
-      ),
-    );
-}
-
-function isMatchesAnyPattern(
+function entryRelativePath(
   configPath: string,
   rootDirectory: string,
-  matchers: readonly ((value: string) => boolean)[],
   packageRootForPath?: (configPath: string) => string | undefined,
-): boolean {
-  let baseDirectory = rootDirectory;
-  if (packageRootForPath !== undefined) {
-    const ownerDirectory = packageRootForPath(configPath);
-    if (ownerDirectory !== undefined) {
-      const packageRelative = toPosixPath(
-        toRelativePath(ownerDirectory, configPath),
-      );
-      if (packageRelative !== '' && !packageRelative.startsWith('..')) {
-        return matchers.some((matches) => matches(packageRelative));
-      }
-      baseDirectory = rootDirectory;
-    }
+): string {
+  const ownerDirectory = packageRootForPath?.(configPath);
+  if (ownerDirectory !== undefined) {
+    const local = toPosixPath(toRelativePath(ownerDirectory, configPath));
+    if (local !== '' && !local.startsWith('../')) return local;
   }
-  const relativePath = toPosixPath(toRelativePath(baseDirectory, configPath));
-  return matchers.some((matches) => matches(relativePath));
+  return toPosixPath(toRelativePath(rootDirectory, configPath));
 }
 
 function collectIncludedEntryPaths(
   context: CheckerEntrySelectionContext,
-  includePatterns: readonly string[],
+  includePatterns: ProcessedEntryPatterns,
   shouldMatchRelativeToPackageRoot = false,
 ): string[] {
-  const matchers = createMatchers(includePatterns);
+  const isIncluded = createDiscoveryMatcher(
+    includePatterns.positive,
+    'include',
+  );
+  const isRemoved = createDiscoveryMatcher(includePatterns.negative, 'exclude');
   const packageRootForPath = shouldMatchRelativeToPackageRoot
     ? context.packageRootForPath
     : undefined;
-  const discoveredPaths = context.sourceConfigPaths.filter((configPath) =>
-    isMatchesAnyPattern(
+  const discoveredPaths = context.sourceConfigPaths.filter((configPath) => {
+    const relative = entryRelativePath(
       configPath,
       context.config.rootDir,
-      matchers,
       packageRootForPath,
-    ),
-  );
+    );
+    return isIncluded(relative) && !isRemoved(relative);
+  });
 
   return [...new Set(discoveredPaths.map(normalizeAbsolutePath))].sort(
     (left, right) => left.localeCompare(right),
@@ -194,11 +129,11 @@ function assertValidEntryPaths(options: {
   }
 }
 
-export async function resolveCheckerEntrySelection(
+export function selectCheckerEntryPaths(
   context: CheckerEntrySelectionContext,
   options: CheckerEntrySelectionOptions,
-): Promise<CheckerEntrySelection> {
-  const includePatterns = createIncludePatterns(
+): CheckerEntrySelection {
+  const includePatterns = processEntryPatterns(
     context.config.rootDir,
     options.include,
   );
@@ -207,12 +142,6 @@ export async function resolveCheckerEntrySelection(
     includePatterns,
     options.matchRelativeToPackageRoot,
   );
-
-  assertValidEntryPaths({
-    checkerName: options.checkerName,
-    entryPaths: includedEntryPaths,
-    rootDir: context.config.rootDir,
-  });
 
   return {
     effectiveEntryPaths: filterExcludedEntries(
@@ -231,5 +160,29 @@ export function createCheckerEntrySelectionOptions(
     checkerName: checker.name,
     exclude: checker.exclude,
     include: checker.include,
+  };
+}
+
+export async function resolveCheckerEntrySelection(
+  context: CheckerEntrySelectionContext,
+  options: CheckerEntrySelectionOptions,
+): Promise<CheckerEntrySelection> {
+  const selection = selectCheckerEntryPaths(context, options);
+  assertValidEntryPaths({
+    checkerName: options.checkerName,
+    entryPaths: selection.includedEntryPaths,
+    rootDir: context.config.rootDir,
+  });
+  return selection;
+}
+
+export function createAutoEntrySelectionOptions(
+  config: ResolvedLiminaInputs,
+): CheckerEntrySelectionOptions {
+  return {
+    checkerName: '__auto__',
+    exclude: getAutoCheckerConfig(config.regions?.checkers).exclude ?? [],
+    include: ['**/tsconfig.json'],
+    matchRelativeToPackageRoot: true,
   };
 }

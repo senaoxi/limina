@@ -398,6 +398,8 @@ const higherCheckSubsystems = [
   'commands',
   'pipeline',
   'cli',
+  'daemon',
+  'mcp',
 ];
 
 const forbiddenByLayer = new Map<string, ReadonlySet<string>>([
@@ -413,6 +415,7 @@ const forbiddenByLayer = new Map<string, ReadonlySet<string>>([
     ]),
   ],
   ['preflight', new Set(['execution', ...higherCheckSubsystems])],
+  ['core', new Set(['cli', 'daemon', 'mcp'])],
   ['execution', new Set(higherCheckSubsystems)],
 ]);
 
@@ -727,6 +730,37 @@ describe('production architecture boundaries', () => {
         ['check-reporting', 'preflight'],
       ]);
     }
+  });
+
+  it('keeps verdict stores, policy, publication and execution out of daemon analysis', async () => {
+    const { neighbors } = await collectRuntimeImportGraph();
+    const clientOnly = new Set([
+      'cli/governance.ts',
+      'governance/source-config-rules.ts',
+      'governance/verdict-cache.ts',
+      'governance/verdict-store.ts',
+      'graph-check/plan.ts',
+      'graph-check/rules.ts',
+      'source-check/dependency-rules.ts',
+      'source-check/plan.ts',
+      'source-check/rule-findings.ts',
+      'source-check/rule-normalization.ts',
+      'proof/plan.ts',
+      'typecheck/admission/execution-admission.ts',
+      'typecheck/checker/build-runner.ts',
+    ]);
+    const violations: string[] = [];
+    for (const [from, targets] of neighbors) {
+      const relative = toPortablePath(path.relative(sourceRoot, from));
+      if (relative === 'daemon/client.ts' || !relative.startsWith('daemon/'))
+        continue;
+      for (const target of targets) {
+        const imported = toPortablePath(path.relative(sourceRoot, target));
+        if (clientOnly.has(imported))
+          violations.push(`${relative} -> ${imported}`);
+      }
+    }
+    expect(violations).toEqual([]);
   });
 
   it('prevents governance modules from directly importing Core low-level producers or cache stores', async () => {

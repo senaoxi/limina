@@ -1,14 +1,21 @@
 import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { readFileSync } from 'node:fs';
-import { isExecutionComplete } from '../../core/build-graph/candidate-completeness-seal';
+import {
+  type ExecutionCompilationObservations,
+  isExecutionComplete,
+} from '../../core/build-graph/candidate-completeness-seal';
 import { assertExecutionLibraryProjections } from '../../core/build-graph/library-projection';
 import { withMaterializedPlanReadLease } from '../../core/build-graph/materialization-read-lease';
 import type { PreparedTsconfigGraph } from '../../core/build-graph/types';
 import type { GraphFinding } from '../../graph-check/findings';
 import { adjudicateReferences } from '../../graph-check/reference-governance';
 import type { LiminaPreflightManager } from '../../preflight';
+import type { ManagedCheckerMutationCoordinator } from '../managed/coordinator';
 import type { TypecheckTarget } from '../targets';
-import { executionCompilationDiagnostics } from './compilation';
+import {
+  executionCompilationEvidence,
+  executionCompilationObservations,
+} from './compilation';
 import {
   assertExecutionPermit,
   InvalidExecutionPermit,
@@ -38,6 +45,7 @@ import type {
 } from './types';
 
 type Refusal = Pick<ExecutionAdmissionRejection, 'decision' | 'diagnostics'>;
+type PerformBuildEffect<T> = (effect: () => Promise<T>) => Promise<T>;
 function normalizeAuthorization(authorization: PermitAuthority): {
   stage: ExecutionStage;
   authority?: object;
@@ -68,6 +76,19 @@ function diagnostic(finding: GraphFinding): ExecutionAdmissionDiagnostic {
     code: finding.code,
     message: finding.presentation.detailLines.join('\n'),
     finding: details as Omit<GraphFinding, 'task'>,
+  };
+}
+function compilationRefusal({
+  conflicts,
+  missing,
+}: ExecutionCompilationObservations): Refusal | undefined {
+  if (conflicts.length === 0 && missing.length === 0) return undefined;
+  return {
+    decision: conflicts.length > 0 ? 'denied' : 'unavailable',
+    diagnostics: [...conflicts, ...missing].map((message) => ({
+      code: 'LIMINA_EXECUTION_COMPILATION_UNAVAILABLE',
+      message,
+    })),
   };
 }
 function inputRefusal(error: unknown): Refusal {
@@ -111,6 +132,7 @@ An authorization is usable only inside this module's checked callback.
 export class ExecutionAdmission {
   readonly #permitOwner = Object.freeze({});
   readonly #targets = new Map<string, string | Error>();
+  readonly #enforceReferencePolicy: boolean;
   readonly #inputs: ExecutionInputCoordinator;
   readonly #selection: readonly TypecheckTarget[];
   readonly #selectionIds: string;
@@ -119,8 +141,10 @@ export class ExecutionAdmission {
     preflight: LiminaPreflightManager,
     graph: PreparedTsconfigGraph,
     targets: readonly TypecheckTarget[],
+    options?: { readonly enforceReferencePolicy?: boolean },
   ) {
     this.preflight = preflight;
+    this.#enforceReferencePolicy = options?.enforceReferencePolicy !== false;
     this.#selection = targets;
     this.#selectionIds = JSON.stringify(targets);
     this.#inputs = executionInputCoordinator(preflight, graph);
@@ -154,42 +178,45 @@ export class ExecutionAdmission {
     refusal: Refusal | undefined;
   }> {
     const closure = await this.#currentInputs(target, shouldRefresh);
+    return { closure, refusal: await this.#assess(target, closure) };
+  }
+  async #assess(
+    target: TypecheckTarget,
+    closure: ExecutionReferenceClosure,
+  ): Promise<Refusal | undefined> {
     const governance = this.#govern(closure.governed);
     const graph = this.graph;
     if (governance === undefined && workflowMode() === 'active') {
       const snapshot = this.preflight.run.snapshotToken;
-      let refusal: Refusal | undefined;
-      const isVerified = await isExecutionComplete(
+      const { verified, observations } = await executionCompilationEvidence(
         graph,
         closure,
         target,
-        () => {
-          refusal = executionCompilationDiagnostics(graph, closure, target);
-        },
       );
       if (graph !== this.graph || snapshot !== this.preflight.run.snapshotToken)
         throw new Error(
           'Execution graph changed during compilation verification.',
         );
-      if (isVerified) return { closure, refusal };
-      return {
-        closure,
-        refusal:
-          executionCompilationDiagnostics(graph, closure, target) ??
-          inputRefusal(
-            'Compilation evidence is incomplete for the selected scope.',
-          ),
-      };
+      if (observations !== undefined) {
+        const refusal = compilationRefusal(observations);
+        if (refusal || verified) return refusal;
+      }
+      return inputRefusal(
+        'Compilation evidence is incomplete for the selected scope.',
+      );
     }
     const refusal =
-      governance ?? executionCompilationDiagnostics(graph, closure, target);
+      governance ??
+      compilationRefusal(
+        executionCompilationObservations(graph, closure, target),
+      );
     if (workflowMode() === 'shadow') {
       const isMatch =
         refusal !== undefined ||
         (await isExecutionComplete(graph, closure, target));
       shadowComparison('execution-seal', isMatch);
     }
-    return { closure, refusal };
+    return refusal;
   }
 
   async #currentInputs(target: TypecheckTarget, shouldRefresh = false) {
@@ -203,11 +230,18 @@ export class ExecutionAdmission {
   #govern(
     references: ReturnType<typeof collectExecutionReferenceClosure>['governed'],
   ): Refusal | undefined {
+    if (!this.#enforceReferencePolicy) return undefined;
+    const solutionConfigPaths = new Set(
+      this.graph.ownershipPlan.solutions.keys(),
+    );
+    const sourceConfigPaths = this.graph.ownershipPlan.typeConfigs.keys();
     for (const { reference, aliases } of references) {
       const verdict = adjudicateReferences({
         config: this.preflight.config,
         aliases,
         references: [reference],
+        solutionConfigPaths,
+        sourceConfigPaths,
       });
       if (verdict.state !== 'clear')
         return {
@@ -263,6 +297,39 @@ export class ExecutionAdmission {
           );
     return enter(0);
   }
+  async #withBuildStage<T>(
+    target: TypecheckTarget,
+    stage: 'mutation' | 'launch',
+    prepare: (perform: PerformBuildEffect<T>) => Promise<T>,
+  ): Promise<AuthorizedResult<T>> {
+    let isStarted = false;
+    let refusal: Refusal | undefined;
+    try {
+      return await this.#withArtifactLeases(async () => {
+        await this.#assertSelection(target);
+        const closure = await this.#inputs.validate(target);
+        const binding = this.#permitBinding(target, stage, closure);
+        // Preparation has no permit. Check compilation at the effect boundary,
+        // then reread the inputs after any asynchronous verifier has returned.
+        const value = await prepare(async (effect) => {
+          const decision = await this.#assess(target, closure);
+          await this.#currentInputs(target, true);
+          refusal = decision;
+          assertNoRefusal(refusal);
+          return withExecutionPermit(binding, (permit) => {
+            assertExecutionPermit(permit, this.#permitBinding(target, stage));
+            isStarted = true;
+            return effect();
+          });
+        });
+        return { state: 'executed', value };
+      });
+    } catch (error) {
+      rethrowLaunchedError({ isStarted, stage, error });
+      return refused(target, stage, refusal ?? inputRefusal(error));
+    }
+  }
+
   async assertPermit(
     permit: ExecutionPermit,
     target: TypecheckTarget,
@@ -302,6 +369,29 @@ export class ExecutionAdmission {
       }),
     );
   }
+  async withManagedBuild<T>(
+    target: TypecheckTarget,
+    coordinator: ManagedCheckerMutationCoordinator,
+    recordWrites: () => void,
+    launch: () => Promise<T>,
+  ): Promise<AuthorizedResult<T>> {
+    if (!this.#inputs.isReserved(target))
+      throw new Error('Managed build requires an output reservation.');
+    const mutation = await this.#withBuildStage<void>(
+      target,
+      'mutation',
+      async (perform) => {
+        await coordinator.beforeLayerRun([target], () =>
+          perform(async () => recordWrites()),
+        );
+        await coordinator.beforeTargetRun(target);
+      },
+    );
+    return mutation.state === 'refused'
+      ? mutation
+      : this.#withBuildStage(target, 'launch', (perform) => perform(launch));
+  }
+
   async withAuthorizedTarget<T>(
     target: TypecheckTarget,
     authorization: PermitAuthority,

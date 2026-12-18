@@ -1,5 +1,7 @@
+import { readAnalysisFileDigest } from '#utils/analysis-input';
 import { workflowMode } from '#utils/workflow-mode';
 import { execFileSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import {
   appendFile,
   cp,
@@ -18,8 +20,12 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createCheckerFailureIssues } from '../commands/checker-failure-issues';
 import { loadConfig } from '../config/loader';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
+import { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
 import { assessCompilationPrerequisites } from '../core/build-graph/analysis-admission';
+import { registerRemoteCompletenessVerifier } from '../core/build-graph/candidate-completeness-seal';
 import { sourceCompletenessSeal } from '../core/build-graph/source-completeness-seal';
+import { generatedVueExecutionInputs } from '../core/build-graph/vue-execution-receipt';
+import { SelectedExecutionInputs } from '../daemon/selected-execution-inputs';
 import { identifier } from '../domain/shared/identifiers';
 import { LiminaPreflightManager } from '../preflight/manager';
 import { ExecutionAdmission } from '../typecheck/admission/execution-admission';
@@ -206,7 +212,7 @@ async function frameworkInputFixture(hasConfig: boolean) {
   );
   const preflight = createGovernancePreflight(fixture, {
     cache: false,
-    scope: {
+    regions: {
       checkers: {
         'svelte-check': { include: ['a/tsconfig.json'] },
         tsc: {
@@ -319,7 +325,7 @@ import { ExecutionAdmission } from ${moduleURL('typecheck/admission/execution-ad
 import { executeAuthorizedTypecheck } from ${moduleURL('typecheck/checker/typecheck-execution')};
 import { withFixtureGovernanceRoot } from ${moduleURL('__tests__/helpers/governance-root')};
 const root = ${JSON.stringify(fixture.root)};
-const config = withFixtureGovernanceRoot({rootDir: root, configPath: root + '/limina.config.mjs', cache: false, scope: {checkers: {'svelte-check': {include: ['a/tsconfig.json']}}}});
+const config = withFixtureGovernanceRoot({rootDir: root, configPath: root + '/limina.config.mjs', cache: false, regions: {checkers: {'svelte-check': {include: ['a/tsconfig.json']}}}});
 const manager = new LiminaPreflightManager({config: config});
 let starts = 0;
 async function execute(graph) {
@@ -356,7 +362,9 @@ it.runIf(workflowMode() === 'active')(
     const { fixture, preflight: seed } = await frameworkInputFixture(false);
     const config = withFixtureGovernanceRoot({
       ...seed.config,
-      scope: { checkers: { 'svelte-check': { include: ['a/tsconfig.json'] } } },
+      regions: {
+        checkers: { 'svelte-check': { include: ['a/tsconfig.json'] } },
+      },
     });
     const initial = createPreflight(config);
     const preflight = createPreflight(config);
@@ -400,7 +408,7 @@ it.each([
       'pnpm-workspace.yaml': 'packages:\n - a\n - b\n - d\n',
       'limina.config.mjs': `export default ${JSON.stringify({
         cache: cacheMode !== 'disabled',
-        scope: { checkers: { 'vue-tsc': { include: ['a/tsconfig.json'] } } },
+        regions: { checkers: { 'vue-tsc': { include: ['a/tsconfig.json'] } } },
       })};`,
       'a/package.json': '{"name":"a","private":true,"type":"module"}',
       'a/tsconfig.json':
@@ -527,7 +535,7 @@ it.each([
     await linkInstalledPackages(fixture, ['vue-tsc', 'typescript']);
     const preflight = createGovernancePreflight(fixture, {
       cache: false,
-      scope: { checkers: { auto: {} } },
+      regions: { checkers: { auto: {} } },
     });
     const { graph, counter } = await prepareBuildTarget(fixture, preflight, {
       checkerName: 'vue-tsc',
@@ -572,7 +580,6 @@ it.each(['b', 'c'])(
       files[`${name}/tsconfig.json`] = JSON.stringify({
         compilerOptions: { module: 'NodeNext', types: [], noEmit: true },
         files: ['index.ts'],
-        ...(name === 'a' && { liminaOptions: { graphRules: ['consumer'] } }),
       });
       files[`${name}/index.ts`] =
         name === 'a'
@@ -582,22 +589,23 @@ it.each(['b', 'c'])(
     const fixture = await createManagedFixture(files);
     await linkInstalledPackages(fixture, ['vue-tsc']);
     const preflight = createGovernancePreflight(fixture, {
-      scope: {
+      regions: {
         checkers: {
           tsc: { include: ['a/tsconfig.json', 'b/tsconfig.json'] },
           'vue-tsc': { include: ['c/tsconfig.json'] },
         },
       },
       graph: {
-        rules: {
-          consumer: {
+        rules: [
+          {
+            from: 'a/tsconfig.json',
             deny: {
               refs: [
                 { path: `${denied}/tsconfig.json`, reason: 'targeted policy' },
               ],
             },
           },
-        },
+        ],
       },
     });
     const { target, admission } = await prepareBuildTarget(fixture, preflight, {
@@ -628,20 +636,17 @@ async function createAdmissionScopeFixture(
       JSON.stringify({
         compilerOptions: options,
         files: [`${name}.ts`],
-        ...(name === 'a' && {
-          liminaOptions: {
-            graphRules: isLabeled ? ['consumer'] : [],
-            ...(isImplicit && {
+        ...(name === 'a' &&
+          isImplicit && {
+            liminaOptions: {
               implicitRefs: [
                 { path: './tsconfig.b.json', reason: 'dynamic use' },
               ],
-            }),
-          },
-        }),
+            },
+          }),
         ...(name === 'b' &&
           isTransitive && {
             liminaOptions: {
-              graphRules: ['provider'],
               implicitRefs: [
                 { path: './tsconfig.c.json', reason: 'transitive dynamic use' },
               ],
@@ -675,20 +680,34 @@ async function createAdmissionScopeFixture(
   const config = withFixtureGovernanceRoot({
     rootDir: fixture.root,
     configPath: fixture.path('limina.config.mjs'),
-    scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+    regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
     graph: {
-      rules: {
-        provider: {
-          deny: {
-            refs: [{ path: 'tsconfig.c.json', reason: 'transitive denial' }],
-          },
-        },
-        consumer: {
-          deny: {
-            refs: [{ path: 'tsconfig.b.json', reason: 'private provider' }],
-          },
-        },
-      },
+      rules: [
+        ...(isTransitive
+          ? [
+              {
+                from: 'tsconfig.b.json',
+                deny: {
+                  refs: [
+                    { path: 'tsconfig.c.json', reason: 'transitive denial' },
+                  ],
+                },
+              },
+            ]
+          : []),
+        ...(isLabeled
+          ? [
+              {
+                from: 'tsconfig.a.json',
+                deny: {
+                  refs: [
+                    { path: 'tsconfig.b.json', reason: 'private provider' },
+                  ],
+                },
+              },
+            ]
+          : []),
+      ],
     },
   });
   const preflight = createPreflight(config);
@@ -773,6 +792,128 @@ function expectRejectedTarget(
 }
 
 describe('managed execution admission', () => {
+  it
+    .runIf(workflowMode() === 'active')
+    .each([
+      'stable',
+      'mutation',
+      'launch',
+      'conflict',
+      'missing',
+      'incomplete',
+      'stale',
+      'truncated',
+    ])(
+    'checks one remote closure per effect and catches in-flight changes (%s)',
+    async (change) => {
+      const input = await createAdmissionScopeFixture(false, false);
+      const target = input.targets[1]!;
+      const config = input.graph.sourceToDts
+        .get('tsc')!
+        .get(target.sourceConfigPath!)!;
+      const { compilerOptions } = JSON.parse(
+        input.graph.generatedFiles.get(config)!,
+      );
+      const info = path.resolve(
+        path.dirname(config),
+        compilerOptions.tsBuildInfoFile,
+      );
+      await mkdir(path.dirname(info), { recursive: true });
+      await writeFile(info, 'stale');
+      const source = input.fixture.path('d.ts');
+      const before = await stat(source);
+      const requests: string[] = [];
+      registerRemoteCompletenessVerifier(input.graph, {
+        desiredRevision: input.graph.artifactPlan.desiredRevision,
+        async verifyExecution() {
+          // The stale build info disappears only after mutation authorization.
+          const stage = existsSync(info) ? 'mutation' : 'launch';
+          requests.push(stage);
+          if (change === stage) {
+            await writeFile(source, 'export const d = 2;');
+            await utimes(source, before.atime, before.mtime);
+          }
+          if (stage === 'launch') {
+            // Input drift takes priority over a simultaneous conflict.
+            if (change === 'stale') return { verified: false as const };
+            if (change === 'missing')
+              return {
+                verified: true,
+                observations: { conflicts: [], missing: ['Missing receipt.'] },
+              };
+            if (change === 'conflict' || change === 'launch')
+              return {
+                verified: true,
+                observations: {
+                  conflicts: ['Missing declaration provider.'],
+                  missing: ['Missing receipt.'],
+                },
+              };
+          }
+          const response = {
+            verified: stage !== 'launch' || change !== 'incomplete',
+            observations: { conflicts: [], missing: [] },
+          };
+          if (stage === 'launch' && change === 'truncated')
+            Reflect.deleteProperty(response, 'observations');
+          return response;
+        },
+      });
+      const selected = { ...input, targets: [target] };
+      const result = await executeAdmissionScope(selected);
+      expect(requests).toEqual(
+        change === 'mutation' ? ['mutation'] : ['mutation', 'launch'],
+      );
+      expect(existsSync(info)).toBe(change === 'mutation');
+      expect(input.started).toEqual(
+        change === 'stable' ? [target.sourceConfigPath] : [],
+      );
+      if (change === 'stable') expect(result.passed).toBe(true);
+      else {
+        expectRejectedTarget(
+          selected,
+          result,
+          change === 'conflict' ? 'denied' : 'unavailable',
+          change === 'mutation' ? 'mutation' : 'launch',
+        );
+        if (change === 'conflict' || change === 'missing')
+          expect(result.failedTargets[0]?.admission?.diagnostics).toEqual(
+            (change === 'conflict'
+              ? ['Missing declaration provider.', 'Missing receipt.']
+              : ['Missing receipt.']
+            ).map((message) => ({
+              code: 'LIMINA_EXECUTION_COMPILATION_UNAVAILABLE',
+              message,
+            })),
+          );
+      }
+    },
+  );
+
+  it.runIf(workflowMode() === 'active')(
+    'stops only the target whose evidence request is cancelled',
+    async () => {
+      const input = await createAdmissionScopeFixture(false, false);
+      registerRemoteCompletenessVerifier(input.graph, {
+        desiredRevision: input.graph.artifactPlan.desiredRevision,
+        async verifyExecution(_closure, invocation) {
+          if (invocation.configPath === input.targets[0]!.configPath)
+            throw new DOMException('Evidence request cancelled.', 'AbortError');
+          return {
+            verified: true,
+            observations: { conflicts: [], missing: [] },
+          };
+        },
+      });
+      const result = await executeAdmissionScope(input);
+      expect(input.started).toEqual([input.fixture.path('tsconfig.d.json')]);
+      expectRejectedTarget(input, result, 'unavailable', 'mutation');
+      expect(result.failedTargets[0]?.message).toContain(
+        'Evidence request cancelled.',
+      );
+    },
+  );
+
   it('governs transitive implicit references absent from dependency edges', async () => {
     const input = await createAdmissionScopeFixture(true, false, true);
     expect(input.graph.dependencyEdges).toEqual([]);
@@ -807,17 +948,16 @@ describe('managed execution admission', () => {
     },
   );
 
-  it.each(['labels', 'implicitRefs', 'extends'])(
+  it.each(['implicitRefs', 'extends'])(
     'invalidates changed %s without rejecting an independent target',
     async (field) => {
       const input = await createAdmissionScopeFixture(false, false);
       const file = input.fixture.path('tsconfig.a.json');
       const config = JSON.parse(await readFile(file, 'utf8'));
-      if (field === 'labels') config.liminaOptions.graphRules = ['consumer'];
-      else if (field === 'implicitRefs')
-        config.liminaOptions.implicitRefs = [
-          { path: './tsconfig.c.json', reason: 'new relation' },
-        ];
+      if (field === 'implicitRefs')
+        config.liminaOptions = {
+          implicitRefs: [{ path: './tsconfig.c.json', reason: 'new relation' }],
+        };
       else config.extends = './tsconfig.c.json';
       await writeFile(file, JSON.stringify(config));
       const result = await executeAdmissionScope(input);
@@ -848,7 +988,10 @@ describe('managed execution admission', () => {
 
   it('rejects changed invocation rules instead of rebasing the configuration', async () => {
     const input = await createAdmissionScopeFixture(false, false);
-    input.config.graph!.rules!.consumer!.deny!.refs = [];
+    input.config.graph!.rules.push({
+      from: 'tsconfig.a.json',
+      deny: { refs: [] },
+    });
     const result = await executeAdmissionScope(input);
     expect(input.started).toEqual([]);
     expect(result.failureKind).toBe('execution-admission');
@@ -1002,7 +1145,7 @@ it.each(['tsc', 'vue-tsc'])(
       await linkInstalledPackages(fixture, ['vue-tsc', 'typescript']);
     const preflight = createGovernancePreflight(fixture, {
       cache: false,
-      scope: { checkers: { [checker]: { include: ['tsconfig.json'] } } },
+      regions: { checkers: { [checker]: { include: ['tsconfig.json'] } } },
     });
     const { graph, target, admission } = await prepareBuildTarget(
       fixture,
@@ -1047,6 +1190,40 @@ it.each(['tsc', 'vue-tsc'])(
   },
 );
 
+it('rechecks Vue inputs added after a daemon selection was registered', async () => {
+  const fixture = await createManagedFixture({
+    ...declarationAdmissionFiles('vue-late-input'),
+    'options.cjs': 'module.exports = 1;',
+  });
+  await linkInstalledPackages(fixture, ['vue-tsc', 'typescript']);
+  const preflight = createGovernancePreflight(fixture, {
+    cache: false,
+    regions: { checkers: { 'vue-tsc': { include: ['tsconfig.json'] } } },
+  });
+  const { graph } = await preflight.ensureGeneratedArtifactsMaterialized();
+  const config = fixture.path('tsconfig.a.json');
+  const leaf = graph.sourceToDts.get('vue-tsc')!.get(config)!;
+  const selection = new SelectedExecutionInputs(graph, {
+    mode: 'scope',
+    snapshotId: 'active',
+    configs: [config],
+    executedConfigs: [leaf],
+    paths: [config],
+  });
+  const validate = () => selection.validate(undefined, new EpochInputReplay());
+  const file = fixture.path('options.cjs');
+  expect(await validate()).not.toContain(file);
+  generatedVueExecutionInputs(graph, leaf).run(() =>
+    readAnalysisFileDigest(file),
+  );
+  expect(await validate()).toContain(file);
+  expect(await validate()).not.toContain(file);
+  const before = await stat(file);
+  await writeFile(file, 'module.exports = 2;');
+  await utimes(file, before.atime, before.mtime);
+  await expect(validate()).rejects.toThrow(AnalysisInputDriftError);
+});
+
 it('revokes Vue declaration receipts when the actual CLI entry changes', async () => {
   const fixture = await createManagedFixture(
     declarationAdmissionFiles('vue-entry-admission'),
@@ -1063,7 +1240,7 @@ it('revokes Vue declaration receipts when the actual CLI entry changes', async (
   );
   const preflight = createGovernancePreflight(fixture, {
     cache: false,
-    scope: { checkers: { 'vue-tsc': { include: ['tsconfig.json'] } } },
+    regions: { checkers: { 'vue-tsc': { include: ['tsconfig.json'] } } },
   });
   const { graph, target, counter } = await prepareBuildTarget(
     fixture,

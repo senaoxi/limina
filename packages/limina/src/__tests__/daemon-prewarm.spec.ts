@@ -1,0 +1,1069 @@
+import { execFile } from 'node:child_process';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { afterEach, expect, it, vi } from 'vitest';
+import { effectiveConfigVersion } from '../config/analysis-version';
+import { receiveConfig } from '../config/transfer';
+import { DaemonComputeService } from '../daemon/compute-service';
+import { endpoint } from '../daemon/endpoint';
+import {
+  publicationChunk,
+  publicationForTransfer,
+  publicationReader,
+} from '../daemon/publication-blocks';
+import { WorkspaceSession } from '../daemon/session';
+import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
+import { publishDetachedAnalysisCache } from '../preflight/analysis-cache-store';
+import { createFixturePathResolver } from './helpers/path';
+
+const roots: string[] = [];
+const cleanups: (() => void)[] = [];
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  delete process.env.LIMINA_DAEMON_PREWARM;
+  delete process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS;
+  for (const cleanup of cleanups.splice(0)) cleanup();
+  for (const root of roots.splice(0)) {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function writeProjectChain(
+  file: ReturnType<typeof createFixturePathResolver>,
+): void {
+  writeFileSync(
+    file('package.json'),
+    JSON.stringify({
+      name: 'impact-workspace',
+      private: true,
+      type: 'module',
+      workspaces: ['packages/*'],
+      packageManager: 'npm@11.6.1',
+    }),
+  );
+  mkdirSync(file('node_modules', '@impact'));
+  for (const [name, next] of [
+    ['a', 'b'],
+    ['b', 'c'],
+    ['c', undefined],
+  ] as const) {
+    mkdirSync(file('packages', name, 'src'), { recursive: true });
+    writeFileSync(
+      file('packages', name, 'package.json'),
+      JSON.stringify({
+        name: `@impact/${name}`,
+        private: true,
+        type: 'module',
+        exports: { '.': './src/index.ts' },
+        dependencies: next ? { [`@impact/${next}`]: '*' } : {},
+      }),
+    );
+    symlinkSync(
+      file('packages', name),
+      file('node_modules', '@impact', name),
+      'junction',
+    );
+    writeFileSync(
+      file('packages', name, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          types: [],
+          lib: ['es5'],
+          module: 'NodeNext',
+          strict: true,
+          noEmit: true,
+        },
+        include: ['src/**/*.ts'],
+      }),
+    );
+    writeFileSync(
+      file('packages', name, 'src', 'index.ts'),
+      next
+        ? `export { value } from '@impact/${next}';\n`
+        : "export { value } from './local.js';\n",
+    );
+    if (!next) {
+      for (const fileName of ['local.ts', 'provider.ts'])
+        writeFileSync(
+          file('packages', name, 'src', fileName),
+          'export const value: number = 1;\n',
+        );
+    }
+  }
+}
+
+function writeSingleProject(
+  file: ReturnType<typeof createFixturePathResolver>,
+): void {
+  mkdirSync(file('src'));
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 1;\n');
+  writeFileSync(
+    file('package.json'),
+    JSON.stringify({
+      name: 'prewarm-unit',
+      private: true,
+      type: 'module',
+      packageManager: 'npm@11.6.1',
+    }),
+  );
+  writeFileSync(
+    file('tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: {
+        types: [],
+        lib: ['es5'],
+        module: 'NodeNext',
+        strict: true,
+      },
+      include: ['src/**/*.ts'],
+    }),
+  );
+}
+
+async function createServiceFixture(
+  options: { dependencies?: boolean; disabled?: boolean; chain?: boolean } = {},
+) {
+  const temporary = mkdtempSync(path.join(tmpdir(), 'limina-prewarm-unit-'));
+  const root = realpathSync.native(temporary);
+  const file = createFixturePathResolver(root);
+  roots.push(root);
+
+  mkdirSync(file('node_modules'));
+  const manifest = createRequire(import.meta.url).resolve(
+    'typescript/package.json',
+  );
+  symlinkSync(
+    path.dirname(manifest),
+    file('node_modules', 'typescript'),
+    'junction',
+  );
+  writeFileSync(
+    file('package-lock.json'),
+    '{"lockfileVersion":3,"packages":{"":{}}}',
+  );
+  if (options.chain) writeProjectChain(file);
+  else writeSingleProject(file);
+  if (options.dependencies) {
+    mkdirSync(file('helpers'));
+    writeFileSync(file('helpers', 'policy.cjs'), 'module.exports = false;\n');
+    writeFileSync(file('helpers', 'extra.txt'), 'A\n');
+    writeFileSync(
+      file('limina.config.mjs'),
+      "import {createRequire} from 'node:module'; const knip = createRequire(import.meta.url)('./helpers/policy.cjs'); export default { source: { knip }, cache: { dependencies: ['helpers/extra.txt'] } };\n",
+    );
+  } else {
+    writeFileSync(
+      file('limina.config.mjs'),
+      options.disabled
+        ? 'export default { cache: false };\n'
+        : 'export default () => ({});\n',
+    );
+  }
+
+  let service: DaemonComputeService | undefined;
+  const session = new WorkspaceSession((changed) => {
+    service?.onWorkspaceInvalidated(changed);
+  });
+  service = new DaemonComputeService({
+    root: endpoint(root).root,
+    session,
+  });
+  cleanups.push(() => {
+    service?.close();
+    session.close();
+  });
+
+  // Use a fresh Node loader like the CLI. Vitest's own hooks can hide the
+  // module format and source and correctly make a fixture ineligible.
+  const captureTransfer = async () => {
+    const { stdout } = await promisify(execFile)(
+      process.execPath,
+      [
+        '--import',
+        'tsx',
+        '--input-type=module',
+        '--eval',
+        `import { loadConfig } from './src/config/runner.ts';
+         import { prepareDaemonConfigTransfer } from './src/preflight/config-observation.ts';
+         const config = await loadConfig({ command: 'check', cwd: process.argv[1] });
+         const transfer = prepareDaemonConfigTransfer(config);
+         process.stdout.write(JSON.stringify({
+           configHash: transfer.configHash,
+           payload: transfer.payload.toString('base64'),
+         }));`,
+        root,
+      ],
+      {
+        cwd: fileURLToPath(new URL('../../', import.meta.url)),
+        encoding: 'utf8',
+      },
+    );
+    const parsed = JSON.parse(stdout) as {
+      configHash: string;
+      payload: string;
+    };
+    return {
+      configBuffer: Buffer.from(parsed.payload, 'base64'),
+      configHash: parsed.configHash,
+    };
+  };
+  const { configBuffer, configHash } = await captureTransfer();
+  return {
+    captureTransfer,
+    configBuffer,
+    configHash,
+    file,
+    root,
+    service,
+    session,
+  };
+}
+
+async function waitForIdle(service: DaemonComputeService): Promise<void> {
+  let state = service.status().prewarm;
+  while (state.active || state.scheduled) {
+    await delay(10);
+    state = service.status().prewarm;
+  }
+}
+
+it('prewarms read-only facts by default and releases every preflight', async () => {
+  delete process.env.LIMINA_DAEMON_PREWARM;
+  process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '30';
+  const { configBuffer, file, service, session } = await createServiceFixture();
+
+  const initial = await service.prepare(
+    {
+      canPublish: false,
+      config: configBuffer,
+      force: false,
+      profile: true,
+      purpose: 'complete',
+      subscriptionCapabilities: ['graph:check', 'source:check', 'proof:check'],
+    },
+    new AbortController().signal,
+  );
+  expect(initial.telemetry?.metrics).toContainEqual(
+    expect.objectContaining({ key: 'snapshot.delta-bytes' }),
+  );
+  service.releaseSnapshot(initial.snapshotId);
+
+  expect(service.status()).toMatchObject({
+    activeHandles: 0,
+    prewarm: { enabled: true, bound: true, pending: false },
+  });
+  session.recordChange(file('.limina', 'manifest.json'));
+  session.recordChange(file('calls'));
+  expect(service.status().prewarm).toMatchObject({
+    active: false,
+    completed: 0,
+    scheduled: false,
+  });
+
+  // Rapid edits cancel previous pending timers and produce a single read-only refresh.
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 2;\n');
+  session.recordChange(file('src', 'index.ts'));
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 3;\n');
+  session.recordChange(file('src', 'index.ts'));
+
+  await waitForIdle(service);
+  expect(service.status()).toMatchObject({
+    activeHandles: 0,
+    prewarm: { active: false, completed: 1 },
+  });
+  const before = session.cache.status();
+  expect(before.entries).toBeGreaterThan(0);
+  expect(existsSync(file('.limina', 'manifest.json'))).toBe(false);
+  const warmReply = await service.prepare(
+    {
+      canPublish: false,
+      config: configBuffer,
+      force: false,
+      profile: true,
+      purpose: 'complete',
+      subscriptionCapabilities: ['graph:check', 'source:check', 'proof:check'],
+    },
+    new AbortController().signal,
+  );
+  service.releaseSnapshot(warmReply.snapshotId);
+  expect(warmReply.snapshotId).not.toBe(initial.snapshotId);
+  expect(session.cache.status().hits).toBeGreaterThan(before.hits!);
+  expect(service.status()).toMatchObject({ activeHandles: 0 });
+});
+
+async function prepareGraph(
+  { configBuffer, service }: Awaited<ReturnType<typeof createServiceFixture>>,
+  isForced = false,
+) {
+  const response = await service.prepare(
+    {
+      canPublish: false,
+      config: configBuffer,
+      force: isForced,
+      profile: false,
+      purpose: 'complete',
+      subscriptionCapabilities: ['graph:check'],
+    },
+    new AbortController().signal,
+  );
+  service.releaseSnapshot(response.snapshotId);
+}
+
+it('drops idle work when the active loader environment differs from the bound request', async () => {
+  const fixture = await createServiceFixture();
+  const { file, service, session } = fixture;
+  await prepareGraph(fixture);
+  expect(service.status().prewarm.bound).toBe(true);
+  try {
+    vi.stubEnv('TERM', `${process.env.TERM ?? ''}-changed`);
+    session.recordChange(file('src', 'index.ts'));
+    await waitForIdle(service);
+    expect(service.status().prewarm).toMatchObject({
+      attempts: 1,
+      bound: false,
+      completed: 0,
+      invalidated: 1,
+    });
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
+it.each(['disabled', 'force', 'cache:false'])(
+  'keeps changes passive for %s',
+  async (scenario) => {
+    process.env.LIMINA_DAEMON_PREWARM =
+      scenario === 'disabled' ? 'false' : 'true';
+    const fixture = await createServiceFixture({
+      disabled: scenario === 'cache:false',
+    });
+    const { file, service, session } = fixture;
+    await prepareGraph(fixture, scenario === 'force');
+    const before = session.changes.version;
+    session.recordChange(file('src', 'index.ts'));
+    expect(session.changes.since(before).files).toEqual([
+      file('src', 'index.ts'),
+    ]);
+    expect(service.status()).toMatchObject({
+      activeHandles: 0,
+      prewarm: {
+        active: false,
+        enabled: scenario !== 'disabled',
+        bound: false,
+        scheduled: false,
+        completed: 0,
+      },
+    });
+  },
+);
+
+it('does not watch limina config closure or cache.dependencies and resets prewarm on configHash change', async () => {
+  process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '60000';
+  const fixture = await createServiceFixture({ dependencies: true });
+  const {
+    captureTransfer,
+    configBuffer,
+    configHash,
+    file,
+    root,
+    service,
+    session,
+  } = fixture;
+  await service.bindWorkspace(
+    { config: configBuffer, configHash, rootDir: root },
+    new AbortController().signal,
+  );
+  await prepareGraph(fixture);
+  expect(session.watchedDirectories()).not.toContain(file('helpers'));
+
+  writeFileSync(file('helpers', 'extra.txt'), 'B\n');
+  const next = await captureTransfer();
+  expect(next.configHash).not.toBe(configHash);
+
+  session.recordChange(file('src', 'index.ts'));
+  expect(service.status().prewarm.scheduled).toBe(true);
+
+  const bound = await service.bindWorkspace(
+    { config: next.configBuffer, configHash: next.configHash, rootDir: root },
+    new AbortController().signal,
+  );
+  expect(bound).toEqual({ configHash: next.configHash, reset: true });
+  expect(service.status()).toMatchObject({
+    boundConfigHash: next.configHash,
+    configResets: 1,
+    prewarm: {
+      bound: false,
+      invalidated: 1,
+      scheduled: false,
+      attempts: 0,
+    },
+  });
+
+  // Re-binding the same configHash does not trigger another reset.
+  const same = await service.bindWorkspace(
+    { config: next.configBuffer, configHash: next.configHash, rootDir: root },
+    new AbortController().signal,
+  );
+  expect(same).toEqual({ configHash: next.configHash, reset: false });
+  expect(service.status().configResets).toBe(1);
+});
+
+it('does not consume an edit arriving during an older speculative pass', async () => {
+  const fixture = await createServiceFixture();
+  const { file, service, session } = fixture;
+  await prepareGraph(fixture);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  session.recordChange(file('src', 'index.ts'));
+  vi.advanceTimersByTime(150);
+  expect(service.status().prewarm.active).toBe(true);
+  session.recordChange(file('src', 'new.ts'), 'created');
+  vi.useRealTimers();
+  await waitForIdle(service);
+  expect(service.status().prewarm).toMatchObject({
+    aborts: 1,
+    attempts: 2,
+    completed: 1,
+    consumedThrough: session.changes.version,
+    pending: false,
+  });
+});
+
+it('retains an edit across foreground cancellation until the next idle turn', async () => {
+  const fixture = await createServiceFixture();
+  const { file, service, session } = fixture;
+  await prepareGraph(fixture);
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  service.setActiveClients(1);
+  session.recordChange(file('src', 'index.ts'));
+  expect(service.status().prewarm).toMatchObject({
+    pending: true,
+    scheduled: false,
+  });
+  service.setActiveClients(0);
+  vi.advanceTimersByTime(150);
+  expect(service.status().prewarm.active).toBe(true);
+  service.setActiveClients(1);
+  session.recordChange(file('src', 'index.ts'));
+  vi.useRealTimers();
+  await waitForIdle(service);
+  expect(service.status().prewarm).toMatchObject({
+    active: false,
+    pending: true,
+    aborts: 1,
+    preemptions: 1,
+    completed: 0,
+  });
+  service.setActiveClients(0);
+  await waitForIdle(service);
+  expect(service.status().prewarm).toMatchObject({
+    active: false,
+    pending: false,
+    completed: 1,
+    consumedThrough: session.changes.version,
+  });
+});
+
+it('keeps explicit prewarm available at high RSS', async () => {
+  process.env.LIMINA_DAEMON_PREWARM = 'true';
+  process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '20';
+  const { configBuffer, file, service, session } = await createServiceFixture();
+
+  const initial = await service.prepare(
+    {
+      canPublish: false,
+      config: configBuffer,
+      force: false,
+      profile: false,
+      purpose: 'complete',
+      subscriptionCapabilities: ['graph:check'],
+    },
+    new AbortController().signal,
+  );
+  service.releaseSnapshot(initial.snapshotId);
+
+  vi.spyOn(process.memoryUsage, 'rss').mockReturnValue(12 * 1024 ** 3);
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 42;\n');
+  session.recordChange(file('src', 'index.ts'));
+  await waitForIdle(service);
+  expect(service.status().prewarm.completed).toBeGreaterThan(0);
+});
+
+it('refuses commitPublication retention after generation drift and commits cleanly when current', async () => {
+  process.env.LIMINA_DAEMON_PREWARM = 'false';
+  const { configBuffer, file, root, service, session } =
+    await createServiceFixture();
+  const namespace = createLiminaArtifactNamespace({
+    generation: 1,
+    rootDir: root,
+  });
+
+  // First prepare + foreground detached publication + matching commit succeeds.
+  const first = await service.prepare(
+    {
+      canPublish: true,
+      config: configBuffer,
+      force: false,
+      profile: true,
+      purpose: 'complete',
+      subscriptionCapabilities: ['graph:check', 'source:check', 'proof:check'],
+    },
+    new AbortController().signal,
+  );
+  expect(first.cachePublication?.kind).toBe('write');
+  expect(first.telemetry?.metrics).toBeDefined();
+  expect(first.telemetry?.metrics).not.toContainEqual(
+    expect.objectContaining({ key: 'snapshot.delta-bytes' }),
+  );
+  const firstPublished = await publishDetachedAnalysisCache({
+    assertCurrent: () => {},
+    namespace,
+    publication: first.cachePublication!,
+  });
+  expect(firstPublished.published).toBe(true);
+  expect(firstPublished.publishedIndexBytes).toBeDefined();
+  expect(
+    service.commitPublication({
+      publishedIndexBytes: firstPublished.publishedIndexBytes!,
+      snapshotId: first.snapshotId,
+    }),
+  ).toBe(true);
+  service.releaseSnapshot(first.snapshotId);
+
+  // Second prepare followed by a watcher invalidation before commit must NOT retain staged rows.
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 99;\n');
+  const second = await service.prepare(
+    {
+      canPublish: true,
+      config: configBuffer,
+      force: false,
+      profile: false,
+      purpose: 'complete',
+      subscriptionCapabilities: ['graph:check', 'source:check', 'proof:check'],
+    },
+    new AbortController().signal,
+  );
+  expect(second.cachePublication?.kind).toBe('write');
+  const secondPublished = await publishDetachedAnalysisCache({
+    assertCurrent: () => {},
+    namespace,
+    publication: second.cachePublication!,
+  });
+  expect(secondPublished.published).toBe(true);
+  expect(secondPublished.publishedIndexBytes).toBeDefined();
+
+  // Advance cache generation via invalidation before commitPublication arrives.
+  session.cache.clear();
+  expect(
+    service.commitPublication({
+      publishedIndexBytes: secondPublished.publishedIndexBytes!,
+      snapshotId: second.snapshotId,
+    }),
+  ).toBe(false);
+  service.releaseSnapshot(second.snapshotId);
+});
+
+it.each([
+  {
+    input: 'c/src/index.ts',
+    content: "export { value } from './local.js'; // new body\n",
+    collected: 1,
+  },
+  {
+    input: 'c/src/local.ts',
+    content: 'export const value: number = 2;\n',
+    collected: 1,
+  },
+  {
+    input: 'c/src/local.ts',
+    content: "export { value } from './provider.js';\n",
+    collected: 1,
+    missed: true,
+  },
+  {
+    input: 'c/src/added.ts',
+    content: 'export const added = 1;\n',
+    collected: 1,
+    missed: true,
+  },
+  {
+    input: 'b/src/index.ts',
+    content: 'export const value: number = 1;\n',
+    collected: 2,
+    missed: true,
+  },
+  {
+    input: 'c/tsconfig.json',
+    content: JSON.stringify({
+      compilerOptions: {
+        types: [],
+        lib: ['es5'],
+        module: 'NodeNext',
+        strict: true,
+        noEmit: true,
+        noUnusedLocals: true,
+      },
+      include: ['src/**/*.ts'],
+    }),
+    collected: 1,
+  },
+])(
+  'stops a prewarmed chain at $collected of 3 projects after editing $input',
+  async ({ input, content, collected, missed }) => {
+    process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '20';
+    const { configBuffer, file, service, session } = await createServiceFixture(
+      { chain: true },
+    );
+    const signal = new AbortController().signal;
+    const prepare = (shouldForce = false) =>
+      service.prepare(
+        {
+          canPublish: false,
+          config: configBuffer,
+          force: shouldForce,
+          profile: false,
+          purpose: 'complete',
+          subscriptionCapabilities: ['graph:check', 'source:check'],
+        },
+        signal,
+      );
+    const first = await prepare();
+    service.releaseSnapshot(first.snapshotId);
+    const leaf = file('packages', input);
+    session.recordChange(leaf);
+    await waitForIdle(service);
+    expect(service.status().prewarm.completed).toBeGreaterThan(0);
+    service.setActiveClients(1);
+    // A missed watch event must not hide a new resolution inside the provider.
+    if (missed) vi.spyOn(session, 'recordChange').mockImplementation(() => {});
+    writeFileSync(leaf, content);
+    const configVersion = effectiveConfigVersion(receiveConfig(configBuffer));
+    const collect = async (shouldForce: boolean) => {
+      const { snapshotId, generation } = await prepare(shouldForce);
+      const signatures = new Map<string, string>();
+      for (const domain of ['graph', 'source'] as const) {
+        const plan = await service.openFacts(
+          { domain, configVersion, snapshotId, generation },
+          signal,
+        );
+        expect(plan.metrics, domain).toMatchObject({
+          visited: 3,
+          collected: shouldForce ? 3 : collected,
+          adopted: shouldForce ? 0 : 3 - collected,
+        });
+        const page = service.readFactPage({ ...plan, offset: 0 });
+        for (const facts of [...page.graphFacts, ...page.sourceFacts]) {
+          if (!('digest' in facts) || !facts.digest)
+            throw new Error('Missing project facts');
+          signatures.set(domain + facts.projectPath, facts.digest);
+        }
+      }
+      service.releaseSnapshot(snapshotId);
+      expect(signatures.size).toBe(6);
+      return signatures;
+    };
+    expect(await collect(false)).toEqual(await collect(true));
+  },
+);
+
+it('requires the exact subscription, live binding and a complete, ordered set of project facts', async () => {
+  const { configBuffer, service } = await createServiceFixture();
+  const signal = new AbortController().signal;
+  const base = {
+    canPublish: false,
+    config: configBuffer,
+    force: false,
+    profile: false,
+    purpose: 'complete' as const,
+  };
+  await expect(
+    service.prepare({ ...base, subscriptionCapabilities: [] }, signal),
+  ).rejects.toThrow('subscription');
+  await expect(
+    service.prepare(
+      {
+        ...base,
+        subscriptionCapabilities: ['graph:check'],
+        needGraphExport: { view: 'source' },
+      },
+      signal,
+    ),
+  ).rejects.toThrow('subscription');
+  const { snapshotId, generation } = await service.prepare(
+    { ...base, subscriptionCapabilities: ['graph:check'] },
+    signal,
+  );
+  const context = {
+    snapshotId,
+    generation,
+    configVersion: effectiveConfigVersion(receiveConfig(configBuffer)),
+    domain: 'graph' as const,
+  };
+  await expect(
+    service.openFacts({ ...context, domain: 'proof' }, signal),
+  ).rejects.toThrow('Unsubscribed');
+  await expect(
+    service.openFacts({ ...context, generation: generation + 1 }, signal),
+  ).rejects.toThrow('snapshot');
+  await expect(
+    service.openFacts({ ...context, configVersion: 'changed' }, signal),
+  ).rejects.toThrow('snapshot');
+
+  const first = await service.openFacts(context, signal);
+  expect(first.projects).toHaveLength(1);
+  expect(() => service.readFactPage({ ...first, offset: 1 })).toThrow('page');
+  await expect(service.validateFacts(first, signal)).rejects.toThrow(
+    'Incomplete',
+  );
+  const { graphFacts, sourceFacts } = service.readFactPage({
+    ...first,
+    offset: 0,
+  });
+  const [row] = graphFacts;
+  expect(sourceFacts).toHaveLength(0);
+  if (!row || !('digest' in row) || !row.digest)
+    throw new Error('Missing project digest');
+  expect(() => service.readFactPage({ ...first, offset: 0 })).toThrow('page');
+  await service.validateFacts(first, signal);
+  await expect(service.validateFacts(first, signal)).rejects.toThrow(
+    'repeated',
+  );
+  const known = new Map([[row.projectPath, row.digest]]);
+  const warm = await service.openFacts({ ...context, known }, signal);
+  expect(warm.matches).toEqual([
+    { projectPath: row.projectPath, matchedDigest: row.digest },
+  ]);
+  expect(warm.metrics).toMatchObject({ collected: 0, reused: 1 });
+  expect(warm.projects).toEqual([]);
+  await expect(service.validateFacts(first, signal)).rejects.toThrow('active');
+  await service.validateFacts(warm, signal);
+
+  known.set(row.projectPath, 'different');
+  const changed = await service.openFacts({ ...context, known }, signal);
+  expect(changed.projects).toEqual(first.projects);
+  expect(changed.matches).toEqual([]);
+  service.readFactPage({ ...changed, offset: 0 });
+  const validating = service.validateFacts(changed, signal);
+  service.releaseSnapshot(snapshotId);
+  await expect(validating).rejects.toThrow('active');
+  expect(() => service.readFactPage({ ...changed, offset: 0 })).toThrow(
+    'active',
+  );
+  expect(service.status().activeHandles).toBe(0);
+});
+
+it('rechecks execution evidence under a closure handle only for its live snapshot and target', async () => {
+  const { configBuffer, file, service } = await createServiceFixture();
+  const prepare = () =>
+    service.prepare(
+      {
+        canPublish: false,
+        config: configBuffer,
+        force: false,
+        profile: false,
+        purpose: 'complete',
+        subscriptionCapabilities: ['graph:check'],
+      },
+      new AbortController().signal,
+    );
+  const { snapshotId, graph } = await prepare();
+  const sourceConfigPath = file('tsconfig.json');
+  const configPath = graph?.sourceToDts.get('tsc')?.get(sourceConfigPath);
+  if (!configPath || !graph) throw new Error('Missing declaration target.');
+  const invocation = { configPath, checkerName: 'tsc' };
+  const closure = {
+    configs: [sourceConfigPath],
+    executedConfigs: [configPath],
+    inputs: [file('src', 'index.ts')],
+    projects: [{ sourceConfigPath, checkerName: 'tsc' }],
+    references: [],
+  };
+  const first = await service.verifyExecution({
+    snapshotId,
+    invocation,
+    closure,
+  });
+  expect(first.verified).toBe(true);
+  if (!first.closureId) throw new Error('Missing execution closure handle.');
+  const reuse = { snapshotId, invocation, closureId: first.closureId };
+  expect(first).not.toHaveProperty('refusal');
+  expect(first).toMatchObject({ observations: { conflicts: [], missing: [] } });
+  const changed = await service.verifyExecution({
+    snapshotId,
+    invocation,
+    closure: { ...closure, inputs: [...closure.inputs, sourceConfigPath] },
+  });
+  expect(changed.verified).toBe(true);
+  expect(changed.closureId).toBeUndefined();
+  closure.configs.length = 0;
+  await expect(
+    service.verifyExecution({ snapshotId, invocation, closure }),
+  ).resolves.toMatchObject({ verified: false });
+  await expect(service.verifyExecution(reuse)).resolves.toMatchObject({
+    verified: true,
+  });
+  const other = await prepare();
+  for (const request of [
+    { ...reuse, closure },
+    { ...reuse, closureId: 'unknown' },
+    { ...reuse, invocation: { ...invocation, args: ['--watch'] } },
+    { ...reuse, snapshotId: other.snapshotId },
+  ]) {
+    await expect(service.verifyExecution(request)).resolves.toMatchObject({
+      verified: false,
+    });
+  }
+  service.releaseSnapshot(other.snapshotId);
+
+  const files = graph.generatedFiles as Map<string, string>;
+  const original = files.get(configPath)!;
+  files.set(configPath, `${original} `);
+  await expect(service.verifyExecution(reuse)).resolves.toMatchObject({
+    verified: false,
+  });
+  files.set(configPath, original);
+  await expect(service.verifyExecution(reuse)).resolves.toMatchObject({
+    verified: true,
+  });
+  const pending = service.verifyExecution(reuse);
+  service.releaseSnapshot(snapshotId);
+  await expect(pending).resolves.toMatchObject({ verified: false });
+  await expect(service.verifyExecution(reuse)).resolves.toMatchObject({
+    verified: false,
+  });
+});
+
+it('revalidates a selected scope and keeps plan failures local to their bindings', async () => {
+  const { configBuffer, file, service } = await createServiceFixture();
+  const source = file('src', 'index.ts');
+  const time = 1_700_000_000;
+  utimesSync(source, time, time);
+  const signal = new AbortController().signal;
+  const prepare = () =>
+    service.prepare(
+      {
+        canPublish: false,
+        config: configBuffer,
+        force: false,
+        profile: false,
+        purpose: 'complete',
+        subscriptionCapabilities: ['graph:check', 'proof:check'],
+      },
+      signal,
+    );
+  const { snapshotId, generation } = await prepare();
+  const selection = {
+    mode: 'scope' as const,
+    snapshotId,
+    configs: [file('tsconfig.json')],
+    executedConfigs: [],
+    paths: [source],
+  };
+  const [initial, invalid, second] = await service.validateInputs(selection, [
+    { ...selection, configs: [file('missing.json')] },
+    { ...selection, paths: [] },
+  ]);
+  if (!initial?.ok || !initial.scopeId || !second?.ok || !second.scopeId)
+    throw new Error('Missing execution selection.');
+  expect(invalid).toMatchObject({ ok: false });
+  expect(second.scopeId).not.toBe(initial.scopeId);
+  expect(second.paths).toContain(source);
+  const selected = {
+    mode: 'selected' as const,
+    snapshotId,
+    scopeId: initial.scopeId,
+  };
+  expect(initial.paths).not.toContain(source);
+  const otherScope = { ...selected, scopeId: second.scopeId };
+  const peers: (typeof selected)[] = [];
+  const dispatched = service.validateInputs(selected, peers);
+  peers.push(otherScope);
+  await expect(dispatched).resolves.toMatchObject([
+    { ok: true, scopeId: initial.scopeId },
+  ]);
+  await expect(
+    service.validateInputs(selected, [
+      { ...selected, scopeId: 'expired' },
+      otherScope,
+    ]),
+  ).resolves.toMatchObject([
+    { ok: true, scopeId: initial.scopeId, paths: [] },
+    { ok: false },
+    { ok: true, scopeId: second.scopeId, paths: [] },
+  ]);
+  const context = {
+    snapshotId,
+    generation,
+    configVersion: effectiveConfigVersion(receiveConfig(configBuffer)),
+  };
+  const graph = await service.openFacts(
+    { ...context, domain: 'graph' },
+    signal,
+  );
+  const proof = await service.openFacts(
+    { ...context, domain: 'proof' },
+    signal,
+  );
+  for (const facts of [graph, proof]) {
+    expect(facts).not.toHaveProperty('mode');
+    expect(facts).not.toHaveProperty('verdict');
+    expect(facts).not.toHaveProperty('proof');
+    expect(facts).not.toHaveProperty('revision');
+  }
+  const request = { mode: 'governance' as const, snapshotId, facts: graph };
+  const proofRequest = { ...request, facts: proof };
+  await expect(
+    service.validateInputs(request, [
+      { ...request, facts: { ...proof, factId: 'expired' } },
+      proofRequest,
+    ]),
+  ).resolves.toMatchObject([{ ok: true }, { ok: false }, { ok: true }]);
+  await expect(
+    service.validateInputs({ ...request, except: [source] }, [proofRequest]),
+  ).rejects.toThrow('Only strict');
+  const other = await prepare();
+  for (const peer of [
+    { ...selection, snapshotId: other.snapshotId },
+    { ...selected, except: [source] },
+    { mode: 'graph' as const, snapshotId },
+    request,
+  ]) {
+    await expect(service.validateInputs(selected, [peer])).rejects.toThrow(
+      'Only strict',
+    );
+  }
+  await expect(
+    service.validateInputs({ ...selected, snapshotId: other.snapshotId }),
+  ).resolves.toMatchObject([{ ok: false }]);
+  const pending = service.validateInputs({
+    ...selection,
+    snapshotId: other.snapshotId,
+  });
+  service.releaseSnapshot(other.snapshotId);
+  await expect(pending).resolves.toMatchObject([{ ok: false }]);
+
+  writeFileSync(source, 'export const value: number = 2;\n');
+  utimesSync(source, time, time);
+  await expect(
+    service.validateInputs({ ...selected, except: [source] }),
+  ).resolves.toMatchObject([{ ok: true }]);
+  await expect(
+    service.validateInputs(selected, [otherScope]),
+  ).resolves.toMatchObject([
+    { ok: false, driftPath: source },
+    { ok: false, driftPath: source },
+  ]);
+  await expect(
+    service.validateInputs(request, [proofRequest]),
+  ).resolves.toMatchObject([
+    { ok: false, driftPath: source },
+    { ok: false, driftPath: source },
+  ]);
+  service.releaseSnapshot(snapshotId);
+  await expect(service.validateInputs(selected)).resolves.toMatchObject([
+    { ok: false },
+  ]);
+});
+
+it('pages large publications under the current lease and rejects truncated or corrupt bytes', async () => {
+  process.env.LIMINA_DAEMON_PREWARM = 'false';
+  const { configBuffer, file, root, service } = await createServiceFixture();
+  const namespace = createLiminaArtifactNamespace({
+    generation: 1,
+    rootDir: root,
+  });
+  const prepare = () =>
+    service.prepare(
+      {
+        canPublish: true,
+        config: configBuffer,
+        force: false,
+        profile: false,
+        purpose: 'complete',
+        subscriptionCapabilities: ['graph:check'],
+      },
+      new AbortController().signal,
+    );
+  const initial = await prepare();
+  const previous = await publishDetachedAnalysisCache({
+    assertCurrent: () => {},
+    namespace,
+    publication: initial.cachePublication!,
+  });
+  expect(previous.published).toBe(true);
+  service.releaseSnapshot(initial.snapshotId);
+  const cache = file('.limina', 'cache', 'analysis-v2');
+  const index = path.join(cache, readdirSync(cache)[0]!, 'index.liminainfo');
+  const original = readFileSync(index);
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 11;\n');
+  const { cachePublication, snapshotId } = await prepare();
+  if (cachePublication?.kind !== 'write')
+    throw new Error('Expected new blocks');
+  const extra = Buffer.alloc(5 * 1024 * 1024, 12);
+  const staged = {
+    ...cachePublication,
+    blocks: new Map(cachePublication.blocks).set('large', extra),
+  };
+  const publication = publicationForTransfer(staged)!;
+  if (publication.kind !== 'write' || !publication.deferred)
+    throw new Error('Expected deferred blocks');
+  expect(publication.blocks.size).toBe(0);
+  const loadLarge = publicationReader(
+    snapshotId,
+    [['large']],
+    async (request) => publicationChunk(staged, request),
+  );
+  const data = await loadLarge('large', extra.length);
+  expect(extra.equals(data)).toBe(true);
+  const truncated = publicationReader(
+    snapshotId,
+    [['large']],
+    async (request) =>
+      publicationChunk(staged, request).map((chunk) => chunk.subarray(1)),
+  );
+  await expect(truncated('large', extra.length)).rejects.toThrow('length');
+  const load = publicationReader(
+    snapshotId,
+    publication.deferred,
+    async (request) => service.readPublication(request),
+  );
+  const publish = (readBlock: typeof load) =>
+    publishDetachedAnalysisCache({
+      assertCurrent: () => {},
+      namespace,
+      publication,
+      readBlock,
+    });
+  await expect(
+    publish(async (digest, size) => {
+      const block = Buffer.from(await load(digest, size));
+      block[0] = block[0]! ^ 1;
+      return block;
+    }),
+  ).rejects.toThrow('Invalid prepared analysis block');
+  expect(readFileSync(index).equals(original)).toBe(true);
+  expect((await publish(load)).published).toBe(true);
+  expect(readFileSync(index).equals(original)).toBe(false);
+  service.releaseSnapshot(snapshotId);
+  const digest = cachePublication.blocks.keys().next().value!;
+  expect(() =>
+    service.readPublication({ snapshotId, digests: [digest], offset: 0 }),
+  ).toThrow('Unavailable');
+});

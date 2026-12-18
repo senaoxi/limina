@@ -24,6 +24,24 @@ interface WorkInput {
   membership: FileOwnerLookup;
   collect: () => ProjectFacts;
 }
+export function adoptIndependentCoreWork(
+  input: WorkInput,
+  source: 'handoff' | 'reused',
+): ProjectFacts {
+  const result = executeWork(input, workItem(input));
+  const observer = currentProfile();
+  if (observer && !result.failures?.length)
+    observer.metric(
+      source === 'handoff'
+        ? 'graph.locked-projects.handoff'
+        : 'daemon.locked-projects.reused',
+      ['project', observer.project(input.state.configPath)],
+      'calls',
+      1,
+    );
+  return result;
+}
+
 export function collectIndependentCoreWork(input: WorkInput): ProjectFacts {
   const item = workItem(input);
   const observer = currentProfile();

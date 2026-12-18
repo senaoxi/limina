@@ -42,13 +42,14 @@ import { stripAnsi } from './helpers/terminal';
 
 const requireFromTest = createRequire(import.meta.url);
 const { linkVueToolchain } = createFixtureToolchain(requireFromTest);
-const defaultCheckers: NonNullable<ResolvedLiminaConfig['scope']>['checkers'] =
-  {
-    tsc: {
-      include: ['tsconfig.json', '**/tsconfig.json'],
-    },
-  };
-const vueCheckers: NonNullable<ResolvedLiminaConfig['scope']>['checkers'] = {
+const defaultCheckers: NonNullable<
+  ResolvedLiminaConfig['regions']
+>['checkers'] = {
+  tsc: {
+    include: ['tsconfig.json', '**/tsconfig.json'],
+  },
+};
+const vueCheckers: NonNullable<ResolvedLiminaConfig['regions']>['checkers'] = {
   'vue-tsc': {
     include: ['packages/app/tsconfig.json', 'packages/internal/tsconfig.json'],
   },
@@ -66,7 +67,7 @@ async function createFixture(
   files: Record<string, string>,
   graph?: GraphConfig,
   checkers: NonNullable<
-    ResolvedLiminaConfig['scope']
+    ResolvedLiminaConfig['regions']
   >['checkers'] = defaultCheckers,
 ): Promise<GraphFixture> {
   const rootDirectory = await createTemporaryDirectory('limina-graph-');
@@ -87,7 +88,7 @@ async function createFixture(
     config: withFixtureGovernanceRoot({
       configPath: path.join(rootDirectory, 'limina.config.mjs'),
       rootDir: rootDirectory,
-      scope: { checkers },
+      regions: { checkers },
       ...(graph !== undefined && { graph }),
     }),
     rootDir: rootDirectory,
@@ -99,7 +100,7 @@ async function withFixture<T>(
   files: Record<string, string>,
   run: (fixture: GraphFixture) => Promise<T>,
   options?: {
-    checkers?: NonNullable<ResolvedLiminaConfig['scope']>['checkers'];
+    checkers?: NonNullable<ResolvedLiminaConfig['regions']>['checkers'];
     graph?: GraphConfig;
   },
 ): Promise<T> {
@@ -115,7 +116,7 @@ async function withGraphErrorSpy<T>(
   files: Record<string, string>,
   run: (fixture: GraphFixture, getErrors: () => string) => Promise<T>,
   options?: {
-    checkers?: NonNullable<ResolvedLiminaConfig['scope']>['checkers'];
+    checkers?: NonNullable<ResolvedLiminaConfig['regions']>['checkers'];
     graph?: GraphConfig;
   },
 ): Promise<T> {
@@ -179,14 +180,9 @@ const buildCompilerOptions = {
 function typecheckConfig(
   include: string[],
   compilerOptions: Record<string, unknown> = {},
-  limina?: unknown,
+  _limina?: unknown,
 ): string {
   return stringifyConfig({
-    ...(limina !== undefined && {
-      liminaOptions: {
-        graphRules: Array.isArray(limina) ? limina : [limina],
-      },
-    }),
     compilerOptions: {
       ...buildCompilerOptions,
       noEmit: true,
@@ -204,13 +200,6 @@ function buildConfig(options: {
   tsBuildInfoFile: string;
 }): string {
   return stringifyConfig({
-    ...(options.limina !== undefined && {
-      liminaOptions: {
-        graphRules: Array.isArray(options.limina)
-          ? options.limina
-          : [options.limina],
-      },
-    }),
     compilerOptions: {
       ...buildCompilerOptions,
       declarationDir: './.tsbuild',
@@ -553,8 +542,9 @@ function createManagedOutputWorkspacePackageFiles(
 }
 
 const denyNodeReference: GraphConfig = {
-  rules: {
-    runtime: {
+  rules: [
+    {
+      from: 'app/tsconfig.runtime.json',
       deny: {
         refs: [
           {
@@ -564,22 +554,7 @@ const denyNodeReference: GraphConfig = {
         ],
       },
     },
-  },
-};
-
-const denyInternalDependency: GraphConfig = {
-  rules: {
-    runtime: {
-      deny: {
-        deps: [
-          {
-            name: '@example/internal',
-            reason: 'runtime package must not consume internal directly',
-          },
-        ],
-      },
-    },
-  },
+  ],
 };
 
 function createVueWorkspacePackageFiles(options: {
@@ -1194,7 +1169,7 @@ describe('runGraphCheck checker entry', () => {
   });
 
   it.each<{
-    checkers?: NonNullable<ResolvedLiminaConfig['scope']>['checkers'];
+    checkers?: NonNullable<ResolvedLiminaConfig['regions']>['checkers'];
     checkEmptyIssues?: boolean;
     files: () => Record<string, string>;
     link?: (rootDirectory: string) => Promise<void>;
@@ -1975,7 +1950,6 @@ describe('runGraphCheck checker entry', () => {
               paths: { '@fixture/b': [`../b/src/${file}`] },
             },
             files: ['src/index.ts'],
-            liminaOptions: { graphRules: ['runtime'] },
           }),
           'packages/b/tsconfig.lib.json': typecheckConfig(['src']),
           'packages/a/src/index.ts': [
@@ -2007,20 +1981,21 @@ describe('runGraphCheck checker entry', () => {
         },
         {
           graph: {
-            rules: {
-              runtime: deny
-                ? {
+            rules: deny
+              ? [
+                  {
+                    from: 'packages/a/tsconfig.lib.json',
                     deny: {
-                      deps: [
+                      refs: [
                         {
-                          name: '@fixture/b',
+                          path: 'packages/b/tsconfig.lib.json',
                           reason: 'application may not depend on b',
                         },
                       ],
                     },
-                  }
-                : {},
-            },
+                  },
+                ]
+              : [],
           },
         },
       );
@@ -2144,7 +2119,7 @@ describe('runGraphCheck graph rules', () => {
           '│ Found 1 check issue.',
           '│ Top rules: LIMINA_GRAPH_CONFIG_INVALID (1)',
           'Invalid graph rule config:',
-          'field: graph.rules.runtime.deny.refs[0].reason',
+          'field: graph.rules[0].deny.refs[0].reason',
           'value: ""',
           'reason: deny.refs reason is required and must be a non-empty string.',
         ]) {
@@ -2166,13 +2141,14 @@ describe('runGraphCheck graph rules', () => {
       },
       {
         graph: {
-          rules: {
-            runtime: {
+          rules: [
+            {
+              from: 'app/tsconfig.runtime.json',
               deny: {
                 refs: [{ path: 'app/tsconfig.node.json', reason: '' }],
               },
             },
-          },
+          ],
         },
       },
     );
@@ -2180,25 +2156,35 @@ describe('runGraphCheck graph rules', () => {
 
   it.each([
     {
-      field: 'graph.rules.runtime.experimental',
+      field: 'graph.rules[0].experimental',
       graph: {
-        rules: { runtime: { experimental: true } },
+        rules: [{ from: 'app/tsconfig.runtime.json', experimental: true }],
       } as unknown as GraphConfig,
       reason: 'unknown graph rule field',
       structure: 'rule',
     },
     {
-      field: 'graph.rules.runtime.allow.experimental',
+      field: 'graph.rules[0].allow.experimental',
       graph: {
-        rules: { runtime: { allow: { experimental: true } } },
+        rules: [
+          {
+            from: 'app/tsconfig.runtime.json',
+            allow: { experimental: true },
+          },
+        ],
       } as unknown as GraphConfig,
       reason: 'unknown graph rule allow field',
       structure: 'allow',
     },
     {
-      field: 'graph.rules.runtime.deny.experimental',
+      field: 'graph.rules[0].deny.experimental',
       graph: {
-        rules: { runtime: { deny: { experimental: true } } },
+        rules: [
+          {
+            from: 'app/tsconfig.runtime.json',
+            deny: { experimental: true },
+          },
+        ],
       } as unknown as GraphConfig,
       reason: 'unknown graph rule deny field',
       structure: 'deny',
@@ -2302,7 +2288,7 @@ describe('runGraphCheck graph rules', () => {
                 '  extension: .svelte',
                 '  example: packages/create-vite/template-svelte-ts/src/App.svelte',
                 '  reason: auto checker mode can only route TypeScript, JavaScript, JSON, and Vue source scopes.',
-                '  fix: move this file to an explicit checker scope or configure scope.checkers manually.',
+                '  fix: move this file to an explicit checker scope or configure regions.checkers manually.',
               ].join('\n'),
             );
           },
@@ -2392,7 +2378,7 @@ describe('runGraphCheck graph rules', () => {
       code: LIMINA_CHECK_ISSUE_CODES.graphWorkspacePackageNameMissing,
     },
     {
-      name: 'denied dependency',
+      name: 'denied reference',
       declared: true,
       targetNamed: true,
       sourceNamed: true,
@@ -2434,7 +2420,6 @@ describe('runGraphCheck graph rules', () => {
             compilerOptions: { ...buildCompilerOptions, noEmit: true },
             include: ['src'],
             liminaOptions: {
-              graphRules: ['runtime'],
               implicitRefs: [
                 {
                   path: '../b/tsconfig.lib.json',
@@ -2461,20 +2446,21 @@ describe('runGraphCheck graph rules', () => {
         },
         {
           graph: {
-            rules: {
-              runtime: variant.deny
-                ? {
+            rules: variant.deny
+              ? [
+                  {
+                    from: 'packages/a/tsconfig.lib.json',
                     deny: {
-                      deps: [
+                      refs: [
                         {
-                          name: '@fixture/b',
+                          path: 'packages/b/tsconfig.lib.json',
                           reason: 'runtime must not depend on node internals',
                         },
                       ],
                     },
-                  }
-                : {},
-            },
+                  },
+                ]
+              : [],
           },
         },
       );
@@ -2482,7 +2468,7 @@ describe('runGraphCheck graph rules', () => {
   );
 
   it.each<{
-    checkers?: NonNullable<ResolvedLiminaConfig['scope']>['checkers'];
+    checkers?: NonNullable<ResolvedLiminaConfig['regions']>['checkers'];
     expected: boolean;
     files: () => Record<string, string>;
     graph?: GraphConfig;
@@ -2497,24 +2483,31 @@ describe('runGraphCheck graph rules', () => {
     },
     {
       expected: true,
-      files: () =>
-        createLocalBoundaryFiles({
-          runtimeReferences: ['./tsconfig.node.dts.json'],
-        }),
-      graph: denyNodeReference,
-      name: 'does not apply graph rules to unlabeled declaration projects',
+      files: () => createLocalBoundaryFiles({}),
+      graph: {
+        rules: [
+          {
+            from: 'app/tsconfig.node.json',
+            deny: {
+              refs: [
+                {
+                  path: 'app/tsconfig.runtime.json',
+                  reason: 'only applies to node project',
+                },
+              ],
+            },
+          },
+        ],
+      },
+      name: 'does not apply graph rules to non-matching source projects',
     },
     {
       expected: true,
-      files: () =>
-        createLocalBoundaryFiles({
-          limina: 'runtime',
-          runtimeReferences: ['./tsconfig.node.dts.json'],
-          runtimeSource: 'export const runtimeValue = 1;\n',
-        }),
+      files: () => createLocalBoundaryFiles({}),
       graph: {
-        rules: {
-          runtime: {
+        rules: [
+          {
+            from: 'app/tsconfig.runtime.json',
             allow: {
               refs: [
                 {
@@ -2524,21 +2517,17 @@ describe('runGraphCheck graph rules', () => {
               ],
             },
           },
-        },
+        ],
       },
-      name: 'allows extra declaration references documented by graph rules',
+      name: 'allows references matched by allow.refs whitelist',
     },
     {
       expected: true,
-      files: () =>
-        createLocalBoundaryFiles({
-          limina: ['runtime', 'generated'],
-          runtimeReferences: ['./tsconfig.node.dts.json'],
-          runtimeSource: 'export const runtimeValue = 1;\n',
-        }),
+      files: () => createLocalBoundaryFiles({}),
       graph: {
-        rules: {
-          generated: {
+        rules: [
+          {
+            from: 'app/tsconfig.runtime.json',
             allow: {
               refs: [
                 {
@@ -2548,35 +2537,36 @@ describe('runGraphCheck graph rules', () => {
               ],
             },
           },
-          runtime: {
-            deny: {
-              deps: [
+          {
+            from: 'app/tsconfig.*.json',
+            allow: {
+              refs: [
                 {
-                  name: 'node:*',
-                  reason: 'runtime code must not import Node builtins',
+                  path: 'app/tsconfig.*.json',
+                  reason: 'Allow sibling app configs.',
                 },
               ],
             },
           },
-        },
+        ],
       },
-      name: 'merges graph rules from multiple declaration labels',
+      name: 'applies multiple matching graph rules in conjunction',
     },
     {
       expected: false,
       files: () =>
         createLocalBoundaryFiles({
-          limina: 'runtime',
           runtimeSource: 'export const runtimeValue = 1;\n',
         }),
       graph: {
-        rules: {
-          runtime: {
+        rules: [
+          {
+            from: 'app/tsconfig.runtime.json',
             allow: {
               refs: [{ path: 'app/tsconfig.node.json', reason: '' }],
             },
           },
-        },
+        ],
       },
       name: 'rejects invalid graph rule allow refs',
     },
@@ -2611,7 +2601,6 @@ describe('runGraphCheck graph rules', () => {
           compilerOptions: { ...buildCompilerOptions, noEmit: true },
           include: ['runtime.ts'],
           liminaOptions: {
-            graphRules: ['runtime'],
             implicitRefs: [
               {
                 path: './tsconfig.node.json',
@@ -2622,8 +2611,9 @@ describe('runGraphCheck graph rules', () => {
         }),
       }),
       graph: {
-        rules: {
-          runtime: {
+        rules: [
+          {
+            from: 'app/tsconfig.runtime.json',
             deny: {
               refs: [
                 {
@@ -2633,87 +2623,9 @@ describe('runGraphCheck graph rules', () => {
               ],
             },
           },
-        },
+        ],
       },
       name: 'keeps deny refs authoritative over implicit references',
-    },
-    {
-      expected: false,
-      files: () =>
-        createLocalBoundaryFiles({
-          limina: 'runtime',
-          runtimeSource:
-            "import { z } from 'zod/v4';\nexport const runtimeValue = z;\n",
-        }),
-      graph: {
-        rules: {
-          runtime: {
-            deny: {
-              deps: [
-                {
-                  name: 'zod',
-                  reason: 'runtime code must not import validation packages',
-                },
-              ],
-            },
-          },
-        },
-      },
-      name: 'denies raw third-party package subpath imports configured in deps',
-    },
-    {
-      expected: false,
-      files: () => ({
-        ...createLocalBoundaryFiles({
-          limina: 'runtime',
-          runtimeSource:
-            "import { internalValue } from '#internal/value';\nexport const runtimeValue = internalValue;\n",
-        }),
-        'app/package.json': stringifyConfig({
-          imports: { '#internal/*': './internal/*.ts' },
-          name: '@example/app',
-          type: 'module',
-        }),
-      }),
-      graph: {
-        rules: {
-          runtime: {
-            deny: {
-              deps: [
-                {
-                  name: '#internal/*',
-                  reason: 'runtime code must not import internal aliases',
-                },
-              ],
-            },
-          },
-        },
-      },
-      name: 'denies raw package.json imports configured in deps',
-    },
-    {
-      expected: false,
-      files: () =>
-        createLocalBoundaryFiles({
-          limina: 'runtime',
-          runtimeSource:
-            "import { readFileSync } from 'node:fs';\nexport const runtimeValue = readFileSync;\n",
-        }),
-      graph: {
-        rules: {
-          runtime: {
-            deny: {
-              deps: [
-                {
-                  name: 'node:*',
-                  reason: 'runtime code must not import Node builtins',
-                },
-              ],
-            },
-          },
-        },
-      },
-      name: 'denies Node builtin imports configured in deps',
     },
     {
       expected: false,
@@ -2737,8 +2649,9 @@ describe('runGraphCheck graph rules', () => {
       files: () =>
         createWorkspacePackageFiles({ appSource: 'export const value = 1;\n' }),
       graph: {
-        rules: {
-          runtime: {
+        rules: [
+          {
+            from: 'packages/app/tsconfig.lib.json',
             deny: {
               refs: [
                 {
@@ -2748,30 +2661,9 @@ describe('runGraphCheck graph rules', () => {
               ],
             },
           },
-        },
+        ],
       },
       name: 'reports graph ref rule targets outside the graph',
-    },
-    {
-      expected: false,
-      files: () =>
-        createWorkspacePackageFiles({
-          appSource:
-            "import { internalValue } from '@example/internal';\nexport const value = internalValue;\n",
-        }),
-      graph: denyInternalDependency,
-      linkInternal: true,
-      name: 'denies imports to configured workspace deps',
-    },
-    {
-      expected: false,
-      files: () =>
-        createWorkspacePackageFiles({
-          appSource:
-            "import { internalValue } from '../../internal/src/index';\nexport const value = internalValue;\n",
-        }),
-      graph: denyInternalDependency,
-      name: 'denies relative imports into configured workspace deps',
     },
     {
       expected: true,
@@ -2857,19 +2749,41 @@ describe('runGraphCheck graph rules', () => {
   });
 
   it.each<{
-    checkers?: NonNullable<ResolvedLiminaConfig['scope']>['checkers'];
+    checkers?: NonNullable<ResolvedLiminaConfig['regions']>['checkers'];
     error: string | RegExp;
     files: () => Record<string, string>;
     graph?: GraphConfig;
     name: string;
   }>([
     {
-      error: 'graph.rules.runtime.deny.workspaceDeps',
+      error: /graph\.rules\[0\]\.deny\.deps[\s\S]*source\.rules/u,
       files: () =>
         createWorkspacePackageFiles({ appSource: 'export const value = 1;\n' }),
       graph: {
-        rules: {
-          runtime: {
+        rules: [
+          {
+            from: 'packages/app/tsconfig.lib.json',
+            deny: {
+              deps: [
+                {
+                  name: 'node:*',
+                  reason: 'moved to source.rules',
+                },
+              ],
+            },
+          },
+        ],
+      } as unknown as GraphConfig,
+      name: 'rejects moved deny.deps graph rule config with migration guidance',
+    },
+    {
+      error: 'graph.rules[0].deny.workspaceDeps',
+      files: () =>
+        createWorkspacePackageFiles({ appSource: 'export const value = 1;\n' }),
+      graph: {
+        rules: [
+          {
+            from: 'packages/app/tsconfig.lib.json',
             deny: {
               workspaceDeps: [
                 {
@@ -2879,20 +2793,20 @@ describe('runGraphCheck graph rules', () => {
               ],
             },
           },
-        },
+        ],
       } as unknown as GraphConfig,
       name: 'rejects removed deny.workspaceDeps graph rule config',
     },
     {
-      error: 'graph.rules.runtime.deny.nodeBuiltins',
+      error: 'graph.rules[0].deny.nodeBuiltins',
       files: () =>
         createLocalBoundaryFiles({
-          limina: 'runtime',
           runtimeSource: 'export const runtimeValue = 1;\n',
         }),
       graph: {
-        rules: {
-          runtime: {
+        rules: [
+          {
+            from: 'app/tsconfig.runtime.json',
             deny: {
               nodeBuiltins: [
                 {
@@ -2902,7 +2816,7 @@ describe('runGraphCheck graph rules', () => {
               ],
             },
           },
-        },
+        ],
       } as unknown as GraphConfig,
       name: 'rejects removed deny.nodeBuiltins graph rule config',
     },
@@ -2941,37 +2855,6 @@ describe('runGraphCheck graph rules', () => {
     );
   });
 
-  it('denies require.resolve workspace deps configured in deps', async () => {
-    await withFixture(
-      createWorkspacePackageFiles({
-        appSource:
-          "export const internalPath = require.resolve('@example/internal');\n",
-      }),
-      async (fixture) => {
-        await linkInternalPackage(fixture.rootDir);
-
-        const { issues, passed } = await runGraphCheckWithIssues(
-          fixture.config,
-        );
-
-        expect(passed).toBe(false);
-        expect(issues).toContainEqual(
-          expect.objectContaining({
-            code: LIMINA_CHECK_ISSUE_CODES.graphAccessDenied,
-            packageName: '@example/internal',
-            title: 'Denied graph access',
-          }),
-        );
-        expect(issues).not.toContainEqual(
-          expect.objectContaining({
-            code: LIMINA_CHECK_ISSUE_CODES.graphReferenceMissing,
-          }),
-        );
-      },
-      { graph: denyInternalDependency },
-    );
-  });
-
   it.each([
     { specifier: '../../internal/src/index', passed: false },
     { specifier: '@example/internal', passed: false },
@@ -2994,8 +2877,9 @@ describe('runGraphCheck graph rules', () => {
         {
           checkers: vueCheckers,
           graph: {
-            rules: {
-              runtime: {
+            rules: [
+              {
+                from: 'packages/app/tsconfig.vue.json',
                 deny: {
                   refs: [
                     {
@@ -3005,7 +2889,7 @@ describe('runGraphCheck graph rules', () => {
                   ],
                 },
               },
-            },
+            ],
           },
         },
       );
@@ -3089,7 +2973,6 @@ describe('runGraphCheck graph rules', () => {
             types: [],
           },
           include: ['src/**/*.ts'],
-          liminaOptions: { graphRules: ['runtime'] },
         }),
         'packages/internal/package.json': stringifyConfig({
           name: '@example/internal',
@@ -3217,8 +3100,9 @@ describe('runGraphCheck graph rules', () => {
       },
       {
         graph: {
-          rules: {
-            runtime: {
+          rules: [
+            {
+              from: 'packages/app/tsconfig.json',
               deny: {
                 refs: [
                   {
@@ -3228,7 +3112,7 @@ describe('runGraphCheck graph rules', () => {
                 ],
               },
             },
-          },
+          ],
         },
       },
     );

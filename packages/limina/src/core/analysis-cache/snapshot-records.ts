@@ -200,6 +200,7 @@ function hasCompleteConfigModules(snapshot: AnalysisSnapshot): boolean {
   return snapshot.configModules?.complete ?? false;
 }
 export interface ConfigCacheOptions {
+  allowResidentReuse?: boolean;
   startup?: StoredSnapshotStartup;
   previousOrigin?: CacheOrigin;
   liveConfigTimes?: ReadonlyMap<string, number>;

@@ -232,7 +232,7 @@ describe('incumbent v7 manifest without a separate ledger', () => {
         const config = withFixtureGovernanceRoot({
           rootDir: f.root,
           configPath: f.at('limina.config.mjs'),
-          scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+          regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
         });
         const original = oldManifest(
           f.fields,

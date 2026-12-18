@@ -9,6 +9,10 @@ import type { JsonObject } from './action-types';
 
 export class TsconfigInputError extends Error {}
 
+export function isDefaultTsconfigPath(configPath: string): boolean {
+  return path.basename(configPath) === 'tsconfig.json';
+}
+
 const removedRootLiminaMetadataError = [
   'Invalid Limina tsconfig metadata:',
   '  field: limina',

@@ -1,6 +1,22 @@
 {
   "scope": "Selected managed build effects (I05–I10). Excludes raw, diagnostic materialization, watch progress and non-selected labels.",
   "sourceMapping": {
+    "packages/limina/src/core/typescript-semantic/library-lookup.ts": "areLibraryReplacementsAbsent",
+    "packages/limina/src/core/typescript-semantic/library-selection.ts": "collectLibrarySelections",
+    "packages/limina/src/__tests__/library-projection.spec.ts": "assertExecutionLibraryProjections",
+    "packages/limina/src/commands/typecheck.ts": "runBuildWithWatch(",
+    "packages/limina/src/typecheck/managed-watch.ts": "await previous.finished;",
+    "packages/limina/src/typecheck/managed/watch-inputs.ts": "class ManagedWatchInputs",
+    "packages/limina/src/typecheck/managed/tsc-watch.ts": "hasTscWatchHandoff",
+    "packages/limina/src/typecheck/admission/declaration-contexts.ts": "declarationExecutionGaps",
+    "packages/limina/src/typecheck/checker/build-execution.ts": "createTscWatchTarget",
+    "packages/limina/src/typecheck/managed/identity.ts": "getCheckerImplementationFingerprint",
+    "packages/limina/src/typecheck/process-host.ts": "onWatchReady",
+    "packages/limina/src/typecheck/host-protocol.ts": "onWatchReady",
+    "packages/limina/integration/tests/managed-outputs.spec.ts": "updates watched output membership",
+    "packages/limina/integration/tests/source-package-incremental.spec.ts": "adds and drops a watched declaration reference",
+    "packages/limina/src/daemon/selected-execution-inputs.ts": "SelectedExecutionInputs",
+    "packages/limina/src/core/typescript-semantic/virtual-resolution-host.ts": "areVirtualResolutionInputsCurrent",
     "packages/limina/src/typecheck/admission/execution-admission.ts": "assertPermit",
     "packages/limina/src/core/build-graph/library-projection.ts": "assertExecutionLibraryProjections",
     "packages/limina/src/__tests__/native-output-evidence.spec.ts": "restores physical inputs for the generated output",
@@ -33,10 +49,17 @@
     "packages/limina/src/core/analysis-cache/epoch-inputs.ts": "publish()",
     "packages/limina/src/core/analysis-cache/execution-inputs.ts": "graphExecutionInputScope",
     "packages/limina/src/core/analysis-cache/framework-execution-inputs.ts": "collectFrameworkExecutionInputs",
+    "packages/limina/src/core/analysis-cache/framework-program-reads.ts": "collectFrameworkProgramReads",
+    "packages/limina/src/__tests__/framework-targets.spec.ts": "framework execution inputs, including JSDoc dependencies and root drift",
     "packages/limina/src/core/build-graph/types.ts": "ObservedCheckerSelection",
     "packages/limina/src/__tests__/typecheck.spec.ts": "changed source inputs in the current Svelte consumer generation",
     "packages/limina/src/core/build-graph/candidate-completeness-seal.ts": "isExecutionComplete",
-    "packages/limina/src/__tests__/active-completeness.spec.ts": "rechecks output compilation evidence before issuing a new execution permit"
+    "packages/limina/src/__tests__/active-completeness.spec.ts": "rechecks output compilation evidence before issuing a new execution permit",
+    "packages/limina/src/typecheck/admission/compilation.ts": "function executionCompilationEvidence(",
+    "packages/limina/src/daemon/compute-client.ts": "async verifyExecution(",
+    "packages/limina/src/daemon/compute-service.ts": "async verifyExecution(",
+    "packages/limina/src/daemon/compute-snapshot.ts": "type VerifyExecutionResponse",
+    "packages/limina/src/preflight/manager.ts": "registerRemoteCompletenessVerifier("
   },
   "stateVariables": {
     "view": "Manager/provider/graph/input identity changes abstracted to a version.",
@@ -63,7 +86,7 @@
     "InvalidateValidation": "packages/limina/src/typecheck/admission/input-coordinator.ts::this.#writeBatch += 1;",
     "FinishValidation": "packages/limina/src/typecheck/admission/input-validation.ts::this.#revision === revision"
   },
-  "assumptions": "Two-edge chain, applying the middle source label denies its provider edge. The independent target has no such label. Output-copy is a distinct output stage. The model trusts view identity. Concrete Svelte producer inputs and closure bindings are observed by the producer receipt regression. Full graph preparation can reuse finalized Core ownership. Framework closure inputs come from the governed source config; the oracle supplies their observations, including Astro Program read replay. The membership profile isolates one relevant source-discovery input for the selected launch. It changes at most once, outside a live permit, while the execution view stays the same. The active workflow separately checks compilation receipts at permit issue and consumption. The compilation profile allows the selected launch scope to lose an observed receipt before it consumes the permit. The validation profile has one selected launch inside the read-only phase. Its permit was issued with current inputs. Starting the private replay captures the current revision and leaves shared read-only observations active. A failure invalidates the shared revision. One independent managed write may invalidate the revision during the fresh pass without changing the target's reserved input. Promotion describes the success of input validation before the separate materialized-input, governance and compilation checks. The launch samples the selected input at the end of the observation. Nested phases, overlapping fresh passes, changes after the last observation, physical spawn races, page validation and auxiliary materialization are outside the model.",
+  "assumptions": "Two-edge chain, applying the middle source label denies its provider edge. The independent target has no such label. Output-copy is a distinct output stage. The model trusts view identity. The client decides admission from current closure evidence, conflicts and missing prerequisites. A verified response alone cannot authorize launch. The model abstracts these checks as compilation eligibility. Concrete Svelte producer inputs and closure bindings are observed by the producer receipt regression. Full graph preparation can reuse finalized Core ownership. Framework closure inputs come from the governed source config; the oracle supplies their observations, including Astro Program read replay. The membership profile isolates one relevant source-discovery input for the selected launch. It changes at most once, outside a live permit, while the execution view stays the same. Borrowed permits require separate compilation checks at issue and consumption. A managed build can collapse these transitions when it validates compilation at the effect boundary, rechecks live inputs after the verifier returns and consumes the bound permit immediately. Cleanup and launch remain separate effects. The compilation profile allows the selected launch scope to lose an observed receipt before it consumes the permit. The validation profile has one selected launch inside the read-only phase. Its permit was issued with current inputs. Starting the private replay captures the current revision and leaves shared read-only observations active. A failure invalidates the shared revision. One independent managed write may invalidate the revision during the fresh pass without changing the target's reserved input. Promotion describes the success of input validation before the separate materialized-input, governance and compilation checks. The launch samples the selected input at the end of the observation. Nested phases, overlapping fresh passes, changes after the last observation, physical spawn races, page validation and auxiliary materialization are outside the model.",
   "safety": {
     "DeniedHasNoEffect": "No effect of a forbidden target at the event view.",
     "ScopedEffect": "Issued identity and stage match the actual effect.",
@@ -169,11 +192,11 @@
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
   "counterexamples": "Mutants model stale admission or wrong effects. Cover profiles intentionally negate observable legal states. Skipping the final compilation recheck lets a launch use a permit issued before its scope lost evidence. Reusing the issue-time read skips a source edit. Promoting a failed replay accepts unqualified observations. Promoting a replay overtaken by invalidation can displace the newer read-only baseline.",
-  "empiricalVerification": "Run evidence/managed-cache/replay.mjs for stale artifact repair, live permit refusal after evidence loss, and a fresh pass crossing an intervening invalidation. Run execution-admission.spec.ts for read-only baseline preservation during a pending replay, failed and successful promotion, and same-mtime edits during mutation and launch. Run execution-input-handoff.spec.ts and checker/admission-denied-reference. Run both Svelte handoff cases in typecheck.spec.ts. Removing the ownership input publication must allow the current-generation stale membership case to reach the runner. Run active-completeness.spec.ts for selected output receipt loss and an independent declaration target.",
+  "empiricalVerification": "Exercise both mutation and launch in the immediate build path. Removing the launch input recheck must allow compilation after the generated output library changes. Run evidence/managed-cache/replay.mjs for stale artifact repair, live permit refusal after evidence loss, and a fresh pass crossing an intervening invalidation. Run execution-admission.spec.ts for read-only baseline preservation during a pending replay, failed and successful promotion, and same-mtime edits during mutation and launch. Run execution-input-handoff.spec.ts and checker/admission-denied-reference. Run both Svelte handoff cases in typecheck.spec.ts. Removing the ownership input publication must allow the current-generation stale membership case to reach the runner. Run active-completeness.spec.ts for selected output receipt loss and an independent declaration target. Run managed-outputs.spec.ts and source-package-incremental.spec.ts for membership and reference changes while watching. Exercise a source edit during the first tsc build before its watchers are active. Each replacement launch, including a forced recovery, needs current admission. Event delivery and restart progress are outside this model.",
   "driftReview": {
-    "baseline": "a1dd98d90fa0b4f3e7b95834f18f9ce3e4c8c2b1",
-    "committedSourceHash": "36a72ae974d8810c92061cf4307f35782b41d320326ee35a652bd44518f458ca",
-    "sourceHash": "b36c2703874f0bd8e7d6c0f562a14f254044279af7249cb8583fd35b3a2ef5b5",
+    "baseline": "57261cbdf7f2e10dbd2a3043a1f2eaa68b5eacdb",
+    "committedSourceHash": "4bfbe9c7caf0a28d052b1ba0484bd0989c75c345ba2a0efa5f9a637397b4caca",
+    "sourceHash": "4bfbe9c7caf0a28d052b1ba0484bd0989c75c345ba2a0efa5f9a637397b4caca",
     "modelHash": "d3e637245fced3bdacd346d534066684dce5f86a173381021b5f1396b228e11f"
   }
 }

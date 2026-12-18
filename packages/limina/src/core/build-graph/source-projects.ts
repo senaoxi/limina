@@ -11,7 +11,7 @@ import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import { getSvelteSourceConfigReader } from '../svelte-semantic/project';
 import { getEffectiveImporterRoots } from '../typescript-semantic/effective-roots';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
-import { readGraphRules, readOutputOptions } from './generated/config-readers';
+import { readOutputOptions } from './generated/config-readers';
 import {
   getGeneratedDtsConfigPath,
   getGeneratedOutputProjectConfigPath,
@@ -76,7 +76,6 @@ export function createSourceProject(options: {
       options: parsed.options,
     }),
     frameworkPromotion: options.frameworkPromotion,
-    graphRules: readGraphRules(options.config, sourceConfigPath),
     ownedFileNames,
     outputConfigPath: getGeneratedOutputProjectConfigPath({
       checkerName: options.checkerName,

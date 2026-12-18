@@ -1,10 +1,15 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { CoreAnalysisPhase, CoreAnalysisPhaseObserver } from '#core';
+import {
+  collectUserTsconfigGraph,
+  validateUserTsconfigGraph,
+} from '#core/tsconfig/actions';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import {
   createTaskFailureIssue,
   type ExecutionPhaseItemSnapshot,
 } from '../check-reporting/snapshot';
+import { resolveOwnershipEntries } from '../core/build-graph/checker-ownership-entries';
 import { measureGraphMaterialization } from '../execution/graph-materialization-progress';
 import {
   measureTaskProgress,
@@ -18,6 +23,10 @@ import type {
   TaskId,
 } from '../execution/tasks';
 import { taskId } from '../execution/tasks';
+import {
+  currentDaemonSession,
+  DaemonComputeDisconnectedError,
+} from '../preflight/daemon-bridge';
 import { runBuiltinTask } from './builtin-runner';
 import { runCommandStep } from './command-runner';
 import { getBuiltinTaskResources } from './resources';
@@ -354,7 +363,58 @@ export function createWorkspaceValidationTask(options: {
     },
     run: async ({ preflight }) => {
       try {
-        await preflight.ensureWorkspaceValidated();
+        const session = currentDaemonSession();
+        let isValidatedByDaemon = false;
+        if (
+          session !== undefined &&
+          !session.client.isClosed &&
+          !preflight.isUsingCustomProviders &&
+          session.config.configPath === options.config.configPath
+        ) {
+          try {
+            await session.client.validateWorkspace();
+            isValidatedByDaemon = true;
+          } catch (error) {
+            if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
+            error.reportFallback();
+          }
+        }
+        if (isValidatedByDaemon) {
+          return { issues: [], status: 'passed' };
+        }
+        const workspaceContext = await preflight.ensureWorkspaceValidated();
+        const sourceConfigPaths = workspaceContext?.sourceConfigPaths ?? [];
+        if (sourceConfigPaths.length > 0) {
+          const pathIndex = await preflight.ensureWorkspacePathIndex();
+          let entryConfigPaths: readonly string[] | undefined;
+          try {
+            const entries = await resolveOwnershipEntries({
+              config: options.config,
+              packageRootForPath: (configPath) =>
+                pathIndex.findPackageForPath(configPath)?.directory,
+              sourceConfigPaths,
+            });
+            entryConfigPaths = entries.activeEntryPaths;
+          } catch {
+            // Defer invalid checker.include target selection errors to their owning task.
+            entryConfigPaths = undefined;
+          }
+          if (entryConfigPaths !== undefined && entryConfigPaths.length > 0) {
+            const userGraph = collectUserTsconfigGraph({
+              config: options.config,
+              entryConfigPaths,
+              isInActivatedRegion: (configPath) =>
+                pathIndex.isSourceConfigPath(configPath),
+            });
+            const validation = validateUserTsconfigGraph(
+              options.config,
+              userGraph,
+            );
+            if (!validation.passed) {
+              return { issues: validation.issues, status: 'failed' };
+            }
+          }
+        }
         return { issues: [], status: 'passed' };
       } catch (error) {
         return {

@@ -16,7 +16,7 @@ import {
   writeCheckIssueSnapshotOnly,
   writeSourceIssueSnapshotOnly,
 } from '../../src/check-reporting/snapshot';
-import { runCheckWithCliFlowCleanup } from '../../src/cli';
+import { runCheckWithCliFlowCleanup } from '../../src/cli/flow';
 import type {
   RunExecutionPlanOptions,
   RunExecutionResult,

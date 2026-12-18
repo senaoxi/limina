@@ -1,4 +1,5 @@
 import { reserveProcessTree } from '#utils/process-budget';
+import { requestSignal } from '#utils/request-signal';
 import { type ChildProcess, spawn } from 'node:child_process';
 import {
   type InternalProcessEntry,
@@ -140,7 +141,7 @@ export function prepareCheckerHost(
   if (entry === undefined || entry.args.length !== 1) return undefined;
   let budget: ReturnType<typeof reserveProcessTree>;
   try {
-    budget = reserveProcessTree(undefined);
+    budget = reserveProcessTree(requestSignal());
   } catch {
     // Leave resource admission to the regular request if it cannot start early.
     return undefined;
@@ -152,6 +153,7 @@ export async function runCheckerSpawnMeasured(
   spec: CheckerHostSpawnSpec,
   options: {
     onDegraded?: CheckerHostDegradationListener;
+    onWatchReady?: () => void;
     prepared?: PreparedCheckerHost;
     signal?: AbortSignal;
   } = {},
@@ -165,12 +167,22 @@ export async function runCheckerSpawnMeasured(
   const startedAt = performance.now();
   const isDisabled = isSupervisorDisabled();
   const entry = isDisabled ? undefined : resolveCheckerHostEntry();
-  const budget = reserveProcessTree(options.signal);
+  const owner = requestSignal();
+  const signal =
+    owner && options.signal
+      ? AbortSignal.any([owner, options.signal])
+      : (owner ?? options.signal);
+  const budget = reserveProcessTree(signal);
   try {
     const launch = {
-      signal: budget?.signal ?? options.signal,
+      signal: budget?.signal ?? signal,
       onChild: budget?.onChild,
     };
+    if (options.onWatchReady)
+      return await spawnAndMeasure(spec, {
+        ...launch,
+        onWatchReady: options.onWatchReady,
+      });
     if (entry !== undefined)
       return await runSupervisor({
         ...options,

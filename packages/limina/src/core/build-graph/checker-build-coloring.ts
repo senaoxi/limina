@@ -2,6 +2,8 @@ import { isBuildCapablePreset } from '#checkers';
 import type { CheckerName, ResolvedLiminaInputs } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
+import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
+import { scheduleComponents } from './checker-component-schedule';
 import type { CheckerOwnershipDiscovery } from './checker-ownership-discovery';
 import { addLocalCheckerRequirement } from './checker-ownership-evidence';
 import {
@@ -9,7 +11,11 @@ import {
   declarationDependencyTarget,
 } from './checker-ownership-fact-qualification';
 import { createActualMembershipIndex } from './checker-ownership-membership';
-import { lockedOwnershipFacts } from './checker-ownership-pages';
+import {
+  type ColoringInputs,
+  lockedOwnershipFacts,
+  takeColoringInputs,
+} from './checker-ownership-pages';
 import type {
   CheckerDependencyFact,
   TypeConfigOwnershipState,
@@ -84,11 +90,19 @@ function addDependencyEdges(options: {
   config: ResolvedLiminaInputs;
   discovery: CheckerOwnershipDiscovery;
   graph: ColoringGraph;
+  inputs?: ColoringInputs;
 }): void {
-  const membership = createActualMembershipIndex(
-    options.discovery.projectByConfigPath,
-  );
-  for (const fact of lockedOwnershipFacts(options.discovery.plan)) {
+  const { inputs } = options;
+  const membership =
+    inputs?.membership ??
+    createActualMembershipIndex(options.discovery.projectByConfigPath);
+  const facts = inputs
+    ? inputs.projects
+        .entries()
+        .filter(([path]) => options.graph.adjacency.has(path))
+        .flatMap(([, group]) => group)
+    : lockedOwnershipFacts(options.discovery.plan);
+  for (const fact of facts) {
     const edge = createDependencyEdge({
       ...options,
       fact,
@@ -117,43 +131,8 @@ function createImplicitReferenceEdge(options: {
     : null;
 }
 
-function addConsumerImplicitEdges(options: {
-  config: ResolvedLiminaInputs;
-  consumer: TypeConfigOwnershipState;
-  discovery: CheckerOwnershipDiscovery;
-  graph: ColoringGraph;
-  problems: string[];
-}): void {
-  const references = readImplicitReferences(
-    options.config,
-    options.consumer.configPath,
-  );
-  options.problems.push(...references.problems);
-  for (const reference of references.implicitRefs) {
-    const edge = createImplicitReferenceEdge({
-      ...options,
-      path: reference.path,
-      targetConfigPath: reference.targetConfigPath,
-    });
-    if (edge !== null) addEdge({ edge, graph: options.graph });
-  }
-}
-
-function addImplicitReferenceEdges(options: {
-  config: ResolvedLiminaInputs;
-  discovery: CheckerOwnershipDiscovery;
-  graph: ColoringGraph;
-  problems: string[];
-}): void {
-  const consumers = options.discovery.plan.typeConfigs
-    .values()
-    .filter(isBuildCandidate)
-    .toArray();
-  for (const consumer of consumers)
-    addConsumerImplicitEdges({ ...options, consumer });
-}
-
 export function colorBuildCheckerComponents(options: {
+  analysis?: NativeAnalysisCache;
   config: ResolvedLiminaInputs;
   discovery: CheckerOwnershipDiscovery;
 }): string[] {
@@ -162,14 +141,38 @@ export function colorBuildCheckerComponents(options: {
     .values()
     .filter(isBuildCandidate)
     .toArray();
+  const problems: string[] = [];
+  const implicit = new Map(
+    candidates.map(({ configPath }) => {
+      const read = readImplicitReferences(options.config, configPath);
+      problems.push(...read.problems);
+      return [configPath, read.implicitRefs] as const;
+    }),
+  );
+  const inputs = takeColoringInputs(options.discovery.plan);
+  const schedule =
+    inputs &&
+    scheduleComponents({
+      ...options,
+      candidates,
+      implicit,
+      inputs,
+      root: options.config.rootDir,
+    });
+  const pending = candidates.filter(
+    (state) => !schedule || schedule.pending.has(state.configPath),
+  );
+  if (pending.length === 0) {
+    if (problems.length === 0) schedule?.commit();
+    return problems;
+  }
   const graph: ColoringGraph = {
     adjacency: new Map(
-      candidates.map((state) => [state.configPath, new Set<string>()]),
+      pending.map((state) => [state.configPath, new Set<string>()]),
     ),
     edges: [],
   };
-  const problems: string[] = [];
-  addDependencyEdges({ ...options, graph });
+  addDependencyEdges({ ...options, graph, inputs });
   const declarationContexts = options.discovery.plan.declarationContexts ?? [];
   for (const decision of declarationContexts) {
     if (decision.selection.state !== 'selected') continue;
@@ -185,8 +188,19 @@ export function colorBuildCheckerComponents(options: {
         },
       });
   }
-  addImplicitReferenceEdges({ ...options, graph, problems });
-  colorAllBuildComponents({ ...options, ...graph, problems });
+  for (const consumer of pending) {
+    for (const reference of implicit.get(consumer.configPath)!) {
+      const edge = createImplicitReferenceEdge({
+        consumer,
+        discovery: options.discovery,
+        path: reference.path,
+        targetConfigPath: reference.targetConfigPath,
+      });
+      if (edge) addEdge({ edge, graph });
+    }
+  }
+  colorAllBuildComponents({ ...options, ...graph, problems, schedule });
+  if (problems.length === 0) schedule?.commit();
   return problems;
 }
 
@@ -352,6 +366,7 @@ function colorComponent(options: {
 }
 
 function colorAllBuildComponents(options: {
+  schedule: ReturnType<typeof scheduleComponents>;
   adjacency: ReadonlyMap<string, Set<string>>;
   config: ResolvedLiminaInputs;
   discovery: CheckerOwnershipDiscovery;
@@ -364,10 +379,9 @@ function colorAllBuildComponents(options: {
     .toArray()
     .sort(compareCodeUnits)) {
     if (visited.has(configPath)) continue;
-    colorComponent({
-      ...options,
-      component: collectComponent(options.adjacency, configPath, visited),
-    });
+    const component = collectComponent(options.adjacency, configPath, visited);
+    colorComponent({ ...options, component });
+    options.schedule?.record(component);
   }
 }
 

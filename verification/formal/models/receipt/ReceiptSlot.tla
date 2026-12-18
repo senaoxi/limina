@@ -1,13 +1,15 @@
 ---- MODULE ReceiptSlot ----
 EXTENDS Naturals, FiniteSets
-CONSTANTS MaxAttempts, GuardSlot, GuardPromise, GuardGeneration, GuardFailedClear, WrongGeneration
+CONSTANTS MaxAttempts, GuardSlot, GuardPromise, GuardGeneration, GuardFailedClear, WrongGeneration, HandoffFault
 VARIABLES g, slot, provider, refreshes, flight, receipt, receiptG,
-          state, originSlot, originG, starts, staleAdopted, cancelledNew
+          state, originSlot, originG, starts, staleAdopted, cancelledNew, handoff
 Tokens == 1..MaxAttempts
-vars == <<g,slot,provider,refreshes,flight,receipt,receiptG,state,originSlot,originG,starts,staleAdopted,cancelledNew>>
+manager == <<g,slot,provider,refreshes,flight,receipt,receiptG,state,originSlot,originG,starts,staleAdopted,cancelledNew>>
+vars == <<manager,handoff>>
 Init == /\ g=0 /\ slot=0 /\ provider=0 /\ refreshes=0 /\ flight=0 /\ receipt=0 /\ receiptG=0
         /\ state=[t \in Tokens |-> "unused"] /\ originSlot=[t \in Tokens |-> 0]
         /\ originG=[t \in Tokens |-> 0] /\ starts=0 /\ staleAdopted=FALSE /\ cancelledNew=FALSE
+        /\ handoff=[phase |-> "producer", proof |-> "none", mirrors |-> FALSE, current |-> TRUE]
 Begin == /\ receipt=0 /\ flight=0 /\ starts < MaxAttempts
          /\ LET t == starts+1 IN
               /\ state'=[state EXCEPT ![t]="pending"]
@@ -44,7 +46,38 @@ Failure(t) == /\ state[t]="pending"
 Stay == /\ \A t \in Tokens : state[t] # "pending"
         /\ receipt#0 \/ flight#0 \/ starts=MaxAttempts
         /\ UNCHANGED vars
-Next == Begin \/ Replan \/ ReplaceSlot \/ Advance \/ (\E t \in Tokens : Success(t) \/ Failure(t)) \/ Stay
+\* The producer graph exists before a successful build can issue a receipt.
+\* A remote consumer or a local continuation must check the same evidence.
+FinishProducer(proof) == /\ handoff.phase="producer"
+                         /\ handoff'=[handoff EXCEPT !.proof=proof, !.phase="materialize"]
+                         /\ UNCHANGED manager
+MaterializeMirrors == /\ handoff.phase="materialize" /\ handoff.proof="issued"
+                      /\ handoff'=[handoff EXCEPT !.mirrors=TRUE, !.phase="request"]
+                      /\ UNCHANGED manager
+ChangeDeclaration == /\ handoff.phase \in {"request","remote","local"} /\ handoff.current
+                     /\ handoff'=[handoff EXCEPT !.current=FALSE]
+                     /\ UNCHANGED manager
+RequestConsumer == /\ handoff.phase="request"
+                   /\ handoff'=[handoff EXCEPT !.phase="remote"]
+                   /\ UNCHANGED manager
+Disconnect == /\ handoff.phase="remote"
+              /\ handoff'=[handoff EXCEPT !.phase="local"]
+              /\ UNCHANGED manager
+AdoptConsumer == /\ (handoff.phase \in {"remote","local"} /\ (handoff.current \/ HandoffFault="skip-output"))
+                     \/ (handoff.phase="materialize" /\
+                           ((HandoffFault="producer-only" /\ handoff.proof#"issued")
+                            \/ (HandoffFault="skip-mirrors" /\ handoff.proof="issued")))
+                 /\ ReplaceSlot
+                 /\ handoff'=[handoff EXCEPT !.phase="consumer"]
+Reject == /\ (handoff.phase="materialize" /\ handoff.proof#"issued")
+             \/ (handoff.phase \in {"remote","local"} /\ ~handoff.current)
+          /\ handoff'=[handoff EXCEPT !.phase="rejected"]
+          /\ UNCHANGED manager
+HandoffStep == (\E proof \in {"issued","failed","copied"} : FinishProducer(proof))
+               \/ MaterializeMirrors \/ ChangeDeclaration \/ RequestConsumer \/ Disconnect
+               \/ AdoptConsumer \/ Reject \/ (handoff.phase \in {"consumer","rejected"} /\ UNCHANGED vars)
+SlotStep == Begin \/ Replan \/ ReplaceSlot \/ Advance \/ (\E t \in Tokens : Success(t) \/ Failure(t)) \/ Stay
+Next == IF HandoffFault="off" THEN SlotStep /\ UNCHANGED handoff ELSE HandoffStep
 Spec == Init /\ [][Next]_vars
 TypeOK == /\ g \in 0..1 /\ slot \in g..(g+1) /\ provider=slot+refreshes /\ refreshes \in 0..1
           /\ flight \in 0..MaxAttempts /\ receipt \in 0..MaxAttempts /\ starts \in 0..MaxAttempts
@@ -52,4 +85,7 @@ TypeOK == /\ g \in 0..1 /\ slot \in g..(g+1) /\ provider=slot+refreshes /\ refre
 ReceiptCurrentGeneration == receipt=0 \/ receiptG=g
 NoStaleAdoption == ~staleAdopted
 OldFailureCannotClearNew == ~cancelledNew
+IssuedProducer == handoff.phase="consumer" => handoff.proof="issued"
+CurrentMirrors == handoff.phase="consumer" /\ handoff.proof="issued" => handoff.mirrors /\ handoff.current
+NoConsumer == handoff.phase#"consumer"
 ====

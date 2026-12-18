@@ -1,12 +1,13 @@
 /// <reference types="vite/client" />
 
 import { fileURLToPath } from 'node:url';
-import { describe } from 'vitest';
+import { afterAll, describe } from 'vitest';
 
 import {
   loadDetectorFixtures,
   registerDetectorFixtures,
 } from '../helpers/detector-fixture-suite';
+import { cleanupFaultInjectionRuntimeEntry } from '../helpers/fault-injection-runtime';
 
 const detectorRoot = fileURLToPath(
   new URL('../../fixtures/detectors/', import.meta.url),
@@ -29,5 +30,9 @@ const fixtures = await loadDetectorFixtures({
 });
 
 describe('declarative fault detector fixtures', () => {
+  afterAll(async () => {
+    await cleanupFaultInjectionRuntimeEntry();
+  });
+
   registerDetectorFixtures(fixtures);
 });

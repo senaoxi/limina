@@ -31,6 +31,7 @@ import {
 } from '../profiling/runtime-expectations';
 import { loadCliConfig } from './command-runtime';
 import { createCliFlow, runCheckWithCliFlowCleanup } from './flow';
+import { finishCommand } from './invocation';
 import { createGlobalQueryContext } from './issue-inventory';
 import { createSourceIssueReportOptions, parseRepeatedStrings } from './parse';
 import { observeCliPhase } from './profiling';
@@ -185,11 +186,12 @@ function finalizeCheckRun(
 }
 
 async function createExecutionContext(options: {
+  config: ResolvedLiminaConfig;
   flags: CheckFlags;
   pipeline: string | undefined;
   trace?: ExecutionTrace;
 }): Promise<CheckExecutionContext> {
-  const config = await loadCliConfig(options.flags, 'check');
+  const { config } = options;
   const command = createCommandLabel(options.pipeline);
   const profile = currentProfile();
   const subscriptionPlan = observeWork(profile, 'cli.subscriptions', () =>
@@ -256,12 +258,15 @@ async function createExecutionContext(options: {
 }
 
 export async function runConfiguredCheck(options: {
+  config?: ResolvedLiminaConfig;
   flags: CheckFlags;
   pipeline: string | undefined;
 }): Promise<void> {
   const trace =
     currentProfile() === undefined ? undefined : new ExecutionTrace();
-  const context = await createExecutionContext({ ...options, trace });
+  const config =
+    options.config ?? (await loadCliConfig(options.flags, 'check'));
+  const context = await createExecutionContext({ ...options, config, trace });
   const state: CheckRunState = { passed: false };
   try {
     try {
@@ -281,7 +286,11 @@ export async function runConfiguredCheck(options: {
     if (warnings.length > 0) process.stderr.write(`\n${warnings}\n`);
     throw error;
   }
-  if (!state.passed) process.exitCode = 1;
+  finishCommand(
+    state.passed,
+    state.executionResult?.issues ?? [],
+    state.recorder?.getRunSummary(),
+  );
   observeWork(currentProfile(), 'cli.summary', () =>
     writeCheckSummary({
       configPath: context.config.configPath,

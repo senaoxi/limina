@@ -265,7 +265,11 @@ async function resolveCheckerOwnership(
     ]);
   withSyncPhase(options.onPhase, 'ownership-finalization', () =>
     observeWork(observer, 'checker-ownership-finalization', () =>
-      finalizeLockedOwnership({ config: options.config, discovery }),
+      finalizeLockedOwnership({
+        config: options.config,
+        discovery,
+        analysis: options.projectDependencyCaches?.analysisCache,
+      }),
     ),
   );
   return {
@@ -279,6 +283,7 @@ async function resolveCheckerOwnership(
 }
 
 export function finalizeLockedOwnership(options: {
+  analysis?: ProjectDependencyCaches['analysisCache'];
   config: ResolvedLiminaInputs;
   discovery: CheckerOwnershipDiscovery;
 }): void {
@@ -300,6 +305,7 @@ export function finalizeLockedOwnership(options: {
     config: options.config,
     fallback: 'Failed to color build checker declaration components.',
     problems: colorBuildCheckerComponents({
+      analysis: options.analysis,
       config: options.config,
       discovery,
     }),

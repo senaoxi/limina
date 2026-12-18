@@ -25,8 +25,13 @@ export function resolveMigrationProcessEntry(options: {
       ],
     };
   }
-  const bundleEntry = path.join(packageDirectory, options.bundleFileName);
-  return existsSync(bundleEntry)
-    ? { command: process.execPath, args: [bundleEntry] }
-    : undefined;
+  const currentDirectory = fileURLToPath(new URL('.', options.moduleUrl));
+  const bundleEntry = [
+    path.resolve(currentDirectory, options.bundleFileName),
+    path.resolve(currentDirectory, '..', options.bundleFileName),
+    path.join(packageDirectory, options.bundleFileName),
+  ].find((candidate) => existsSync(candidate));
+  return bundleEntry === undefined
+    ? undefined
+    : { command: process.execPath, args: [bundleEntry] };
 }

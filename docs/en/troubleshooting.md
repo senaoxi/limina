@@ -15,7 +15,7 @@ If you only have a task name, [open the details for this run](./built-in-tasks.m
 | A component was missed or you only have a compiler exit code           | [Framework dependencies](#framework) and [compiler diagnostics](#checker-build-diagnostics)                                   |
 | JSON imports report `TS6307`                                           | [How to include JSON explicitly](#json)                                                                                       |
 | pnpm refuses to install at the root                                    | [Whether to install in the workspace root](#pnpm-root)                                                                        |
-| An error mentions `scope.regions.exclude`                              | [Which directory or config the rule matched](#regions)                                                                        |
+| An error mentions `regions.scope.exclude`                              | [Which directory or config the rule matched](#regions)                                                                        |
 
 ## Why do I see an old report after editing a file?
 
@@ -27,16 +27,16 @@ The file is in the source scope expected to be checked but does not have the req
 
 - If an existing config should check it, inspect that `tsconfig`'s `files`, `include`, and `exclude` and add the file to an appropriate source config.
 - If it needs a separate type environment, create a source config and let a selected `tsconfig.json` entry reach it through an aggregator reference.
-- If it should not be governed in this run, adjust [`scope.source`](./config/source-boundary.md) and check whether a checker still includes it.
+- If it should not be governed in this run, adjust [`regions.source`](./config/source-boundary.md) and check whether a checker still includes it.
 - If it remains in scope but is intentionally not covered, use a reasoned [allowlist](./config/proof-allowlist.md) entry for that specific file.
 
 For example, `limina.config.mts` itself matches the default TypeScript source scope. If the project's `tsconfig` only includes `src`, the config may be uncovered. Include it in an appropriate config or [exclude this config file explicitly](./existing-project.md#config-coverage).
 
 ## Excluding a file triggers `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH` {#mismatch}
 
-Suppose `tsconfig.json` includes `scripts/tool.ts` and you set `scope.source.include` to `['src/**/*.ts']`. The checker still covers the script, but Limina no longer expects it. This is the reverse of an uncovered file.
+Suppose `tsconfig.json` includes `scripts/tool.ts` and you set `regions.source.include` to `['src/**/*.ts']`. The checker still covers the script, but Limina no longer expects it. This is the reverse of an uncovered file.
 
-If the script belongs in the check, restore the default scope or add it to `scope.source.include`. Otherwise, inspect the `tsconfig` and imports to see how it got included. A coverage exception cannot fix this mismatch. Run `pnpm exec limina check` after editing.
+If the script belongs in the check, restore the default scope or add it to `regions.source.include`. Otherwise, inspect the `tsconfig` and imports to see how it got included. A coverage exception cannot fix this mismatch. Run `pnpm exec limina check` after editing.
 
 ## A relative import crosses a package boundary {#relative}
 
@@ -50,7 +50,7 @@ If the script belongs in the check, restore the default scope or add it to `scop
 
 Use the error to check whether the Vue, Astro, or Svelte checker and its dependencies are available in the corresponding execution scope. Astro also needs framework types generated ahead of time.
 
-Automatic checker discovery does not add `.vue`, `.astro`, or `.svelte` to Limina's default source scope. For example, if a `tsconfig` includes Vue components but `scope.source` does not, `proof:check` may report `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`. Adjust the source scope and framework `tsconfig` to match your project. See [the component walkthrough](./config/checkers.md#components) and [Framework Prerequisites](./config/checkers.md#framework-prerequisites) for examples and dependencies.
+Automatic checker discovery does not add `.vue`, `.astro`, or `.svelte` to Limina's default source scope. For example, if a `tsconfig` includes Vue components but `regions.source` does not, `proof:check` may report `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`. Adjust the source scope and framework `tsconfig` to match your project. See [the component walkthrough](./config/checkers.md#components) and [Framework Prerequisites](./config/checkers.md#framework-prerequisites) for examples and dependencies.
 
 ## A checker build fails without source diagnostics {#checker-build-diagnostics}
 
@@ -114,7 +114,7 @@ For this example, add the JSON to the source `tsconfig`'s `include`, retaining t
 }
 ```
 
-The default `scope.source` does not include JSON. If `proof:check` reports `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH` after the file is added to `tsconfig`, include it in Limina's source scope too. Add this to the Limina config at the project root:
+The default `regions.source` does not include JSON. If `proof:check` reports `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH` after the file is added to `tsconfig`, include it in Limina's source scope too. Add this to the Limina config at the project root:
 
 `limina.config.mjs`:
 
@@ -122,7 +122,7 @@ The default `scope.source` does not include JSON. If `proof:check` reports `LIMI
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
+  regions: {
     source: {
       include: ['...', 'src/settings.json'],
     },
@@ -134,13 +134,13 @@ Merge this field into an existing Limina config. `...` retains the default TypeS
 
 ## Errors excluding a package or config {#regions}
 
-### `scope.regions.exclude[...].kind is required`
+### `regions.scope.exclude[...].kind is required`
 
 Every exclusion must declare one kind: `workspace-package`, `package-scope`, or `tsconfig`. Limina does not infer the kind from the path. The first two select candidate root directories; `tsconfig` selects exact config-root-relative `tsconfig.json` or `tsconfig.*.json` paths, without globs, and keeps the package activated.
 
-### `scope.regions.exclude[...] does not match an exact governance candidate.` {#regions-exclude-no-match}
+### `regions.scope.exclude[...] does not match an exact governance candidate.` {#regions-exclude-no-match}
 
-The diagnostic is `scope.regions.exclude[index] does not match an exact governance candidate.`, where `index` identifies the unmatched rule. Check:
+The diagnostic is `regions.scope.exclude[index] does not match an exact governance candidate.`, where `index` identifies the unmatched rule. Check:
 
 1. `kind` matches the candidate type.
 2. For `workspace-package` or `package-scope`, `include` selects the candidate root directory relative to `config.rootDir`, including `../` when needed, not its package name or config path.
@@ -148,8 +148,8 @@ The diagnostic is `scope.regions.exclude[index] does not match an exact governan
 
 For example, select an activated package rooted at `packages/playground` with `kind: 'workspace-package'` and `include: ['packages/playground']`.
 
-### `Multiple scope.regions.exclude rules match` {#regions-exclude-overlap}
+### `Multiple regions.scope.exclude rules match` {#regions-exclude-overlap}
 
-The diagnostic lists the candidate kind and path after `Multiple scope.regions.exclude rules match`. Make the patterns for that `kind` non-overlapping. Rule order does not choose a winning reason.
+The diagnostic lists the candidate kind and path after `Multiple regions.scope.exclude rules match`. Make the patterns for that `kind` non-overlapping. Rule order does not choose a winning reason.
 
 Nested workspace roots do not need exclusion rules. They automatically stop the current package's traversal, and activated packages below them start independent governance tasks.

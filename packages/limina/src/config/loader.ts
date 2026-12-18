@@ -17,7 +17,7 @@ import type {
   LoadConfigOptions,
   ResolvedLiminaConfig,
 } from './root-types';
-import { normalizeConfig } from './runtime';
+import { normalizeConfig } from './schema';
 
 async function resolveConfigExport(
   configExport: unknown,

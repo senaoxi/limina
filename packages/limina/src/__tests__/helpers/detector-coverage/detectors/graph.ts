@@ -18,12 +18,10 @@ export const GRAPH_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
     kind: 'fixture',
     producers: [
       'packages/limina/src/graph-check/access-denied.ts#addDeniedReferenceProblems',
-      'packages/limina/src/graph-check/import-access-denied.ts#addDeniedDependencyImportProblem',
       'packages/limina/src/graph-check/import-access-denied.ts#addDeniedReferenceImportProblem',
     ],
     task: 'graph:check',
     tests: [
-      'packages/limina/fixtures/detectors/graph/access-denied-import-dependency/case.mts',
       'packages/limina/fixtures/detectors/graph/access-denied-reference/case.mts',
       'packages/limina/integration/tests/detector-fixtures.spec.ts',
       'packages/limina/src/__tests__/graph-findings.spec.ts',
@@ -51,7 +49,7 @@ export const GRAPH_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
     producers: [
       'packages/limina/src/graph-check/dts-declaration-options.ts#addDtsOptionProblems',
       'packages/limina/src/graph-check/dts-typecheck-parity.ts#addTypecheckParityProblems',
-      'packages/limina/src/graph-check/rule-findings.ts#getRulesRecord',
+      'packages/limina/src/graph-check/rule-findings.ts#getRulesList',
       'packages/limina/src/graph-check/rule-findings.ts#addRuleEntryConfigFinding',
       'packages/limina/src/graph-check/check-context.ts#createGraphCheckManagedOutputProjectContexts',
       'packages/limina/src/graph-check/runner.ts#isRunGraphCheckImpl',

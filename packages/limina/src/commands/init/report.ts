@@ -54,7 +54,7 @@ export function reportInitSuccess(
     InitLogger.info('deps: Limina dependencies were added to devDependencies.');
   }
   InitLogger.info(
-    `config: ${liminaConfigFileName} enters default scope.source; cover it in an appropriate tsconfig or exclude it via scope.source.exclude (['...', '${liminaConfigFileName}']).`,
+    `config: ${liminaConfigFileName} enters default regions.source; cover it in an appropriate tsconfig or exclude it via regions.source.exclude (['...', '${liminaConfigFileName}']).`,
   );
   InitLogger.info(`next: ${getNextCommand(result)}`);
   InitLogger.info(`migration: ${getMigrationGuidance(result)}`);

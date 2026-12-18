@@ -1,3 +1,5 @@
+import { residentAnalysis } from '#utils/resident-analysis';
+import { currentProfile } from '../../application/analysis/observability';
 import type {
   AnalysisSnapshot,
   InputDependency,
@@ -5,6 +7,65 @@ import type {
 } from './contracts';
 import type { AnalysisInputs } from './inputs';
 import { analysisRecordEntries } from './record-iteration';
+import type { AnalysisBlockReference } from './snapshot-shards';
+
+const manifests = new WeakMap<
+  AnalysisSnapshot,
+  readonly AnalysisBlockReference[]
+>();
+
+export function bindInvalidationManifest(
+  snapshot: AnalysisSnapshot,
+  blocks: readonly AnalysisBlockReference[],
+): void {
+  if (residentAnalysis()) manifests.set(snapshot, blocks);
+}
+
+type QueryIndex = Map<string, string[]>;
+
+// Build inverse edges only during a dirty scan of this exact manifest.
+function markChangedQueries(
+  snapshot: AnalysisSnapshot,
+  group: 'queries' | 'runtimeQueries',
+  changed: ReadonlySet<string>,
+  dirty: Set<string>,
+): void {
+  const manifest = manifests.get(snapshot);
+  const resident = manifest && residentAnalysis();
+  const key = resident && JSON.stringify(['query-inputs', group, manifest]);
+  const previous = key && resident?.borrow<QueryIndex>(key);
+  if (previous) {
+    for (const id of changed) {
+      const queries = previous.get(id);
+      if (queries) for (const query of queries) dirty.add(query);
+    }
+    currentProfile()?.metric(
+      'snapshot.reused-query-index',
+      ['invocation'],
+      'calls',
+      1,
+    );
+    return;
+  }
+  const index = key ? new Map<string, string[]>() : undefined;
+  let size = 0;
+  const queries = analysisRecordEntries(snapshot[group]);
+  for (const [id, query] of queries) {
+    if (!index) {
+      if (query.dependencies.some((input) => changed.has(input.inputId)))
+        dirty.add(id);
+      continue;
+    }
+    for (const { inputId } of query.dependencies) {
+      if (changed.has(inputId)) dirty.add(id);
+      const ids = index.get(inputId);
+      size += 24 + id.length * 2 + (ids ? 0 : 160 + inputId.length * 2);
+      if (ids) ids.push(id);
+      else index.set(inputId, [id]);
+    }
+  }
+  if (key && index?.size) resident?.retain(key, index, size, []);
+}
 
 /**
 Rebuilt from forward records; no second persistent source of truth.
@@ -20,14 +81,11 @@ export class AnalysisInvalidation {
   constructor(
     snapshot: AnalysisSnapshot | undefined,
     inputs: AnalysisInputs,
+    changed: ReadonlySet<string>,
     importerVersions?: StoredSnapshotStartup['importerVersions'],
   ) {
     this.#snapshot = snapshot;
     if (snapshot === undefined) return;
-    const changed = new Set<string>();
-    for (const [id, input] of analysisRecordEntries(snapshot.inputs))
-      if (!inputs.valid({ inputId: id, expectedVersion: input.version }))
-        changed.add(id);
     if (changed.size > 0) this.#invalidate(snapshot, changed);
     const importers =
       importerVersions ?? analysisRecordEntries(snapshot.importers);
@@ -39,7 +97,7 @@ export class AnalysisInvalidation {
         this.syntaxDirty.add(id);
   }
 
-  #invalidate(snapshot: AnalysisSnapshot, changed: Set<string>): void {
+  #invalidate(snapshot: AnalysisSnapshot, changed: ReadonlySet<string>): void {
     const isInputChanged = (input: InputDependency): boolean =>
       changed.has(input.inputId);
     const isQueryDirty = (id: string): boolean => this.resolutionDirty.has(id);
@@ -54,12 +112,14 @@ export class AnalysisInvalidation {
       }
     }
 
-    for (const [id, query] of analysisRecordEntries(snapshot.queries))
-      if (query.dependencies.some(isInputChanged)) this.resolutionDirty.add(id);
-    // Runtime-only query invalidation is strictly isolated from Native semanticDirty.
-    for (const [id, query] of analysisRecordEntries(snapshot.runtimeQueries))
-      if (query.dependencies.some(isInputChanged))
-        this.runtimeResolutionDirty.add(id);
+    markChangedQueries(snapshot, 'queries', changed, this.resolutionDirty);
+    // Runtime-only queries cannot dirty Native semantics.
+    markChangedQueries(
+      snapshot,
+      'runtimeQueries',
+      changed,
+      this.runtimeResolutionDirty,
+    );
     if (resolutionContexts.size > 0)
       for (const [, importer] of analysisRecordEntries(snapshot.importers))
         if (resolutionContexts.has(importer.contextId))

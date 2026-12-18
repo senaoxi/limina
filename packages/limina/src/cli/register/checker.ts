@@ -67,6 +67,7 @@ export async function runCheckerAction(
         ...options,
         config,
         cwd: process.cwd(),
+        enforceReferencePolicy: false,
       });
       return result.passed;
     },

@@ -10,6 +10,7 @@ import {
   PathBindingReplay,
 } from '#utils/path-binding';
 import { readReplayStat } from '#utils/physical-file-identity';
+import { residentAnalysis } from '#utils/resident-analysis';
 import path from 'pathe';
 import ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
@@ -26,7 +27,10 @@ import type { ImportAnalysisContext } from '../import-analysis/types';
 import type { ReferenceGraphFacts } from '../project-dependencies/reference-facts';
 import { observeNativeHostInputs } from '../typescript-semantic/native-host-inputs';
 import { observedResolutionHost } from '../typescript-semantic/observed-resolution-host';
-import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
+import {
+  VirtualResolutionInputs,
+  withVirtualResolutionFiles,
+} from '../typescript-semantic/virtual-resolution-host';
 import {
   EpochInputs,
   preparePhysicalTypeScriptContentObservation,
@@ -35,6 +39,7 @@ import {
   collectFrameworkConfigInputs,
   type FrameworkConfigLoads,
 } from './framework-config-inputs';
+import { collectFrameworkProgramReads } from './framework-program-reads';
 import {
   type FrameworkTools,
   observeFrameworkTools,
@@ -252,7 +257,17 @@ function collectConsumption(
   observeNativeHostInputs(physicalHost, true);
   physicalHost.readFile = (file) =>
     readContent(file, roots.has(file) ? contentMemo : undefined);
-  const host = withVirtualResolutionFiles(physicalHost, virtualFiles);
+  const cache =
+    execution || input.source.semanticAuthority.family === 'astro'
+      ? input.cache
+      : undefined;
+  const overlayReads =
+    virtualFiles?.size && cache?.allowResidentReuse && residentAnalysis()
+      ? new VirtualResolutionInputs()
+      : undefined;
+  const host = withVirtualResolutionFiles(physicalHost, virtualFiles, [], {
+    overlay: overlayReads,
+  });
   host.getSourceFile = (file, languageVersionOrOptions) => {
     const text = host.readFile(file);
     return text === undefined
@@ -273,11 +288,21 @@ function collectConsumption(
     options,
     host,
   };
-  observeWork(
-    observer,
-    'framework-execution-input-program-create',
-    () => ts.createProgram(request),
-    scope,
+  collectFrameworkProgramReads(
+    {
+      ...request,
+      cache,
+      configPath: resolverConfigPath,
+      virtualFiles,
+      overlayReads,
+    },
+    () =>
+      observeWork(
+        observer,
+        'framework-execution-input-program-create',
+        () => ts.createProgram(request),
+        scope,
+      ),
   );
 }
 function frameworkCapability(
@@ -397,6 +422,13 @@ export function frameworkExecutionInputs(
   if (inputs === undefined)
     throw new Error('Framework consumption observations are unavailable.');
   return inputs;
+}
+
+export function peekFrameworkExecutionInputs(
+  source: GovernedSourceUnit,
+): EpochInputs | undefined {
+  const inputs = scopes.get(source);
+  return inputs instanceof Error ? undefined : inputs;
 }
 /**
 Keep input provenance when Core publishes a defensive source copy.
