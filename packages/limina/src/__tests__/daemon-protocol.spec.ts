@@ -54,7 +54,16 @@ it.each(['NODE_OPTIONS', 'NODE_ENV', 'LIMINA_WORKFLOW'])(
       vi.stubEnv('CODEX_TOOL_CALL_ID', 'second');
       vi.stubEnv('CODEX_TOOL_INPUT', 'second');
       vi.stubEnv('TERM_SESSION_ID', 'second');
+      vi.stubEnv(
+        'PATH',
+        [path.resolve('extra-bin'), process.env.PATH ?? ''].join(
+          path.delimiter,
+        ),
+      );
       expect(clientRuntimeHello().envDigest).toBe(initialRuntime.envDigest);
+      expect(callerIdentity(process.cwd()).resolution).toBe(
+        initialCaller.resolution,
+      );
       expect(callerIdentity(process.cwd()).environment).not.toBe(
         initialCaller.environment,
       );
