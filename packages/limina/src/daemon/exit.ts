@@ -4,14 +4,7 @@ import type { Endpoint } from './endpoint';
 const reasons = ['idle', 'stop', 'incompatible', 'error'] as const;
 export type ExitReason = (typeof reasons)[number];
 
-const triggers = [
-  'node',
-  'limina',
-  'toolchain',
-  'config',
-  'env',
-  'lockfile',
-] as const;
+const triggers = ['node', 'toolchain', 'config', 'env'] as const;
 export type IncompatibleTrigger = (typeof triggers)[number];
 
 interface ExitRecord {

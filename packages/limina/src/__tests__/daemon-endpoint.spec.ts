@@ -188,24 +188,35 @@ it('separates config closure idle invalidation from process-level runtime checks
   monitor.refreshConfigClosure();
   expect(monitor.checkIdle()).toBeUndefined();
 
+  // Lockfiles and foreground-only optional executors (tsgo) are intentionally
+  // ignored; toolchain checks track installed packages that run in the daemon.
   writeFileSync(path.join(root, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
-  expect(monitor.checkProcessRuntime()).toBe('lockfile');
+  mkdirSync(path.join(root, 'node_modules', '@typescript', 'native-preview'), {
+    recursive: true,
+  });
+  expect(monitor.checkProcessRuntime()).toBeUndefined();
+  expect(monitor.checkIdle()).toBeUndefined();
 });
 
-it('classifies handshake runtime mismatches and validates persisted exit triggers', () => {
+it('classifies handshake runtime mismatches, root limina entry changes, and validates persisted exit triggers', () => {
   const location = fixture();
   const monitor = new DaemonRuntimeMonitor(location.root);
   const hello = clientRuntimeHello();
   expect(monitor.checkClientHello(hello)).toBeUndefined();
   expect(
     monitor.checkClientHello({ ...hello, liminaVersion: '0.0.0-other' }),
-  ).toBe('limina');
+  ).toBe('toolchain');
   expect(monitor.checkClientHello({ ...hello, nodeVersion: 'v0.0.0' })).toBe(
     'node',
   );
   expect(monitor.checkClientHello({ ...hello, envDigest: 'different' })).toBe(
     'env',
   );
+
+  mkdirSync(path.join(location.root, 'node_modules', 'limina'), {
+    recursive: true,
+  });
+  expect(monitor.checkProcessRuntime()).toBe('toolchain');
 
   recordExit(location, newToken(), 'incompatible', 'toolchain');
   expect(lastExit(location)).toMatchObject({
