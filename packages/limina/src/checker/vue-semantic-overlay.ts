@@ -1,6 +1,7 @@
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
 import {
+  hasCallerEnvironmentTracker,
   missingCallerEnvironment,
   requireCallerEnvironment,
 } from '#utils/request-signal';
@@ -266,7 +267,8 @@ export function createVueOverlaySystem(options: {
       if (
         content !== undefined &&
         options.observeConfigReads &&
-        missingCallerEnvironment.getStore()
+        (missingCallerEnvironment.getStore() !== undefined ||
+          hasCallerEnvironmentTracker())
       ) {
         // language-core requires plugins while parsing the config and its extends.
         const parsed = options.tsModule.parseConfigFileTextToJson(

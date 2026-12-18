@@ -22,9 +22,9 @@ import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { resolveInternalProcessEntry } from '../execution/internal-process-entry';
-import { type ExitReason, recordExit } from './exit';
+import { type ExitReason, type IncompatibleTrigger, recordExit } from './exit';
 
-export const protocol = 13;
+export const protocol = 14;
 export const handshakeTimeoutMs = 10_000;
 const isWindows = process.platform === 'win32';
 const ownerFileMode = 0o600;
@@ -42,17 +42,61 @@ export function daemonEntry(): ReturnType<typeof resolveInternalProcessEntry> {
   });
 }
 
-function fileStamp(file: string) {
-  const stat = statSync(file, { throwIfNoEntry: false });
+export interface FileMetadataStamp {
+  readonly exists: boolean;
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly mode: bigint;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+}
+
+const missingFileStamp: FileMetadataStamp = Object.freeze({
+  exists: false,
+  dev: 0n,
+  ino: 0n,
+  mode: 0n,
+  size: 0n,
+  mtimeNs: 0n,
+  ctimeNs: 0n,
+});
+
+export function readFileMetadataStamp(
+  filePath: string,
+  shouldFollowSymlinks: boolean,
+): FileMetadataStamp {
+  try {
+    const stat = shouldFollowSymlinks
+      ? statSync(filePath, { bigint: true, throwIfNoEntry: false })
+      : lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+    if (stat === undefined) return missingFileStamp;
+    return {
+      exists: true,
+      dev: stat.dev,
+      ino: stat.ino,
+      mode: stat.mode,
+      size: stat.size,
+      mtimeNs: stat.mtimeNs,
+      ctimeNs: stat.ctimeNs,
+    };
+  } catch {
+    return missingFileStamp;
+  }
+}
+
+export function areFileMetadataStampsEqual(
+  left: FileMetadataStamp,
+  right: FileMetadataStamp,
+): boolean {
   return (
-    stat && [
-      realpathSync(file),
-      stat.dev,
-      stat.ino,
-      stat.size,
-      stat.ctimeMs,
-      stat.mtimeMs,
-    ]
+    left.exists === right.exists &&
+    left.dev === right.dev &&
+    left.ino === right.ino &&
+    left.mode === right.mode &&
+    left.size === right.size &&
+    left.mtimeNs === right.mtimeNs &&
+    left.ctimeNs === right.ctimeNs
   );
 }
 
@@ -80,16 +124,17 @@ export function callerIdentity(root: string): {
     const absolute = `${cwd}${path.sep}${entry}`;
     return statSync(absolute, { throwIfNoEntry: false }) ? absolute : null;
   });
+  // Hash the full caller environment so executable framework configs or Vue
+  // plugins that call requireCallerEnvironment() never execute with a
+  // mismatched daemon environment. This digest never restarts the daemon.
+  const fullEnvironment = Object.entries(process.env)
+    .map(
+      ([key, value]) => [isWindows ? key.toUpperCase() : key, value] as const,
+    )
+    .sort((left, right) => compareCodeUnits(left[0], right[0]));
   return {
     cwd: digest(cwd),
-    environment: digest([
-      cwd,
-      process.env.PWD,
-      process.env.TERM,
-      process.env.PATH,
-      process.env.CODEX_TOOL_CALL_ID,
-      process.env.LIMINA_DAEMON,
-    ]),
+    environment: digest([cwd, fullEnvironment]),
     resolution: digest([
       isOutside ? cwd : root,
       Array.from(new Set(search)),
@@ -100,63 +145,82 @@ export function callerIdentity(root: string): {
   };
 }
 
-const callerVariables = new Set([
-  'LIMINA_DAEMON',
-  'CODEX_TOOL_CALL_ID',
-  'TERM',
-  'PWD',
-  'PATH',
-]);
+// Only environment variables that affect the Node runtime or daemon-internal
+// execution semantics invalidate the shared daemon process.
+const runtimeEnvironmentVariables = [
+  'NODE_ENV',
+  'NODE_OPTIONS',
+  'NODE_EXTRA_CA_CERTS',
+  'TZ',
+  'NAPI_RS_NATIVE_LIBRARY_PATH',
+  'NAPI_RS_FORCE_WASI',
+  'OXC_RESOLVER_YARN_PNP',
+  'LIMINA_WORKFLOW',
+  'LIMINA_DAEMON_PREWARM',
+  'LIMINA_DAEMON_PREWARM_DEBOUNCE_MS',
+  'LIMINA_DAEMON_IDLE_TIMEOUT_MS',
+  'LIMINA_DAEMON_IDLE_CHECK_MS',
+] as const;
 
-export function runtimeIdentity(root: string): string {
-  const local = createRequire(import.meta.url);
-  const manifest = local.resolve('limina/package.json');
-  const project = createRequire(path.join(root, 'package.json'));
-  const environment = Object.keys(process.env)
-    .sort(compareCodeUnits)
-    .filter((key) => !callerVariables.has(isWindows ? key.toUpperCase() : key))
-    .map((key) => [key, process.env[key]]);
-  const entry = daemonEntry()?.args.at(-1);
-  const names = [
-    'typescript',
-    'oxc-resolver',
-    '@typescript/native-preview',
-    'vue-tsc',
-    'svelte-check',
-    '@astrojs/check',
-  ];
-  const dependency = (resolver: NodeJS.Require, name: string) => {
-    try {
-      return fileStamp(resolver.resolve(name));
-    } catch {
-      return null;
-    }
-  };
-  const dependencies = names.map((name) => [
-    dependency(project, `${name}/package.json`),
-    dependency(project, name),
-  ]);
+export function runtimeEnvironmentDigest(): string {
   return digest([
-    protocol,
     'indexed-preparation-v1',
-    realpathSync(root),
-    process.execPath,
-    fileStamp(process.execPath),
-    process.version,
-    dependency(local, 'oxc-resolver'),
-    dependency(local, 'typescript'),
-    environment,
-    entry?.endsWith('.ts') ? 'source' : process.execArgv,
-    fileStamp(manifest),
-    entry && fileStamp(entry),
-    [
-      'pnpm-lock.yaml',
-      'yarn.lock',
-      'package-lock.json',
-      'node_modules/.modules.yaml',
-    ].map((name) => fileStamp(path.join(root, name))),
-    dependencies,
+    runtimeEnvironmentVariables.map((key) => process.env[key]),
+    isWindows ? process.env.SystemRoot : undefined,
   ]);
+}
+
+export interface ClientRuntimeHello {
+  readonly liminaVersion: string;
+  readonly liminaEntry: string;
+  readonly nodeVersion: string;
+  readonly execPath: string;
+  readonly execPathStamp: FileMetadataStamp;
+  readonly execArgv: readonly string[] | 'source';
+  readonly envDigest: string;
+}
+
+interface CachedLiminaRuntime {
+  readonly entry: string;
+  readonly isSource: boolean;
+  readonly version: string;
+}
+
+const getLiminaRuntime: () => CachedLiminaRuntime = (() => {
+  let cached: CachedLiminaRuntime | undefined;
+  return () => {
+    if (cached !== undefined) return cached;
+    const local = createRequire(import.meta.url);
+    const manifestPath = local.resolve('limina/package.json');
+    const version = (local(manifestPath) as { version: string }).version;
+    const rawEntry = daemonEntry()?.args.at(-1);
+    const entryTarget = rawEntry ?? manifestPath;
+    let entry = entryTarget;
+    try {
+      entry = realpathSync.native(entryTarget);
+    } catch {
+      // Retain the unresolved entry path if canonicalization fails.
+    }
+    cached = {
+      entry,
+      isSource: rawEntry?.endsWith('.ts') === true,
+      version,
+    };
+    return cached;
+  };
+})();
+
+export function clientRuntimeHello(): ClientRuntimeHello {
+  const limina = getLiminaRuntime();
+  return {
+    liminaVersion: limina.version,
+    liminaEntry: limina.entry,
+    nodeVersion: process.version,
+    execPath: process.execPath,
+    execPathStamp: readFileMetadataStamp(process.execPath, true),
+    execArgv: limina.isSource ? 'source' : process.execArgv,
+    envDigest: runtimeEnvironmentDigest(),
+  };
 }
 
 export interface Endpoint {
@@ -388,7 +452,10 @@ export async function claimEndpoint(
   token: string,
   expected: string | undefined,
   deadline: number,
-): Promise<((reason: ExitReason) => Promise<void>) | undefined> {
+): Promise<
+  | ((reason: ExitReason, trigger?: IncompatibleTrigger) => Promise<void>)
+  | undefined
+> {
   let lease;
   while (!lease) {
     const remaining = deadline - Date.now();
@@ -431,10 +498,10 @@ export async function claimEndpoint(
     const owner = readOwner(location);
     if (owner?.token !== token || owner.pid !== process.pid) return undefined;
     isPublished = true;
-    return async (reason: ExitReason) => {
+    return async (reason: ExitReason, trigger?: IncompatibleTrigger) => {
       try {
         if (readOwner(location)?.revision === owner.revision) {
-          recordExit(location, token, reason);
+          recordExit(location, token, reason, trigger);
           unlinkSync(location.file);
         }
       } finally {

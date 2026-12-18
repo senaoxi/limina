@@ -15,13 +15,16 @@ import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
   claimEndpoint,
+  clientRuntimeHello,
   endpoint,
   hasExited,
   newToken,
   readOwner,
-  runtimeIdentity,
 } from '../daemon/endpoint';
+import { lastExit, recordExit } from '../daemon/exit';
+import { DaemonRuntimeMonitor } from '../daemon/runtime-monitor';
 import { acquireCrossProcessWriteLease } from '../utils/mutation/cross-process-lease';
+import { notifyToolchainResolved } from '../utils/toolchain-observation';
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -70,9 +73,163 @@ it('detects a tool implementation replacement with an unchanged manifest', () =>
   );
   const entry = path.join(compiler, 'index.js');
   writeFileSync(entry, 'exports.version = 1;');
-  const initial = runtimeIdentity(root);
+  const monitor = new DaemonRuntimeMonitor(root);
+  expect(monitor.checkProcessRuntime()).toBeUndefined();
   writeFileSync(entry, 'exports.version = 22;');
-  expect(runtimeIdentity(root)).not.toBe(initial);
+  expect(monitor.checkProcessRuntime()).toBe('toolchain');
+});
+
+it('tracks lazy leaf toolchains by deduplicated physical file and leaf symlink retargeting', () => {
+  const { root } = fixture();
+  const storeV1 = path.join(root, 'store', 'svelte-1');
+  const storeV2 = path.join(root, 'store', 'svelte-2');
+  mkdirSync(storeV1, { recursive: true });
+  mkdirSync(storeV2, { recursive: true });
+  writeFileSync(
+    path.join(storeV1, 'package.json'),
+    JSON.stringify({ name: 'svelte', version: '5.1.0' }),
+  );
+  writeFileSync(path.join(storeV1, 'index.js'), 'export const v = 1;\n');
+  writeFileSync(
+    path.join(storeV2, 'package.json'),
+    JSON.stringify({ name: 'svelte', version: '5.2.0' }),
+  );
+  writeFileSync(path.join(storeV2, 'index.js'), 'export const v = 22;\n');
+
+  const leafA = path.join(root, 'packages', 'app-a');
+  const leafB = path.join(root, 'packages', 'app-b');
+  mkdirSync(path.join(leafA, 'node_modules'), { recursive: true });
+  mkdirSync(path.join(leafB, 'node_modules'), { recursive: true });
+  symlinkSync(storeV1, path.join(leafA, 'node_modules', 'svelte'), 'junction');
+  symlinkSync(storeV1, path.join(leafB, 'node_modules', 'svelte'), 'junction');
+
+  const monitor = new DaemonRuntimeMonitor(root, { observeToolchains: true });
+  try {
+    notifyToolchainResolved({
+      packageNames: ['svelte'],
+      resolvedFiles: [path.join(leafA, 'node_modules', 'svelte', 'index.js')],
+      scopeDir: leafA,
+    });
+    notifyToolchainResolved({
+      packageNames: ['svelte'],
+      resolvedFiles: [path.join(leafB, 'node_modules', 'svelte', 'index.js')],
+      scopeDir: leafB,
+    });
+    expect(monitor.checkProcessRuntime()).toBeUndefined();
+
+    // Retarget only app-a while app-b still points to the untouched v1 physical directory.
+    rmSync(path.join(leafA, 'node_modules', 'svelte'), {
+      force: true,
+      recursive: true,
+    });
+    symlinkSync(
+      storeV2,
+      path.join(leafA, 'node_modules', 'svelte'),
+      'junction',
+    );
+    expect(monitor.checkProcessRuntime()).toBe('toolchain');
+  } finally {
+    monitor.close();
+  }
+});
+
+it('separates config closure idle invalidation from process-level runtime checks', () => {
+  const { root } = fixture();
+  const manifestPath = path.join(root, 'package.json');
+  const configPath = path.join(root, 'limina.config.mjs');
+  const helperPath = path.join(root, 'helper.mjs');
+  writeFileSync(manifestPath, JSON.stringify({ name: 'cfg', private: true }));
+  writeFileSync(configPath, "import './helper.mjs'; export default {};\n");
+  writeFileSync(helperPath, 'export const flag = 1;\n');
+
+  const monitor = new DaemonRuntimeMonitor(root);
+  monitor.syncConfigClosure(
+    {
+      configPath,
+      governanceRoot: {
+        kind: 'single-package',
+        manifest: { name: 'cfg', private: true },
+        manifestPath,
+        rootDir: root,
+      },
+    },
+    {
+      complete: true,
+      dependencies: [],
+      files: [
+        {
+          binding: 'b1',
+          contentHash: 'h1',
+          format: 'module',
+          metadata: { kind: 'file' },
+          path: configPath,
+          role: 'module',
+        },
+        {
+          binding: 'b2',
+          contentHash: 'h2',
+          format: 'module',
+          metadata: { kind: 'file' },
+          path: helperPath,
+          role: 'module',
+        },
+      ],
+      loader: 'native',
+      otherUnknownReasons: [],
+      resolutions: [],
+    },
+  );
+  expect(monitor.checkIdle()).toBeUndefined();
+
+  writeFileSync(helperPath, 'export const flag = 222;\n');
+  expect(monitor.checkProcessRuntime()).toBeUndefined();
+  expect(monitor.checkIdle()).toBe('config');
+
+  monitor.refreshConfigClosure();
+  expect(monitor.checkIdle()).toBeUndefined();
+
+  writeFileSync(path.join(root, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n');
+  expect(monitor.checkProcessRuntime()).toBe('lockfile');
+});
+
+it('classifies handshake runtime mismatches and validates persisted exit triggers', () => {
+  const location = fixture();
+  const monitor = new DaemonRuntimeMonitor(location.root);
+  const hello = clientRuntimeHello();
+  expect(monitor.checkClientHello(hello)).toBeUndefined();
+  expect(
+    monitor.checkClientHello({ ...hello, liminaVersion: '0.0.0-other' }),
+  ).toBe('limina');
+  expect(monitor.checkClientHello({ ...hello, nodeVersion: 'v0.0.0' })).toBe(
+    'node',
+  );
+  expect(monitor.checkClientHello({ ...hello, envDigest: 'different' })).toBe(
+    'env',
+  );
+
+  recordExit(location, newToken(), 'incompatible', 'toolchain');
+  expect(lastExit(location)).toMatchObject({
+    reason: 'incompatible',
+    trigger: 'toolchain',
+    pid: process.pid,
+  });
+
+  recordExit(location, newToken(), 'idle', 'config');
+  const idleRecord = lastExit(location);
+  expect(idleRecord).toMatchObject({ reason: 'idle', pid: process.pid });
+  expect(idleRecord).not.toHaveProperty('trigger');
+
+  writeFileSync(
+    `${location.file}.exit`,
+    JSON.stringify({
+      reason: 'incompatible',
+      trigger: 'secret-path',
+      pid: process.pid,
+      at: Date.now(),
+      rss: 1,
+    }),
+  );
+  expect(lastExit(location)).toBeUndefined();
 });
 
 it.each([

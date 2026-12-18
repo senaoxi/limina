@@ -4,8 +4,19 @@ import type { Endpoint } from './endpoint';
 const reasons = ['idle', 'stop', 'incompatible', 'error'] as const;
 export type ExitReason = (typeof reasons)[number];
 
+const triggers = [
+  'node',
+  'limina',
+  'toolchain',
+  'config',
+  'env',
+  'lockfile',
+] as const;
+export type IncompatibleTrigger = (typeof triggers)[number];
+
 interface ExitRecord {
   reason: ExitReason;
+  trigger?: IncompatibleTrigger;
   pid: number;
   at: number;
   rss: number;
@@ -13,11 +24,12 @@ interface ExitRecord {
 
 export function lastExit(location: Endpoint): ExitRecord | undefined {
   try {
-    const { reason, pid, at, rss } = JSON.parse(
+    const { reason, trigger, pid, at, rss } = JSON.parse(
       readFileSync(`${location.file}.exit`, 'utf8'),
     ) as ExitRecord;
     if (
       !reasons.includes(reason) ||
+      (trigger !== undefined && !triggers.includes(trigger)) ||
       !Number.isSafeInteger(pid) ||
       pid <= 0 ||
       !Number.isSafeInteger(at) ||
@@ -29,6 +41,7 @@ export function lastExit(location: Endpoint): ExitRecord | undefined {
       return undefined;
     return {
       reason,
+      ...(trigger !== undefined && { trigger }),
       pid,
       at,
       rss,
@@ -45,6 +58,7 @@ export function recordExit(
   location: Endpoint,
   token: string,
   reason: ExitReason,
+  trigger?: IncompatibleTrigger,
 ): void {
   const file = `${location.file}.exit`;
   const candidate = `${file}.${token}`;
@@ -53,6 +67,7 @@ export function recordExit(
       candidate,
       JSON.stringify({
         reason,
+        ...(reason === 'incompatible' && trigger !== undefined && { trigger }),
         pid: process.pid,
         at: Date.now(),
         rss: process.memoryUsage.rss(),

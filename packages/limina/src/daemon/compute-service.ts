@@ -38,6 +38,7 @@ import {
 import { LiminaStructuredError } from '../check-reporting/errors';
 import type { LiminaCheckIssue } from '../check-reporting/snapshot';
 import { effectiveConfigVersion } from '../config/analysis-version';
+import { getBoundConfigModuleSnapshot } from '../config/input-observation';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import {
   EpochInputReplay,
@@ -99,6 +100,7 @@ import {
   type VerifyExecutionResponse,
 } from './compute-snapshot';
 import { endpoint } from './endpoint';
+import type { IncompatibleTrigger } from './exit';
 import type {
   FactBinding,
   FactManifest,
@@ -142,6 +144,7 @@ import {
   publicationForTransfer,
   type PublicationRead,
 } from './publication-blocks';
+import type { DaemonRuntimeMonitor } from './runtime-monitor';
 import {
   type ExecutionInputValidationGuard,
   SelectedExecutionInputs,
@@ -816,6 +819,7 @@ export class DaemonComputeService {
     CachedPreparedSnapshot
   >();
   #consumerSnapshotCache: CachedConsumerSnapshot | undefined;
+  readonly #monitor: DaemonRuntimeMonitor | undefined;
   readonly #prewarm: IdlePrewarm;
   readonly #taskMemo = new Map<string, GovernanceTaskMemoEntry>();
   readonly #latestData = new Map<GovernanceDataKind, CachedGovernanceData>();
@@ -833,13 +837,22 @@ export class DaemonComputeService {
   constructor(options: {
     root: string;
     session: WorkspaceSession;
-    identity?: string;
+    monitor?: DaemonRuntimeMonitor;
+    onIncompatible?: (trigger: IncompatibleTrigger) => void;
   }) {
     this.#root = options.root;
     this.#session = options.session;
+    this.#monitor = options.monitor;
     this.#facts = new SnapshotFacts(options.session);
     this.#prewarm = new IdlePrewarm({
-      ...options,
+      root: options.root,
+      session: options.session,
+      ...(options.monitor !== undefined && {
+        checkRuntime: () => options.monitor!.checkIdle(),
+      }),
+      ...(options.onIncompatible !== undefined && {
+        onIncompatible: options.onIncompatible,
+      }),
       run: (binding, signal) => this.#runBackgroundPrewarm(binding, signal),
     });
   }
@@ -2126,6 +2139,7 @@ export class DaemonComputeService {
       throw new Error('Invalid workspace root for daemon bind request.');
     }
     if (this.#boundConfigHash === request.configHash) {
+      this.#monitor?.refreshConfigClosure();
       return { configHash: request.configHash, reset: false };
     }
     const isReset = this.#boundConfigHash !== undefined;
@@ -2149,6 +2163,10 @@ export class DaemonComputeService {
     this.#boundConfigHash = request.configHash;
     this.#boundConfig = config;
     this.#boundConfigBuffer = configBuffer;
+    this.#monitor?.syncConfigClosure(
+      config,
+      getBoundConfigModuleSnapshot(config),
+    );
     return { configHash: request.configHash, reset: isReset };
   }
 

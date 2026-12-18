@@ -21,6 +21,7 @@ import {
 } from './compute-snapshot';
 import {
   callerIdentity,
+  clientRuntimeHello,
   daemonEntry,
   type Endpoint,
   endpoint,
@@ -30,7 +31,6 @@ import {
   hasExited,
   protocol,
   readOwner,
-  runtimeIdentity,
 } from './endpoint';
 import { lastExit } from './exit';
 import { type Control, messages, send } from './protocol';
@@ -112,7 +112,7 @@ async function connect(
   try {
     const input = messages(socket);
     send(socket, {
-      identity: operation === 'compute' ? runtimeIdentity(location.root) : '',
+      runtime: operation === 'compute' ? clientRuntimeHello() : undefined,
       caller:
         operation === 'compute' ? callerIdentity(location.root) : undefined,
       canShareCwd,

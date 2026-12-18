@@ -23,7 +23,7 @@ import type {
   VerifyExecutionRequest,
   VerifyExecutionResponse,
 } from './compute-snapshot';
-import type { callerIdentity } from './endpoint';
+import type { callerIdentity, ClientRuntimeHello } from './endpoint';
 import type {
   FactBinding,
   FactManifest,
@@ -268,7 +268,7 @@ export type Message =
       kind: 'hello';
       operation: Control;
       protocol: number;
-      identity: string;
+      runtime?: ClientRuntimeHello;
       caller?: ReturnType<typeof callerIdentity>;
       canShareCwd?: boolean;
       root: string;

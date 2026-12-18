@@ -1,4 +1,5 @@
 import { normalizeAbsolutePath } from '#utils/path';
+import { notifyToolchainResolved } from '#utils/toolchain-observation';
 import { isPlainRecord } from '#utils/values';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -247,6 +248,16 @@ export function resolveVueSemanticToolchain(
   let versions: VueSemanticVersionTuple | undefined;
   try {
     const resolved = resolveToolchainPaths(checkerExecutionRootDirectory);
+    notifyToolchainResolved({
+      packageNames: ['vue-tsc', 'typescript'],
+      resolvedFiles: [
+        resolved.paths.vueTsc,
+        resolved.paths.languageCore,
+        resolved.paths.typeScript,
+        resolved.paths.volarTypeScript,
+      ],
+      scopeDir: checkerExecutionRootDirectory,
+    });
     versions = readVersionTuple(resolved.paths);
     return {
       adapter: resolveVueSemanticAdapter(versions),

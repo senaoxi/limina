@@ -6,7 +6,8 @@ import {
 import { setImmediate } from 'node:timers/promises';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
-import { callerIdentity, runtimeIdentity } from './endpoint';
+import { callerIdentity } from './endpoint';
+import type { IncompatibleTrigger } from './exit';
 import type { PrepareRequest } from './protocol';
 import type { WorkspaceSession } from './session';
 
@@ -55,7 +56,10 @@ function isEnabled(): boolean {
 // A failed speculative pass waits for a new edit instead of retrying on idle.
 export class IdlePrewarm {
   readonly #session: WorkspaceSession;
-  readonly #identity: string;
+  readonly #checkRuntime: (() => IncompatibleTrigger | undefined) | undefined;
+  readonly #onIncompatible:
+    | ((trigger: IncompatibleTrigger) => void)
+    | undefined;
   readonly #root: string;
   readonly #run: (
     binding: PrewarmBinding,
@@ -83,12 +87,14 @@ export class IdlePrewarm {
   constructor(options: {
     session: WorkspaceSession;
     root: string;
-    identity?: string;
+    checkRuntime?: () => IncompatibleTrigger | undefined;
+    onIncompatible?: (trigger: IncompatibleTrigger) => void;
     run: (binding: PrewarmBinding, signal: AbortSignal) => Promise<void>;
   }) {
     this.#session = options.session;
     this.#root = options.root;
-    this.#identity = options.identity ?? runtimeIdentity(options.root);
+    this.#checkRuntime = options.checkRuntime;
+    this.#onIncompatible = options.onIncompatible;
     this.#run = options.run;
   }
 
@@ -138,9 +144,14 @@ export class IdlePrewarm {
     const usage = process.cpuUsage();
     try {
       await setImmediate(undefined, { signal });
+      const runtimeMismatch = this.#checkRuntime?.();
+      if (runtimeMismatch !== undefined) {
+        this.#discardBinding();
+        this.#onIncompatible?.(runtimeMismatch);
+        return;
+      }
       const caller = callerIdentity(this.#root);
       if (
-        runtimeIdentity(this.#root) !== this.#identity ||
         caller.resolution !== binding.caller.resolution ||
         caller.environment !== binding.caller.environment
       ) {

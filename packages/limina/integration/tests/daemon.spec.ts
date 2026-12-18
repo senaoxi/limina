@@ -20,7 +20,7 @@ import { createInterface } from 'node:readline';
 import { afterEach, expect, it } from 'vitest';
 import { removeTemporaryDirectory } from '../../src/__tests__/helpers/fixture-files';
 import { createFixturePathResolver } from '../../src/__tests__/helpers/path';
-import { endpoint, newToken } from '../../src/daemon/endpoint';
+import { endpoint, newToken, readOwner } from '../../src/daemon/endpoint';
 import { messages, type PrepareRequest, send } from '../../src/daemon/protocol';
 import {
   profileMetric,
@@ -1117,8 +1117,131 @@ it('starts a compatible runtime on the first request after the environment chang
   expect(second.pid).not.toBe(first.pid);
   expect(second.lastExit).toMatchObject({
     reason: 'incompatible',
+    trigger: 'env',
     pid: first.pid,
   });
+});
+
+it('reuses the daemon across unrelated session env vars and config-only edits, while restarting when runtime env also changes', async () => {
+  const { root, file, status } = fixture();
+  const runWith = async (
+    arguments_: string[],
+    patch: NodeJS.ProcessEnv = {},
+  ) => {
+    const result = await runLimina({
+      cwd: root,
+      fixtureName: 'daemon-lifecycle-reuse',
+      args: arguments_,
+      env: { ...environment, ...patch },
+    });
+    expect(result.code, result.stderr + result.stdout).toBe(0);
+  };
+  writeFileSync(
+    file('limina.config.mjs'),
+    "import { flag } from './config-flag.mjs'; export default { source: { knip: flag } };\n",
+  );
+  writeFileSync(file('config-flag.mjs'), 'export const flag = false;\n');
+
+  await runWith(['graph', 'check'], {
+    CODEX_TOOL_INPUT: 'first',
+    TERM_SESSION_ID: 'term-a',
+  });
+  const first = await status();
+  expect(first).toMatchObject({ running: true, requests: 1, configResets: 0 });
+
+  // Unrelated terminal/agent variables must reuse the same daemon PID.
+  await runWith(['graph', 'check'], {
+    CODEX_TOOL_INPUT: 'second',
+    TERM_SESSION_ID: 'term-b',
+  });
+  expect(await status()).toMatchObject({
+    running: true,
+    pid: first.pid,
+    requests: 2,
+    configResets: 0,
+  });
+
+  // Modifying an imported config dependency with an immediate foreground run
+  // discards prior parsed state in place without restarting the daemon process.
+  writeFileSync(file('config-flag.mjs'), 'export const flag = true;\n');
+  await runWith(['graph', 'check']);
+  const afterConfig = await status();
+  expect(afterConfig).toMatchObject({
+    running: true,
+    pid: first.pid,
+    requests: 3,
+    configResets: 1,
+  });
+
+  // Changing both config and a semantic runtime env var restarts the daemon.
+  writeFileSync(file('config-flag.mjs'), 'export const flag = false;\n');
+  await runWith(['graph', 'check'], { NODE_ENV: 'both-changed' });
+  const afterBoth = await status();
+  expect(afterBoth.running).toBe(true);
+  expect(afterBoth.pid).not.toBe(first.pid);
+  expect(afterBoth.lastExit).toMatchObject({
+    reason: 'incompatible',
+    trigger: 'env',
+    pid: first.pid,
+  });
+});
+
+it('stops an idle daemon without restarting on config drift and on idle timeout', async () => {
+  const { root, file, status } = fixture();
+  writeFileSync(
+    file('limina.config.mjs'),
+    "import { flag } from './config-flag.mjs'; export default { source: { knip: flag } };\n",
+  );
+  writeFileSync(file('config-flag.mjs'), 'export const flag = false;\n');
+
+  const firstRun = await runLimina({
+    cwd: root,
+    fixtureName: 'daemon-idle-config',
+    args: ['graph', 'check'],
+    env: {
+      ...environment,
+      LIMINA_DAEMON_IDLE_CHECK_MS: '100',
+      LIMINA_DAEMON_IDLE_TIMEOUT_MS: '600000',
+    },
+  });
+  expect(firstRun.code, firstRun.stderr + firstRun.stdout).toBe(0);
+  const first = await status();
+  expect(first).toMatchObject({ running: true, requests: 1 });
+
+  writeFileSync(file('config-flag.mjs'), 'export const flag = true;\n');
+  const location = endpoint(root);
+  while (readOwner(location) !== undefined) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const stopped = await status();
+  expect(stopped).toMatchObject({
+    running: false,
+    lastExit: {
+      reason: 'incompatible',
+      trigger: 'config',
+      pid: first.pid,
+    },
+  });
+
+  // Confirm idle timeout exits with reason "idle" and omits trigger.
+  const secondRun = await runLimina({
+    cwd: root,
+    fixtureName: 'daemon-idle-timeout',
+    args: ['graph', 'check'],
+    env: {
+      ...environment,
+      LIMINA_DAEMON_IDLE_CHECK_MS: '60000',
+      LIMINA_DAEMON_IDLE_TIMEOUT_MS: '200',
+    },
+  });
+  expect(secondRun.code, secondRun.stderr + secondRun.stdout).toBe(0);
+  while (readOwner(location) !== undefined) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  const idleStopped = await status();
+  expect(idleStopped.running).toBe(false);
+  expect(idleStopped.lastExit).toMatchObject({ reason: 'idle' });
+  expect(idleStopped.lastExit).not.toHaveProperty('trigger');
 });
 
 it('starts on the first local command and respects CI and explicit opt-out', async () => {
