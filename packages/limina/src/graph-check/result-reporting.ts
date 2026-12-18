@@ -50,7 +50,18 @@ function logFailure(
   );
 }
 
-function isReportGraphFailure(state: GraphCheckState): false {
+type FinishGraphCheckInput = Pick<
+  GraphCheckState,
+  | 'checkItems'
+  | 'checks'
+  | 'config'
+  | 'findings'
+  | 'options'
+  | 'projectPaths'
+  | 'readView'
+>;
+
+function isReportGraphFailure(state: FinishGraphCheckInput): false {
   const issues = createGraphCheckIssuesFromFindings({
     config: state.config,
     findings: state.findings,
@@ -67,7 +78,7 @@ function isReportGraphFailure(state: GraphCheckState): false {
   return false;
 }
 
-function isReportGraphSuccess(state: GraphCheckState): true {
+function isReportGraphSuccess(state: FinishGraphCheckInput): true {
   if (state.options.logSuccess !== false) {
     GraphLogger.success(
       `Checked ${state.projectPaths.length} graph projects; references are valid.`,
@@ -83,7 +94,7 @@ function isReportGraphSuccess(state: GraphCheckState): true {
   return true;
 }
 
-export function isFinishGraphCheck(state: GraphCheckState): boolean {
+export function isFinishGraphCheck(state: FinishGraphCheckInput): boolean {
   state.readView?.assertCurrent();
   return state.findings.length > 0
     ? isReportGraphFailure(state)

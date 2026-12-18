@@ -16,7 +16,6 @@ import type {
   PrepareConsumerResponse,
   PrepareResponse,
   RegisteredExecutionInput,
-  SerializedPreparedGraph,
   ValidateInputsRequest,
   ValidateInputsResponse,
   VerifyExecutionInput,
@@ -28,6 +27,8 @@ import { profileRequest, type RequestProfile } from './ipc-profile';
 import type {
   BindWorkspaceRequest,
   BindWorkspaceResponse,
+  MaterializeArtifactsRequest,
+  MaterializeArtifactsResponse,
   Message,
   messages,
   PrepareRequest,
@@ -40,19 +41,6 @@ import { publicationReader } from './publication-blocks';
 
 export class DaemonComputeExecutionError extends Error {
   override readonly name = 'DaemonComputeExecutionError';
-}
-
-const serializedCycleDiagnosticGraphs = new WeakMap<
-  LiminaStructuredError,
-  SerializedPreparedGraph
->();
-
-export function getSerializedCycleDiagnosticGraph(
-  error: unknown,
-): SerializedPreparedGraph | undefined {
-  return error instanceof LiminaStructuredError
-    ? serializedCycleDiagnosticGraphs.get(error)
-    : undefined;
 }
 
 interface PendingReply {
@@ -126,17 +114,12 @@ export class DaemonComputeClient {
             message.structuredIssues !== undefined &&
             message.structuredIssues.length > 0
           ) {
-            const structured = new LiminaStructuredError(
-              message.message,
-              message.structuredIssues as readonly LiminaCheckIssue[],
+            pending.reject(
+              new LiminaStructuredError(
+                message.message,
+                message.structuredIssues as readonly LiminaCheckIssue[],
+              ),
             );
-            if (message.cycleDiagnosticGraph !== undefined) {
-              serializedCycleDiagnosticGraphs.set(
-                structured,
-                message.cycleDiagnosticGraph,
-              );
-            }
-            pending.reject(structured);
           } else {
             pending.reject(new DaemonComputeExecutionError(message.message));
           }
@@ -270,6 +253,13 @@ export class DaemonComputeClient {
     ).response;
   }
 
+  async validateWorkspace(): Promise<void> {
+    await this.#request(
+      { id: randomUUID(), kind: 'validate-workspace' },
+      'workspace-validated',
+    );
+  }
+
   async requestGovernanceTask(
     request: RequestGovernanceTask,
   ): Promise<RequestGovernanceTaskResponse> {
@@ -319,6 +309,17 @@ export class DaemonComputeClient {
       await this.#request(
         { id: randomUUID(), kind: 'prepare-consumer', request },
         'consumer-prepared',
+      )
+    ).response;
+  }
+
+  async materializeArtifacts(
+    request: MaterializeArtifactsRequest,
+  ): Promise<MaterializeArtifactsResponse> {
+    return (
+      await this.#request(
+        { id: randomUUID(), kind: 'materialize-artifacts', request },
+        'artifacts-materialized',
       )
     ).response;
   }
@@ -491,6 +492,9 @@ export function commandCapabilitiesForPrepare(
     }
     case 'proof': {
       return ['proof:check'];
+    }
+    case 'checker': {
+      return ['checker:build'];
     }
     default: {
       return ['graph:check', 'source:check', 'proof:check'];

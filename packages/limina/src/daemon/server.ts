@@ -7,9 +7,7 @@ import { createServer, type Socket } from 'node:net';
 import { runWithProfile } from '../application/analysis/observability';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
-import { getCycleDiagnosticGraph } from '../core/build-graph/problems';
 import { DaemonComputeService } from './compute-service';
-import { serializePreparedGraph } from './compute-snapshot';
 import {
   callerIdentity,
   claimEndpoint,
@@ -176,14 +174,10 @@ async function handlePrepare(options: {
     options.reply({ id, kind: 'prepared', response });
   } catch (error) {
     if (signal.aborted || !socket.writable) return;
-    const diagnosticGraph = getCycleDiagnosticGraph(error);
     options.reply({
       id,
       kind: 'failed',
       message: error instanceof Error ? error.message : String(error),
-      ...(diagnosticGraph !== undefined && {
-        cycleDiagnosticGraph: serializePreparedGraph(diagnosticGraph),
-      }),
       ...(error instanceof AnalysisInputDriftError && {
         driftPath: error.inputPath,
       }),
@@ -236,6 +230,11 @@ async function dispatchComputeMessage(options: {
         reply({ id: message.id, kind: 'workspace-bound', response });
         break;
       }
+      case 'validate-workspace': {
+        await computeService.validateWorkspace(controller.signal);
+        reply({ id: message.id, kind: 'workspace-validated' });
+        break;
+      }
       case 'request-governance-task': {
         const response = await computeService.requestGovernanceTask(
           message.request,
@@ -284,6 +283,14 @@ async function dispatchComputeMessage(options: {
           ownedSnapshots.add(response.snapshotId);
         }
         reply({ id: message.id, kind: 'consumer-prepared', response });
+        break;
+      }
+      case 'materialize-artifacts': {
+        const response = await computeService.materializeArtifacts(
+          message.request,
+          controller.signal,
+        );
+        reply({ id: message.id, kind: 'artifacts-materialized', response });
         break;
       }
       case 'open-facts': {

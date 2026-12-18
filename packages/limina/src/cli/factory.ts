@@ -4,7 +4,12 @@ import { isDaemonEnabled } from './daemon-policy';
 import { loadCliActions } from './load-actions';
 import { registerCheckCommand } from './register/check';
 import { registerSetupCommands } from './register/setup';
-import type { GraphFlags, ProofFlags, SourceFlags } from './types';
+import type {
+  CheckerFlags,
+  GraphFlags,
+  ProofFlags,
+  SourceFlags,
+} from './types';
 
 function isGraphAction(value: string): value is 'check' | 'prepare' | 'export' {
   return ['check', 'prepare', 'export'].includes(value);
@@ -102,7 +107,32 @@ export function createLiminaCli(): ReturnType<typeof cac> {
     .option('-w, --watch', 'Watch input files and rebuild on changes')
     .option('--verbose', 'Show full checker issue details')
     .allowUnknownOptions()
-    .action(lazyAction((actions) => actions.runCheckerAction));
+    .action(
+      async (
+        action: string,
+        configPath: string | undefined,
+        flags: CheckerFlags,
+      ) => {
+        if (
+          action === 'build' &&
+          !(flags.watch === true || flags.w === true) &&
+          isDaemonEnabled()
+        ) {
+          (await import('./parse')).rejectUnknownCheckerOptions(flags);
+          return (await import('../daemon/commands')).runDaemonCommand({
+            name: 'checker',
+            action: 'build',
+            configPath,
+            flags,
+          });
+        }
+        return (await loadCliActions()).runCheckerAction(
+          action,
+          configPath,
+          flags,
+        );
+      },
+    );
   cli
     .command('package <action>', 'Check configured published package outputs')
     .option('-p, --package <name>', 'Run one package check entry')

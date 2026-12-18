@@ -13,7 +13,6 @@ import {
 import {
   commandCapabilitiesForPrepare,
   DaemonComputeClient,
-  getSerializedCycleDiagnosticGraph,
 } from './compute-client';
 import {
   rehydratePreparedGraph,
@@ -260,7 +259,6 @@ export async function dispatch(options: {
     configPayload: data,
     connectUs,
     force: command.name === 'check' && command.flags.force === true,
-    getSerializedCycleDiagnosticGraph,
     profile: profile !== undefined,
     rehydratePreparedGraph,
     rehydrateValidatedWorkspace,

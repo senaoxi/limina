@@ -1,10 +1,22 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { FlowRenderer } from '../flow/reporter/types';
-import type { CheckFlags, GraphFlags, ProofFlags, SourceFlags } from './types';
+import type {
+  CheckerFlags,
+  CheckFlags,
+  GraphFlags,
+  ProofFlags,
+  SourceFlags,
+} from './types';
 
 export type GovernanceCommand =
   | { name: 'check'; flags: CheckFlags; pipeline?: string }
+  | {
+      name: 'checker';
+      action: 'build';
+      configPath?: string;
+      flags: CheckerFlags;
+    }
   | { name: 'graph'; action: 'prepare' | 'check' | 'export'; flags: GraphFlags }
   | { name: 'source'; action: 'check'; flags: SourceFlags }
   | { name: 'proof'; action: 'check'; flags: ProofFlags };

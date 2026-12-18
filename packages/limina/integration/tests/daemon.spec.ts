@@ -219,7 +219,7 @@ it('checks every revision in one server, with fresh config and independent issue
   expect(profileMetric(profile, 'daemon.connect')).toBeGreaterThan(0);
   expect(profileMetric(profile, 'daemon.ipc.open-facts.frames')).toBe(2);
   expect(profileMetric(profile, 'daemon.ipc.governance-task-skip.frames')).toBe(
-    2,
+    1,
   );
   expect(profileMetric(profile, 'governance.graph.hit-projects')).toBe(1);
   expect(profileMetric(profile, 'governance.graph.dirty-projects')).toBe(0);
@@ -569,12 +569,8 @@ it.each([
             });
             return true;
           }
-          case 'request-governance-task': {
-            send(socket, {
-              kind: 'governance-task-skip',
-              id: message.id,
-              dataVersion: 'mock-version',
-            });
+          case 'validate-workspace': {
+            send(socket, { kind: 'workspace-validated', id: message.id });
             return true;
           }
           default: {
@@ -609,7 +605,7 @@ it.each([
                 'hello',
                 'acquire',
                 'bind-workspace',
-                'request-governance-task',
+                'validate-workspace',
                 'prepare',
               ]
             : ['hello', 'acquire', 'bind-workspace', 'prepare']
@@ -683,7 +679,7 @@ it('prewarms in the background after edits without writing workspace outputs, th
   const report = createFixturePathResolver(output);
   try {
     await runPrewarm(
-      'graph',
+      'source',
       'check',
       '--profile-output',
       report('prewarm-hit'),
@@ -697,7 +693,7 @@ it('prewarms in the background after edits without writing workspace outputs, th
     expect(after.cache.hits).toBeGreaterThan(current.cache.hits);
     expect(readFileSync(file('calls'), 'utf8').trim().split('\n')).toEqual([
       'check',
-      'graph',
+      'source',
     ]);
   } finally {
     rmSync(output, { recursive: true, force: true });
@@ -813,16 +809,27 @@ it('keeps generated config reads local across a body edit and a new project refe
     });
     expect(result.code, result.stderr + result.stdout).toBe(0);
     const profile = await readAnalysisProfile(output);
-    for (const domain of ['graph', 'source']) {
-      expect(
-        profileMetric(profile, `governance.${domain}.facts.visited`),
-        step,
-      ).toBe(3);
-      expect(
-        profileMetric(profile, `governance.${domain}.facts.collected`),
-        step,
-      ).toBe(expected);
-    }
+    expect(
+      profileMetric(profile, 'governance.source.facts.visited'),
+      step,
+    ).toBe(3);
+    expect(
+      profileMetric(profile, 'governance.source.facts.collected'),
+      step,
+    ).toBe(expected);
+    // graph:check consumes the slim derived topology graph instead of openFacts('graph'),
+    // so only structural edge changes (initial / reference) re-evaluate projects.
+    expect(profileMetric(profile, 'governance.graph.facts.visited'), step).toBe(
+      0,
+    );
+    expect(
+      profileMetric(profile, 'governance.graph.facts.collected'),
+      step,
+    ).toBe(0);
+    expect(
+      profileMetric(profile, 'governance.graph.dirty-projects'),
+      step,
+    ).toBe(step === 'body' ? 0 : 3);
   };
   await check('initial', 3);
   writeFileSync(provider, 'export const value_pkg_b: number = 2;\n');
@@ -866,7 +873,7 @@ it('discards the old analysis after the Checker changes a managed declaration an
     expect(profileMetric(warm, 'governance.graph.ipc-projects')).toBe(0);
     expect(profileMetric(warm, 'governance.graph.facts.collected')).toBe(0);
     expect(profileMetric(warm, 'daemon.ipc.governance-task-skip.frames')).toBe(
-      2,
+      1,
     );
     expect(profileMetric(warm, 'governance.source.facts.reused')).toBe(2);
     expect(profileMetric(warm, 'governance.source.facts.collected')).toBe(0);
@@ -934,24 +941,20 @@ it('qualifies policy inputs before rechecking affected projects and import files
     expect(profileMetric(edited, 'governance.source.dirty-projects')).toBe(0);
     expect(profileMetric(edited, 'governance.proof.hit')).toBe(1);
 
-    // Only the new importing file and its project need policy evaluation.
+    // Internal local import does not change cross-project derived reference topology,
+    // so graph:check skips while source:check re-evaluates only pkg-a.
     writeFileSync(
       file('packages', 'pkg-a', 'src', 'index.ts'),
       "import { local } from './local.js'; export const value_pkg_a: number = local;\n",
     );
     await execute(root, ['check', '--profile-output', report('import')]);
     const imported = await readAnalysisProfile(report('import'));
-    for (const domain of ['graph', 'source']) {
-      expect(
-        profileMetric(imported, `governance.${domain}.dirty-projects`),
-      ).toBe(1);
-      expect(profileMetric(imported, `governance.${domain}.hit-projects`)).toBe(
-        1,
-      );
-      expect(profileMetric(imported, `governance.${domain}.ipc-projects`)).toBe(
-        1,
-      );
-    }
+    expect(profileMetric(imported, 'governance.graph.dirty-projects')).toBe(0);
+    expect(profileMetric(imported, 'governance.graph.hit-projects')).toBe(2);
+    expect(profileMetric(imported, 'governance.graph.ipc-projects')).toBe(0);
+    expect(profileMetric(imported, 'governance.source.dirty-projects')).toBe(1);
+    expect(profileMetric(imported, 'governance.source.hit-projects')).toBe(1);
+    expect(profileMetric(imported, 'governance.source.ipc-projects')).toBe(1);
     expect(
       profileMetric(imported, 'governance.source.dirty-import-files'),
     ).toBe(1);
@@ -1177,3 +1180,83 @@ it.each(['true', 'false'])(
     expect((await check()).code).toBe(0);
   },
 );
+
+it('routes standalone checker build through the shared daemon, ignores soft graph.rules denials, and rejects declaration cycles', async () => {
+  const { root, file } = verdictWorkspace();
+  const status = async () =>
+    JSON.parse(await execute(root, ['daemon', 'status', '--json']));
+  const packageAManifest = JSON.parse(
+    readFileSync(file('packages', 'pkg-a', 'package.json'), 'utf8'),
+  );
+  writeFileSync(
+    file('packages', 'pkg-a', 'package.json'),
+    JSON.stringify({
+      ...packageAManifest,
+      dependencies: { '@verdict/pkg-b': '*' },
+    }),
+  );
+  mkdirSync(file('node_modules', '@verdict'));
+  symlinkSync(
+    file('packages', 'pkg-b'),
+    file('node_modules', '@verdict', 'pkg-b'),
+    'junction',
+  );
+  writeFileSync(
+    file('packages', 'pkg-a', 'src', 'index.ts'),
+    "import { value_pkg_b } from '@verdict/pkg-b'; export const value_pkg_a: number = value_pkg_b;\n",
+  );
+  writeFileSync(
+    file('limina.config.mjs'),
+    `export default {
+      graph: {
+        rules: [
+          {
+            from: 'packages/pkg-a/tsconfig.json',
+            deny: { refs: [{ path: 'packages/pkg-b/tsconfig.json', reason: 'soft denial' }] },
+          },
+        ],
+      },
+    };\n`,
+  );
+
+  // 1. Standalone graph check fails on soft graph.rules denial and starts the daemon without writing .limina/manifest.json.
+  const graphResult = await runLimina({
+    cwd: root,
+    fixtureName: 'checker-build-daemon',
+    args: ['graph', 'check'],
+    env: environment,
+  });
+  expect(graphResult.code).toBe(1);
+  expect(graphResult.stdout + graphResult.stderr).toContain(
+    'LIMINA_GRAPH_ACCESS_DENIED',
+  );
+  expect(existsSync(file('.limina', 'manifest.json'))).toBe(false);
+  const afterGraph = await status();
+  expect(afterGraph).toMatchObject({ running: true, requests: 1 });
+
+  // 2. Standalone checker build shares the same daemon (0 configResets), bypasses soft graph.rules, and materializes via daemon.
+  await execute(root, ['checker', 'build']);
+  expect(existsSync(file('.limina', 'manifest.json'))).toBe(true);
+  const afterBuild = await status();
+  expect(afterBuild).toMatchObject({
+    configResets: 0,
+    pid: afterGraph.pid,
+    requests: 2,
+  });
+
+  // 3. Introducing a declaration cycle fails standalone checker build at the daemon hard boundary.
+  writeFileSync(
+    file('packages', 'pkg-b', 'src', 'index.ts'),
+    "import { value_pkg_a } from '../../pkg-a/src/index.js'; export const value_pkg_b = value_pkg_a + 1;\n",
+  );
+  const cycleResult = await runLimina({
+    cwd: root,
+    fixtureName: 'checker-build-daemon-cycle',
+    args: ['checker', 'build'],
+    env: environment,
+  });
+  expect(cycleResult.code).toBe(1);
+  expect(cycleResult.stdout + cycleResult.stderr).toContain(
+    'LIMINA_GRAPH_REFERENCE_CYCLE',
+  );
+});

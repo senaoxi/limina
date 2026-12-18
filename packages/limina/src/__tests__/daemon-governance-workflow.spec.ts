@@ -1,12 +1,12 @@
 import { effectiveConfigVersion } from '#config/analysis-version';
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { receiveConfig, transferConfig } from '#config/transfer';
-import { collectUserTsconfigGraph } from '#core/tsconfig/actions';
-import { normalizeAbsolutePath } from '#utils/path';
 import {
-  missingCallerEnvironment,
-  requireCallerEnvironment,
-} from '#utils/request-signal';
+  collectUserTsconfigGraph,
+  validateUserTsconfigGraph,
+} from '#core/tsconfig/actions';
+import { normalizeAbsolutePath } from '#utils/path';
+import { missingCallerEnvironment } from '#utils/request-signal';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import {
@@ -25,6 +25,7 @@ import { promisify } from 'node:util';
 import path from 'pathe';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
+import { LiminaStructuredError } from '../check-reporting/errors';
 import type { LiminaCheckIssue } from '../check-reporting/snapshot';
 import type { DaemonComputeClient } from '../daemon/compute-client';
 import { DaemonComputeService } from '../daemon/compute-service';
@@ -38,10 +39,8 @@ import type {
   RequestGovernanceTask,
 } from '../daemon/protocol';
 import { WorkspaceSession } from '../daemon/session';
-import { SnapshotFacts } from '../daemon/snapshot-facts';
 import type { LiminaCheckRunTaskStats } from '../execution/run-recorder';
 import { isRunGraphCheckImpl } from '../graph-check/runner';
-import { validateUserTsconfigGraph } from '../graph-check/user-tsconfig-graph';
 import { GraphLogger } from '../logger';
 import { runDefaultCheckWithResult } from '../pipeline/runner';
 import { LiminaPreflightManager } from '../preflight';
@@ -266,21 +265,22 @@ export default {
         ),
       ).toEqual({ configHash: initial.configHash, reset: false });
 
+      await service.validateWorkspace(signal);
       const firstTask = await service.requestGovernanceTask(
         {
           cache: true,
-          dataKind: 'user-tsconfig-graph',
-          taskId: 'builtin:b2-user-graph',
+          dataKind: 'derived-reference-graph',
+          taskId: 'builtin:graph-check',
         },
         signal,
       );
       expect(firstTask.kind).toBe('execute');
       expect(
         service.reportGovernanceTask({
-          dataKind: 'user-tsconfig-graph',
+          dataKind: 'derived-reference-graph',
           dataVersion: firstTask.dataVersion,
           status: 'ok',
-          taskId: 'builtin:b2-user-graph',
+          taskId: 'builtin:graph-check',
         }),
       ).toBe(true);
       expect(service.status().taskMemoSize).toBe(1);
@@ -391,7 +391,7 @@ export default {
       ).toHaveLength(1);
     });
 
-    it('blocks downstream tasks in default check and never memoizes an error verdict', async () => {
+    it('enforces B-2 inside daemon before delivering any graph and blocks downstream tasks until repaired', async () => {
       const workspace = createWorkspace({
         'package.json': JSON.stringify({ name: 'root', private: true }),
         'pnpm-workspace.yaml': 'packages:\n  - .\n',
@@ -427,32 +427,40 @@ export default {
         { config: transfer, configHash: 'h1', rootDir: workspace.root },
         signal,
       );
-      const request1 = await service.requestGovernanceTask(
-        {
-          cache: true,
-          dataKind: 'user-tsconfig-graph',
-          taskId: 'builtin:b2-user-graph',
-        },
-        signal,
+      await expect(service.validateWorkspace(signal)).rejects.toBeInstanceOf(
+        LiminaStructuredError,
       );
-      expect(request1.kind).toBe('execute');
-      service.reportGovernanceTask({
-        dataKind: 'user-tsconfig-graph',
-        dataVersion: request1.dataVersion,
-        status: 'error',
-        taskId: 'builtin:b2-user-graph',
-      });
-      const request2 = await service.requestGovernanceTask(
-        {
-          cache: true,
-          dataKind: 'user-tsconfig-graph',
-          taskId: 'builtin:b2-user-graph',
-        },
-        signal,
+      // Cached failure continues rejecting until the tsconfig is repaired.
+      await expect(service.validateWorkspace(signal)).rejects.toBeInstanceOf(
+        LiminaStructuredError,
       );
-      expect(request2.kind).toBe('execute');
+      // Daemon refuses to deliver intermediate derived graphs or prepared snapshots.
+      await expect(
+        service.requestGovernanceTask(
+          {
+            cache: true,
+            dataKind: 'derived-reference-graph',
+            taskId: 'builtin:graph-check',
+          },
+          signal,
+        ),
+      ).rejects.toBeInstanceOf(LiminaStructuredError);
+      await expect(
+        service.prepare(
+          {
+            canPublish: false,
+            config: transfer,
+            force: false,
+            profile: false,
+            purpose: 'complete',
+            subscriptionCapabilities: ['checker:build'],
+          },
+          signal,
+        ),
+      ).rejects.toBeInstanceOf(LiminaStructuredError);
 
       // Repair source tsconfig by removing references.
+      const future = new Date(Date.now() + 5000);
       workspace.write(
         'tsconfig.json',
         JSON.stringify({
@@ -460,33 +468,34 @@ export default {
           files: ['src/index.ts'],
         }),
       );
-      const request3 = await service.requestGovernanceTask(
+      utimesSync(workspace.file('tsconfig.json'), future, future);
+      await expect(service.validateWorkspace(signal)).resolves.toBeUndefined();
+      const requestAfterRepair = await service.requestGovernanceTask(
         {
           cache: true,
-          dataKind: 'user-tsconfig-graph',
-          taskId: 'builtin:b2-user-graph',
+          dataKind: 'derived-reference-graph',
+          taskId: 'builtin:graph-check',
         },
         signal,
       );
-      expect(request3.kind).toBe('execute');
-      expect(request3.dataVersion).not.toBe(request1.dataVersion);
+      expect(requestAfterRepair.kind).toBe('execute');
       expect(
         service.reportGovernanceTask({
-          dataKind: 'user-tsconfig-graph',
-          dataVersion: request3.dataVersion,
+          dataKind: 'derived-reference-graph',
+          dataVersion: requestAfterRepair.dataVersion,
           status: 'ok',
-          taskId: 'builtin:b2-user-graph',
+          taskId: 'builtin:graph-check',
         }),
       ).toBe(true);
-      const request4 = await service.requestGovernanceTask(
+      const cachedSkip = await service.requestGovernanceTask(
         {
           cache: true,
-          dataKind: 'user-tsconfig-graph',
-          taskId: 'builtin:b2-user-graph',
+          dataKind: 'derived-reference-graph',
+          taskId: 'builtin:graph-check',
         },
         signal,
       );
-      expect(request4.kind).toBe('skip');
+      expect(cachedSkip.kind).toBe('skip');
     });
   });
 
@@ -630,7 +639,7 @@ export default {
       expect(byLabel.get('checker:build')?.status).not.toBe('blocked');
     });
 
-    it('keeps .limina/tsconfig absent, blocks checker:build, and runs graph/source/proof on B-1.1 declaration cycle', async () => {
+    it('keeps .limina/tsconfig absent, blocks all downstream tasks, and rejects cyclic graphs inside daemon', async () => {
       const workspace = createWorkspace({
         'package.json': JSON.stringify({
           name: 'root',
@@ -672,9 +681,56 @@ export default {
       const byLabel = new Map(run.results.map((task) => [task.label, task]));
       expect(byLabel.get('graph:materialize')?.status).toBe('failed');
       expect(byLabel.get('checker:build')?.status).toBe('blocked');
-      expect(byLabel.get('graph:check')?.status).toBe('failed');
-      expect(byLabel.get('source:check')?.status).toBe('passed');
-      expect(byLabel.get('proof:check')?.status).toBe('passed');
+      expect(byLabel.get('graph:check')?.status).toBe('blocked');
+      expect(byLabel.get('source:check')?.status).toBe('blocked');
+      expect(byLabel.get('proof:check')?.status).toBe('blocked');
+      expect(
+        run.issues.some(
+          (issue) =>
+            issue.code === LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle,
+        ),
+      ).toBe(true);
+      const cycleDetail =
+        run.issues
+          .find(
+            (issue) =>
+              issue.code === LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle,
+          )
+          ?.detailLines?.join('\n') ?? '';
+      expect(cycleDetail).toContain('import:');
+
+      // Daemon refuses to deliver a cyclic derived-reference-graph.
+      const { service } = startService(workspace.root);
+      const signal = new AbortController().signal;
+      await service.bindWorkspace(
+        {
+          config: transferConfig(config)!,
+          configHash: 'cycle-h1',
+          rootDir: workspace.root,
+        },
+        signal,
+      );
+      let daemonCycleError: unknown;
+      try {
+        await service.requestGovernanceTask(
+          {
+            cache: true,
+            dataKind: 'derived-reference-graph',
+            taskId: 'builtin:graph-check',
+          },
+          signal,
+        );
+      } catch (error) {
+        daemonCycleError = error;
+      }
+      expect(daemonCycleError).toBeInstanceOf(LiminaStructuredError);
+      expect(
+        (daemonCycleError as LiminaStructuredError).issues.some(
+          (issue) =>
+            issue.code === LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle,
+        ),
+      ).toBe(true);
+      expect(existsSync(workspace.file('.limina', 'tsconfig'))).toBe(false);
     });
   });
 
@@ -900,8 +956,8 @@ export default {
       const request = await service.requestGovernanceTask(
         {
           cache: true,
-          dataKind: 'user-tsconfig-graph',
-          taskId: 'builtin:b2-user-graph',
+          dataKind: 'derived-reference-graph',
+          taskId: 'builtin:graph-check',
         },
         signal,
       );
@@ -920,16 +976,16 @@ export default {
 
       expect(
         service.reportGovernanceTask({
-          dataKind: 'user-tsconfig-graph',
+          dataKind: 'derived-reference-graph',
           dataVersion: request.dataVersion,
           status: 'ok',
-          taskId: 'builtin:b2-user-graph',
+          taskId: 'builtin:graph-check',
         }),
       ).toBe(false);
       expect(service.status().taskMemoSize).toBe(0);
     });
 
-    it('skips graph:check before prepare/openFacts on unchanged workspaces, preserves prewarm binding, and invalidates on edits, new files, caller environment, degraded watch, force, and errors', async () => {
+    it('evaluates graph:check via slim derived-reference-graph without prepare/openFacts, skips body-only edits, and enforces force/degraded/caller-environment/error guards', async () => {
       const workspace = createWorkspace({
         'limina.config.mjs': 'export default {};\n',
         'package.json': JSON.stringify({
@@ -970,6 +1026,10 @@ export default {
       const outsideSession = AsyncLocalStorage.snapshot();
       const client = {
         isClosed: false,
+        materializeArtifacts: (
+          request: Parameters<DaemonComputeClient['materializeArtifacts']>[0],
+        ) =>
+          outsideSession(() => service.materializeArtifacts(request, signal)),
         openFacts: (request: Parameters<DaemonComputeClient['openFacts']>[0]) =>
           outsideSession(() => service.openFacts(request, signal)),
         prepare: (request: Parameters<DaemonComputeClient['prepare']>[0]) =>
@@ -993,6 +1053,8 @@ export default {
         validateInputs: async (
           request: Parameters<DaemonComputeClient['validateInputs']>[0],
         ) => (await outsideSession(() => service.validateInputs(request)))[0]!,
+        validateWorkspace: () =>
+          outsideSession(() => service.validateWorkspace(signal)),
       } as unknown as DaemonComputeClient;
 
       const runWithSession = async (options?: {
@@ -1043,27 +1105,28 @@ export default {
         );
       };
 
-      // 1. Cold run misses skip gate without triggering a duplicate prepare, then records pass.
+      // 1. Cold run receives slim derived-reference-graph without calling prepare/openFacts or writing disk.
       const cold = await runWithSession({ pinProviders: true });
       expect(cold.isPassed).toBe(true);
-      expect(prepareSpy).toHaveBeenCalledTimes(1);
-      expect(openFactsSpy).toHaveBeenCalledTimes(1);
+      expect(prepareSpy).toHaveBeenCalledTimes(0);
+      expect(openFactsSpy).toHaveBeenCalledTimes(0);
+      expect(existsSync(workspace.file('.limina', 'manifest.json'))).toBe(
+        false,
+      );
       expect(
         requestSpy.mock.calls.some(
-          ([request]) => request.taskId === 'builtin:graph-check',
-        ),
-      ).toBe(true);
-      expect(
-        reportSpy.mock.calls.some(
           ([request]) =>
-            request.taskId === 'builtin:graph-check' && request.status === 'ok',
+            request.taskId === 'builtin:graph-check' &&
+            request.dataKind === 'derived-reference-graph',
         ),
       ).toBe(true);
-      expect(service.status().prewarm.bound).toBe(true);
+      const okReport = reportSpy.mock.calls.find(
+        ([request]) =>
+          request.taskId === 'builtin:graph-check' && request.status === 'ok',
+      )?.[0];
+      expect(okReport).toBeDefined();
 
-      // 2. Unchanged warm run (including pinned providers like limina check and
-      //    sibling entries outside workspace.root) skips prepare/openFacts and
-      //    preserves exact phase counts and prewarm binding.
+      // 2. Unchanged warm run (including pinned providers and sibling outside root) skips and preserves exact phase counts.
       const sibling = `${workspace.root}-sibling`;
       writeFileSync(sibling, 'outside\n');
       let warm;
@@ -1073,9 +1136,8 @@ export default {
         rmSync(sibling, { force: true });
       }
       expect(warm.isPassed).toBe(true);
-      expect(prepareSpy).toHaveBeenCalledTimes(1);
-      expect(openFactsSpy).toHaveBeenCalledTimes(1);
-      expect(service.status().prewarm.bound).toBe(true);
+      expect(prepareSpy).toHaveBeenCalledTimes(0);
+      expect(openFactsSpy).toHaveBeenCalledTimes(0);
       expect(warm.stats?.passed).toBe(cold.stats?.passed);
       expect(warm.stats?.total).toBe(cold.stats?.total);
       expect(
@@ -1098,20 +1160,59 @@ export default {
           })),
       );
 
-      // 3. --force bypasses the skip gate and reruns prepare/openFacts.
+      // 3. Body-only edit and new internal file preserve topology dataVersion -> skip.
+      const future = new Date(Date.now() + 5000);
+      workspace.write('src/index.ts', 'export const value: number = 2;\n');
+      utimesSync(workspace.file('src/index.ts'), future, future);
+      expect(
+        (
+          await service.requestGovernanceTask(
+            {
+              cache: true,
+              dataKind: 'derived-reference-graph',
+              taskId: 'builtin:graph-check',
+            },
+            signal,
+          )
+        ).kind,
+      ).toBe('skip');
+      workspace.write('src/extra.ts', 'export const extra = 2;\n');
+      expect(
+        (
+          await service.requestGovernanceTask(
+            {
+              cache: true,
+              dataKind: 'derived-reference-graph',
+              taskId: 'builtin:graph-check',
+            },
+            signal,
+          )
+        ).kind,
+      ).toBe('skip');
+
+      // 4. --force bypasses skip (sends execute, still without calling prepare/openFacts).
+      const forcedReply = await service.requestGovernanceTask(
+        {
+          cache: false,
+          dataKind: 'derived-reference-graph',
+          taskId: 'builtin:graph-check',
+        },
+        signal,
+      );
+      expect(forcedReply.kind).toBe('execute');
       const forced = await runWithSession({ force: true, pinProviders: true });
       expect(forced.isPassed).toBe(true);
-      expect(prepareSpy).toHaveBeenCalledTimes(2);
-      expect(openFactsSpy).toHaveBeenCalledTimes(2);
+      expect(prepareSpy).toHaveBeenCalledTimes(0);
+      expect(openFactsSpy).toHaveBeenCalledTimes(0);
 
-      // 4. Degraded watcher blocks skipping.
+      // 5. Degraded watcher blocks skipping.
       const degradedSpy = vi
         .spyOn(session, 'isDegraded', 'get')
         .mockReturnValue(true);
       const whileDegraded = await service.requestGovernanceTask(
         {
           cache: true,
-          dataKind: 'graph-check',
+          dataKind: 'derived-reference-graph',
           taskId: 'builtin:graph-check',
         },
         signal,
@@ -1119,104 +1220,11 @@ export default {
       expect(whileDegraded.kind).toBe('execute');
       degradedSpy.mockRestore();
 
-      // 4b. Delayed watcher events for already-stamped unchanged files still skip,
-      //     whereas an unknown event (journal overflow) forces execute.
-      session.recordChange(workspace.file('src/index.ts'), 'updated');
-      session.recordChange(workspace.file('limina.config.mjs'), 'updated');
-      expect(
-        (
-          await service.requestGovernanceTask(
-            {
-              cache: true,
-              dataKind: 'graph-check',
-              taskId: 'builtin:graph-check',
-            },
-            signal,
-          )
-        ).kind,
-      ).toBe('skip');
-      session.recordChange(undefined, 'unknown');
-      expect(
-        (
-          await service.requestGovernanceTask(
-            {
-              cache: true,
-              dataKind: 'graph-check',
-              taskId: 'builtin:graph-check',
-            },
-            signal,
-          )
-        ).kind,
-      ).toBe('execute');
-      await runWithSession({ pinProviders: true });
-
-      // 5. Creating a new file in an observed source directory invalidates via directory stamp
-      //    even before a watcher callback fires.
-      workspace.write('src/extra.ts', 'export const extra = 2;\n');
-      const afterNewFile = await service.requestGovernanceTask(
-        {
-          cache: true,
-          dataKind: 'graph-check',
-          taskId: 'builtin:graph-check',
-        },
-        signal,
-      );
-      expect(afterNewFile.kind).toBe('execute');
-
-      // Re-record pass after the new file, then verify tsconfig and package.json edits invalidate.
-      await runWithSession({ pinProviders: true });
-      const future = new Date(Date.now() + 5000);
-      workspace.write(
-        'tsconfig.json',
-        JSON.stringify({
-          compilerOptions: tsOptions({ noUnusedLocals: true }),
-          include: ['src/**/*.ts'],
-        }),
-      );
-      utimesSync(workspace.file('tsconfig.json'), future, future);
-      expect(
-        (
-          await service.requestGovernanceTask(
-            {
-              cache: true,
-              dataKind: 'graph-check',
-              taskId: 'builtin:graph-check',
-            },
-            signal,
-          )
-        ).kind,
-      ).toBe('execute');
-
-      await runWithSession({ pinProviders: true });
-      workspace.write(
-        'package.json',
-        JSON.stringify({
-          description: 'changed',
-          name: 'root',
-          private: true,
-          type: 'module',
-        }),
-      );
-      utimesSync(workspace.file('package.json'), future, future);
-      expect(
-        (
-          await service.requestGovernanceTask(
-            {
-              cache: true,
-              dataKind: 'graph-check',
-              taskId: 'builtin:graph-check',
-            },
-            signal,
-          )
-        ).kind,
-      ).toBe('execute');
-
-      // 6. Error report clears any previously memoized graph-check pass.
-      await runWithSession({ pinProviders: true });
+      // 6. Error report clears the memoized pass for that dataVersion.
       expect(
         service.reportGovernanceTask({
-          dataKind: 'graph-check',
-          dataVersion: 'graph-check:error',
+          dataKind: 'derived-reference-graph',
+          dataVersion: okReport!.dataVersion,
           status: 'error',
           taskId: 'builtin:graph-check',
         }),
@@ -1226,7 +1234,7 @@ export default {
           await service.requestGovernanceTask(
             {
               cache: true,
-              dataKind: 'graph-check',
+              dataKind: 'derived-reference-graph',
               taskId: 'builtin:graph-check',
             },
             signal,
@@ -1235,7 +1243,7 @@ export default {
       ).toBe('execute');
 
       // 7. A snapshot that did not access the caller environment still skips under
-      //    missingCallerEnvironment, whereas one that called requireCallerEnvironment() does not.
+      //    missingCallerEnvironment.
       const environmentController = new AbortController();
       await runWithSession({ pinProviders: true });
       expect(
@@ -1244,7 +1252,7 @@ export default {
             service.requestGovernanceTask(
               {
                 cache: true,
-                dataKind: 'graph-check',
+                dataKind: 'derived-reference-graph',
                 taskId: 'builtin:graph-check',
               },
               signal,
@@ -1252,84 +1260,35 @@ export default {
           )
         ).kind,
       ).toBe('skip');
-      const environmentSession = startService(workspace.root);
-      await environmentSession.service.bindWorkspace(
-        {
-          config: configPayload,
-          configHash: 'graph-h2',
-          rootDir: workspace.root,
-        },
-        signal,
-      );
-      const prepared = await environmentSession.service.prepare(
+
+      // 8. prepare omits artifact contents and manifest dependencyEdges/ownedArtifacts on the wire;
+      //    materializeArtifacts streams them directly to disk while prepare stays pure-compute.
+      const prepared = await service.prepare(
         {
           canPublish: false,
           config: configPayload,
           force: false,
           profile: false,
           purpose: 'complete',
-          subscriptionCapabilities: ['graph:check'],
+          subscriptionCapabilities: ['checker:build'],
         },
         signal,
       );
-      const originalFactsPrepare = SnapshotFacts.prototype.prepare;
-      const factsSpy = vi
-        .spyOn(SnapshotFacts.prototype, 'prepare')
-        .mockImplementationOnce(function (this: SnapshotFacts, ...arguments_) {
-          requireCallerEnvironment();
-          return originalFactsPrepare.apply(this, arguments_);
-        });
-      await environmentSession.service.openFacts(
-        {
-          configVersion: effectiveConfigVersion(loadCurrentConfig())!,
-          domain: 'graph',
-          generation: prepared.generation,
-          snapshotId: prepared.snapshotId,
-        },
+      expect(prepared.graph?.artifactPlan.remote).toBe(true);
+      expect(prepared.graph?.artifactPlan.changes).toEqual([]);
+      expect(prepared.graph?.manifest.dependencyEdges).toEqual([]);
+      expect(prepared.graph?.manifest.ownedArtifacts).toEqual([]);
+      expect(existsSync(workspace.file('.limina', 'manifest.json'))).toBe(
+        false,
+      );
+      const materialized = await service.materializeArtifacts(
+        { snapshotId: prepared.snapshotId },
         signal,
       );
-      factsSpy.mockRestore();
-      expect(
-        environmentSession.service.reportGovernanceTask({
-          dataKind: 'graph-check',
-          dataVersion: 'graph-check:miss',
-          snapshotId: prepared.snapshotId,
-          status: 'ok',
-          summary: {
-            checks: 1,
-            phaseChecks: { completeness: 0, references: 0, routes: 1 },
-            projects: 1,
-          },
-          taskId: 'builtin:graph-check',
-        }),
-      ).toBe(true);
-      expect(
-        (
-          await missingCallerEnvironment.run(environmentController, () =>
-            environmentSession.service.requestGovernanceTask(
-              {
-                cache: true,
-                dataKind: 'graph-check',
-                taskId: 'builtin:graph-check',
-              },
-              signal,
-            ),
-          )
-        ).kind,
-      ).toBe('execute');
-      expect(
-        (
-          await environmentSession.service.requestGovernanceTask(
-            {
-              cache: true,
-              dataKind: 'graph-check',
-              taskId: 'builtin:graph-check',
-            },
-            signal,
-          )
-        ).kind,
-      ).toBe('skip');
-      environmentSession.service.releaseSnapshot(prepared.snapshotId);
+      expect(materialized.kind).toBe('materialized');
+      expect(existsSync(workspace.file('.limina', 'manifest.json'))).toBe(true);
+      expect(existsSync(workspace.file('.limina', 'tsconfig'))).toBe(true);
+      service.releaseSnapshot(prepared.snapshotId);
     });
   });
 });

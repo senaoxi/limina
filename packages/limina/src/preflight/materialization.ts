@@ -188,10 +188,59 @@ interface PreflightMaterializationSource {
   run: { metrics: AnalysisMetricsRecorder };
 }
 
+export type RemoteMaterializationOutcome =
+  | 'local'
+  | 'materialized'
+  | 'needs-replan';
+
+class RemoteMaterializationReplanRequired extends Error {}
+
+export async function materializePreparedGraphArtifacts(
+  namespace: LiminaArtifactNamespace,
+  graph: PreparedTsconfigGraph,
+  metrics?: AnalysisMetricsRecorder,
+): Promise<'materialized' | 'needs-replan'> {
+  const replan = async (): Promise<never> => {
+    throw new RemoteMaterializationReplanRequired();
+  };
+  try {
+    const auxiliaries = graph.auxiliaryArtifacts ?? [];
+    for (const auxiliary of auxiliaries) {
+      if (!auxiliary.retiring) continue;
+      await materializeGeneratedArtifactPlan(
+        auxiliary.namespace,
+        auxiliary.plan,
+        { metrics, replan },
+      );
+    }
+    await materializeGeneratedArtifactPlan(namespace, graph.artifactPlan, {
+      metrics,
+      replan,
+    });
+    for (const auxiliary of auxiliaries) {
+      if (auxiliary.retiring) continue;
+      await materializeGeneratedArtifactPlan(
+        auxiliary.namespace,
+        auxiliary.plan,
+        { metrics, replan },
+      );
+    }
+    return 'materialized';
+  } catch (error) {
+    if (error instanceof RemoteMaterializationReplanRequired) {
+      return 'needs-replan';
+    }
+    throw error;
+  }
+}
+
 export function ensurePreflightGraphMaterialized(options: {
   getCurrentSlot: () => MaterializationSlot;
   getActiveView?: () => AnalysisRun | undefined;
   getPendingGraph: () => Promise<PreparedTsconfigGraph> | undefined;
+  materializeRemote?: (
+    graph: PreparedTsconfigGraph,
+  ) => Promise<RemoteMaterializationOutcome>;
   onAccess?: MaterializationAccessObserver;
   willObserveJoin?: true;
   purpose: PreparedTsconfigGraph['purpose'];
@@ -214,6 +263,7 @@ export function ensurePreflightGraphMaterialized(options: {
             options.getCurrentSlot() === options.slot
               ? options.source.artifactNamespace
               : namespace,
+          materializeRemote: options.materializeRemote,
           metrics,
           refreshProviders: options.refreshProviders,
           slot: options.slot,
@@ -292,6 +342,9 @@ async function materializePreflightGraph(options: {
   getGraph: (willObserveJoin?: true) => Promise<PreparedTsconfigGraph>;
   getPendingGraph: () => Promise<PreparedTsconfigGraph> | undefined;
   getNamespace: () => LiminaArtifactNamespace;
+  materializeRemote?: (
+    graph: PreparedTsconfigGraph,
+  ) => Promise<RemoteMaterializationOutcome>;
   metrics: AnalysisMetricsRecorder;
   refreshProviders: () => void;
   slot: MaterializationSlot;
@@ -311,6 +364,52 @@ async function materializePreflightGraph(options: {
   } catch (error) {
     finishWait?.('failed');
     throw error;
+  }
+  if (options.materializeRemote !== undefined) {
+    let outcome = await options.materializeRemote(graph);
+    if (outcome === 'needs-replan') {
+      const superseded = graph;
+      options.refreshProviders();
+      graph = await options.getGraph();
+      if (profile !== undefined) {
+        const oldWork = graphPreparationWork(profile, superseded);
+        const newWork = graphPreparationWork(profile, graph);
+        if (
+          oldWork !== undefined &&
+          newWork !== undefined &&
+          newWork !== oldWork
+        ) {
+          profile.link('supersedes', newWork, oldWork);
+        }
+      }
+      outcome = await options.materializeRemote(graph);
+      if (outcome === 'needs-replan') {
+        throw new Error(
+          'Generated-artifact base revision changed after the single allowed replan.',
+        );
+      }
+    }
+    if (outcome === 'materialized') {
+      if (profile !== undefined) {
+        const work = profile.currentWork;
+        const producer = graphPreparationWork(profile, graph);
+        if (producer !== undefined && producer !== work)
+          profile.link('uses-result', work, producer);
+        profile.graph(profile.identity(graph, 'graph'), {
+          purpose: graph.purpose,
+          applied: {
+            work,
+            plan: profile.identity(graph.artifactPlan, 'plan'),
+            atUs: profile.now(),
+          },
+        });
+      }
+      return {
+        changed: graph.changed,
+        generation: options.slot.generation,
+        graph,
+      };
+    }
   }
   // The prior root manifest is the recovery locator for retiring namespaces.
   // Finish these before replacing it; active namespaces stay discoverable in

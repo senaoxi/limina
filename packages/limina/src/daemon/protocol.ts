@@ -8,7 +8,6 @@ import type {
   PrepareConsumerRequest,
   PrepareConsumerResponse,
   PrepareResponse,
-  SerializedPreparedGraph,
   ValidateInputsRequest,
   ValidateInputsResponse,
   VerifyExecutionRequest,
@@ -32,10 +31,8 @@ export interface PrepareRequest {
 }
 
 export type GovernanceDataKind =
-  | 'user-tsconfig-graph'
   | 'derived-reference-graph'
-  | 'region-file-owners'
-  | 'graph-check';
+  | 'region-file-owners';
 
 export interface GovernanceTaskSummary {
   readonly checks?: number;
@@ -47,16 +44,49 @@ export interface GovernanceTaskSummary {
 export interface DerivedReferenceGraphEdge {
   readonly from: string;
   readonly kind: 'declaration-provider' | 'framework-declaration' | 'implicit';
+  readonly requiresPackageDeclaration?: boolean;
   readonly to: string;
+}
+
+export interface DerivedReferenceGraphPackage {
+  readonly declaredDependencies: readonly string[];
+  readonly manifestPath: string;
+  readonly name?: string;
+}
+
+export interface DerivedReferenceGraphRouteDiagnostic {
+  readonly checkerName: string;
+  readonly detailLines: readonly string[];
+  readonly filePath?: string;
+  readonly reason: string;
+  readonly title: string;
 }
 
 export interface DerivedReferenceGraphData {
   readonly dataVersion: string;
   readonly edges: readonly DerivedReferenceGraphEdge[];
   readonly nodeCheckers: Readonly<Record<string, string>>;
+  readonly nodePackages?: Readonly<Record<string, string>>;
   readonly nodes: readonly string[];
+  readonly packages?: Readonly<Record<string, DerivedReferenceGraphPackage>>;
   readonly rootDir: string;
+  readonly routeDiagnostics?: readonly DerivedReferenceGraphRouteDiagnostic[];
+  readonly solutionNodes?: readonly string[];
 }
+
+export interface MaterializeArtifactsRequest {
+  readonly snapshotId: string;
+}
+
+export type MaterializeArtifactsResponse =
+  | {
+      readonly changed: boolean;
+      readonly desiredRevision: string;
+      readonly kind: 'materialized';
+    }
+  | {
+      readonly kind: 'needs-replan';
+    };
 
 export interface RegionFileOwnersData {
   readonly dataVersion: string;
@@ -132,6 +162,8 @@ export type Message =
   | { kind: 'admitted'; id: string }
   | { kind: 'bind-workspace'; id: string; request: BindWorkspaceRequest }
   | { kind: 'workspace-bound'; id: string; response: BindWorkspaceResponse }
+  | { kind: 'validate-workspace'; id: string }
+  | { kind: 'workspace-validated'; id: string }
   | {
       kind: 'request-governance-task';
       id: string;
@@ -160,6 +192,16 @@ export type Message =
   | { kind: 'prepared'; id: string; response: PrepareResponse }
   | { kind: 'prepare-consumer'; id: string; request: PrepareConsumerRequest }
   | { kind: 'consumer-prepared'; id: string; response: PrepareConsumerResponse }
+  | {
+      kind: 'materialize-artifacts';
+      id: string;
+      request: MaterializeArtifactsRequest;
+    }
+  | {
+      kind: 'artifacts-materialized';
+      id: string;
+      response: MaterializeArtifactsResponse;
+    }
   | { kind: 'open-facts'; id: string; request: FactRequest }
   | { kind: 'fact-manifest'; id: string; manifest: FactManifest }
   | {
@@ -205,7 +247,6 @@ export type Message =
       kind: 'failed';
       id?: string;
       message: string;
-      cycleDiagnosticGraph?: SerializedPreparedGraph;
       driftPath?: string;
       structuredIssues?: readonly unknown[];
     }

@@ -3,7 +3,6 @@ import { workflowMode } from '#utils/workflow-mode';
 import { setImmediate } from 'node:timers/promises';
 import type { AnalysisMetricsRecorder } from '../../application/analysis/analysis-run';
 import { currentProfile } from '../../application/analysis/observability';
-import { LiminaStructuredError } from '../../check-reporting/errors';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import { completeFrameworkExecutionInputs } from '../analysis-cache/framework-execution-inputs';
@@ -47,7 +46,6 @@ import type {
   createGeneratedGraphPreparationState,
   GeneratedGraphPreparationState,
 } from './prepare-state';
-import { attachCycleDiagnosticGraph } from './problems';
 import {
   activeProducerHandoff,
   type ProducerDeclarationTargetProof,
@@ -164,34 +162,7 @@ export async function finishPreparedGraph(input: {
       : await sealCandidateCompleteness(state, options.producerBuildReceipt);
   if (completenessGap !== undefined && workflowMode() === 'active')
     run.transactionFailures.push(completenessGap);
-  try {
-    assertGeneratedGraphAdmission({ config, state, completenessGap });
-  } catch (error) {
-    const outcome = state.dependencyAnalysis.outcome;
-    const isCycleOnly =
-      error instanceof LiminaStructuredError &&
-      outcome !== undefined &&
-      outcome.governance.state !== 'violations' &&
-      outcome.buildAdmission.state === 'denied' &&
-      outcome.buildAdmission.reasons.length > 0 &&
-      outcome.buildAdmission.reasons.every((reason) =>
-        reason.startsWith('Generated project reference cycle:'),
-      );
-    if (isCycleOnly) {
-      const diagnosticGraph = await finalizeGeneratedGraph({
-        artifactNamespace: options.artifactNamespace,
-        checkers,
-        config,
-        generatedKnip,
-        state,
-      });
-      diagnosticGraph.dependencyAnalysis = state.dependencyAnalysis;
-      diagnosticGraph.sourceConfigCoverage =
-        projectDependencyCaches.sourceConfigCoverage;
-      attachCycleDiagnosticGraph(error, diagnosticGraph);
-    }
-    throw error;
-  }
+  assertGeneratedGraphAdmission({ config, state, completenessGap });
   const result = await observeAsyncWork(
     observer,
     'graph.finalize.artifacts',
