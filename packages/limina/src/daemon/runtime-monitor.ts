@@ -11,32 +11,18 @@ import {
   areFileMetadataStampsEqual,
   type ClientRuntimeHello,
   clientRuntimeHello,
-  daemonEntry,
   type FileMetadataStamp,
   readFileMetadataStamp,
   runtimeEnvironmentDigest,
 } from './endpoint';
 import type { IncompatibleTrigger } from './exit';
 
-const rootLockfiles = [
-  'pnpm-lock.yaml',
-  'yarn.lock',
-  'package-lock.json',
-  'bun.lock',
-  'bun.lockb',
-  'node_modules/.modules.yaml',
-] as const;
-
-const rootToolchainPackages = [
-  'typescript',
-  '@typescript/native-preview',
-] as const;
+const rootToolchainPackages = ['limina', 'typescript'] as const;
 
 interface TrackedProcessEntry {
   readonly follow: boolean;
   readonly path: string;
   readonly stamp: FileMetadataStamp;
-  readonly trigger: IncompatibleTrigger;
 }
 
 interface TrackedConfigEntry {
@@ -124,11 +110,12 @@ function addConfigPath(
 }
 
 /**
-Tracks the daemon's process-level runtime baseline (Node, Limina, lockfiles,
-resolved root toolchains, and lazily loaded leaf framework toolchains) as well
-as the currently bound configuration dependency closure. Module resolution runs
-once per scope on load; subsequent checks perform only `bigint` `stat`/`lstat`
-metadata comparisons without reading file contents.
+Tracks the daemon's process-level runtime baseline (Node, installed root
+toolchains including Limina, and lazily loaded leaf framework toolchains) as
+well as the currently bound configuration dependency closure. Lockfiles are
+intentionally ignored; module resolution runs once per scope on load, and
+subsequent checks perform only `bigint` `stat`/`lstat` metadata comparisons
+without reading file contents.
 */
 export class DaemonRuntimeMonitor {
   readonly #baseline: ClientRuntimeHello;
@@ -155,7 +142,6 @@ export class DaemonRuntimeMonitor {
   #addProcessEntry(
     filePath: string,
     shouldFollowSymlinks: boolean,
-    trigger: IncompatibleTrigger,
   ): TrackedProcessEntry {
     const key = entryKey(filePath, shouldFollowSymlinks);
     const existing = this.#processEntries.get(key);
@@ -164,54 +150,31 @@ export class DaemonRuntimeMonitor {
       follow: shouldFollowSymlinks,
       path: filePath,
       stamp: readFileMetadataStamp(filePath, shouldFollowSymlinks),
-      trigger,
     };
     this.#processEntries.set(key, entry);
     return entry;
   }
 
-  #addPhysicalFile(filePath: string, trigger: IncompatibleTrigger): void {
+  #addPhysicalFile(filePath: string): void {
     const canonical = safeRealpath(filePath) ?? path.resolve(filePath);
-    this.#addProcessEntry(canonical, true, trigger);
+    this.#addProcessEntry(canonical, true);
   }
 
   #captureStartupBaseline(): void {
     const local = createRequire(import.meta.url);
-    const manifest = safeResolve(local, 'limina/package.json');
-    if (manifest !== undefined) this.#addPhysicalFile(manifest, 'limina');
-    const entry = daemonEntry()?.args.at(-1);
-    if (entry !== undefined) this.#addPhysicalFile(entry, 'limina');
-    this.#addProcessEntry(
-      path.join(this.#root, 'node_modules', 'limina'),
-      false,
-      'limina',
-    );
-
     const project = createRequire(path.join(this.#root, 'package.json'));
     for (const specifier of [
+      'limina/package.json',
       'typescript/package.json',
       'typescript',
-      '@typescript/native-preview/package.json',
     ]) {
       const localResolved = safeResolve(local, specifier);
-      if (localResolved !== undefined) {
-        this.#addPhysicalFile(localResolved, 'toolchain');
-      }
+      if (localResolved !== undefined) this.#addPhysicalFile(localResolved);
       const projectResolved = safeResolve(project, specifier);
-      if (projectResolved !== undefined) {
-        this.#addPhysicalFile(projectResolved, 'toolchain');
-      }
+      if (projectResolved !== undefined) this.#addPhysicalFile(projectResolved);
     }
     for (const packageName of rootToolchainPackages) {
-      this.#addProcessEntry(
-        path.join(this.#root, 'node_modules', ...packageName.split('/')),
-        false,
-        'toolchain',
-      );
-    }
-
-    for (const lockfile of rootLockfiles) {
-      this.#addProcessEntry(path.join(this.#root, lockfile), true, 'lockfile');
+      this.#recordPackageLinks(packageName, this.#root, true);
     }
   }
 
@@ -224,11 +187,11 @@ export class DaemonRuntimeMonitor {
     let directory = scopeDirectory;
     for (;;) {
       const linkPath = path.join(directory, 'node_modules', ...segments);
-      const linkEntry = this.#addProcessEntry(linkPath, false, 'toolchain');
+      const linkEntry = this.#addProcessEntry(linkPath, false);
       if (linkEntry.stamp.exists) {
         const manifestPath = path.join(linkPath, 'package.json');
         if (readFileMetadataStamp(manifestPath, true).exists) {
-          this.#addPhysicalFile(manifestPath, 'toolchain');
+          this.#addPhysicalFile(manifestPath);
         }
         return;
       }
@@ -257,7 +220,7 @@ export class DaemonRuntimeMonitor {
     }
 
     for (const resolvedFile of observation.resolvedFiles) {
-      this.#addPhysicalFile(resolvedFile, 'toolchain');
+      this.#addPhysicalFile(resolvedFile);
     }
   }
 
@@ -303,7 +266,7 @@ export class DaemonRuntimeMonitor {
       runtime.liminaVersion !== this.#baseline.liminaVersion ||
       runtime.liminaEntry !== this.#baseline.liminaEntry
     ) {
-      return 'limina';
+      return 'toolchain';
     }
     if (
       runtime.nodeVersion !== this.#baseline.nodeVersion ||
@@ -338,7 +301,7 @@ export class DaemonRuntimeMonitor {
           entry.stamp,
         )
       ) {
-        return entry.trigger;
+        return 'toolchain';
       }
     }
     return undefined;

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { createConnection, createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -217,7 +217,9 @@ it('holds command admission until disconnect and skips a cancelled waiter', asyn
     await vi.waitFor(async () => {
       expect(await status()).toMatchObject({ queued: 1 });
     });
-    writeFileSync(path.join(root, 'pnpm-lock.yaml'), 'changed');
+    mkdirSync(path.join(location.root, 'node_modules', 'limina'), {
+      recursive: true,
+    });
     last.socket.end();
     expect((await stale.input.next()).value).toMatchObject({ kind: 'failed' });
     stale.socket.destroy();
