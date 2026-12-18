@@ -15,7 +15,7 @@ import { runLimina } from '../helpers/run-limina';
 
 const environment = { LIMINA_DAEMON: 'true', NODE_OPTIONS: '' };
 
-it('reuses pure exports from the same project and keeps uncertain tool paths local', async () => {
+it('reuses pure exports across PATH differences and keeps different NODE_PATH local', async () => {
   const fixture = await prepareFixture('managed-outputs');
   const { cwd, configPath, fixtureName } = fixture;
   const run = (
@@ -44,9 +44,11 @@ it('reuses pure exports from the same project and keeps uncertain tool paths loc
       {
         TERM: 'changed-terminal',
         CODEX_TOOL_CALL_ID: 'changed-id',
-        PATH: [path.join(cwd, 'node_modules', '.bin'), process.env.PATH].join(
-          path.delimiter,
-        ),
+        PATH: [
+          subdirectory,
+          path.join(cwd, 'node_modules', '.bin'),
+          process.env.PATH,
+        ].join(path.delimiter),
       },
     );
     expect(second.code, second.stderr).toBe(0);
@@ -62,7 +64,7 @@ it('reuses pure exports from the same project and keeps uncertain tool paths loc
     expect(await status()).toMatchObject({ pid: initial.pid, requests: 2 });
     const output = fixture.path('fallback');
     const third = await run([...graph, '--profile-output', output], cwd, {
-      PATH: [subdirectory, process.env.PATH].join(path.delimiter),
+      NODE_PATH: subdirectory,
     });
     expect(third.code, third.stderr).toBe(0);
     expect(JSON.parse(third.stdout)).toEqual(JSON.parse(first.stdout));

@@ -24,7 +24,7 @@ import path from 'node:path';
 import { resolveInternalProcessEntry } from '../execution/internal-process-entry';
 import { type ExitReason, type IncompatibleTrigger, recordExit } from './exit';
 
-export const protocol = 14;
+export const protocol = 15;
 export const handshakeTimeoutMs = 10_000;
 const isWindows = process.platform === 'win32';
 const ownerFileMode = 0o600;
@@ -108,25 +108,18 @@ export function callerIdentity(root: string): {
   resolution: string;
 } {
   const cwd = process.cwd();
-  const { PATH, NODE_PATH } = process.env;
+  const { NODE_PATH } = process.env;
   const relative = path.relative(root, cwd);
   const isOutside =
     relative === '..' ||
     relative.startsWith(`..${path.sep}`) ||
     path.isAbsolute(relative);
-  // Checker execution already prepends this directory. Only collapse exact
-  // duplicates, preserving order, unknown directories and cwd-relative entries.
-  const search = [
-    path.join(root, 'node_modules', '.bin'),
-    ...(PATH?.split(path.delimiter) ?? []),
-  ].map((entry) => {
-    if (path.isAbsolute(entry)) return entry;
-    const absolute = `${cwd}${path.sep}${entry}`;
-    return statSync(absolute, { throwIfNoEntry: false }) ? absolute : null;
-  });
-  // Hash the full caller environment so executable framework configs or Vue
-  // plugins that call requireCallerEnvironment() never execute with a
-  // mismatched daemon environment. This digest never restarts the daemon.
+  // Hash the full caller environment (including PATH) so executable framework
+  // configs or Vue plugins that call requireCallerEnvironment() never execute
+  // with a mismatched daemon environment. PATH stays out of `resolution`
+  // because the daemon executes Checkers and Knip in the foreground and spawns
+  // internal helpers by absolute path; differing terminal PATH entries reuse
+  // the shared daemon instead of falling back locally.
   const fullEnvironment = Object.entries(process.env)
     .map(
       ([key, value]) => [isWindows ? key.toUpperCase() : key, value] as const,
@@ -137,7 +130,6 @@ export function callerIdentity(root: string): {
     environment: digest([cwd, fullEnvironment]),
     resolution: digest([
       isOutside ? cwd : root,
-      Array.from(new Set(search)),
       NODE_PATH?.split(path.delimiter).map((entry) =>
         path.isAbsolute(entry) ? entry : `${cwd}${path.sep}${entry}`,
       ),
@@ -280,7 +272,7 @@ const advice = {
   incompatible:
     'Check the Limina and Node versions and retry after active commands finish.',
   'caller-environment':
-    'Use the original working directory and tool search path or run locally.',
+    'Use the original working directory and NODE_PATH or run locally.',
   busy: 'Wait for active commands to finish before stopping the daemon.',
   disconnected: 'Check daemon status and retry.',
   unavailable: 'Check the local Limina installation and runtime directory.',
