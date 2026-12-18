@@ -1,10 +1,13 @@
 import { parseCheckerProjectConfigForContext } from '#checkers';
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { createAnalysisProviders, planCapabilitySubscriptions } from '#core';
+import { withCallerEnvironmentTracker } from '#utils/request-signal';
 import { mkdir, rm, symlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createVueOverlaySystem } from '../checker/vue-semantic-overlay';
 import {
   createUnsupportedVueToolchainCompatibilityError,
   resolveVueSemanticAdapter,
@@ -1095,5 +1098,24 @@ describe('Vue semantic architecture', () => {
     expect(() => switched.assertActive()).not.toThrow();
     secondManager.dispose();
     expect(() => switched.assertActive()).toThrow('disposed');
+  });
+
+  it('marks caller environment accessed for Vue plugins even when the initial caller matches the daemon', () => {
+    const configPath = toPortablePath(path.resolve('virtual-tsconfig.json'));
+    const system = createVueOverlaySystem({
+      observeConfigReads: true,
+      tsModule: ts,
+      virtualFiles: new Map([
+        [
+          configPath,
+          JSON.stringify({ vueCompilerOptions: { plugins: ['./plugin.cjs'] } }),
+        ],
+      ]),
+    });
+    const tracker = { accessed: false };
+    withCallerEnvironmentTracker(tracker, () => {
+      expect(system.readFile(configPath)).toBeDefined();
+    });
+    expect(tracker.accessed).toBe(true);
   });
 });

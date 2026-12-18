@@ -1,5 +1,6 @@
 import type { PackageManifest } from '#core/workspace/actions';
 import { normalizeAbsolutePath } from '#utils/path';
+import { notifyToolchainResolved } from '#utils/toolchain-observation';
 import {
   externalCheckerDependencyContracts,
   LiminaDependencyError,
@@ -74,6 +75,13 @@ export function resolveAstroSemanticToolchain(
   try {
     const normalizedRoot = normalizeAbsolutePath(packageRootDirectory);
     const paths = resolveAstroSemanticToolchainPaths(normalizedRoot, manifest);
+    notifyToolchainResolved({
+      packageNames: ['astro', '@astrojs/check', 'typescript'],
+      resolvedFiles: Object.values(paths).filter(
+        (value): value is string => value !== undefined,
+      ),
+      scopeDir: normalizedRoot,
+    });
     versions = readAstroSemanticVersionTuple(paths);
     assertSupportedTuple({
       packageRootDir: normalizedRoot,

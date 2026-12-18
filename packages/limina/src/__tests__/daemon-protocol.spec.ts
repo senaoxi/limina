@@ -10,12 +10,12 @@ import { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
 import { DaemonComputeClient } from '../daemon/compute-client';
 import {
   callerIdentity,
+  clientRuntimeHello,
   daemonEntry,
   endpoint,
   newToken,
   protocol,
   readOwner,
-  runtimeIdentity,
 } from '../daemon/endpoint';
 import {
   frameMeasurement,
@@ -42,16 +42,24 @@ async function* split(bytes: Buffer, sizes: number[]) {
   yield bytes.subarray(offset);
 }
 
-it.each(['NODE_OPTIONS', 'CODEX_TOOL_INPUT'])(
-  'keeps %s in the runtime identity across tool calls',
+it.each(['NODE_OPTIONS', 'NODE_ENV', 'LIMINA_WORKFLOW'])(
+  'keeps semantic runtime variable %s in clientRuntimeHello while isolating unrelated session variables in callerIdentity',
   (key) => {
     try {
       vi.stubEnv('CODEX_TOOL_CALL_ID', 'first');
-      const identity = runtimeIdentity(process.cwd());
+      vi.stubEnv('CODEX_TOOL_INPUT', 'first');
+      vi.stubEnv('TERM_SESSION_ID', 'first');
+      const initialRuntime = clientRuntimeHello();
+      const initialCaller = callerIdentity(process.cwd());
       vi.stubEnv('CODEX_TOOL_CALL_ID', 'second');
-      expect(runtimeIdentity(process.cwd())).toBe(identity);
+      vi.stubEnv('CODEX_TOOL_INPUT', 'second');
+      vi.stubEnv('TERM_SESSION_ID', 'second');
+      expect(clientRuntimeHello().envDigest).toBe(initialRuntime.envDigest);
+      expect(callerIdentity(process.cwd()).environment).not.toBe(
+        initialCaller.environment,
+      );
       vi.stubEnv(key, `${process.env[key] ?? ''}-changed`);
-      expect(runtimeIdentity(process.cwd())).not.toBe(identity);
+      expect(clientRuntimeHello().envDigest).not.toBe(initialRuntime.envDigest);
     } finally {
       vi.unstubAllEnvs();
     }
@@ -115,7 +123,7 @@ it('holds command admission until disconnect and skips a cancelled waiter', asyn
   const root = mkdtempSync(path.join(tmpdir(), 'limina-admit-'));
   const location = endpoint(root);
   const entry = daemonEntry()!;
-  const identity = runtimeIdentity(location.root);
+  const runtime = clientRuntimeHello();
   const server = spawn(entry.command, [...entry.args, location.root], {
     stdio: ['ignore', 'ignore', 'inherit', 'ipc'],
   });
@@ -135,7 +143,7 @@ it('holds command admission until disconnect and skips a cancelled waiter', asyn
       kind: 'hello',
       operation,
       caller: callerIdentity(location.root),
-      identity,
+      runtime,
       root: workspace,
       protocol: version,
     });

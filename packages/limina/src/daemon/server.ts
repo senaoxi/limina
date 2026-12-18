@@ -15,19 +15,35 @@ import {
   handshakeTimeoutMs,
   newToken,
   protocol,
-  runtimeIdentity,
 } from './endpoint';
-import { type ExitReason, lastExit } from './exit';
+import { type ExitReason, type IncompatibleTrigger, lastExit } from './exit';
 import { prepareReply } from './ipc-profile';
 import { type Message, messages, type PrepareRequest, send } from './protocol';
+import { DaemonRuntimeMonitor } from './runtime-monitor';
 import { WorkspaceSession } from './session';
 
+function readPositiveMs(raw: string | undefined, fallback: number): number {
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? value : fallback;
+}
+
+const defaultIdleMs = 3 * 60 * 60 * 1000;
+const defaultIdleCheckMs = 60_000;
 const location = endpoint(process.argv[2]!);
 const token = newToken();
-const identity = runtimeIdentity(location.root);
+const monitor = new DaemonRuntimeMonitor(location.root, {
+  observeToolchains: true,
+});
 const address = location.address(token);
 const version = createRequire(import.meta.url)('limina/package.json').version;
-const idleMs = 600_000;
+const idleMs = readPositiveMs(
+  process.env.LIMINA_DAEMON_IDLE_TIMEOUT_MS,
+  defaultIdleMs,
+);
+const idleCheckMs = readPositiveMs(
+  process.env.LIMINA_DAEMON_IDLE_CHECK_MS,
+  defaultIdleCheckMs,
+);
 const previousExit = lastExit(location);
 
 let computeService: DaemonComputeService;
@@ -35,7 +51,10 @@ const session = new WorkspaceSession((file) => {
   computeService?.onWorkspaceInvalidated(file);
 });
 computeService = new DaemonComputeService({
-  identity,
+  monitor,
+  onIncompatible: (trigger) => {
+    shutdown('incompatible', trigger);
+  },
   root: location.root,
   session,
 });
@@ -44,6 +63,7 @@ const state = {
   active: false,
   clients: 0,
   draining: undefined as ExitReason | undefined,
+  drainingTrigger: undefined as IncompatibleTrigger | undefined,
   lastRunMs: 0,
   release: undefined as Awaited<ReturnType<typeof claimEndpoint>>,
   queued: 0,
@@ -73,17 +93,31 @@ const idle = setTimeout(() => {
   else shutdown('idle');
 }, idleMs).unref();
 
-async function shutdown(reason: ExitReason): Promise<void> {
-  state.draining ??= reason;
+const idleCheck = setInterval(() => {
+  if (state.clients || state.active || state.stopping || state.draining) return;
+  const trigger = monitor.checkIdle();
+  if (trigger !== undefined) shutdown('incompatible', trigger);
+}, idleCheckMs).unref();
+
+async function shutdown(
+  reason: ExitReason,
+  trigger?: IncompatibleTrigger,
+): Promise<void> {
+  if (state.draining === undefined) {
+    state.draining = reason;
+    state.drainingTrigger = reason === 'incompatible' ? trigger : undefined;
+  }
   if (state.clients || state.stopping) return;
   state.stopping = true;
   clearTimeout(idle);
+  clearInterval(idleCheck);
+  monitor.close();
   server.close(() => session.close());
   computeService.close();
   // An interrupted release leaves a dead record for the next starter. Never
   // unlink an owner from an exit callback after losing exclusion.
   try {
-    await state.release?.(state.draining);
+    await state.release?.(state.draining, state.drainingTrigger);
   } catch {
     process.exitCode = 1;
   }
@@ -137,8 +171,9 @@ async function runSerializedCommand(
     state.requests++;
     const began = performance.now();
     try {
-      if (runtimeIdentity(location.root) !== identity) {
-        await shutdown('incompatible');
+      const runtimeMismatch = monitor.checkProcessRuntime();
+      if (runtimeMismatch !== undefined) {
+        await shutdown('incompatible', runtimeMismatch);
         throw new Error('Daemon runtime changed while waiting.');
       }
       await operation(Math.round((began - queuedAt) * 1000));
@@ -386,14 +421,15 @@ async function serve(socket: Socket) {
     send(socket, { kind: 'stopped' });
     return;
   }
-  if (
-    state.stopping ||
-    state.draining ||
-    hello.operation !== 'compute' ||
-    hello.identity !== identity ||
-    runtimeIdentity(location.root) !== identity
-  ) {
+  if (state.stopping || state.draining || hello.operation !== 'compute') {
     await shutdown('incompatible');
+    send(socket, { kind: 'incompatible' });
+    return;
+  }
+  const runtimeMismatch =
+    monitor.checkClientHello(hello.runtime) ?? monitor.checkProcessRuntime();
+  if (runtimeMismatch !== undefined) {
+    await shutdown('incompatible', runtimeMismatch);
     send(socket, { kind: 'incompatible' });
     return;
   }
@@ -473,7 +509,7 @@ async function serve(socket: Socket) {
     socket.off('end', cancel);
     state.clients--;
     computeService.setActiveClients(state.clients);
-    if (state.draining) await shutdown(state.draining);
+    if (state.draining) await shutdown(state.draining, state.drainingTrigger);
   }
 }
 

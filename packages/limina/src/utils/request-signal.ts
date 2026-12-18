@@ -12,6 +12,10 @@ export const missingCallerEnvironment: AsyncLocalStorage<
   AbortController | undefined
 > = new AsyncLocalStorage();
 
+export function hasCallerEnvironmentTracker(): boolean {
+  return callerEnvironmentAccess.getStore() !== undefined;
+}
+
 export function withCallerEnvironmentTracker<T>(
   tracker: CallerEnvironmentTracker,
   run: () => T,
