@@ -89,7 +89,7 @@ catalogs:
     typescript: ~6.0.3
     vue-tsc: ~3.2.4
     vercel: 65.4.0
-    '@pnpm/catalogs.types': 1100.0.0
+    '@pnpm/catalogs.types': 1100.0.1
     '@pnpm/workspace.read-manifest': 1000.3.1
     '@pnpm/exportable-manifest': 1000.4.2
     yaml: ^2.9.1

@@ -186,8 +186,8 @@ catalogs:
       specifier: 3.1.2
       version: 3.1.2
     '@pnpm/catalogs.types':
-      specifier: 1100.0.0
-      version: 1100.0.0
+      specifier: 1100.0.1
+      version: 1100.0.1
     '@pnpm/exportable-manifest':
       specifier: 1000.4.2
       version: 1000.4.2
@@ -454,8 +454,6 @@ overrides:
 
 packageExtensionsChecksum: sha256-vhDAe6BgimWFsmz+UxtjXHqTCFk+ZMMj4bFR4F3qCvw=
 
-pnpmfileChecksum: sha256-vEL00cLOOXNEIWZiFVqpItBw3h//cPZY8/3lYCkk2Kg=
-
 patchedDependencies:
   '@vueuse/core': 6a05c078ab39e3f1210f336540cd3230be320b26307f9fdbea16a3a453a6b4c2
   vite@5.4.21: 81ba500186ae82f86c658c8d9dc564b4a0f0445774e36538ee197ea92b9ee78a
@@ -546,7 +544,7 @@ importers:
         version: 65.4.0(@emnapi/core@1.11.2)(@emnapi/runtime@1.11.3)(rollup@4.62.2)(supports-color@7.2.0)
       vitepress:
         specifier: catalog:frameworks
-        version: 1.6.4(patch_hash=ae56336e3fa10baaab04ac208146b4a00b0385bde11b766fc0d9bbfdc35184e3)(@algolia/client-search@5.42.0)(@types/node@22.18.0)(axios@1.21.1(debug@4.4.3(supports-color@7.2.0))(supports-color@7.2.0))(change-case@5.4.4)(lightningcss@1.33.0)(postcss@8.5.28)(typescript@6.0.3)
+        version: 1.6.4(patch_hash=ae56336e3fa10baaab04ac208146b4a00b0385bde11b766fc0d9bbfdc35184e3)(@algolia/client-search@5.42.0)(@types/node@22.18.0)(axios@1.21.1(debug@4.4.3(supports-color@7.2.0))(supports-color@7.2.0))(change-case@5.4.4)(lightningcss@1.33.0)(postcss@8.5.28)(search-insights@2.17.3)(typescript@6.0.3)
 
   examples/astro:
     dependencies:
@@ -605,7 +603,7 @@ importers:
         version: link:../gates
       '@pnpm/catalogs.types':
         specifier: catalog:dev
-        version: 1100.0.0
+        version: 1100.0.1
       '@pnpm/exportable-manifest':
         specifier: catalog:dev
         version: 1000.4.2(@pnpm/logger@1001.0.1)
@@ -3236,8 +3234,8 @@ packages:
     resolution: {integrity: sha512-h6UiDAu/Ztj0LCd9sqmJwSWvJYTMUuxo/+/Iz2WZuWboyUI+2BylWJvokkMG4hNlvroLzBQ5+cz9/e+TDSLpoA==}
     engines: {node: '>=18.12'}
 
-  '@pnpm/catalogs.types@1100.0.0':
-    resolution: {integrity: sha512-TE37v+2rxFeLVVDcbeK8a2jWqQ/dugYnQZ72++ipj5fq807qqdBn6jePVz/CL+bcuA+YSYejFejDNmyq9Jb45A==}
+  '@pnpm/catalogs.types@1100.0.1':
+    resolution: {integrity: sha512-G5ZtOTwqHmZjEAiGcYu1F6njmX0AGFnh9p7KeKJyVR/bJRSJgYZM2ImRPsH+HhzTZBX7oHnMI/RXbv9vT0hohA==}
     engines: {node: '>=22.13'}
 
   '@pnpm/constants@1001.3.1':
@@ -5190,6 +5188,7 @@ packages:
   dts-resolver@3.0.0:
     resolution: {integrity: sha512-1T1f+z+4tl9XD+m+0HBgWoL/nm0bOIffyWaUuUSBlFg/86IWvfx+wjNaO/ybU0AJzG9/Mi5hBUgGV6zCmWEN7Q==}
     engines: {node: ^22.18.0 || >=24.0.0}
+    deprecated: 'Deprecated: oxc-resolver now has a built-in .d.ts resolver. Use ResolverFactory#resolveDtsSync from oxc-resolver >= 11.25.0 instead. See https://github.com/sxzz/dts-resolver#migration'
     peerDependencies:
       oxc-resolver: '>=11.0.0'
     peerDependenciesMeta:
@@ -9745,7 +9744,7 @@ snapshots:
       '@pnpm/catalogs.protocol-parser': 1001.0.0
       '@pnpm/error': 1000.1.0
 
-  '@pnpm/catalogs.types@1100.0.0': {}
+  '@pnpm/catalogs.types@1100.0.1': {}
 
   '@pnpm/constants@1001.3.1': {}
 
@@ -10955,7 +10954,6 @@ snapshots:
   '@vue/compiler-core@3.5.39':
     dependencies:
       '@babel/parser': 7.29.7
-      '@babel/types': 7.29.7
       '@vue/shared': 3.5.39
       entities: 7.0.1
       estree-walker: 2.0.2
@@ -10964,7 +10962,6 @@ snapshots:
   '@vue/compiler-core@3.5.43':
     dependencies:
       '@babel/parser': 7.29.9
-      '@babel/types': 7.29.8
       '@vue/shared': 3.5.43
       entities: 7.0.1
       estree-walker: 2.0.2
@@ -10983,7 +10980,6 @@ snapshots:
   '@vue/compiler-sfc@3.5.43':
     dependencies:
       '@babel/parser': 7.29.9
-      '@babel/types': 7.29.8
       '@vue/compiler-core': 3.5.43
       '@vue/compiler-dom': 3.5.43
       '@vue/compiler-ssr': 3.5.43
@@ -14553,7 +14549,7 @@ snapshots:
     optionalDependencies:
       vite: 8.3.4(@types/node@22.18.0)(esbuild@0.28.2)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.1)
 
-  vitepress@1.6.4(patch_hash=ae56336e3fa10baaab04ac208146b4a00b0385bde11b766fc0d9bbfdc35184e3)(@algolia/client-search@5.42.0)(@types/node@22.18.0)(axios@1.21.1(debug@4.4.3(supports-color@7.2.0))(supports-color@7.2.0))(change-case@5.4.4)(lightningcss@1.33.0)(postcss@8.5.28)(typescript@6.0.3):
+  vitepress@1.6.4(patch_hash=ae56336e3fa10baaab04ac208146b4a00b0385bde11b766fc0d9bbfdc35184e3)(@algolia/client-search@5.42.0)(@types/node@22.18.0)(axios@1.21.1(debug@4.4.3(supports-color@7.2.0))(supports-color@7.2.0))(change-case@5.4.4)(lightningcss@1.33.0)(postcss@8.5.28)(search-insights@2.17.3)(typescript@6.0.3):
     dependencies:
       '@docsearch/css': 3.8.2
       '@docsearch/js': 3.8.2(@algolia/client-search@5.42.0)(search-insights@2.17.3)
@@ -14570,7 +14566,6 @@ snapshots:
       focus-trap: 7.6.6
       mark.js: 8.11.1
       minisearch: 7.2.0
-      search-insights: 2.17.3
       shiki: 2.5.0
       vite: 5.4.21(patch_hash=81ba500186ae82f86c658c8d9dc564b4a0f0445774e36538ee197ea92b9ee78a)(@types/node@22.18.0)(lightningcss@1.33.0)
       vue: 3.5.43(typescript@6.0.3)
@@ -14595,6 +14590,7 @@ snapshots:
       - react-dom
       - sass
       - sass-embedded
+      - search-insights
       - sortablejs
       - stylus
       - sugarss
