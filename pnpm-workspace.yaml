@@ -115,7 +115,7 @@ catalogs:
     '@eslint/js': ^10.0.1
     '@html-eslint/eslint-plugin': ^0.66.1
     '@html-eslint/parser': ^0.66.1
-    '@publint/pack': ^0.1.4
+    '@publint/pack': ^0.1.7
     '@typescript-eslint/parser': ^8.71.0
     eslint: ^10.11.0
     eslint-config-flat-gitignore: ^2.4.0
