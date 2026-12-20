@@ -1,5 +1,4 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import type { PackageOwner } from '#core/workspace/actions';
 import { toRelativePath } from '#utils/path';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
@@ -7,53 +6,42 @@ import type { CheckCounter } from '../execution/stats';
 import { createSourceDiagnosticFinding } from './finding-utilities';
 import type { SourceFinding } from './findings';
 
-interface OwnerCollection {
-  missingOwnerFiles: string[];
-  ownerPaths: Map<string, PackageOwner>;
+export interface ProjectOwnerFacts {
+  readonly checks: number;
+  readonly configPath: string;
+  readonly missingOwnerFiles: string[];
+  readonly ownerPaths: string[];
+  readonly role: 'declaration leaf' | 'governed source' | 'typecheck companion';
 }
 
 interface ProjectOwnerOptions {
-  checks: CheckCounter;
   config: ResolvedLiminaConfig;
   configPath: string;
-  fileNames: string[];
   findings: SourceFinding[];
-  role: 'declaration leaf' | 'governed source' | 'typecheck companion';
-  workspaceLookup: WorkspaceLookupIndex;
+  role: ProjectOwnerFacts['role'];
 }
 
-function collectFileOwner(options: {
-  collection: OwnerCollection;
-  fileName: string;
+export function collectProjectOwners(options: {
+  configPath: string;
+  fileNames: readonly string[];
+  role: ProjectOwnerFacts['role'];
   workspaceLookup: WorkspaceLookupIndex;
-}): void {
-  const owner = options.workspaceLookup.findGovernedPackageScopeInfo(
-    options.fileName,
-  );
-  if (!owner) {
-    options.collection.missingOwnerFiles.push(options.fileName);
-    return;
-  }
-
-  options.collection.ownerPaths.set(owner.packageJsonPath, owner);
-}
-
-function collectProjectOwners(options: ProjectOwnerOptions): OwnerCollection {
-  const collection: OwnerCollection = {
-    missingOwnerFiles: [],
-    ownerPaths: new Map(),
-  };
-
+}): ProjectOwnerFacts {
+  const missingOwnerFiles: string[] = [];
+  const ownerPaths = new Set<string>();
   for (const fileName of options.fileNames) {
-    options.checks.add();
-    collectFileOwner({
-      collection,
-      fileName,
-      workspaceLookup: options.workspaceLookup,
-    });
+    const owner =
+      options.workspaceLookup.findGovernedPackageScopeInfo(fileName);
+    if (owner) ownerPaths.add(owner.packageJsonPath);
+    else missingOwnerFiles.push(fileName);
   }
-
-  return collection;
+  return {
+    checks: options.fileNames.length,
+    configPath: options.configPath,
+    missingOwnerFiles,
+    ownerPaths: [...ownerPaths],
+    role: options.role,
+  };
 }
 
 function formatMissingFiles(
@@ -108,16 +96,13 @@ function addMissingOwnerFinding(
 
 function addMixedOwnerFinding(
   options: ProjectOwnerOptions,
-  ownerPaths: Map<string, PackageOwner>,
+  ownerManifestPaths: string[],
 ): void {
-  if (ownerPaths.size <= 1) {
-    return;
-  }
+  if (ownerManifestPaths.length <= 1) return;
 
   const title = 'Tsconfig source file set mixes source owners';
   const reason =
     'non-aggregator tsconfig leaves and their companion typecheck configs must stay within one workspace source owner scope.';
-  const ownerManifestPaths = ownerPaths.keys().toArray();
   const lines = [
     `${title}:`,
     `  ${options.role}: ${toRelativePath(options.config.rootDir, options.configPath)}`,
@@ -146,9 +131,21 @@ function addMixedOwnerFinding(
   );
 }
 
-export function addProjectOwnerProblems(options: ProjectOwnerOptions): void {
-  const collection = collectProjectOwners(options);
-
-  addMissingOwnerFinding(options, collection.missingOwnerFiles);
-  addMixedOwnerFinding(options, collection.ownerPaths);
+export function addProjectOwnerProblems(options: {
+  checks: CheckCounter;
+  config: ResolvedLiminaConfig;
+  findings: SourceFinding[];
+  owners: readonly ProjectOwnerFacts[];
+}): void {
+  for (const owner of options.owners) {
+    options.checks.add(owner.checks);
+    const target = {
+      config: options.config,
+      findings: options.findings,
+      configPath: owner.configPath,
+      role: owner.role,
+    };
+    addMissingOwnerFinding(target, owner.missingOwnerFiles);
+    addMixedOwnerFinding(target, owner.ownerPaths);
+  }
 }

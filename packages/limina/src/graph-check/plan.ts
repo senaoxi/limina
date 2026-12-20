@@ -2,7 +2,7 @@ import type { CheckerProjectConfigCache } from '#checkers';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import type { WorkspacePackage } from '#core/workspace/actions';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
-import { createGeneratedGraphPathAliases } from '../governance/source-config-rules';
+import { createGeneratedGraphPathAliases } from '../governance/source-inputs';
 import {
   canUseVerdictCache,
   type GraphVerdictCacheData,

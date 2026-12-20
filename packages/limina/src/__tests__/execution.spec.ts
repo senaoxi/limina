@@ -1,4 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { withRequestSignal } from '#utils/request-signal';
 import { execFile } from 'node:child_process';
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -1126,6 +1127,58 @@ describe('runExecutionTasks', () => {
 
       await execute([task], { checkRunRecorder: recorder });
       expect(isRunnerStarted).toBe(true);
+    }),
+  );
+
+  it(
+    'joins running work and leaves dependent tasks unstarted when governance is cancelled',
+    withRoot(async ({ execute, readCheck, rootDirectory }) => {
+      const controller = new AbortController();
+      const error = new Error('Workspace changed');
+      const cancelled = Promise.withResolvers<void>();
+      const running = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const events: string[] = [];
+      const tasks = ordered(
+        createTask('running', {
+          run: async () => {
+            running.resolve();
+            await release.promise;
+            events.push('joined');
+            return { status: 'passed', issues: [] };
+          },
+        }),
+        createTask('cancel', {
+          run: async () => {
+            await running.promise;
+            controller.abort(error);
+            cancelled.resolve();
+            return { status: 'passed', issues: [] };
+          },
+        }),
+        createTask('pending', {
+          after: ['cancel'],
+          onRun: () => {
+            events.push('unexpected');
+          },
+        }),
+      );
+      const settled = withRequestSignal(controller.signal, async () => {
+        try {
+          await execute(tasks);
+        } finally {
+          events.push('settled');
+        }
+      });
+      await cancelled.promise;
+      expect(events).toEqual([]);
+      release.resolve();
+      await expect(settled).rejects.toBe(error);
+      expect(events).toEqual(['joined', 'settled']);
+      expect(await readCheck()).toBeNull();
+      await expect(
+        queryLatestCheckAttempt(rootDirectory),
+      ).resolves.toMatchObject({ state: 'aborted' });
     }),
   );
 

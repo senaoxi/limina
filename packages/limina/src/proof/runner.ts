@@ -1,8 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import { uniqueCodeUnitSortedStrings as uniqueSortedStrings } from '#utils/collections';
 import { currentProfile } from '../application/analysis/observability';
 import type { ExecutionPhaseItemSnapshot } from '../check-reporting/snapshot';
-import type { ProofCoverageData } from '../daemon/protocol';
 import {
   measureTaskProgress,
   reportGovernanceWork,
@@ -20,7 +18,6 @@ import {
   getHydratedGraphBinding,
   governancePublication,
   readGovernanceFacts,
-  runGovernanceTaskThroughDaemon,
 } from '../preflight/daemon-bridge';
 import { withPreflight } from '../preflight/resolve';
 import {
@@ -38,13 +35,9 @@ import { cloneCoverageByFile, type CoverageSource } from './coverage';
 import { collectCoverage } from './coverage-collection';
 import {
   collectProofProjectConfigFindings,
-  type DaemonProofCheckResult,
-  evaluateDaemonProofCheck,
-  isReportSkippedProofCheck,
   logProofSuccessCounts,
-  parseProofCheckSummary,
-  persistDaemonProofVerdict,
   proofUnits,
+  runDaemonProofCheck,
 } from './daemon-proof-check';
 import type { ProofFinding } from './findings';
 import {
@@ -69,8 +62,6 @@ import {
   addSourceBoundaryMismatchFindings,
   addUncoveredSourceFindings,
 } from './source-coverage-findings';
-
-const PROOF_CHECK_TASK_ID = 'builtin:proof-check';
 
 function reportProofSuccess(
   state: ProofRunState,
@@ -442,68 +433,22 @@ export async function isRunProofCheckImpl(
           force: preflight.isForcedAnalysis || session.force,
           hasCustomMocks: false,
         });
-        const allowlistPaths = uniqueSortedStrings(
-          collectConfiguredAllowlistEntries(config).entries.map(
-            (entry) => entry.filePath,
-          ),
-        );
         const readView = borrow?.(preflight);
         const scope: VerdictCacheScope = {
+          pending: session.completion?.verdicts,
           config,
           enabled: canCache,
           namespace: preflight.artifactNamespace,
           assertCurrent: () => readView?.assertCurrent(),
         };
-        const outcome = await runGovernanceTaskThroughDaemon<
-          ProofCoverageData,
-          DaemonProofCheckResult
-        >({
-          allowlistPaths,
-          cache: canCache,
-          configPath: config.configPath,
-          dataKind: 'proof-coverage',
-          run: async (data) => {
-            const result = await evaluateDaemonProofCheck({
-              canCache,
-              config,
-              data,
-              preflight,
-              readView,
-              runOptions: scoped,
-              scope,
-            });
-            return {
-              shouldReport: result.shouldReport,
-              ...(preflight.daemonSnapshotId !== undefined && {
-                snapshotId: preflight.daemonSnapshotId,
-              }),
-              status: result.passed ? 'ok' : 'error',
-              summary: result.summary,
-              value: result,
-            };
-          },
-          snapshotId: preflight.daemonSnapshotId,
-          taskId: PROOF_CHECK_TASK_ID,
+        const outcome = await runDaemonProofCheck({
+          config,
+          preflight,
+          readView,
+          runOptions: scoped,
+          scope,
         });
-        if (outcome?.kind === 'skip') {
-          const summary = parseProofCheckSummary(outcome.summary);
-          if (summary !== undefined) {
-            return isReportSkippedProofCheck({
-              config,
-              readView,
-              runOptions: scoped,
-              summary,
-            });
-          }
-        } else if (outcome !== undefined) {
-          if (outcome.reported && outcome.value.pendingVerdict !== undefined) {
-            await persistDaemonProofVerdict(
-              scope,
-              outcome.value.pendingVerdict,
-            );
-          }
-          return outcome.value.passed;
-        }
+        if (outcome !== undefined) return outcome;
       }
       let preparePhase: ExecutionPhaseItemSnapshot | undefined;
       const state = await measureTaskProgress(

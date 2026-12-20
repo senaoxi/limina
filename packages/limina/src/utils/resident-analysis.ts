@@ -16,7 +16,9 @@ type Owner =
   | 'export'
   | 'publication'
   | 'prewarm'
+  | 'prewarm-facts'
   | Domain
+  | `${Domain}:prepare`
   | `verdict:${Domain}`;
 interface WorkingSet {
   owner: Owner;

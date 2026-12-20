@@ -4,6 +4,7 @@ import {
 } from '#utils/evidence-budget';
 import { normalizeAbsolutePath } from '#utils/path';
 import { reserveProcessTree } from '#utils/process-budget';
+import { requestSignal } from '#utils/request-signal';
 import { workflowMode } from '#utils/workflow-mode';
 import { type ChildProcess, execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -119,7 +120,11 @@ async function runOwnedKnip(
   let tree: ReturnType<typeof reserveProcessTree>;
   try {
     const controller = new AbortController();
-    tree = reserveProcessTree(controller.signal);
+    const request = requestSignal();
+    const signal = request
+      ? AbortSignal.any([request, controller.signal])
+      : controller.signal;
+    tree = reserveProcessTree(signal);
     const streams = { stdout: '', stderr: '' };
     const result = await spawnAndMeasure(
       {
@@ -131,7 +136,7 @@ async function runOwnedKnip(
         shell: false,
       },
       {
-        signal: tree?.signal ?? controller.signal,
+        signal: tree?.signal ?? signal,
         onChild(child) {
           tree?.onChild(child);
           captureOutput(child, streams, output, controller);
@@ -160,6 +165,7 @@ async function runOwnedKnip(
 export const runKnipCli: KnipCliRunner = (
   options: KnipCliInvocation,
 ): Promise<string> => {
+  requestSignal()?.throwIfAborted();
   const arguments_ = createKnipArguments(options);
   const environment = { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' };
   if (workflowMode() === 'active')

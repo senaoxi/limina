@@ -17,7 +17,11 @@ import {
   isBarePackageSpecifier,
   isPackageImportSpecifier,
 } from '#utils/module-specifier';
-import { isInsideNodeModules, normalizeAbsolutePath } from '#utils/path';
+import {
+  isInsideNodeModules,
+  isPathInsideDirectory,
+  normalizeAbsolutePath,
+} from '#utils/path';
 import {
   missingCallerEnvironment,
   requireCallerEnvironment,
@@ -71,9 +75,21 @@ import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import type { WorkspaceRegionPathIndex } from '../core/workspace/validated-context';
 import { collectDependencyGraph } from '../dependency-graph/runner';
 import {
+  LIMINA_ARTIFACT_DIR_NAME,
   type LiminaArtifactNamespace,
   resolveArtifactNamespaceRelativePath,
 } from '../domain/artifacts/namespace';
+import {
+  type GovernanceInput,
+  governanceKey,
+  hasRuleSummary,
+  haveSameVersions,
+  isProjectDependency,
+  type PublishedInput,
+  ruleDependencies,
+  sourcePageSize,
+  validateSubscription,
+} from '../governance/subscriptions';
 import { LiminaPreflightManager } from '../preflight';
 import type { StagedDetachedPublication } from '../preflight/analysis-cache-store';
 import { materializePreparedGraphArtifacts } from '../preflight/materialization';
@@ -99,7 +115,17 @@ import {
   type VerifyExecutionRequest,
   type VerifyExecutionResponse,
 } from './compute-snapshot';
-import { endpoint } from './endpoint';
+import {
+  type DerivedGraphCachedEntry,
+  DerivedGraphFastPath,
+  type DerivedGraphFastPathAdvanceResult,
+} from './derived-graph-fast-path';
+import {
+  areFileMetadataStampsEqual,
+  endpoint,
+  type FileMetadataStamp,
+  readFileMetadataStamp,
+} from './endpoint';
 import type { IncompatibleTrigger } from './exit';
 import type {
   FactBinding,
@@ -111,13 +137,15 @@ import {
   addObservedParentDirectories,
   areStampsCurrent,
   buildProofCoverageEntry,
+  buildSourceDirectory,
   buildSourceKnipPlanEntry,
-  buildSourceProjectsEntries,
-  type CachedFileDigest,
   type CachedSourceProjectFacts,
   captureStamps,
+  collectSourceRows,
   isTransientLiminaPath,
-  type SourceProjectFactsRecord,
+  type SourceDirectory,
+  type SourcePreparation,
+  statStamp,
 } from './governance-data';
 import { IdlePrewarm, type PrewarmBinding } from './prewarm';
 import type {
@@ -127,17 +155,19 @@ import type {
   DerivedReferenceGraphEdge,
   DerivedReferenceGraphPackage,
   DerivedReferenceGraphRouteDiagnostic,
-  GovernanceDataKind,
-  GovernanceProjectTaskResponse,
+  GovernanceRead,
   GovernanceTaskSummary,
+  GovernanceVersion,
   MaterializeArtifactsRequest,
   MaterializeArtifactsResponse,
   PrepareRequest,
+  ReadGovernanceDataRequest,
+  ReadGovernanceDataResponse,
   RegionFileOwnersData,
   ReportGovernanceTask,
   RequestGovernanceTask,
   RequestGovernanceTaskResponse,
-  SourceProjectsManifestData,
+  SourceImportPolicyData,
 } from './protocol';
 import {
   publicationChunk,
@@ -153,6 +183,8 @@ import type { WorkspaceSession } from './session';
 import { type LiveFactSet, SnapshotFacts } from './snapshot-facts';
 
 export interface ComputedSnapshot {
+  // Set only after this snapshot's single complete plan was installed.
+  materialized?: true;
   readonly proofInputs?: EpochInputs;
   readonly capabilities: readonly GovernanceCapabilityId[];
   readonly changeVersion: number;
@@ -217,6 +249,55 @@ interface CachedConsumerSnapshot extends CachedPreparedSnapshot {
   readonly producerDesiredRevision: string;
   readonly receiptIdentity: string;
   readonly usedCallerEnvironment: boolean;
+}
+
+type ResidentOwner = Parameters<WorkspaceSession['cache']['run']>[1];
+
+function governancePrepareOwner(
+  capability: GovernanceCapabilityId,
+): ResidentOwner {
+  switch (capability) {
+    case 'proof:check': {
+      return 'proof:prepare';
+    }
+    case 'source:check': {
+      return 'source:prepare';
+    }
+    default: {
+      return 'graph:prepare';
+    }
+  }
+}
+
+function buildPrepareResponseTemplate(
+  computed: ComputedSnapshot,
+): CachedPrepareResponseTemplate {
+  return {
+    ...(computed.entryRoutes !== undefined && {
+      entryRoutes: computed.entryRoutes,
+    }),
+    ...(computed.expectedSourceFiles !== undefined && {
+      expectedSourceFiles: computed.expectedSourceFiles,
+    }),
+    frameworkInferenceAmbiguities:
+      computed.preflight.getFrameworkInferenceAmbiguities(),
+    generation: computed.generation,
+    graph: serializePreparedGraph(computed.graph, {
+      omitArtifactContent: true,
+      omitKnip: !computed.capabilities.includes('source:check'),
+    }),
+    ...(computed.graphRoute !== undefined && {
+      graphRoute: sanitizeGraphRoute(computed.graphRoute),
+    }),
+    ...(computed.graphRoutes !== undefined && {
+      graphRoutes: computed.graphRoutes,
+    }),
+    hasSvelteCheckProjects: computed.hasSvelteCheckProjects,
+    packageOwners: computed.packageOwners,
+    workspaceContext: computed.workspaceContext,
+    workspaceDependencyDeclarations: computed.workspaceDependencyDeclarations,
+    workspacePackages: computed.workspacePackages,
+  };
 }
 
 function toPrepareResponseTemplate(
@@ -323,7 +404,9 @@ async function areMaterializationStatesCurrent(
     readonly namespace: LiminaArtifactNamespace;
   }[] = [
     {
-      baseRevision: snapshot.graph.artifactPlan.baseRevision,
+      baseRevision: snapshot.materialized
+        ? snapshot.graph.artifactPlan.desiredRevision
+        : snapshot.graph.artifactPlan.baseRevision,
       namespace: snapshot.preflight.artifactNamespace,
     },
     ...(snapshot.graph.auxiliaryArtifacts ?? []).map((auxiliary) => ({
@@ -438,18 +521,47 @@ function consumerPhaseTimer(profile: AnalysisObserver) {
   };
 }
 
+type GovernanceProjection =
+  | 'derived-reference-graph'
+  | 'proof-coverage'
+  | 'region-file-owners'
+  | 'source-projects-manifest'
+  | 'source-knip-plan';
+
+interface RuleRead extends GovernanceRead {
+  readonly signal: AbortSignal;
+  readonly projection: GovernanceProjection;
+  readonly entry: CachedGovernanceData;
+  readonly preparation?: SourcePreparation;
+  validatedAt?: number;
+}
+
+interface IssuedRule {
+  readonly read: RuleRead;
+  readonly request: RequestGovernanceTask;
+  readonly versions: readonly GovernanceVersion[];
+}
+
+interface ActiveCommand {
+  readonly startVersion: number;
+  readonly notify: (files: readonly string[]) => void;
+  readonly pending: Map<string, GovernanceTaskMemoEntry | null>;
+  readonly issued: Map<string, IssuedRule | null>;
+  phase: 'running' | 'aborted' | 'finishing';
+}
+
 interface GovernanceTaskMemoEntry {
-  readonly dataKind: GovernanceDataKind;
-  readonly passedVersion: string;
-  readonly summary?: GovernanceTaskSummary;
+  readonly versions: readonly GovernanceVersion[];
+  readonly summary: GovernanceTaskSummary;
 }
 
 interface CachedGovernanceData {
+  readonly commitId?: number;
+  readonly inputs?: Map<string, PublishedInput>;
   readonly allowlistPaths?: readonly string[];
   readonly changeVersion: number;
-  readonly dataVersion: string;
+  readonly dataVersion?: string;
   readonly desiredRevision?: string;
-  readonly factsMetrics?: FactMetrics;
   readonly payload: unknown;
   readonly producerReceiptIdentity?: string;
   readonly stamps: Map<string, string>;
@@ -457,19 +569,19 @@ interface CachedGovernanceData {
 }
 
 interface EnsureGovernanceDataResult {
+  readonly preparation?: SourcePreparation;
   readonly entry: CachedGovernanceData;
   readonly telemetry?: DaemonProfileTelemetry;
 }
 
 function requiredCapabilityForDataKind(
-  dataKind: GovernanceDataKind,
+  dataKind: GovernanceProjection,
 ): GovernanceCapabilityId {
   switch (dataKind) {
     case 'proof-coverage': {
       return 'proof:check';
     }
     case 'source-knip-plan':
-    case 'source-project-facts':
     case 'source-projects-manifest': {
       return 'source:check';
     }
@@ -819,14 +931,20 @@ export class DaemonComputeService {
     CachedPreparedSnapshot
   >();
   #consumerSnapshotCache: CachedConsumerSnapshot | undefined;
+  readonly #derivedGraphFastPath = new DerivedGraphFastPath();
   readonly #monitor: DaemonRuntimeMonitor | undefined;
   readonly #prewarm: IdlePrewarm;
+  #activeClients = 0;
   readonly #taskMemo = new Map<string, GovernanceTaskMemoEntry>();
-  readonly #latestData = new Map<GovernanceDataKind, CachedGovernanceData>();
-  readonly #fileDigestCache = new Map<string, CachedFileDigest>();
+  #command: ActiveCommand | undefined;
+  #regions: WorkspaceRegionPathIndex | undefined;
+  readonly #lastExport = new Map<string, FileMetadataStamp>();
+  #lastCommitId = 0;
+  readonly #reads = new Map<GovernanceProjection, RuleRead>();
+  readonly #latestData = new Map<GovernanceProjection, CachedGovernanceData>();
   readonly #sourceProjectFactsCache = new Map<
     string,
-    CachedSourceProjectFacts
+    CachedSourceProjectFacts & { readonly commitId: number }
   >();
   #hardBoundaryCache: CachedHardBoundary | undefined;
   #boundConfigHash: string | undefined;
@@ -857,10 +975,286 @@ export class DaemonComputeService {
     });
   }
 
+  #isPrewarmSnapshotCurrent(
+    snapshot: ComputedSnapshot,
+    configHash: string,
+    configBuffer: Buffer,
+    signal: AbortSignal,
+  ): boolean {
+    return (
+      !signal.aborted &&
+      this.#liveHandles.size === 0 &&
+      this.#boundConfigHash === configHash &&
+      this.#isCachedSnapshotConfigEligible(
+        snapshot.config,
+        false,
+        configBuffer,
+      ) &&
+      this.#session.cache.generation === snapshot.generation &&
+      this.#session.changes.version === snapshot.changeVersion
+    );
+  }
+
+  #scheduleDerivedGraphTextWarm(): void {
+    if (
+      this.#activeClients === 0 &&
+      this.#prewarm.status().enabled &&
+      !this.#session.isDegraded
+    ) {
+      this.#derivedGraphFastPath.startIdleWarm();
+    }
+  }
+
+  #publishInputs(
+    projection: GovernanceProjection,
+    entry: CachedGovernanceData,
+    slices: readonly GovernanceInput[],
+  ): CachedGovernanceData {
+    const previous = this.#latestData.get(projection)?.inputs;
+    const inputs = new Map<string, PublishedInput>();
+    for (const slice of slices) {
+      const key = governanceKey(slice.kind, slice.target);
+      const earlier = previous?.get(key);
+      const commitId =
+        slice.dataVersion !== undefined &&
+        earlier?.dataVersion === slice.dataVersion
+          ? earlier.commitId
+          : ++this.#lastCommitId;
+      // A plan without durable content evidence gets a new identity on
+      // rebuild. Re-reading the existing plan keeps its original identity.
+      inputs.set(key, {
+        ...slice,
+        commitId,
+        dataVersion: slice.dataVersion ?? String(commitId),
+      });
+    }
+    const published = {
+      ...entry,
+      inputs,
+      commitId: inputs.get('derived-reference-graph')?.commitId,
+    };
+    this.#latestData.set(projection, published);
+    return published;
+  }
+
+  #publishDerivedGraph(entry: CachedGovernanceData): CachedGovernanceData {
+    return this.#publishInputs('derived-reference-graph', entry, [
+      {
+        kind: 'derived-reference-graph',
+        dataVersion: entry.dataVersion,
+        payload: entry.payload,
+      },
+    ]);
+  }
+
+  #captureDerivedGraphFastPath(
+    snapshot: ComputedSnapshot,
+    configHash: string | undefined,
+    derivedEntry: CachedGovernanceData,
+    ownersEntry: CachedGovernanceData,
+    seedFiles?: readonly string[],
+  ): void {
+    if (
+      snapshot.config.cache === false ||
+      !isQualifiedConfigHash(configHash) ||
+      this.#session.isDegraded
+    ) {
+      return;
+    }
+    this.#derivedGraphFastPath.capture({
+      configHash,
+      configPath: snapshot.config.configPath,
+      derivedEntry:
+        derivedEntry as DerivedGraphCachedEntry<DerivedReferenceGraphData>,
+      descriptorCandidates: snapshot.workspaceContext.descriptorCandidates,
+      graph: snapshot.graph,
+      ownersEntry: ownersEntry as DerivedGraphCachedEntry<RegionFileOwnersData>,
+      ...(seedFiles !== undefined && { seedFiles }),
+      sourceConfigPaths: snapshot.workspaceContext.sourceConfigPaths,
+      workspacePackageDirectories: snapshot.workspacePackages.map(
+        (workspacePackage) => workspacePackage.directory,
+      ),
+    });
+    this.#scheduleDerivedGraphTextWarm();
+  }
+
+  #tryFastPathDerivedGraph(
+    signal: AbortSignal,
+    expectedConfigBuffer?: Buffer,
+  ): DerivedGraphFastPathAdvanceResult {
+    const config = this.#boundConfig;
+    const configHash = this.#boundConfigHash;
+    if (
+      config === undefined ||
+      signal.aborted ||
+      config.cache === false ||
+      this.#session.isDegraded ||
+      this.#liveHandles.size > 0 ||
+      !isQualifiedConfigHash(configHash) ||
+      (expectedConfigBuffer !== undefined &&
+        !this.#boundConfigBuffer?.equals(expectedConfigBuffer))
+    ) {
+      return { kind: 'miss', seedFiles: [] };
+    }
+    if (
+      this.#derivedGraphFastPath.hasUsedCallerEnvironment() &&
+      missingCallerEnvironment.getStore() !== undefined
+    ) {
+      requireCallerEnvironment();
+    }
+    const result = this.#derivedGraphFastPath.tryAdvance({
+      changes: this.#session.changes,
+      configHash,
+      isCallerEnvironmentMissing:
+        missingCallerEnvironment.getStore() !== undefined,
+      isDegraded: this.#session.isDegraded,
+      signal,
+    });
+    if (result.kind === 'hit') {
+      this.#publishDerivedGraph(result.derivedEntry);
+      this.#latestData.set('region-file-owners', result.ownersEntry);
+    }
+    return result;
+  }
+
+  async #cachePrewarmedSnapshot(
+    snapshot: ComputedSnapshot,
+    configBuffer: Buffer,
+    signal: AbortSignal,
+    seedFiles?: readonly string[],
+  ): Promise<void> {
+    const configHash = this.#boundConfigHash;
+    if (
+      configHash === undefined ||
+      !this.#isPrewarmSnapshotCurrent(
+        snapshot,
+        configHash,
+        configBuffer,
+        signal,
+      )
+    ) {
+      return;
+    }
+    snapshot.preflight.assertExecutionConfigurationStable();
+    const storeRevision = readPhysicalRevision(snapshot.storePath);
+    const stamps = collectSnapshotStamps(snapshot, this.#root);
+    const responseTemplate = buildPrepareResponseTemplate(snapshot);
+    if (
+      !this.#isPrewarmSnapshotCurrent(
+        snapshot,
+        configHash,
+        configBuffer,
+        signal,
+      )
+    ) {
+      return;
+    }
+    // Prewarm is strictly read-only and never stages a disk publication, so
+    // leave publishedStoreRevision undefined; canPublish callers still stage.
+    this.#setPreparedSnapshotCache({
+      changeVersion: snapshot.changeVersion,
+      configHash,
+      publishedStoreRevision: undefined,
+      responseTemplate,
+      snapshot,
+      stamps,
+      storeRevision,
+    });
+    if (
+      !snapshot.capabilities.includes('graph:check') ||
+      snapshot.graphRoute === undefined
+    ) {
+      return;
+    }
+    const workspaceLookup =
+      await snapshot.preflight.ensureWorkspaceLookupIndex();
+    if (
+      !this.#isPrewarmSnapshotCurrent(
+        snapshot,
+        configHash,
+        configBuffer,
+        signal,
+      )
+    ) {
+      return;
+    }
+    const derivedStamps = captureStamps(
+      collectDerivedObservedPaths(snapshot, this.#root),
+      this.#latestData.get('derived-reference-graph')?.stamps,
+    );
+    const derived = await withRawSourceConfigCache(() =>
+      Promise.resolve(
+        buildDerivedReferenceGraphData({
+          config: snapshot.config,
+          graph: snapshot.graph,
+          graphRoute: snapshot.graphRoute,
+          workspaceLookup,
+        }),
+      ),
+    );
+    const owners = buildRegionFileOwnersData(
+      snapshot.config.rootDir,
+      snapshot.graph,
+    );
+    if (
+      !this.#isPrewarmSnapshotCurrent(
+        snapshot,
+        configHash,
+        configBuffer,
+        signal,
+      )
+    ) {
+      return;
+    }
+    const desiredRevision = snapshot.graph.artifactPlan.desiredRevision;
+    const producerReceiptIdentity =
+      snapshot.graph.producerBuildReceipt?.identity;
+    const shared = {
+      changeVersion: snapshot.changeVersion,
+      desiredRevision,
+      ...(producerReceiptIdentity !== undefined && { producerReceiptIdentity }),
+      stamps: derivedStamps,
+      usedCallerEnvironment: snapshot.usedCallerEnvironment,
+    };
+    const derivedEntry: CachedGovernanceData = {
+      ...shared,
+      dataVersion: derived.dataVersion,
+      payload: derived,
+    };
+    const ownersEntry: CachedGovernanceData = {
+      ...shared,
+      dataVersion: owners.dataVersion,
+      payload: owners,
+    };
+    this.#publishDerivedGraph(derivedEntry);
+    this.#latestData.set('region-file-owners', ownersEntry);
+    this.#captureDerivedGraphFastPath(
+      snapshot,
+      configHash,
+      derivedEntry,
+      ownersEntry,
+      seedFiles,
+    );
+  }
+
   async #runBackgroundPrewarm(
     binding: PrewarmBinding,
     signal: AbortSignal,
   ): Promise<void> {
+    const isGraphOnlyPrewarm =
+      binding.capabilities.length === 1 &&
+      binding.capabilities[0] === 'graph:check';
+    const fastPath = this.#tryFastPathDerivedGraph(
+      signal,
+      binding.configBuffer,
+    );
+    if (fastPath.kind === 'hit') {
+      if (isGraphOnlyPrewarm) {
+        this.#scheduleDerivedGraphTextWarm();
+        return;
+      }
+      await setImmediate(undefined, { signal });
+    }
     const snapshot = await this.#computePreparedSnapshot({
       capabilities: binding.capabilities,
       config: receiveConfig(binding.configBuffer),
@@ -870,29 +1264,43 @@ export class DaemonComputeService {
       purpose: 'auto',
       signal,
     });
+    this.#retainPreflight(snapshot.preflight);
     try {
       // Only a foreground build can establish new producer declarations.
       if (snapshot.graph.purpose !== 'complete') return;
-      await setImmediate(undefined, { signal });
-      snapshot.preflight.assertExecutionConfigurationStable();
-      await withRequestSignal(signal, () =>
-        withCheckFileDigests(() =>
-          withRawSourceConfigCache(() =>
-            this.#session.cache.run(
-              () => this.#facts.prewarm(snapshot, binding.capabilities, signal),
-              'prewarm',
+      await this.#cachePrewarmedSnapshot(
+        snapshot,
+        binding.configBuffer,
+        signal,
+        fastPath.kind === 'miss' && fastPath.seedFiles.length > 0
+          ? fastPath.seedFiles
+          : undefined,
+      );
+      if (binding.capabilities.includes('source:check')) {
+        await setImmediate(undefined, { signal });
+        snapshot.preflight.assertExecutionConfigurationStable();
+        await withRequestSignal(signal, () =>
+          withCheckFileDigests(() =>
+            withRawSourceConfigCache(() =>
+              this.#session.cache.run(
+                () =>
+                  this.#facts.prewarm(snapshot, binding.capabilities, signal),
+                'prewarm-facts',
+              ),
             ),
           ),
-        ),
-      );
+        );
+      }
+      this.#scheduleDerivedGraphTextWarm();
     } finally {
-      snapshot.preflight.dispose();
+      this.#releasePreflight(snapshot.preflight);
     }
   }
 
   async #computePreparedSnapshot(options: {
     prewarm?: boolean;
     detached?: boolean;
+    owner?: ResidentOwner;
     capabilities: readonly GovernanceCapabilityId[];
     config: ResolvedLiminaConfig;
     force: boolean;
@@ -913,12 +1321,14 @@ export class DaemonComputeService {
       : undefined;
     observer?.setRoot(config.rootDir);
 
-    const owner =
+    const owner: ResidentOwner =
       config.cache === false
         ? undefined
         : options.consumer
           ? 'consumer'
-          : 'prepare';
+          : options.prewarm
+            ? 'prewarm'
+            : (options.owner ?? 'prepare');
     const callerTracker = { accessed: false };
     const runCore = () =>
       withCallerEnvironmentTracker(callerTracker, () =>
@@ -999,8 +1409,9 @@ export class DaemonComputeService {
                         ? 'producer-build'
                         : 'complete'
                       : options.purpose;
-                  await preflight.ensureCoreAnalysisPrepared();
-                  finishPhase?.('core-analysis');
+                  // Both ensureGeneratedGraph and ensureProducerBuildPlan compute
+                  // ownership inside one AnalysisCacheController attempt, avoiding
+                  // a redundant assertStable + read-only delta encode pass.
                   if (options.prewarm)
                     await setImmediate(undefined, { signal });
                   signal.throwIfAborted();
@@ -1150,29 +1561,10 @@ export class DaemonComputeService {
           );
       }
       const response: PrepareResponse = {
+        ...buildPrepareResponseTemplate(computed),
         cachePublication: publicationForTransfer(stagedPublication?.payload),
-        entryRoutes: computed.entryRoutes,
-        expectedSourceFiles: computed.expectedSourceFiles,
-        frameworkInferenceAmbiguities:
-          computed.preflight.getFrameworkInferenceAmbiguities(),
-        generation: computed.generation,
-        graph: serializePreparedGraph(computed.graph, {
-          omitArtifactContent: true,
-          omitKnip: !computed.capabilities.includes('source:check'),
-        }),
-        graphRoute:
-          computed.graphRoute === undefined
-            ? undefined
-            : sanitizeGraphRoute(computed.graphRoute),
-        graphRoutes: computed.graphRoutes,
-        hasSvelteCheckProjects: computed.hasSvelteCheckProjects,
-        packageOwners: computed.packageOwners,
         snapshotId,
         telemetry: computed.telemetry,
-        workspaceContext: computed.workspaceContext,
-        workspaceDependencyDeclarations:
-          computed.workspaceDependencyDeclarations,
-        workspacePackages: computed.workspacePackages,
       };
       this.#retainPreflight(computed.preflight);
       this.#liveHandles.set(snapshotId, {
@@ -1566,6 +1958,7 @@ export class DaemonComputeService {
   ): Promise<void> {
     signal.throwIfAborted();
     const configHash = this.#boundConfigHash;
+    if (existing) this.#setRegions(existing.pathIndex);
     const canCache =
       !this.#session.isDegraded &&
       isQualifiedConfigHash(configHash) &&
@@ -1600,6 +1993,7 @@ export class DaemonComputeService {
         });
         workspaceContext = await ownedPreflight.ensureWorkspaceValidated();
         pathIndex = await ownedPreflight.ensureWorkspacePathIndex();
+        this.#setRegions(pathIndex);
       }
       const rawObserved: string[] = [
         ...workspaceContext.descriptorCandidates.map((entry) => entry.path),
@@ -1654,6 +2048,7 @@ export class DaemonComputeService {
       }
       const stamps = captureStamps(
         addObservedParentDirectories(filtered, this.#root),
+        this.#hardBoundaryCache?.stamps,
       );
       const validation = validateUserTsconfigGraph(config, userGraph);
       if (canCache) {
@@ -1677,20 +2072,12 @@ export class DaemonComputeService {
   }
 
   #isCachedGovernanceDataReusable(
-    dataKind: GovernanceDataKind,
     existing: CachedGovernanceData | undefined,
     snapshotId: string | undefined,
-    sortedAllowlistPaths: readonly string[] | undefined,
   ): existing is CachedGovernanceData {
     return (
       existing !== undefined &&
-      !this.#session.isDegraded &&
-      isQualifiedConfigHash(this.#boundConfigHash) &&
-      (dataKind !== 'proof-coverage' ||
-        isDeepStrictEqual(
-          existing.allowlistPaths ?? [],
-          sortedAllowlistPaths ?? [],
-        )) &&
+      this.#canUseStampFastPath() &&
       this.#areChangesCoveredByStamps(
         existing.changeVersion,
         existing.stamps,
@@ -1703,10 +2090,12 @@ export class DaemonComputeService {
   }
 
   async #ensureGovernanceData(
-    dataKind: GovernanceDataKind,
+    dataKind: GovernanceProjection,
     signal: AbortSignal,
     options?: {
       readonly allowlistPaths?: readonly string[];
+      readonly canBindPrewarm?: boolean;
+      readonly isCacheEnabled?: boolean;
       readonly profile?: boolean;
       readonly snapshotId?: string;
     },
@@ -1716,12 +2105,20 @@ export class DaemonComputeService {
     if (config === undefined || configBuffer === undefined) {
       throw new Error('Daemon workspace is not bound.');
     }
+    const command = this.#command;
+    // An awaited cache check or analysis can outlive this command. Do not
+    // advance a checkpoint with bytes that may include the next edit.
+    const assertCanCommit = () => {
+      signal.throwIfAborted();
+      if (
+        command?.phase === 'aborted' ||
+        command !== this.#command ||
+        this.#boundConfigBuffer !== configBuffer
+      )
+        throw new AnalysisInputDriftError(config.configPath);
+    };
     const snapshotId = options?.snapshotId;
     const isProfile = options?.profile === true;
-    const sortedAllowlistPaths =
-      dataKind === 'proof-coverage'
-        ? uniqueSortedStrings(options?.allowlistPaths ?? [])
-        : undefined;
     const existing = this.#latestData.get(dataKind);
     if (
       existing?.usedCallerEnvironment &&
@@ -1729,39 +2126,43 @@ export class DaemonComputeService {
     ) {
       requireCallerEnvironment();
     }
+    if (snapshotId !== undefined) {
+      const handle = this.#liveHandles.get(snapshotId);
+      if (!handle || handle.aborted)
+        throw new Error('Unknown governance snapshot.');
+    }
+    const allowlistPaths =
+      dataKind === 'proof-coverage'
+        ? uniqueSortedStrings(options?.allowlistPaths ?? [])
+        : undefined;
     if (
-      this.#isCachedGovernanceDataReusable(
-        dataKind,
-        existing,
-        snapshotId,
-        sortedAllowlistPaths,
-      )
+      this.#isCachedGovernanceDataReusable(existing, snapshotId) &&
+      isDeepStrictEqual(existing.allowlistPaths, allowlistPaths)
     ) {
-      let telemetry: DaemonProfileTelemetry | undefined;
-      if (isProfile && dataKind === 'source-projects-manifest') {
-        const manifest = existing.payload as SourceProjectsManifestData;
-        const count = manifest.projects.length;
-        telemetry = mergeProfileTelemetry(
-          undefined,
-          sourceFactMetricsToTelemetry({
-            adopted: 0,
-            collected: 0,
-            collectionUs: 0,
-            reused: count,
-            validationUs: 0,
-            visited: count,
-          }),
-        );
+      if (dataKind !== 'source-projects-manifest') return { entry: existing };
+      // Only a fully populated directory can serve future commands without
+      // a live provider. A partial read never certifies the missing projects.
+      const { manifest } = existing.payload as SourceDirectory;
+      if (
+        manifest.graphVersion ===
+          this.#latestData.get('derived-reference-graph')?.commitId &&
+        manifest.projects.every(({ target }) =>
+          existing.inputs?.has(governanceKey('source-project-facts', target)),
+        )
+      ) {
+        return { entry: existing };
       }
-      return {
-        entry: existing,
-        ...(telemetry !== undefined && { telemetry }),
-      };
     }
 
     const requiredCapability = requiredCapabilityForDataKind(dataKind);
-    let snapshot: ComputedSnapshot | undefined;
-    let hasUsedCallerEnvironment = false;
+    const source =
+      dataKind === 'source-knip-plan'
+        ? this.#reads.get('source-projects-manifest')
+        : undefined;
+    const preparation =
+      source?.snapshotId === snapshotId ? source?.preparation : undefined;
+    let snapshot: ComputedSnapshot | undefined = preparation?.snapshot;
+    let hasUsedCallerEnvironment = snapshot?.usedCallerEnvironment ?? false;
     if (snapshotId !== undefined) {
       const handle = this.#liveHandles.get(snapshotId);
       if (
@@ -1791,8 +2192,91 @@ export class DaemonComputeService {
         }
       }
     }
-    let ownedPreflight: LiminaPreflightManager | undefined;
+    const isLiveSnapshot = snapshot !== undefined;
+    let retainedPreflight: LiminaPreflightManager | undefined;
     let ownedTelemetry: DaemonProfileTelemetry | undefined;
+    let fastPathSeedFiles: readonly string[] | undefined;
+    if (
+      snapshot === undefined &&
+      snapshotId === undefined &&
+      this.#liveHandles.size === 0
+    ) {
+      const configHash = this.#boundConfigHash;
+      const cached = this.#preparedSnapshotCache.get('complete');
+      if (
+        cached !== undefined &&
+        configHash !== undefined &&
+        cached.snapshot.capabilities.includes(requiredCapability) &&
+        this.#isCachedSnapshotConfigEligible(config, false, configBuffer) &&
+        (await this.#isCachedSnapshotReusable(cached, {
+          canPublish: false,
+          capabilities: cached.snapshot.capabilities,
+          configHash,
+          usedCallerEnvironment: cached.snapshot.usedCallerEnvironment,
+        }))
+      ) {
+        signal.throwIfAborted();
+        snapshot = cached.snapshot;
+        hasUsedCallerEnvironment = cached.snapshot.usedCallerEnvironment;
+        this.#retainPreflight(snapshot.preflight);
+        retainedPreflight = snapshot.preflight;
+        if (isProfile) {
+          ownedTelemetry = {
+            decisions: [],
+            metrics: [
+              {
+                key: 'daemon.prepare.reused',
+                scope: ['invocation'],
+                unit: 'calls',
+                value: 1,
+              },
+            ],
+          };
+        }
+      } else if (
+        options?.isCacheEnabled !== false &&
+        (dataKind === 'derived-reference-graph' ||
+          dataKind === 'region-file-owners')
+      ) {
+        assertCanCommit();
+        const fastPath = this.#tryFastPathDerivedGraph(signal);
+        if (fastPath.kind === 'hit') {
+          if (
+            options?.canBindPrewarm === true &&
+            isQualifiedConfigHash(this.#boundConfigHash) &&
+            !this.#prewarm.status().bound &&
+            this.#boundConfigBuffer?.equals(configBuffer)
+          ) {
+            this.#prewarm.bind(
+              { force: false },
+              receiveConfig(configBuffer),
+              configBuffer,
+              [requiredCapability],
+              fastPath.derivedEntry.changeVersion,
+            );
+          }
+          return {
+            entry: this.#latestData.get(dataKind)!,
+            ...(isProfile && {
+              telemetry: {
+                decisions: [],
+                metrics: [
+                  {
+                    key: 'daemon.derived-graph.fast-path',
+                    scope: ['invocation'],
+                    unit: 'calls',
+                    value: 1,
+                  },
+                ],
+              },
+            }),
+          };
+        }
+        if (fastPath.seedFiles.length > 0) {
+          fastPathSeedFiles = fastPath.seedFiles;
+        }
+      }
+    }
     if (snapshot === undefined) {
       try {
         // Materialize a fresh config object per request so WeakMap-keyed caches
@@ -1801,15 +2285,34 @@ export class DaemonComputeService {
           capabilities: [requiredCapability],
           config: receiveConfig(configBuffer),
           force: false,
+          owner: governancePrepareOwner(requiredCapability),
           profile: isProfile,
           purpose: 'complete',
           signal,
         });
-        ownedPreflight = snapshot.preflight;
+        this.#retainPreflight(snapshot.preflight);
+        retainedPreflight = snapshot.preflight;
         ownedTelemetry = isProfile ? snapshot.telemetry : undefined;
         hasUsedCallerEnvironment = snapshot.usedCallerEnvironment;
+        if (
+          options?.canBindPrewarm === true &&
+          isQualifiedConfigHash(this.#boundConfigHash) &&
+          !this.#prewarm.status().bound &&
+          this.#boundConfigBuffer?.equals(configBuffer)
+        ) {
+          this.#prewarm.bind(
+            { force: false },
+            snapshot.config,
+            configBuffer,
+            snapshot.capabilities,
+            snapshot.changeVersion,
+          );
+        }
       } catch (error) {
+        if (command?.phase === 'aborted' || command !== this.#command)
+          throw error;
         this.#latestData.clear();
+        this.#derivedGraphFastPath.clear();
         throw error;
       }
     }
@@ -1828,14 +2331,17 @@ export class DaemonComputeService {
         CachedGovernanceData,
         'desiredRevision' | 'producerReceiptIdentity' | 'usedCallerEnvironment'
       >,
-    ): CachedGovernanceData => ({
-      ...entryData,
-      desiredRevision,
-      ...(producerReceiptIdentity !== undefined && {
-        producerReceiptIdentity,
-      }),
-      usedCallerEnvironment: hasUsedCallerEnvironment,
-    });
+    ): CachedGovernanceData => {
+      assertCanCommit();
+      return {
+        ...entryData,
+        desiredRevision,
+        ...(producerReceiptIdentity !== undefined && {
+          producerReceiptIdentity,
+        }),
+        usedCallerEnvironment: hasUsedCallerEnvironment,
+      };
+    };
 
     try {
       const workspaceLookup =
@@ -1849,18 +2355,36 @@ export class DaemonComputeService {
       ): Promise<CachedGovernanceData> => {
         const cachedDerived = this.#latestData.get('derived-reference-graph');
         if (
-          this.#isCachedGovernanceDataReusable(
-            'derived-reference-graph',
-            cachedDerived,
-            snapshotId,
-            undefined,
-          ) &&
+          this.#isCachedGovernanceDataReusable(cachedDerived, snapshotId) &&
           cachedDerived.desiredRevision === desiredRevision &&
           cachedDerived.producerReceiptIdentity === producerReceiptIdentity
         ) {
           return cachedDerived;
         }
-        const stamps = captureStamps(baseObservedPaths);
+        // A live handle may predate this request. Check its original stamps
+        // instead of certifying an old graph with newly observed file state.
+        const prepared = this.#preparedSnapshotCache.get('complete');
+        const earlier =
+          prepared?.snapshot === activeSnapshot
+            ? prepared.stamps
+            : this.#consumerSnapshotCache?.snapshot === activeSnapshot
+              ? this.#consumerSnapshotCache.stamps
+              : undefined;
+        let stamps: Map<string, string>;
+        if (isLiveSnapshot && earlier !== undefined) {
+          stamps = new Map();
+          for (const file of baseObservedPaths)
+            stamps.set(file, earlier.get(file) ?? statStamp(file));
+          if (!areStampsCurrent(stamps))
+            throw new AnalysisInputDriftError(this.#root);
+        } else {
+          if (
+            isLiveSnapshot ||
+            activeSnapshot.generation !== this.#session.cache.generation
+          )
+            await assertObservedGraphInputsStable(activeSnapshot.graph);
+          stamps = captureStamps(baseObservedPaths, cachedDerived?.stamps);
+        }
         const changeVersion = this.#session.changes.version;
         const derived = await withRawSourceConfigCache(() =>
           Promise.resolve(
@@ -1878,8 +2402,7 @@ export class DaemonComputeService {
           payload: derived,
           stamps,
         });
-        this.#latestData.set('derived-reference-graph', derivedEntry);
-        return derivedEntry;
+        return this.#publishDerivedGraph(derivedEntry);
       };
 
       if (
@@ -1903,6 +2426,13 @@ export class DaemonComputeService {
           stamps: derivedEntry.stamps,
         });
         this.#latestData.set('region-file-owners', ownersEntry);
+        this.#captureDerivedGraphFastPath(
+          activeSnapshot,
+          this.#boundConfigHash,
+          derivedEntry,
+          ownersEntry,
+          fastPathSeedFiles,
+        );
         return {
           entry:
             dataKind === 'derived-reference-graph' ? derivedEntry : ownersEntry,
@@ -1914,25 +2444,24 @@ export class DaemonComputeService {
         const changeVersion = this.#session.changes.version;
         const built = await runScoped(() =>
           buildProofCoverageEntry({
+            allowlistPaths: allowlistPaths ?? [],
             activeSnapshot,
-            allowlistPaths: sortedAllowlistPaths ?? [],
             baseObservedPaths,
             root: this.#root,
             workspaceLookup,
           }),
         );
-        const proofEntry = makeEntry({
-          allowlistPaths: built.allowlistPaths,
-          changeVersion,
-          dataVersion: built.payload.dataVersion,
-          payload: built.payload,
-          stamps: built.stamps,
-        });
-        this.#latestData.set('proof-coverage', proofEntry);
-        return {
-          entry: proofEntry,
-          ...(ownedTelemetry !== undefined && { telemetry: ownedTelemetry }),
-        };
+        const entry = this.#publishInputs(
+          dataKind,
+          makeEntry({
+            changeVersion,
+            payload: undefined,
+            stamps: built.stamps,
+            allowlistPaths: built.allowlistPaths,
+          }),
+          built.slices,
+        );
+        return { entry, telemetry: ownedTelemetry };
       }
 
       const graphRoute =
@@ -1949,133 +2478,358 @@ export class DaemonComputeService {
           buildSourceKnipPlanEntry({
             activeSnapshot,
             baseObservedPaths,
-            fileDigestCache: this.#fileDigestCache,
+            entries: preparation?.entries,
             graphRoute,
             root: this.#root,
             workspaceLookup,
             workspacePathIndex,
           }),
         );
-        const knipEntry = makeEntry({
-          changeVersion,
-          dataVersion: built.payload.dataVersion,
-          payload: built.payload,
-          stamps: built.stamps,
-        });
-        this.#latestData.set('source-knip-plan', knipEntry);
-        return {
-          entry: knipEntry,
-          ...(ownedTelemetry !== undefined && { telemetry: ownedTelemetry }),
-        };
+        const entry = this.#publishInputs(
+          dataKind,
+          makeEntry({
+            changeVersion,
+            payload: built.payload,
+            stamps: built.stamps,
+          }),
+          [
+            {
+              kind: dataKind,
+              payload: built.payload,
+            },
+          ],
+        );
+        return { entry, telemetry: ownedTelemetry };
       }
 
       const derivedEntry = await ensureDerivedGraph(graphRoute);
       const changeVersion = this.#session.changes.version;
       const built = await runScoped(() =>
-        buildSourceProjectsEntries({
+        buildSourceDirectory({
           activeSnapshot,
           baseObservedPaths,
-          derivedGraphVersion: derivedEntry.dataVersion,
+          derived: derivedEntry.payload as DerivedReferenceGraphData,
+          graphVersion: derivedEntry.commitId!,
           graphRoute,
           root: this.#root,
-          signal,
-          snapshotFacts: this.#facts,
-          snapshotId: snapshotId ?? randomUUID(),
-          sourceProjectFactsCache: this.#sourceProjectFactsCache,
           workspaceLookup,
           workspacePathIndex,
         }),
       );
-      const manifestEntry = makeEntry({
-        changeVersion,
-        dataVersion: built.manifest.dataVersion,
-        factsMetrics: built.factsMetrics,
-        payload: built.manifest,
-        stamps: built.stamps,
-      });
-      const factsEntry = makeEntry({
-        changeVersion,
-        dataVersion: built.manifest.dataVersion,
-        payload: built.factsMap,
-        stamps: built.stamps,
-      });
-      this.#latestData.set('source-projects-manifest', manifestEntry);
-      this.#latestData.set('source-project-facts', factsEntry);
-
-      // Avoid preparing a second snapshot when standalone `limina source check`
-      // immediately requests `source-knip-plan` with Knip enabled.
-      if (
-        ownedPreflight !== undefined &&
-        isSourceKnipEnabled(activeSnapshot.config) &&
-        !this.#isCachedGovernanceDataReusable(
-          'source-knip-plan',
-          this.#latestData.get('source-knip-plan'),
-          snapshotId,
-          undefined,
+      const entry = this.#publishInputs(
+        dataKind,
+        makeEntry({
+          changeVersion,
+          payload: built.directory,
+          stamps: built.stamps,
+        }),
+        built.slices,
+      );
+      const { manifest, byTarget } = built.directory;
+      const keep = new Set(
+        manifest.projects.map(({ configPath }) => configPath),
+      );
+      for (const path of this.#sourceProjectFactsCache.keys())
+        if (!keep.has(path)) this.#sourceProjectFactsCache.delete(path);
+      for (const [key, memo] of this.#taskMemo) {
+        if (
+          memo.versions.some(
+            ({ target, kind }) =>
+              target !== undefined &&
+              (kind === 'source-tsconfig-scope'
+                ? !entry.inputs!.has(governanceKey(kind, target))
+                : !byTarget.has(target)),
+          )
         )
-      ) {
-        const knipBuilt = await runScoped(() =>
-          buildSourceKnipPlanEntry({
-            activeSnapshot,
-            baseObservedPaths,
-            fileDigestCache: this.#fileDigestCache,
-            graphRoute,
-            root: this.#root,
-            workspaceLookup,
-            workspacePathIndex,
-          }),
-        );
-        this.#latestData.set(
-          'source-knip-plan',
-          makeEntry({
-            changeVersion,
-            dataVersion: knipBuilt.payload.dataVersion,
-            payload: knipBuilt.payload,
-            stamps: knipBuilt.stamps,
-          }),
-        );
+          this.#taskMemo.delete(key);
       }
-
-      const telemetry =
-        isProfile && dataKind === 'source-projects-manifest'
-          ? mergeProfileTelemetry(
-              ownedTelemetry,
-              sourceFactMetricsToTelemetry(built.factsMetrics),
-            )
-          : ownedTelemetry;
+      // Retain the providers only for the command that can request more rows.
+      this.#retainPreflight(activeSnapshot.preflight);
       return {
-        entry:
-          dataKind === 'source-projects-manifest' ? manifestEntry : factsEntry,
-        ...(telemetry !== undefined && { telemetry }),
+        entry,
+        preparation: built.preparation,
+        telemetry: ownedTelemetry,
       };
     } catch (error) {
+      if (command?.phase === 'aborted' || command !== this.#command)
+        throw error;
       this.#latestData.delete(dataKind);
-      if (
-        dataKind === 'source-projects-manifest' ||
-        dataKind === 'source-project-facts'
-      ) {
-        this.#latestData.delete('source-projects-manifest');
-        this.#latestData.delete('source-project-facts');
-      }
       throw error;
     } finally {
-      ownedPreflight?.dispose();
+      if (retainedPreflight !== undefined) {
+        this.#releasePreflight(retainedPreflight);
+      }
+    }
+  }
+
+  async #openRuleRead(
+    projection: GovernanceProjection,
+    request: GovernanceRead & {
+      readonly cache?: boolean;
+      readonly allowlistPaths?: readonly string[];
+    },
+    signal: AbortSignal,
+  ): Promise<{ read: RuleRead; telemetry?: DaemonProfileTelemetry }> {
+    signal.throwIfAborted();
+    if (this.#command && !this.isCommandRunning)
+      throw new AnalysisInputDriftError(this.#root);
+    const { checkId, snapshotId } = request;
+    const previous = this.#reads.get(projection);
+    if (previous?.checkId === checkId) {
+      if (
+        previous.signal !== signal ||
+        previous.snapshotId !== snapshotId ||
+        (snapshotId !== undefined && !this.#liveHandles.has(snapshotId)) ||
+        (request.allowlistPaths !== undefined &&
+          !isDeepStrictEqual(
+            previous.entry.allowlistPaths,
+            request.allowlistPaths,
+          ))
+      ) {
+        throw new Error('Mismatched governance read.');
+      }
+      return { read: previous };
+    }
+
+    this.#derivedGraphFastPath.stopIdleWarm();
+    await this.#prewarm.preempt();
+    await setImmediate(undefined, { signal });
+    if (this.#command && !this.isCommandRunning)
+      throw new AnalysisInputDriftError(this.#root);
+    const { entry, preparation, telemetry } = await this.#ensureGovernanceData(
+      projection,
+      signal,
+      {
+        allowlistPaths: request.allowlistPaths,
+        canBindPrewarm: request.cache && snapshotId === undefined,
+        isCacheEnabled: request.cache,
+        profile: request.profile,
+        snapshotId,
+      },
+    );
+    if (previous?.preparation)
+      this.#releasePreflight(previous.preparation.snapshot.preflight);
+    const read = {
+      checkId,
+      snapshotId,
+      signal,
+      projection,
+      entry,
+      preparation,
+    };
+    this.#reads.set(projection, read);
+    return { read, telemetry };
+  }
+
+  #checkDirectory(
+    read: RuleRead,
+    graphVersion: number | undefined,
+  ): SourceDirectory {
+    const directory = read.entry.payload as SourceDirectory;
+    if (
+      directory.manifest.graphVersion !== graphVersion ||
+      this.#latestData.get('derived-reference-graph')?.commitId !==
+        graphVersion ||
+      this.#latestData.get(read.projection) !== read.entry
+    ) {
+      throw new Error('Stale source graph version.');
+    }
+    return directory;
+  }
+
+  async #loadSourceRows(
+    read: RuleRead,
+    directory: SourceDirectory,
+    targets: readonly string[],
+  ): Promise<FactMetrics> {
+    const { entry, preparation, signal } = read;
+    const inputs = entry.inputs!;
+    const missing = new Map<string, string>();
+    for (const target of targets) {
+      const project = directory.byTarget.get(target);
+      if (!project) throw new Error(`Unknown source graph node ${target}.`);
+      if (!inputs.has(governanceKey('source-project-facts', target)))
+        missing.set(project.configPath, target);
+    }
+    if (missing.size === 0) {
+      return {
+        visited: targets.length,
+        collected: 0,
+        adopted: 0,
+        reused: targets.length,
+        collectionUs: 0,
+        validationUs: 0,
+      };
+    }
+    if (!preparation) throw new Error('Missing source fact preparation.');
+    const command = this.#command;
+    const { rows, metrics, observed } = await withRequestSignal(signal, () =>
+      withCheckFileDigests(() =>
+        withRawSourceConfigCache(() =>
+          this.#session.cache.run(() =>
+            collectSourceRows({
+              preparation,
+              signal,
+              targetPaths: new Set(missing.keys()),
+              cache: this.#sourceProjectFactsCache,
+              root: this.#root,
+              snapshotFacts: this.#facts,
+              snapshotId: read.snapshotId ?? read.checkId,
+            }),
+          ),
+        ),
+      ),
+    );
+    signal.throwIfAborted();
+    if (
+      command !== this.#command ||
+      command?.phase === 'aborted' ||
+      this.#reads.get(read.projection) !== read ||
+      this.#hasDerivedHandleMismatch(entry, read.snapshotId) ||
+      !areStampsCurrent(entry.stamps)
+    )
+      throw new AnalysisInputDriftError(this.#root);
+    this.#checkDirectory(read, directory.manifest.graphVersion);
+    if (missing.keys().some((path) => !rows.has(path)))
+      throw new Error('Incomplete source project facts.');
+    for (const file of observed) {
+      if (!entry.stamps.has(file)) entry.stamps.set(file, statStamp(file));
+    }
+    for (const [path, target] of missing) {
+      const row = rows.get(path)!;
+      const previous = this.#sourceProjectFactsCache.get(path);
+      const commitId =
+        previous?.digest === row.digest
+          ? previous.commitId
+          : ++this.#lastCommitId;
+      this.#sourceProjectFactsCache.set(path, { ...row, commitId });
+      inputs.set(governanceKey('source-project-facts', target), {
+        kind: 'source-project-facts',
+        target,
+        commitId,
+        dataVersion: row.digest,
+        payload: row.imports,
+      });
+    }
+    // The next receipt must cover the additional physical inputs just read.
+    read.validatedAt = undefined;
+    return metrics;
+  }
+
+  #releaseRuleReads(): void {
+    for (const { preparation } of this.#reads.values()) {
+      if (preparation) this.#releasePreflight(preparation.snapshot.preflight);
+    }
+    this.#reads.clear();
+  }
+
+  #setRegions(regions: WorkspaceRegionPathIndex): void {
+    const isFirst = this.#regions === undefined;
+    this.#regions = regions;
+    const command = this.#command;
+    if (!isFirst || command?.phase !== 'running') return;
+    // The first index can arrive after binding. Include edits observed since
+    // admission without copying the journal when a client joins the queue.
+    for (const file of this.#session.changes.since(command.startVersion)
+      .files) {
+      this.#observeRegionChange(file);
+      if (!this.isCommandRunning) break;
+    }
+  }
+
+  #observeRegionChange(file: string): void {
+    const command = this.#command;
+    if (
+      command?.phase !== 'running' ||
+      this.#session.changes.version <= command.startVersion ||
+      isPathInsideDirectory(
+        file,
+        path.join(this.#root, LIMINA_ARTIFACT_DIR_NAME),
+      ) ||
+      !this.#regions?.isInsideSourceRegion(file)
+    )
+      return;
+    // Directory watchers may deliver a previous command's write after the
+    // next admission. A later edit to the same path must still cancel.
+    const previous = this.#lastExport.get(file);
+    if (
+      previous &&
+      areFileMetadataStampsEqual(previous, readFileMetadataStamp(file, true))
+    )
+      return;
+    command.phase = 'aborted';
+    command.pending.clear();
+    command.notify([path.relative(this.#root, file)]);
+  }
+
+  // runSerializedCommand owns the permit. Watcher callbacks and beginFinish
+  // run synchronously on the same event loop, so exactly one wins the cutoff.
+  admitCommand(notify: ActiveCommand['notify']): void {
+    this.#releaseRuleReads();
+    this.#command = {
+      startVersion: this.#session.changes.version,
+      notify,
+      pending: new Map(),
+      issued: new Map(),
+      phase: 'running',
+    };
+  }
+
+  get isCommandRunning(): boolean {
+    return this.#command?.phase === 'running';
+  }
+
+  beginFinish(): boolean {
+    const command = this.#command;
+    if (command?.phase !== 'running') return false;
+    command.phase = 'finishing';
+    return true;
+  }
+
+  endCommand(isPublished: boolean, exportPaths?: readonly string[]): void {
+    const command = this.#command;
+    this.#command = undefined;
+    this.#releaseRuleReads();
+    if (!isPublished || command?.phase !== 'finishing') return;
+    if (exportPaths) {
+      this.#lastExport.clear();
+      for (const file of exportPaths) {
+        const stamp = readFileMetadataStamp(file, true);
+        if (stamp.exists)
+          this.#lastExport.set(normalizeAbsolutePath(file), stamp);
+      }
+    }
+    for (const [task, entry] of command.pending) {
+      if (entry === null) this.#taskMemo.delete(task);
+      else this.#taskMemo.set(task, entry);
     }
   }
 
   setActiveClients(count: number): void {
+    this.#activeClients = count;
+    if (count === 0) this.#releaseRuleReads();
     this.#prewarm.setActiveClients(count);
+    if (count > 0) {
+      this.#derivedGraphFastPath.stopIdleWarm();
+    } else {
+      this.#scheduleDerivedGraphTextWarm();
+    }
   }
 
   onWorkspaceInvalidated(file: string | undefined): void {
+    if (file !== undefined) this.#observeRegionChange(file);
+    this.#derivedGraphFastPath.stopIdleWarm();
     this.#prewarm.invalidate(file);
   }
 
   close(): void {
+    this.endCommand(false);
+    this.#regions = undefined;
+    this.#lastExport.clear();
     this.#prewarm.close();
+    this.#derivedGraphFastPath.clear();
     this.#taskMemo.clear();
     this.#latestData.clear();
-    this.#fileDigestCache.clear();
     this.#sourceProjectFactsCache.clear();
     this.#hardBoundaryCache = undefined;
     this.#boundConfigBuffer = undefined;
@@ -2086,6 +2840,7 @@ export class DaemonComputeService {
   }
 
   async validateWorkspace(signal: AbortSignal): Promise<void> {
+    this.#derivedGraphFastPath.stopIdleWarm();
     await this.#prewarm.preempt();
     await setImmediate(undefined, { signal });
     signal.throwIfAborted();
@@ -2111,20 +2866,29 @@ export class DaemonComputeService {
     if (handle === undefined || handle.aborted) {
       throw new Error('Daemon snapshot is no longer active.');
     }
-    const { graph, preflight } = handle.snapshot;
+    const { graph, preflight, materialized } = handle.snapshot;
     const outcome = await withRequestSignal(signal, () =>
       materializePreparedGraphArtifacts(
         preflight.artifactNamespace,
         graph,
         preflight.run.metrics,
+        materialized,
       ),
     );
+    signal.throwIfAborted();
     if (outcome === 'needs-replan') {
       this.#evictCachedSnapshotsForPreflight(preflight);
       return { kind: 'needs-replan' };
     }
+    if (
+      graph.purpose === 'complete' &&
+      !handle.snapshot.hasSvelteCheckProjects &&
+      !graph.auxiliaryArtifacts?.length &&
+      graph.artifactPlan.baseRevision !== graph.artifactPlan.desiredRevision
+    )
+      handle.snapshot.materialized = true;
     return {
-      changed: graph.changed,
+      changed: !materialized && graph.changed,
       desiredRevision: graph.artifactPlan.desiredRevision,
       kind: 'materialized',
     };
@@ -2138,6 +2902,7 @@ export class DaemonComputeService {
     if (endpoint(request.rootDir).root !== this.#root) {
       throw new Error('Invalid workspace root for daemon bind request.');
     }
+    this.#releaseRuleReads();
     if (this.#boundConfigHash === request.configHash) {
       this.#monitor?.refreshConfigClosure();
       return { configHash: request.configHash, reset: false };
@@ -2148,13 +2913,17 @@ export class DaemonComputeService {
     for (const snapshotId of this.#liveHandles.keys()) {
       this.releaseSnapshot(snapshotId, true);
     }
+    this.#derivedGraphFastPath.clear();
     this.#taskMemo.clear();
     this.#latestData.clear();
-    this.#fileDigestCache.clear();
     this.#sourceProjectFactsCache.clear();
     this.#hardBoundaryCache = undefined;
     this.#clearSnapshotCaches();
+    this.#regions = undefined;
+    this.#lastExport.clear();
     if (isReset) {
+      this.#command?.issued.clear();
+      this.#command?.pending.clear();
       this.#session.resetForConfigChange();
       this.#configResets++;
     }
@@ -2170,213 +2939,243 @@ export class DaemonComputeService {
     return { configHash: request.configHash, reset: isReset };
   }
 
+  async readGovernanceData(
+    request: ReadGovernanceDataRequest,
+    signal: AbortSignal,
+  ): Promise<ReadGovernanceDataResponse> {
+    if (request.kind === 'region-file-owners') {
+      const { read, telemetry } = await this.#openRuleRead(
+        request.kind,
+        request,
+        signal,
+      );
+      return { payload: read.entry.payload as RegionFileOwnersData, telemetry };
+    }
+    if (
+      !request.checkId ||
+      (request.kind !== 'source-projects-manifest' &&
+        this.#reads.get('source-projects-manifest')?.checkId !==
+          request.checkId)
+    ) {
+      throw new Error('Unknown source read.');
+    }
+    const { read, telemetry } = await this.#openRuleRead(
+      'source-projects-manifest',
+      request,
+      signal,
+    );
+    if (request.kind === 'source-projects-manifest') {
+      return {
+        payload: (read.entry.payload as SourceDirectory).manifest,
+        telemetry,
+      };
+    }
+    const directory = this.#checkDirectory(read, request.graphVersion);
+    const inputs = read.entry.inputs!;
+    if (request.kind === 'source-import-policy') {
+      return {
+        payload: inputs.get('source-import-policy')!
+          .payload as SourceImportPolicyData,
+      };
+    }
+    const { targets, includeImports } = request;
+    if (
+      new Set(targets).size !== targets.length ||
+      (includeImports && targets.length > sourcePageSize)
+    )
+      throw new Error('Invalid source fact page.');
+    const metrics = await this.#loadSourceRows(read, directory, targets);
+    return {
+      payload: {
+        rows: includeImports
+          ? targets.map((target) => {
+              const data = inputs.get(
+                governanceKey('source-project-facts', target),
+              )!;
+              return {
+                target,
+                factsDigest: data.dataVersion,
+                imports: data.payload as CachedSourceProjectFacts['imports'],
+              };
+            })
+          : [],
+      },
+      telemetry:
+        !includeImports && request.profile
+          ? mergeProfileTelemetry(
+              telemetry,
+              sourceFactMetricsToTelemetry(metrics),
+            )
+          : telemetry,
+    };
+  }
+
   async requestGovernanceTask(
     request: RequestGovernanceTask,
     signal: AbortSignal,
   ): Promise<RequestGovernanceTaskResponse> {
-    await this.#prewarm.preempt();
-    await setImmediate(undefined, { signal });
-    signal.throwIfAborted();
-    const { entry: snapshot, telemetry } = await this.#ensureGovernanceData(
-      request.dataKind,
+    validateSubscription(request);
+    const { taskId, subtaskId, target, requestId } = request;
+    const command = this.#command;
+    if (command?.issued.has(requestId))
+      throw new Error('Duplicate governance request ID.');
+    const projection =
+      taskId === 'graph:check'
+        ? 'derived-reference-graph'
+        : taskId === 'proof:check'
+          ? 'proof-coverage'
+          : subtaskId === 'source:knip'
+            ? 'source-knip-plan'
+            : 'source-projects-manifest';
+    if (
+      projection === 'source-knip-plan' &&
+      (!this.#boundConfig || !isSourceKnipEnabled(this.#boundConfig))
+    ) {
+      throw new Error('Knip is disabled.');
+    }
+    if (
+      taskId === 'source:check' &&
+      (projection !== 'source-knip-plan' || request.graphVersion !== undefined)
+    ) {
+      const source = this.#reads.get('source-projects-manifest');
+      if (
+        !source ||
+        source.checkId !== request.checkId ||
+        source.snapshotId !== request.snapshotId
+      )
+        throw new Error('Unknown source read.');
+      this.#checkDirectory(source, request.graphVersion);
+    }
+    const { read, telemetry } = await this.#openRuleRead(
+      projection,
+      request,
       signal,
-      {
-        ...(request.allowlistPaths !== undefined && {
-          allowlistPaths: request.allowlistPaths,
-        }),
-        profile: request.profile === true,
-        ...(request.snapshotId !== undefined && {
-          snapshotId: request.snapshotId,
-        }),
-      },
     );
-    const canSkip =
+    const { entry } = read;
+    if (
+      subtaskId === 'source:import-authority' &&
+      !entry.inputs!.has(governanceKey('source-project-facts', target))
+    ) {
+      await this.#loadSourceRows(read, entry.payload as SourceDirectory, [
+        target!,
+      ]);
+    }
+    signal.throwIfAborted();
+    if (command !== this.#command || command?.phase === 'aborted')
+      throw new AnalysisInputDriftError(this.#root);
+    const inputs = request.dependencies.map((kind) => {
+      const key = governanceKey(
+        kind,
+        isProjectDependency(kind) ? target : undefined,
+      );
+      const input = entry.inputs?.get(key);
+      if (!input)
+        throw new Error(`Unknown governance input ${kind} for ${target}.`);
+      return input;
+    });
+    const versions = inputs
+      .map(({ kind, target: scope, commitId }) => ({
+        kind,
+        target: scope,
+        commitId,
+      }))
+      .sort((a, b) => compareCodeUnits(a.kind, b.kind));
+    const primaryKind =
+      subtaskId === 'source:import-authority'
+        ? 'source-project-facts'
+        : ruleDependencies[subtaskId][0];
+    const primary = inputs.find((input) => input.kind === primaryKind)!;
+    const key = governanceKey(subtaskId, target);
+    const memo = this.#taskMemo.get(key);
+    const canCache =
       request.cache &&
-      !this.#session.isDegraded &&
-      isQualifiedConfigHash(this.#boundConfigHash) &&
-      (!snapshot.usedCallerEnvironment ||
+      this.#boundConfig?.cache !== false &&
+      this.#canUseStampFastPath() &&
+      (!entry.usedCallerEnvironment ||
         missingCallerEnvironment.getStore() === undefined);
-    if (
-      request.dataKind === 'source-project-facts' &&
-      request.projectTasks !== undefined
-    ) {
-      const factsMap = snapshot.payload as ReadonlyMap<
-        string,
-        SourceProjectFactsRecord
-      >;
-      const responses: GovernanceProjectTaskResponse[] = [];
-      for (const subtask of request.projectTasks) {
-        const row = factsMap.get(subtask.configPath);
-        if (row === undefined) {
-          throw new Error(
-            `Unknown daemon source project ${subtask.configPath}.`,
-          );
-        }
-        const subMemo = this.#taskMemo.get(subtask.taskId);
-        if (
-          canSkip &&
-          subMemo !== undefined &&
-          subtask.cache &&
-          subMemo.dataKind === 'source-project-facts' &&
-          subMemo.passedVersion === row.digest
-        ) {
-          responses.push({
-            configPath: subtask.configPath,
-            dataVersion: row.digest,
-            kind: 'skip',
-            ...(subMemo.summary !== undefined && { summary: subMemo.summary }),
-          });
-          continue;
-        }
-        if (
-          subtask.clientHasVersion !== undefined &&
-          subtask.clientHasVersion === row.digest
-        ) {
-          responses.push({
-            configPath: subtask.configPath,
-            dataVersion: row.digest,
-            kind: 'execute',
-            reuseClientData: true,
-          });
-          continue;
-        }
-        responses.push({
-          configPath: subtask.configPath,
-          dataVersion: row.digest,
-          imports: row.imports,
-          kind: 'execute',
-        });
-      }
-      return {
-        dataVersion: snapshot.dataVersion,
-        kind: 'execute',
-        payload: responses,
-        ...(telemetry !== undefined && { telemetry }),
-      };
-    }
-    const memo = this.#taskMemo.get(request.taskId);
-    if (
-      canSkip &&
+    const isHit =
+      canCache &&
       memo !== undefined &&
-      memo.dataKind === request.dataKind &&
-      memo.passedVersion === snapshot.dataVersion
-    ) {
-      return {
-        dataVersion: snapshot.dataVersion,
-        kind: 'skip',
-        ...(memo.summary !== undefined && { summary: memo.summary }),
-        ...(telemetry !== undefined && { telemetry }),
-      };
+      haveSameVersions(memo.versions, versions);
+    const shared = {
+      dataVersion: primary.dataVersion,
+      versions,
+      telemetry: request.profile
+        ? mergeProfileTelemetry(telemetry, [
+            {
+              key: `governance.${subtaskId.replace(':', '.')}.hit`,
+              scope: ['invocation'],
+              unit: 'calls',
+              value: Number(isHit),
+            },
+          ])
+        : telemetry,
+    };
+    if (isHit) {
+      command?.issued.set(requestId, null);
+      return { ...shared, kind: 'skip', summary: memo.summary };
     }
-    const isReuse =
-      request.clientHasVersion !== undefined &&
-      request.clientHasVersion === snapshot.dataVersion;
+    command?.issued.set(requestId, { read, request, versions });
+    // Imports and shared policy are paged independently of the decision.
+    if (subtaskId === 'source:import-authority') {
+      return { ...shared, kind: 'execute' };
+    }
     return {
-      dataVersion: snapshot.dataVersion,
+      ...shared,
       kind: 'execute',
-      ...(isReuse ? { reuseClientData: true } : { payload: snapshot.payload }),
-      ...(telemetry !== undefined && { telemetry }),
+      ...(request.clientHasVersion === primary.dataVersion
+        ? { reuseClientData: true }
+        : { payload: primary.payload }),
     };
   }
 
-  reportGovernanceTask(request: ReportGovernanceTask): boolean {
+  reportGovernanceTask(report: ReportGovernanceTask): boolean {
+    const command = this.#command;
+    if (command?.phase !== 'running') return false;
+    const issued = command.issued.get(report.requestId);
+    if (!issued) return false;
+    const { request, versions, read } = issued;
+    const { entry, projection } = read;
     if (
-      request.dataKind === 'source-project-facts' &&
-      request.projectReports !== undefined
-    ) {
-      let hasOkReport = false;
-      for (const report of request.projectReports) {
-        if (report.status === 'error') {
-          if (
-            this.#taskMemo.get(report.taskId)?.passedVersion ===
-            report.dataVersion
-          ) {
-            this.#taskMemo.delete(report.taskId);
-          }
-        } else {
-          hasOkReport = true;
-        }
-      }
-      if (!hasOkReport) return true;
-      if (
-        this.#session.isDegraded ||
-        !isQualifiedConfigHash(this.#boundConfigHash)
-      ) {
-        return false;
-      }
-      const latest = this.#latestData.get('source-project-facts');
-      if (
-        latest === undefined ||
-        latest.dataVersion !== request.dataVersion ||
-        this.#hasDerivedHandleMismatch(latest, request.snapshotId) ||
-        !this.#areChangesCoveredByStamps(latest.changeVersion, latest.stamps) ||
-        !areStampsCurrent(latest.stamps)
-      ) {
-        if (latest !== undefined && !areStampsCurrent(latest.stamps)) {
-          this.#latestData.delete('source-project-facts');
-          this.#latestData.delete('source-projects-manifest');
-        }
-        return false;
-      }
-      const factsMap = latest.payload as ReadonlyMap<
-        string,
-        SourceProjectFactsRecord
-      >;
-      for (const report of request.projectReports) {
-        if (
-          report.status !== 'ok' ||
-          factsMap.get(report.configPath)?.digest !== report.dataVersion
-        ) {
-          continue;
-        }
-        this.#taskMemo.set(report.taskId, {
-          dataKind: 'source-project-facts',
-          passedVersion: report.dataVersion,
-          summary: report.summary,
-        });
-      }
-      return true;
-    }
-    if (request.status === 'error') {
-      if (
-        this.#taskMemo.get(request.taskId)?.passedVersion ===
-        request.dataVersion
-      ) {
-        this.#taskMemo.delete(request.taskId);
-      }
+      read.signal.aborted ||
+      this.#reads.get(projection) !== read ||
+      report.taskId !== request.taskId ||
+      report.subtaskId !== request.subtaskId ||
+      report.target !== request.target ||
+      !haveSameVersions(versions, report.versions) ||
+      this.#hasDerivedHandleMismatch(entry, read.snapshotId)
+    )
+      return false;
+    command.issued.set(report.requestId, null);
+    const key = governanceKey(report.subtaskId, report.target);
+    if (report.status === 'error') {
+      const pending = command.pending.get(key);
+      if (pending && haveSameVersions(pending.versions, versions))
+        command.pending.delete(key);
+      const previous = this.#taskMemo.get(key);
+      if (previous && haveSameVersions(previous.versions, versions))
+        command.pending.set(key, null);
       return true;
     }
     if (
+      report.status !== 'ok' ||
+      !request.cache ||
+      this.#boundConfig?.cache === false ||
       this.#session.isDegraded ||
-      !isQualifiedConfigHash(this.#boundConfigHash)
-    ) {
+      !hasRuleSummary(report.subtaskId, report.summary) ||
+      (projection === 'derived-reference-graph' &&
+        report.summary.projects !==
+          (entry.payload as DerivedReferenceGraphData).nodes.length) ||
+      this.#latestData.get(projection) !== entry
+    )
       return false;
+    if (read.validatedAt === undefined) {
+      if (!this.#isCachedGovernanceDataReusable(entry, read.snapshotId))
+        return false;
+      read.validatedAt = this.#session.changes.version;
     }
-    const latest = this.#latestData.get(request.dataKind);
-    if (
-      latest === undefined ||
-      latest.dataVersion !== request.dataVersion ||
-      this.#hasDerivedHandleMismatch(latest, request.snapshotId) ||
-      !this.#areChangesCoveredByStamps(latest.changeVersion, latest.stamps) ||
-      !areStampsCurrent(latest.stamps)
-    ) {
-      if (latest !== undefined && !areStampsCurrent(latest.stamps)) {
-        this.#latestData.delete(request.dataKind);
-        if (
-          request.dataKind === 'source-projects-manifest' ||
-          request.dataKind === 'source-project-facts'
-        ) {
-          this.#latestData.delete('source-projects-manifest');
-          this.#latestData.delete('source-project-facts');
-        }
-      }
-      return false;
-    }
-    this.#taskMemo.set(request.taskId, {
-      dataKind: request.dataKind,
-      passedVersion: request.dataVersion,
-      summary: request.summary,
-    });
+    if (read.validatedAt !== this.#session.changes.version) return false;
+    command.pending.set(key, { versions, summary: report.summary });
     return true;
   }
 
@@ -2384,6 +3183,7 @@ export class DaemonComputeService {
     activeHandles: number;
     boundConfigHash: string | undefined;
     configResets: number;
+    derivedGraphFastPath: ReturnType<DerivedGraphFastPath['status']>;
     governance: Record<string, number>;
     prewarm: ReturnType<IdlePrewarm['status']>;
     taskMemoSize: number;
@@ -2392,6 +3192,7 @@ export class DaemonComputeService {
       activeHandles: this.#liveHandles.size,
       boundConfigHash: this.#boundConfigHash,
       configResets: this.#configResets,
+      derivedGraphFastPath: this.#derivedGraphFastPath.status(),
       governance: this.#facts.status(),
       prewarm: this.#prewarm.status(),
       taskMemoSize: this.#taskMemo.size,
@@ -2402,6 +3203,7 @@ export class DaemonComputeService {
     request: PrepareRequest,
     signal: AbortSignal,
   ): Promise<PrepareResponse> {
+    this.#derivedGraphFastPath.stopIdleWarm();
     const capabilities = request.subscriptionCapabilities;
     if (
       capabilities.length === 0 ||
@@ -2441,6 +3243,7 @@ export class DaemonComputeService {
                 });
                 try {
                   const workspace = await preflight.ensureWorkspaceValidated();
+                  this.#setRegions(await preflight.ensureWorkspacePathIndex());
                   this.#session.observePaths([
                     ...workspace.descriptorCandidates.map(
                       (entry) => entry.path,
@@ -2511,8 +3314,21 @@ export class DaemonComputeService {
           capabilities,
           version,
         );
+        const { graph } = candidate.responseTemplate;
         return {
           ...candidate.responseTemplate,
+          ...(candidate.snapshot.materialized &&
+            graph && {
+              graph: {
+                ...graph,
+                changed: false,
+                artifactPlan: {
+                  ...graph.artifactPlan,
+                  baseOwnedPaths: graph.artifactPlan.ownedPaths,
+                  baseRevision: graph.artifactPlan.desiredRevision,
+                },
+              },
+            }),
           snapshotId,
           ...(request.profile && {
             telemetry: {
@@ -2578,6 +3394,7 @@ export class DaemonComputeService {
     request: PrepareConsumerRequest,
     signal: AbortSignal,
   ): Promise<PrepareConsumerResponse> {
+    this.#derivedGraphFastPath.stopIdleWarm();
     signal.throwIfAborted();
     const handle = this.#liveHandles.get(request.snapshotId);
     if (handle === undefined || handle.aborted) return { unavailable: true };
@@ -2728,6 +3545,7 @@ export class DaemonComputeService {
     request: FactRequest,
     signal: AbortSignal,
   ): Promise<FactManifest> {
+    this.#derivedGraphFastPath.stopIdleWarm();
     const handle = this.#liveHandles.get(request.snapshotId);
     if (
       !handle ||

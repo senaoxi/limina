@@ -1,16 +1,22 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { toRelativePath } from '#utils/path';
+import { randomUUID } from 'node:crypto';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
-import type {
-  DerivedReferenceGraphData,
-  GovernanceTaskSummary,
-} from '../daemon/protocol';
+import type { LiminaCheckItemUnit } from '../check-reporting/snapshot';
+import type { GraphRuleId } from '../core/facts/subscription';
+import type { DerivedReferenceGraphData } from '../daemon/protocol';
 import { reportGovernanceWork } from '../execution/progress';
 import {
   createCheckCounter,
   createCheckItemAccumulator,
 } from '../execution/stats';
-import type { TaskReadView } from '../preflight/task-read-view';
+import { haveSameVersions } from '../governance/subscriptions';
+import {
+  type GraphRuleDelivery,
+  requestGovernanceRule,
+} from '../preflight/daemon-bridge';
+import type { LiminaPreflightManager } from '../preflight/manager';
+import type { CaptureTaskReadView } from '../preflight/task-read-view';
 import { createDeniedProjectReferenceFinding } from './access-denied';
 import { getProjectCheckerName } from './finding-utilities';
 import type {
@@ -29,11 +35,6 @@ import {
   GRAPH_CHECK_ITEM_NAMES,
   type RunGraphCheckImplOptions,
 } from './runner-types';
-
-export interface DerivedGraphCheckResult {
-  readonly passed: boolean;
-  readonly summary: GovernanceTaskSummary | undefined;
-}
 
 function addNamelessPackageFinding(options: {
   checkerName: string | undefined;
@@ -148,18 +149,56 @@ function addUndeclaredWorkspaceDependencyFinding(options: {
   } satisfies GraphWorkspaceDependencyUndeclaredFinding);
 }
 
-/**
-Evaluate soft graph governance policies (`graph.rules` and cross-package
-workspace dependency declarations) against the daemon's slim symmetric derived
-reference graph. Hard boundaries (B-2 user tsconfig graph and derived SCC
-cycles) are enforced by the daemon before this graph is delivered.
-*/
-export function evaluateDerivedReferenceGraph(
+// Obtain the individual decisions first. A disconnect can still fall back to
+// local evaluation here without publishing partial progress or findings.
+export async function runDerivedGraphCheck(
   config: ResolvedLiminaConfig,
-  data: DerivedReferenceGraphData,
   options: RunGraphCheckImplOptions,
-  readView: TaskReadView | undefined,
-): DerivedGraphCheckResult {
+  preflight: LiminaPreflightManager,
+  canCache: boolean,
+  capture?: CaptureTaskReadView,
+): Promise<boolean | undefined> {
+  const checkId = randomUUID();
+  const snapshotId = preflight.daemonSnapshotId;
+  const request = (subtaskId: GraphRuleId) =>
+    requestGovernanceRule<DerivedReferenceGraphData>({
+      cache: canCache,
+      checkId,
+      snapshotId,
+      subtaskId,
+      taskId: 'graph:check',
+    });
+
+  const routes = await request('graph:routes');
+  if (!routes) return undefined;
+  // Once a miss supplies the graph, independent requests can share it.
+  // A cached route alone does not seed the session's payload cache.
+  const pendingReferences = request('graph:project-references');
+  if (routes.kind === 'skip') await pendingReferences;
+  const [references, completeness] = await Promise.all([
+    pendingReferences,
+    request('graph:reference-completeness'),
+  ]);
+  if (!references || !completeness) return undefined;
+  let graph: DerivedReferenceGraphData | undefined;
+  let projects: number | undefined;
+  for (const delivery of [routes, references, completeness]) {
+    if (
+      !haveSameVersions(delivery.versions, routes.versions) ||
+      delivery.dataVersion !== routes.dataVersion
+    )
+      return undefined;
+    if (delivery.kind === 'execute') graph = delivery.payload;
+    const count =
+      delivery.kind === 'skip'
+        ? delivery.summary?.projects
+        : delivery.payload?.nodes.length;
+    if (count === undefined || (projects !== undefined && projects !== count))
+      return undefined;
+    projects = count;
+  }
+  if (projects === undefined) return undefined;
+  const readView = capture?.(preflight);
   readView?.assertCurrent();
   const findings: GraphFinding[] = [];
   const checks = createCheckCounter();
@@ -168,159 +207,173 @@ export function evaluateDerivedReferenceGraph(
     () => checks.value,
     { plannedItems: GRAPH_CHECK_ITEM_NAMES, progress: options.progress },
   );
-  const projectPaths = [...data.nodes];
-  const nodeSet = new Set(data.nodes);
-  const projectCheckerNamesByPath = new Map(Object.entries(data.nodeCheckers));
-  const rules = normalizeGraphRules({
-    config,
-    findings,
-    packages: [],
-    projectPaths,
-    solutionConfigPaths: new Set(data.solutionNodes),
-    sourceConfigPaths: data.nodes,
+  const nodeSet = new Set(graph?.nodes);
+  const projectCheckerNamesByPath = new Map(
+    Object.entries(graph?.nodeCheckers ?? {}),
+  );
+  const receipts: (() => Promise<boolean>)[] = [];
+  function phase(
+    delivery: GraphRuleDelivery,
+    name: string,
+    unit: LiminaCheckItemUnit,
+    evaluate: (data: DerivedReferenceGraphData) => void,
+  ): void {
+    checkItems.start(name);
+    if (delivery.kind === 'skip') {
+      checks.add(delivery.summary.checks);
+    } else {
+      const before = checks.value;
+      const issuesBefore = findings.length;
+      evaluate(delivery.payload);
+      const isPassed = findings.length === issuesBefore;
+      const count = checks.value - before;
+      receipts.push(() =>
+        delivery.report({
+          status: isPassed ? 'ok' : 'error',
+          summary: isPassed ? { checks: count, projects } : undefined,
+        }),
+      );
+    }
+    checkItems.record(name, { unit });
+  }
+
+  phase(routes, 'source graph routes', 'projects', (data) => {
+    const routeDiagnostics = data.routeDiagnostics ?? [];
+    for (const diagnostic of routeDiagnostics) {
+      const filePath = diagnostic.filePath ?? config.configPath;
+      findings.push({
+        checkerName: diagnostic.checkerName,
+        code: LIMINA_CHECK_ISSUE_CODES.graphConfigInvalid,
+        evidence: [{ label: 'checker', value: diagnostic.checkerName }],
+        facts: {
+          configPath: config.configPath,
+          kind: 'route',
+        },
+        filePath,
+        locations: [{ filePath, label: 'checker graph route' }],
+        presentation: {
+          detailLines: [...diagnostic.detailLines],
+          reason: diagnostic.reason,
+          title: diagnostic.title,
+        },
+        task: 'graph:check',
+      } satisfies GraphConfigInvalidFinding);
+    }
+    checks.add(data.nodes.length);
   });
 
-  const routeBefore = checks.value;
-  checkItems.start('source graph routes');
-  const routeDiagnostics = data.routeDiagnostics ?? [];
-  for (const diagnostic of routeDiagnostics) {
-    const filePath = diagnostic.filePath ?? config.configPath;
-    findings.push({
-      checkerName: diagnostic.checkerName,
-      code: LIMINA_CHECK_ISSUE_CODES.graphConfigInvalid,
-      evidence: [{ label: 'checker', value: diagnostic.checkerName }],
-      facts: {
-        configPath: config.configPath,
-        kind: 'route',
-      },
-      filePath,
-      locations: [{ filePath, label: 'checker graph route' }],
-      presentation: {
-        detailLines: [...diagnostic.detailLines],
-        reason: diagnostic.reason,
-        title: diagnostic.title,
-      },
-      task: 'graph:check',
-    } satisfies GraphConfigInvalidFinding);
-  }
-  checks.add(projectPaths.length);
-  checkItems.record('source graph routes', { unit: 'projects' });
-  const routes = checks.value - routeBefore;
+  phase(references, 'project references', 'checks', (data) => {
+    const rules = normalizeGraphRules({
+      config,
+      findings,
+      packages: [],
+      projectPaths: [...data.nodes],
+      solutionConfigPaths: new Set(data.solutionNodes),
+      sourceConfigPaths: data.nodes,
+    });
+    if (rules.rules.length > 0) {
+      for (const edge of data.edges) {
+        if (!nodeSet.has(edge.to)) continue;
+        checks.add();
+        for (const rule of getDeniedReferenceRules(rules, edge.from, edge.to)) {
+          findings.push(
+            createDeniedProjectReferenceFinding(
+              {
+                config,
+                project: { configPath: edge.from },
+                projectCheckerNamesByPath,
+              },
+              edge.to,
+              rule,
+            ),
+          );
+        }
+      }
+    }
+  });
 
-  const referenceBefore = checks.value;
-  checkItems.start('project references');
-  if (rules.rules.length > 0) {
-    for (const edge of data.edges) {
-      if (!nodeSet.has(edge.to)) continue;
-      checks.add();
-      for (const rule of getDeniedReferenceRules(rules, edge.from, edge.to)) {
-        findings.push(
-          createDeniedProjectReferenceFinding(
-            {
-              config,
-              project: { configPath: edge.from },
-              projectCheckerNamesByPath,
-            },
-            edge.to,
-            rule,
-          ),
+  phase(completeness, 'reference completeness', 'references', (data) => {
+    const nodePackages = data.nodePackages;
+    const packages = data.packages;
+    if (nodePackages !== undefined && packages !== undefined) {
+      for (const edge of data.edges) {
+        if (edge.requiresPackageDeclaration !== true || !nodeSet.has(edge.to)) {
+          continue;
+        }
+        const sourceDirectory = nodePackages[edge.from];
+        if (sourceDirectory === undefined) continue;
+        const sourcePackage = packages[sourceDirectory];
+        if (sourcePackage === undefined) continue;
+        checks.add();
+        const targetDirectory = nodePackages[edge.to];
+        if (
+          targetDirectory === undefined ||
+          targetDirectory === sourceDirectory
+        ) {
+          continue;
+        }
+        const targetPackage = packages[targetDirectory];
+        if (targetPackage === undefined) continue;
+        const checkerName = getProjectCheckerName(
+          projectCheckerNamesByPath,
+          edge.from,
         );
+        if (!sourcePackage.name) {
+          addNamelessPackageFinding({
+            checkerName,
+            config,
+            findings,
+            from: edge.from,
+            packageManifestPath: sourcePackage.manifestPath,
+            packageRole: 'referencing',
+            to: edge.to,
+          });
+        } else if (!targetPackage.name) {
+          addNamelessPackageFinding({
+            checkerName,
+            config,
+            findings,
+            from: edge.from,
+            packageManifestPath: targetPackage.manifestPath,
+            packageRole: 'referenced',
+            to: edge.to,
+          });
+        } else if (
+          !sourcePackage.declaredDependencies.includes(targetPackage.name)
+        ) {
+          addUndeclaredWorkspaceDependencyFinding({
+            checkerName,
+            config,
+            findings,
+            from: edge.from,
+            packageManifestPath: sourcePackage.manifestPath,
+            referencedPackageName: targetPackage.name,
+            referencingPackageName: sourcePackage.name,
+            to: edge.to,
+          });
+        }
       }
     }
-  }
-  checkItems.record('project references', { unit: 'checks' });
-  const references = checks.value - referenceBefore;
+  });
 
-  const completenessBefore = checks.value;
-  checkItems.start('reference completeness');
-  const nodePackages = data.nodePackages;
-  const packages = data.packages;
-  if (nodePackages !== undefined && packages !== undefined) {
-    for (const edge of data.edges) {
-      if (edge.requiresPackageDeclaration !== true || !nodeSet.has(edge.to)) {
-        continue;
-      }
-      const sourceDirectory = nodePackages[edge.from];
-      if (sourceDirectory === undefined) continue;
-      const sourcePackage = packages[sourceDirectory];
-      if (sourcePackage === undefined) continue;
-      checks.add();
-      const targetDirectory = nodePackages[edge.to];
-      if (
-        targetDirectory === undefined ||
-        targetDirectory === sourceDirectory
-      ) {
-        continue;
-      }
-      const targetPackage = packages[targetDirectory];
-      if (targetPackage === undefined) continue;
-      const checkerName = getProjectCheckerName(
-        projectCheckerNamesByPath,
-        edge.from,
-      );
-      if (!sourcePackage.name) {
-        addNamelessPackageFinding({
-          checkerName,
-          config,
-          findings,
-          from: edge.from,
-          packageManifestPath: sourcePackage.manifestPath,
-          packageRole: 'referencing',
-          to: edge.to,
-        });
-      } else if (!targetPackage.name) {
-        addNamelessPackageFinding({
-          checkerName,
-          config,
-          findings,
-          from: edge.from,
-          packageManifestPath: targetPackage.manifestPath,
-          packageRole: 'referenced',
-          to: edge.to,
-        });
-      } else if (
-        !sourcePackage.declaredDependencies.includes(targetPackage.name)
-      ) {
-        addUndeclaredWorkspaceDependencyFinding({
-          checkerName,
-          config,
-          findings,
-          from: edge.from,
-          packageManifestPath: sourcePackage.manifestPath,
-          referencedPackageName: targetPackage.name,
-          referencingPackageName: sourcePackage.name,
-          to: edge.to,
-        });
-      }
-    }
-  }
-  checkItems.record('reference completeness', { unit: 'references' });
-  const completeness = checks.value - completenessBefore;
-
-  const total = projectPaths.length;
-  recordGraphCheckProjects(total, 0, total);
+  const reused = graph === undefined ? projects : 0;
+  recordGraphCheckProjects(projects, reused, projects - reused);
   reportGovernanceWork(options, {
-    checked: total,
-    reused: 0,
+    checked: projects - reused,
+    reused,
     unit: 'project',
   });
-  const isPassed = isFinishGraphCheck({
-    checkItems,
-    checks,
-    config,
-    findings,
-    options,
-    projectPaths,
-    readView,
-  });
-  return {
-    passed: isPassed,
-    summary: isPassed
-      ? {
-          checks: routes + references + completeness,
-          phaseChecks: { completeness, references, routes },
-          projects: total,
-        }
-      : undefined,
-  };
+  const isPassed = isFinishGraphCheck(
+    {
+      checkItems,
+      checks,
+      config,
+      findings,
+      options,
+      readView,
+    },
+    projects,
+  );
+  await Promise.all(receipts.map((report) => report()));
+  return isPassed;
 }

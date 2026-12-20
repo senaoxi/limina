@@ -1,3 +1,4 @@
+import { requestSignal } from '#utils/request-signal';
 import { resolveRootBlocker } from './execution-results';
 import { joinRunning, settleOneRunning } from './scheduler-settlement';
 import { finishSynthetic, startTask } from './scheduler-tasks';
@@ -177,6 +178,7 @@ async function isProcessPendingTasks(
 ): Promise<boolean> {
   let isProgressed = false;
   for (const task of getPendingTasks(context)) {
+    requestSignal()?.throwIfAborted();
     const isTaskProgressed = await isProcessTaskCandidate({ context, task });
     isProgressed = isTaskProgressed || isProgressed;
   }
@@ -209,6 +211,7 @@ function assertResolvedState(options: {
 }
 
 function openNextGeneration(context: SchedulerContext): void {
+  requestSignal()?.throwIfAborted();
   context.controller.startNextGeneration();
   context.options.checkRunRecorder?.trace?.generationStarted(
     context.controller.generation,
@@ -241,6 +244,7 @@ function hasSchedulerWork(context: SchedulerContext): boolean {
 
 async function runSchedulerLoop(context: SchedulerContext): Promise<void> {
   while (hasSchedulerWork(context)) {
+    requestSignal()?.throwIfAborted();
     if (context.infrastructureError !== undefined) return;
     await runSchedulerIteration(context);
   }
@@ -259,6 +263,7 @@ async function finishInfrastructureFailure(
   context: SchedulerContext,
 ): Promise<void> {
   await joinRunning(context);
+  requestSignal()?.throwIfAborted();
   if (context.pendingGenerationAdvance) openNextGeneration(context);
   throw context.infrastructureError;
 }

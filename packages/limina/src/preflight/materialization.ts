@@ -199,6 +199,7 @@ export async function materializePreparedGraphArtifacts(
   namespace: LiminaArtifactNamespace,
   graph: PreparedTsconfigGraph,
   metrics?: AnalysisMetricsRecorder,
+  wasApplied?: boolean,
 ): Promise<'materialized' | 'needs-replan'> {
   const replan = async (): Promise<never> => {
     throw new RemoteMaterializationReplanRequired();
@@ -214,6 +215,7 @@ export async function materializePreparedGraphArtifacts(
       );
     }
     await materializeGeneratedArtifactPlan(namespace, graph.artifactPlan, {
+      wasApplied,
       metrics,
       replan,
     });

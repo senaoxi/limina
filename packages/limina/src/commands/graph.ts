@@ -1,4 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { requestSignal } from '#utils/request-signal';
 import type { DependencyGraphDocument } from '../dependency-graph/runner';
 import {
   type RunGraphCheckOptions,
@@ -36,6 +37,7 @@ export async function isRunGraphPrepare(
     try {
       return await isExecuteGraphPrepareCommand(context);
     } catch (error) {
+      requestSignal()?.throwIfAborted();
       return handleGraphPrepareCommandError(context, error);
     }
   });
@@ -53,6 +55,7 @@ export async function isRunGraphCheck(
     try {
       return await isExecuteGraphCheckCommand(context);
     } catch (error) {
+      requestSignal()?.throwIfAborted();
       return isHandleGraphCheckCommandError(context, error);
     }
   });

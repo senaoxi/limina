@@ -22,6 +22,7 @@ import { effectiveConfigVersion } from '../config/analysis-version';
 import { receiveConfig } from '../config/transfer';
 import { DaemonComputeService } from '../daemon/compute-service';
 import { endpoint } from '../daemon/endpoint';
+import { captureStamps } from '../daemon/governance-data';
 import {
   publicationChunk,
   publicationForTransfer,
@@ -30,6 +31,11 @@ import {
 import { WorkspaceSession } from '../daemon/session';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { publishDetachedAnalysisCache } from '../preflight/analysis-cache-store';
+import {
+  coverageRule,
+  graphRule,
+  graphSuccess,
+} from './helpers/daemon-governance';
 import { createFixturePathResolver } from './helpers/path';
 
 const roots: string[] = [];
@@ -665,8 +671,13 @@ it.each([
         );
         expect(plan.metrics, domain).toMatchObject({
           visited: 3,
-          collected: shouldForce ? 3 : collected,
-          adopted: shouldForce ? 0 : 3 - collected,
+          // Idle prewarm precomputes source facts only; graph open-facts stays on-demand.
+          ...(domain === 'source'
+            ? {
+                adopted: shouldForce ? 0 : 3 - collected,
+                collected: shouldForce ? 3 : collected,
+              }
+            : { adopted: 0 }),
         });
         const page = service.readFactPage({ ...plan, offset: 0 });
         for (const facts of [...page.graphFacts, ...page.sourceFacts]) {
@@ -1066,4 +1077,421 @@ it('pages large publications under the current lease and rejects truncated or co
   expect(() =>
     service.readPublication({ snapshotId, digests: [digest], offset: 0 }),
   ).toThrow('Unavailable');
+});
+
+function sumMetric(
+  metrics: readonly { key: string; value: number }[] | undefined,
+  key: string,
+): number {
+  return (
+    metrics
+      ?.filter((entry) => entry.key === key)
+      .reduce((total, entry) => total + entry.value, 0) ?? 0
+  );
+}
+
+it('caches prewarmed complete snapshots and derived graphs without skipping publishable prepares', async () => {
+  delete process.env.LIMINA_DAEMON_PREWARM;
+  process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '30';
+  const { configBuffer, configHash, file, root, service, session } =
+    await createServiceFixture({ chain: true });
+  expect(configHash.startsWith('unqualified:')).toBe(false);
+  const recordChange = session.recordChange.bind(session);
+  vi.spyOn(session, 'recordChange').mockImplementation(() => {});
+  const signal = new AbortController().signal;
+  const fullCapabilities = [
+    'checker:build',
+    'graph:check',
+    'proof:check',
+    'source:check',
+  ] as const;
+
+  await service.bindWorkspace(
+    { config: configBuffer, configHash, rootDir: endpoint(root).root },
+    signal,
+  );
+  const initial = await service.prepare(
+    {
+      canPublish: false,
+      config: configBuffer,
+      force: false,
+      profile: false,
+      purpose: 'complete',
+      subscriptionCapabilities: [...fullCapabilities],
+    },
+    signal,
+  );
+  service.releaseSnapshot(initial.snapshotId);
+
+  service.admitCommand(vi.fn());
+  const firstGraph = await service.requestGovernanceTask(
+    { ...graphRule('firstGraph'), profile: true },
+    signal,
+  );
+  expect(firstGraph.kind).toBe('execute');
+  expect(
+    sumMetric(firstGraph.telemetry?.metrics, 'daemon.prepare.reused'),
+  ).toBe(1);
+  expect(
+    service.reportGovernanceTask(graphSuccess('firstGraph', firstGraph)),
+  ).toBe(true);
+  expect(service.beginFinish()).toBe(true);
+  service.endCommand(true);
+
+  writeFileSync(
+    file('packages', 'c', 'src', 'local.ts'),
+    'export const value: number = 2;\n',
+  );
+  recordChange(file('packages', 'c', 'src', 'local.ts'));
+  await waitForIdle(service);
+  expect(service.status()).toMatchObject({
+    activeHandles: 0,
+    prewarm: { active: false, completed: 1 },
+  });
+  expect(existsSync(file('.limina', 'manifest.json'))).toBe(false);
+  expect(existsSync(file('.limina', 'cache', 'analysis-v2'))).toBe(false);
+
+  const skippedGraph = await service.requestGovernanceTask(
+    { ...graphRule('skippedGraph'), profile: true },
+    signal,
+  );
+  expect(skippedGraph).toMatchObject({
+    dataVersion: firstGraph.dataVersion,
+    versions: firstGraph.versions,
+    kind: 'skip',
+  });
+
+  const owners = await service.readGovernanceData(
+    { kind: 'region-file-owners', checkId: 'owners', profile: true },
+    signal,
+  );
+  expect(owners.payload).toHaveProperty('ownersByFile');
+  expect(owners.telemetry).toBeUndefined();
+
+  const proof = await service.requestGovernanceTask(
+    { ...coverageRule('proof'), profile: true },
+    signal,
+  );
+  expect(proof.kind).toBe('execute');
+  expect(sumMetric(proof.telemetry?.metrics, 'daemon.prepare.reused')).toBe(1);
+
+  const readOnlyWarm = await service.prepare(
+    {
+      canPublish: false,
+      config: configBuffer,
+      force: false,
+      profile: true,
+      purpose: 'complete',
+      subscriptionCapabilities: [...fullCapabilities],
+    },
+    signal,
+  );
+  expect(
+    sumMetric(readOnlyWarm.telemetry?.metrics, 'daemon.prepare.reused'),
+  ).toBe(1);
+  service.releaseSnapshot(readOnlyWarm.snapshotId);
+
+  const publishable = await service.prepare(
+    {
+      canPublish: true,
+      config: configBuffer,
+      force: false,
+      profile: true,
+      purpose: 'complete',
+      subscriptionCapabilities: [...fullCapabilities],
+    },
+    signal,
+  );
+  expect(
+    sumMetric(publishable.telemetry?.metrics, 'daemon.prepare.reused'),
+  ).toBe(0);
+  expect(publishable.cachePublication?.kind).toBe('write');
+  expect(
+    sumMetric(publishable.telemetry?.metrics, 'daemon.locked-projects.reused'),
+  ).toBe(3);
+  expect(
+    sumMetric(publishable.telemetry?.metrics, 'graph.locked-projects.pending'),
+  ).toBe(0);
+  service.releaseSnapshot(publishable.snapshotId);
+
+  writeFileSync(
+    file('packages', 'a', 'src', 'index.ts'),
+    'export const value: number = 1;\n',
+  );
+  recordChange(file('packages', 'a', 'src', 'index.ts'));
+  await waitForIdle(service);
+  expect(service.status().prewarm).toMatchObject({
+    active: false,
+    completed: 2,
+  });
+
+  const changedGraph = await service.requestGovernanceTask(
+    graphRule('changedGraph'),
+    signal,
+  );
+  expect(changedGraph.kind).toBe('execute');
+  expect(changedGraph.dataVersion).not.toBe(firstGraph.dataVersion);
+  expect(service.status().activeHandles).toBe(0);
+});
+
+it('isolates resident owners and locked-project slots across full prepare and standalone graph checks', async () => {
+  process.env.LIMINA_DAEMON_PREWARM = 'false';
+  const { configBuffer, configHash, file, root, service, session } =
+    await createServiceFixture({ chain: true });
+  // Deliver file notifications synchronously so late OS fs.watch duplicates do
+  // not bump generation mid-request and discard a freshly committed owner row.
+  const recordChange = session.recordChange.bind(session);
+  vi.spyOn(session, 'recordChange').mockImplementation(() => {});
+  const signal = new AbortController().signal;
+  const fullCapabilities = [
+    'checker:build',
+    'graph:check',
+    'proof:check',
+    'source:check',
+  ] as const;
+
+  await service.bindWorkspace(
+    { config: configBuffer, configHash, rootDir: endpoint(root).root },
+    signal,
+  );
+  const initial = await service.prepare(
+    {
+      canPublish: false,
+      config: configBuffer,
+      force: false,
+      profile: false,
+      purpose: 'complete',
+      subscriptionCapabilities: [...fullCapabilities],
+    },
+    signal,
+  );
+  service.releaseSnapshot(initial.snapshotId);
+
+  writeFileSync(
+    file('packages', 'c', 'src', 'local.ts'),
+    'export const value: number = 2;\n',
+  );
+  recordChange(file('packages', 'c', 'src', 'local.ts'));
+
+  const standaloneGraph = await service.requestGovernanceTask(
+    { ...graphRule('standaloneGraph'), profile: true },
+    signal,
+  );
+  expect(standaloneGraph.kind).toBe('execute');
+  expect(
+    sumMetric(
+      standaloneGraph.telemetry?.metrics,
+      'daemon.locked-projects.reused',
+    ),
+  ).toBe(2);
+  expect(
+    sumMetric(
+      standaloneGraph.telemetry?.metrics,
+      'graph.locked-projects.pending',
+    ),
+  ).toBe(1);
+
+  const fullAfterGraph = await service.prepare(
+    {
+      canPublish: false,
+      config: configBuffer,
+      force: false,
+      profile: true,
+      purpose: 'complete',
+      subscriptionCapabilities: [...fullCapabilities],
+    },
+    signal,
+  );
+  expect(
+    sumMetric(
+      fullAfterGraph.telemetry?.metrics,
+      'daemon.locked-projects.reused',
+    ),
+  ).toBe(3);
+  expect(
+    sumMetric(
+      fullAfterGraph.telemetry?.metrics,
+      'graph.locked-projects.pending',
+    ),
+  ).toBe(0);
+  service.releaseSnapshot(fullAfterGraph.snapshotId);
+
+  // Proof-only subscriptions omit runtime-only facts and stay in a separate slot.
+  const proofOnly = await service.prepare(
+    {
+      canPublish: false,
+      config: configBuffer,
+      force: false,
+      profile: true,
+      purpose: 'complete',
+      subscriptionCapabilities: ['proof:check'],
+    },
+    signal,
+  );
+  expect(
+    sumMetric(proofOnly.telemetry?.metrics, 'daemon.locked-projects.reused'),
+  ).toBe(0);
+  expect(
+    sumMetric(proofOnly.telemetry?.metrics, 'graph.locked-projects.pending'),
+  ).toBe(3);
+  service.releaseSnapshot(proofOnly.snapshotId);
+
+  // Body-only edits take the derived-graph fast path without re-running full
+  // graph preparation, while a declaration-changing edit still reuses
+  // `graph:prepare`'s un-evicted locked-project rows across `proof:check`.
+  writeFileSync(
+    file('packages', 'c', 'src', 'local.ts'),
+    'export const value: number = 3;\n',
+  );
+  recordChange(file('packages', 'c', 'src', 'local.ts'));
+  const fastStandalone = await service.requestGovernanceTask(
+    { ...graphRule('fastStandalone'), profile: true },
+    signal,
+  );
+  expect(
+    sumMetric(
+      fastStandalone.telemetry?.metrics,
+      'daemon.derived-graph.fast-path',
+    ),
+  ).toBe(1);
+
+  writeFileSync(
+    file('packages', 'c', 'src', 'local.ts'),
+    'export const value: number = 3;\nexport const extra: number = 4;\n',
+  );
+  recordChange(file('packages', 'c', 'src', 'local.ts'));
+  const standaloneAgain = await service.requestGovernanceTask(
+    { ...graphRule('standaloneAgain'), profile: true },
+    signal,
+  );
+  expect(
+    sumMetric(
+      standaloneAgain.telemetry?.metrics,
+      'daemon.locked-projects.reused',
+    ),
+  ).toBe(2);
+  expect(
+    sumMetric(
+      standaloneAgain.telemetry?.metrics,
+      'graph.locked-projects.pending',
+    ),
+  ).toBe(1);
+});
+
+it('arms idle prewarm from standalone governance checks without narrowing an existing binding', async () => {
+  delete process.env.LIMINA_DAEMON_PREWARM;
+  process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '30';
+  const { configBuffer, configHash, file, root, service, session } =
+    await createServiceFixture({ chain: true });
+  const recordChange = session.recordChange.bind(session);
+  vi.spyOn(session, 'recordChange').mockImplementation(() => {});
+  const signal = new AbortController().signal;
+
+  await service.bindWorkspace(
+    { config: configBuffer, configHash, rootDir: endpoint(root).root },
+    signal,
+  );
+  await service.requestGovernanceTask(
+    { ...graphRule('query-9'), cache: false },
+    signal,
+  );
+  expect(service.status().prewarm.bound).toBe(false);
+
+  writeFileSync(
+    file('packages', 'c', 'src', 'local.ts'),
+    'export const value: number = 10;\n',
+  );
+  recordChange(file('packages', 'c', 'src', 'local.ts'));
+  service.admitCommand(vi.fn());
+  const first = await service.requestGovernanceTask(graphRule('first'), signal);
+  expect(first.kind).toBe('execute');
+  expect(service.reportGovernanceTask(graphSuccess('first', first))).toBe(true);
+  expect(service.beginFinish()).toBe(true);
+  service.endCommand(true);
+  expect(service.status().prewarm.bound).toBe(true);
+
+  writeFileSync(
+    file('packages', 'c', 'src', 'local.ts'),
+    'export const value: number = 2;\n',
+  );
+  recordChange(file('packages', 'c', 'src', 'local.ts'));
+  await waitForIdle(service);
+  expect(service.status().prewarm).toMatchObject({
+    active: false,
+    completed: 1,
+  });
+  expect(
+    await service.requestGovernanceTask(
+      { ...graphRule('query-11'), profile: true },
+      signal,
+    ),
+  ).toMatchObject({
+    dataVersion: first.dataVersion,
+    versions: first.versions,
+    kind: 'skip',
+  });
+
+  // A wider foreground prepare binding must not be narrowed by a standalone check.
+  const fullCapabilities = [
+    'checker:build',
+    'graph:check',
+    'proof:check',
+    'source:check',
+  ] as const;
+  const prepared = await service.prepare(
+    {
+      canPublish: false,
+      config: configBuffer,
+      force: false,
+      profile: false,
+      purpose: 'complete',
+      subscriptionCapabilities: [...fullCapabilities],
+    },
+    signal,
+  );
+  service.releaseSnapshot(prepared.snapshotId);
+
+  process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '60000';
+  writeFileSync(
+    file('packages', 'c', 'src', 'local.ts'),
+    'export const value: number = 3;\n',
+  );
+  recordChange(file('packages', 'c', 'src', 'local.ts'));
+  await service.requestGovernanceTask(graphRule('query-12'), signal);
+
+  process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '30';
+  writeFileSync(
+    file('packages', 'c', 'src', 'local.ts'),
+    'export const value: number = 4;\n',
+  );
+  recordChange(file('packages', 'c', 'src', 'local.ts'));
+  await waitForIdle(service);
+  expect(service.status().prewarm.completed).toBe(2);
+
+  const reusedFull = await service.prepare(
+    {
+      canPublish: false,
+      config: configBuffer,
+      force: false,
+      profile: true,
+      purpose: 'complete',
+      subscriptionCapabilities: [...fullCapabilities],
+    },
+    signal,
+  );
+  expect(
+    sumMetric(reusedFull.telemetry?.metrics, 'daemon.prepare.reused'),
+  ).toBe(1);
+  service.releaseSnapshot(reusedFull.snapshotId);
+
+  // captureStamps reuses matching directory entry digests and updates on additions.
+  const sourceDirectory = file('packages', 'c', 'src');
+  const firstStamps = captureStamps([sourceDirectory]);
+  expect(
+    captureStamps([sourceDirectory], firstStamps).get(sourceDirectory),
+  ).toBe(firstStamps.get(sourceDirectory));
+  writeFileSync(file('packages', 'c', 'src', 'extra.ts'), 'export {};\n');
+  expect(
+    captureStamps([sourceDirectory], firstStamps).get(sourceDirectory),
+  ).not.toBe(firstStamps.get(sourceDirectory));
 });

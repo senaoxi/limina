@@ -13,16 +13,18 @@ export const occurrenceSchema: z.ZodType<unknown> = z.object({
       end: z.number(),
     })
     .optional(),
-  filePath: text,
+  // Match finalizeImportRecords so a restored record keeps its Source digest
+  // without sorting every import before hashing.
   domain: text,
+  filePath: text,
   kind: text,
   line: z.number(),
-  specifier: text,
   locator: z.object({
     occurrence: z.number(),
-    sourceStart: z.number(),
     sourceEnd: z.number(),
+    sourceStart: z.number(),
   }),
+  specifier: text,
   configurationSource: z
     .object({
       configPath: text,

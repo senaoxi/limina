@@ -231,6 +231,15 @@ async function dispatchComputeMessage(options: {
   socket: Socket;
 }): Promise<void> {
   const { controller, message, ownedSnapshots, socket } = options;
+  if (message.kind !== 'release-snapshot' && !computeService.isCommandRunning) {
+    if ('id' in message && socket.writable)
+      options.respond({
+        id: message.id,
+        kind: 'failed',
+        message: 'Governance has already stopped.',
+      });
+    return;
+  }
   if (message.kind === 'prepare') {
     await handlePrepare({
       id: message.id,
@@ -270,39 +279,29 @@ async function dispatchComputeMessage(options: {
         reply({ id: message.id, kind: 'workspace-validated' });
         break;
       }
+      case 'read-governance-data': {
+        const response = await computeService.readGovernanceData(
+          message.request,
+          controller.signal,
+        );
+        reply({ id: message.id, kind: 'governance-data', response });
+        break;
+      }
       case 'request-governance-task': {
+        if (message.id !== message.request.requestId)
+          throw new Error('Mismatched governance request ID.');
         const response = await computeService.requestGovernanceTask(
           message.request,
           controller.signal,
         );
-        if (response.kind === 'skip') {
-          reply({
-            dataVersion: response.dataVersion,
-            id: message.id,
-            kind: 'governance-task-skip',
-            ...(response.summary !== undefined && {
-              summary: response.summary,
-            }),
-            ...(response.telemetry !== undefined && {
-              telemetry: response.telemetry,
-            }),
-          });
-        } else {
-          reply({
-            dataVersion: response.dataVersion,
-            id: message.id,
-            kind: 'governance-task-execute',
-            ...(response.payload !== undefined && {
-              payload: response.payload,
-            }),
-            ...(response.reuseClientData !== undefined && {
-              reuseClientData: response.reuseClientData,
-            }),
-            ...(response.telemetry !== undefined && {
-              telemetry: response.telemetry,
-            }),
-          });
-        }
+        reply({
+          id: message.id,
+          kind:
+            response.kind === 'skip'
+              ? 'governance-task-skip'
+              : 'governance-task-execute',
+          response,
+        });
         break;
       }
       case 'report-governance-task': {
@@ -398,7 +397,7 @@ async function dispatchComputeMessage(options: {
 
 async function serve(socket: Socket) {
   socket.setTimeout(handshakeTimeoutMs, () => socket.destroy());
-  const input = messages(socket);
+  const input = messages(socket.iterator({ destroyOnReturn: false }));
   const hello = (await input.next()).value;
   if (
     hello?.kind !== 'hello' ||
@@ -471,9 +470,37 @@ async function serve(socket: Socket) {
           'us',
           queueUs,
         );
+        computeService.admitCommand((files) => {
+          if (socket.writable)
+            send(socket, { kind: 'workspace-changed', files });
+        });
         admissionReply.reply({ id: admission.id, kind: 'admitted' });
         for await (const message of input) {
           const { profile, reply } = prepareReply(socket, message);
+          // A framework that requires the caller environment stops remote
+          // compute. The client still owns the permit while it finishes locally.
+          if (message.kind === 'begin-finish') {
+            if (socket.writable)
+              reply(
+                computeService.beginFinish()
+                  ? { kind: 'finish-approved', id: message.id }
+                  : {
+                      kind: 'failed',
+                      id: message.id,
+                      message: 'Governance has already stopped.',
+                    },
+              );
+            continue;
+          }
+          if (message.kind === 'end-command') {
+            computeService.endCommand(
+              message.published && !controller.signal.aborted,
+              message.exportPaths,
+            );
+            if (socket.writable)
+              reply({ kind: 'command-ended', id: message.id });
+            break;
+          }
           if (!controller.signal.aborted) {
             const dispatch = () =>
               missingCallerEnvironment.run(
@@ -499,6 +526,7 @@ async function serve(socket: Socket) {
             reply({ kind: 'foreground-required', id: message.id });
         }
       } finally {
+        computeService.endCommand(false);
         for (const snapshotId of ownedSnapshots) {
           computeService.releaseSnapshot(snapshotId, true);
         }

@@ -1,29 +1,22 @@
-import { isSourceKnipEnabled } from '#config/runner';
-import {
-  collectGeneratedSourceConfigPaths,
-  collectGovernedSourceConfigPaths,
-  type GeneratedTsconfigGraphResult,
-} from '#core/build-graph/runner';
+import { readJsonConfig } from '#core/tsconfig/actions';
 import {
   compareCodeUnits,
   uniqueCodeUnitSortedStrings as uniqueSortedStrings,
 } from '#utils/collections';
-import { digestFile } from '#utils/file-digest';
 import {
   isInsideNodeModules,
   isPathInsideDirectory,
   normalizeAbsolutePath,
 } from '#utils/path';
-import { preparePhysicalPathBatch } from '#utils/physical-file-identity';
 import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, readdirSync, statSync } from 'node:fs';
 import path from 'pathe';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { prepareSourceProjectEntries } from '../core/facts/source-projects';
+import { createUnitByProjectPath } from '../core/project-dependencies/project-alignment';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import type { WorkspaceRegionPathIndex } from '../core/workspace/validated-context';
-import { createCheckCounter } from '../execution/stats';
 import {
   computeWorkspaceDigest,
   hashGovernanceInput,
@@ -32,25 +25,30 @@ import {
   sourceImportDigest,
   type SourceImportInput,
 } from '../governance/source-imports';
-import { collectProofCoverageData } from '../proof/daemon-proof-check';
-import type { SourceFinding } from '../source-check/findings';
 import {
-  getRootKnipConfigPath,
-  readRootKnipConfigDigest,
-} from '../source-check/knip/root-config';
+  computeSourceImportPolicyDigests,
+  createGeneratedGraphPathAliases,
+  sourceConfigPaths,
+} from '../governance/source-inputs';
+import type { GovernanceInput } from '../governance/subscriptions';
+import { collectProofCoverageData } from '../proof/daemon-proof-check';
+import { collectTsconfigOverlap } from '../source-check/governance-overlap-findings';
+import { getRootKnipConfigPath } from '../source-check/knip/root-config';
 import { collectKnipConfigClosure } from '../source-check/knip/routing';
 import { collectOwnerSourceModuleSets } from '../source-check/knip/unused';
-import { addSourceProjectOwnerProblems } from '../source-check/source-projects';
+import { collectSourceProjectOwners } from '../source-check/source-projects';
 import type { SourceProjectEntry } from '../source-check/source-types';
-import { addTsconfigGovernanceProblems } from '../source-check/tsconfig-governance';
+import { collectTsconfigGovernance } from '../source-check/tsconfig-governance-collection';
 import type { ComputedSnapshot } from './compute-service';
 import type { PrepareResponse } from './compute-snapshot';
 import type { FactMetrics } from './fact-manifest';
 import type {
-  ProofCoverageData,
+  DerivedReferenceGraphData,
+  SourceImportPolicyData,
   SourceKnipPlanData,
   SourceProjectManifestEntry,
   SourceProjectsManifestData,
+  SourceRoutesData,
 } from './protocol';
 import type { SnapshotFacts } from './snapshot-facts';
 
@@ -76,18 +74,9 @@ const lockfileNames = [
   'bun.lockb',
 ] as const;
 
-export interface CachedFileDigest {
-  readonly hash: string | undefined;
-  readonly stamp: string;
-}
-
 export interface CachedSourceProjectFacts {
   readonly digest: string;
   readonly imports: readonly SourceImportInput[];
-}
-
-export interface SourceProjectFactsRecord extends CachedSourceProjectFacts {
-  readonly configPath: string;
 }
 
 export function isTransientLiminaPath(normalized: string): boolean {
@@ -175,11 +164,14 @@ function directoryEntriesDigest(directory: string): string {
   return hash.digest('hex');
 }
 
-export function statStamp(filePath: string): string {
+export function statStamp(filePath: string, previous?: string): string {
   try {
     const stat = lstatSync(filePath, { bigint: true });
     if (stat.isDirectory()) {
-      return `d:${stat.dev}:${stat.ino}|${stat.mtimeNs}:${stat.ctimeNs}|${directoryEntriesDigest(filePath)}`;
+      const prefix = `d:${stat.dev}:${stat.ino}|${stat.mtimeNs}:${stat.ctimeNs}|`;
+      return previous?.startsWith(prefix)
+        ? previous
+        : `${prefix}${directoryEntriesDigest(filePath)}`;
     }
     if (stat.isSymbolicLink()) {
       const real = statSync(filePath, { bigint: true });
@@ -191,50 +183,83 @@ export function statStamp(filePath: string): string {
   }
 }
 
-export function captureStamps(files: Iterable<string>): Map<string, string> {
+export function captureStamps(
+  files: Iterable<string>,
+  previous?: ReadonlyMap<string, string>,
+): Map<string, string> {
   const stamps = new Map<string, string>();
   for (const file of files) {
     const normalized = normalizeAbsolutePath(file);
     if (!stamps.has(normalized)) {
-      stamps.set(normalized, statStamp(normalized));
+      stamps.set(normalized, statStamp(normalized, previous?.get(normalized)));
     }
   }
   return stamps;
 }
 
-export function areStampsCurrent(stamps: Map<string, string>): boolean {
+function isDirectoryStampCurrent(
+  directoryPath: string,
+  expected: string,
+  stamps: Map<string, string>,
+): boolean {
+  let stat;
+  try {
+    stat = lstatSync(directoryPath, { bigint: true });
+  } catch {
+    return false;
+  }
+  if (!stat.isDirectory()) return false;
+  const [expectedId, expectedTimes, expectedDigest] = expected.split('|', 3);
+  const currentId = `d:${stat.dev}:${stat.ino}`;
+  if (expectedId !== currentId) return false;
+  const currentTimes = `${stat.mtimeNs}:${stat.ctimeNs}`;
+  if (expectedTimes === currentTimes) return true;
+  let currentDigest;
+  try {
+    currentDigest = directoryEntriesDigest(directoryPath);
+  } catch {
+    return false;
+  }
+  if (currentDigest !== expectedDigest) return false;
+  // Only ignored entries (e.g. `.tsbuild` or `.limina`) updated mtime/ctime;
+  // refresh the fast-path timestamp while keeping the same directory digest.
+  stamps.set(directoryPath, `${currentId}|${currentTimes}|${currentDigest}`);
+  return true;
+}
+
+export function areStampsCurrent(
+  stamps: Map<string, string>,
+  excluded?: ReadonlySet<string>,
+): boolean {
   for (const [file, expected] of stamps) {
+    if (excluded?.has(file)) continue;
     if (expected.startsWith('d:')) {
-      let stat;
-      try {
-        stat = lstatSync(file, { bigint: true });
-      } catch {
-        return false;
-      }
-      if (!stat.isDirectory()) return false;
-      const [expectedId, expectedTimes, expectedDigest] = expected.split(
-        '|',
-        3,
-      );
-      const currentId = `d:${stat.dev}:${stat.ino}`;
-      if (expectedId !== currentId) return false;
-      const currentTimes = `${stat.mtimeNs}:${stat.ctimeNs}`;
-      if (expectedTimes === currentTimes) continue;
-      let currentDigest;
-      try {
-        currentDigest = directoryEntriesDigest(file);
-      } catch {
-        return false;
-      }
-      if (currentDigest !== expectedDigest) return false;
-      // Only ignored entries (e.g. `.tsbuild` or `.limina`) updated mtime/ctime;
-      // refresh the fast-path timestamp while keeping the same directory digest.
-      stamps.set(file, `${currentId}|${currentTimes}|${currentDigest}`);
+      if (!isDirectoryStampCurrent(file, expected, stamps)) return false;
       continue;
     }
     if (statStamp(file) !== expected) return false;
   }
   return true;
+}
+
+export function collectStaleFileStamps(
+  stamps: Map<string, string>,
+  isEligibleFile: (filePath: string) => boolean,
+  maxChangedFiles: number,
+): Map<string, string> | undefined {
+  const changed = new Map<string, string>();
+  for (const [file, expected] of stamps) {
+    if (expected.startsWith('d:')) {
+      if (!isDirectoryStampCurrent(file, expected, stamps)) return undefined;
+      continue;
+    }
+    const current = statStamp(file);
+    if (current === expected) continue;
+    if (!isEligibleFile(file) || !current.startsWith('f:')) return undefined;
+    changed.set(file, current);
+    if (changed.size > maxChangedFiles) return undefined;
+  }
+  return changed;
 }
 
 function addFilteredPath(target: Set<string>, rawPath: string): void {
@@ -244,68 +269,15 @@ function addFilteredPath(target: Set<string>, rawPath: string): void {
   }
 }
 
-function readCachedFileDigest(
-  file: string,
-  cache: Map<string, CachedFileDigest>,
-): string | undefined {
-  const normalized = normalizeAbsolutePath(file);
-  const stamp = statStamp(normalized);
-  if (stamp === 'missing' || stamp.startsWith('d:')) {
-    cache.delete(normalized);
-    return undefined;
-  }
-  const existing = cache.get(normalized);
-  if (existing !== undefined && existing.stamp === stamp) {
-    return existing.hash;
-  }
-  let hash: string | undefined;
-  try {
-    hash = digestFile(normalized).hash;
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      'code' in error &&
-      ['ENOENT', 'ENOTDIR'].includes(String(error.code))
-    ) {
-      cache.delete(normalized);
-      return undefined;
-    }
-    throw error;
-  }
-  cache.set(normalized, { hash, stamp });
-  return hash;
-}
-
-function computeSourceMembershipDigest(
-  checkers: unknown,
-  entries: readonly SourceProjectEntry[],
-): string {
-  return hashGovernanceInput({
-    checkers,
-    projects: entries.map(
-      ({ project, fileNames, companionFileNames, checkerNames }) => [
-        project.configPath,
-        project.resolverConfigPath,
-        project.configClosure,
-        project.fileNames,
-        project.ownedFileNames,
-        fileNames,
-        companionFileNames,
-        checkerNames,
-      ],
-    ),
-  });
-}
-
 export async function buildProofCoverageEntry(options: {
-  readonly activeSnapshot: ComputedSnapshot;
   readonly allowlistPaths: readonly string[];
+  readonly activeSnapshot: ComputedSnapshot;
   readonly baseObservedPaths: ReadonlySet<string>;
   readonly root: string;
   readonly workspaceLookup: WorkspaceLookupIndex;
 }): Promise<{
   readonly allowlistPaths: readonly string[];
-  readonly payload: ProofCoverageData;
+  readonly slices: GovernanceInput[];
   readonly stamps: Map<string, string>;
 }> {
   const { activeSnapshot, baseObservedPaths, root, workspaceLookup } = options;
@@ -338,7 +310,7 @@ export async function buildProofCoverageEntry(options: {
       ? await loadRoutes()
       : await extraInputs.collect(loadRoutes);
 
-  const payload = collectProofCoverageData({
+  const slices = collectProofCoverageData({
     allowlistPaths,
     config,
     entryCollection,
@@ -364,58 +336,44 @@ export async function buildProofCoverageEntry(options: {
   }
   return {
     allowlistPaths,
-    payload,
+    slices,
     stamps: captureStamps(addObservedParentDirectories(observed, root)),
   };
 }
 
-function collectSourceConfigPaths(
-  graph: GeneratedTsconfigGraphResult,
-): string[] {
-  return [
-    ...new Set([
-      ...collectGeneratedSourceConfigPaths(graph),
-      ...collectGovernedSourceConfigPaths(graph),
-    ]),
-  ];
+export interface SourceDirectory {
+  readonly manifest: SourceProjectsManifestData;
+  readonly byTarget: ReadonlyMap<string, SourceProjectManifestEntry>;
 }
 
-function collectSourceToDtsAliases(
-  graph: GeneratedTsconfigGraphResult,
-): Map<string, string> {
-  return new Map(
-    graph.sourceToDts.values().flatMap((sourceToDts) => [...sourceToDts]),
-  );
+export interface SourcePreparation {
+  readonly snapshot: ComputedSnapshot;
+  readonly entries: readonly SourceProjectEntry[];
+  readonly inputs: EpochInputs;
 }
 
-export async function buildSourceProjectsEntries(options: {
+export async function buildSourceDirectory(options: {
   readonly activeSnapshot: ComputedSnapshot;
   readonly baseObservedPaths: ReadonlySet<string>;
-  readonly derivedGraphVersion: string;
+  readonly derived: DerivedReferenceGraphData;
+  readonly graphVersion: number;
   readonly graphRoute: NonNullable<PrepareResponse['graphRoute']>;
   readonly root: string;
-  readonly signal: AbortSignal;
-  readonly snapshotFacts: SnapshotFacts;
-  readonly snapshotId: string;
-  readonly sourceProjectFactsCache: Map<string, CachedSourceProjectFacts>;
   readonly workspaceLookup: WorkspaceLookupIndex;
   readonly workspacePathIndex: WorkspaceRegionPathIndex;
 }): Promise<{
-  readonly factsMap: Map<string, SourceProjectFactsRecord>;
-  readonly factsMetrics: FactMetrics;
-  readonly manifest: SourceProjectsManifestData;
-  readonly stamps: Map<string, string>;
+  directory: SourceDirectory;
+  preparation: SourcePreparation;
+  slices: GovernanceInput[];
+  stamps: Map<string, string>;
 }> {
   const {
-    activeSnapshot,
+    activeSnapshot: snapshot,
     baseObservedPaths,
-    derivedGraphVersion,
+    derived,
+    graphVersion,
     graphRoute,
     root,
-    signal,
-    snapshotFacts,
-    snapshotId,
-    sourceProjectFactsCache,
     workspaceLookup,
     workspacePathIndex,
   } = options;
@@ -425,208 +383,220 @@ export async function buildSourceProjectsEntries(options: {
     packageOwners,
     preflight,
     workspaceContext,
-    workspaceDependencyDeclarations,
     workspacePackages,
-  } = activeSnapshot;
-  if (graph.purpose !== 'complete') {
-    throw new Error('Source projects manifest requires a complete graph.');
-  }
-  const configVersion = effectiveConfigVersion(config);
-  if (configVersion === undefined) {
-    throw new Error('Missing effective config version for source governance.');
-  }
-
-  const sourceProjectEntries = await prepareSourceProjectEntries({
+  } = snapshot;
+  if (graph.purpose !== 'complete')
+    throw new Error('Source requires a complete graph.');
+  const inputs = new EpochInputs(preflight.getAnalysisCache()?.cache.inputs);
+  const entries = await inputs.run(() =>
+    prepareSourceProjectEntries({
+      generatedGraph: graph,
+      graphRoute,
+      pathIndex: workspacePathIndex,
+      providers: preflight.providers,
+      rootDir: config.rootDir,
+      workspaceLookup,
+    }),
+  );
+  const configPaths = sourceConfigPaths(graph);
+  const scopeOptions = {
+    config,
+    configPaths,
     generatedGraph: graph,
-    graphRoute,
-    pathIndex: workspacePathIndex,
-    providers: preflight.providers,
-    rootDir: config.rootDir,
+    projectConfigCache: preflight.providers.projectConfigs,
     workspaceLookup,
+  };
+  const collection = collectTsconfigGovernance(scopeOptions);
+  const overlap = collectTsconfigOverlap({ ...scopeOptions, ...collection });
+  const routes: SourceRoutesData = {
+    diagnostics: derived.routeDiagnostics ?? [],
+    projectCount: graphRoute.projectExtensionsByPath.size,
+  };
+  const slices: GovernanceInput[] = [
+    {
+      kind: 'source-routes',
+      dataVersion: hashGovernanceInput(routes),
+      payload: routes,
+    },
+    {
+      kind: 'source-tsconfig-overlap',
+      dataVersion: hashGovernanceInput(overlap),
+      payload: overlap,
+    },
+  ];
+  for (const scope of collection.scopes) {
+    slices.push({
+      kind: 'source-tsconfig-scope',
+      target: scope.configPath,
+      payload: scope,
+      dataVersion: hashGovernanceInput([
+        collection.context,
+        readJsonConfig(config, scope.configPath),
+        scope,
+      ]),
+    });
+  }
+  const policyInputs: SourceImportPolicyData = {
+    pathAliases: createGeneratedGraphPathAliases(graph),
+    solutionConfigPaths: derived.solutionNodes ?? [],
+    sourceConfigPaths: graph.ownershipPlan.typeConfigs.keys().toArray(),
+    packageOwners,
+    workspaceContext,
+    workspacePackages,
+  };
+  const { policy, imports, contexts } = computeSourceImportPolicyDigests({
+    config,
+    ...policyInputs,
+    entries,
+    workspaceDigest: computeWorkspaceDigest(snapshot),
+  });
+  slices.push({
+    kind: 'source-import-policy',
+    dataVersion: policy,
+    payload: policyInputs,
   });
 
-  const known = new Map<string, string>();
-  for (const [projectPath, cached] of sourceProjectFactsCache) {
-    known.set(projectPath, cached.digest);
+  const observed = new Set(baseObservedPaths);
+  addFilteredPath(observed, root);
+  for (const file of configPaths) addFilteredPath(observed, file);
+  for (const file of inputs.paths) addFilteredPath(observed, file);
+  const units = createUnitByProjectPath(graph);
+  const byTarget = new Map<string, SourceProjectManifestEntry>();
+  for (const entry of entries) {
+    const { project, companionFileNames, fileNames, checkerNames } = entry;
+    const { configPath, resolverConfigPath } = project;
+    const target = units.get(configPath)?.configPath ?? resolverConfigPath;
+    if (!Object.hasOwn(derived.nodeCheckers, target) || byTarget.has(target)) {
+      throw new Error(`Invalid or ambiguous source graph node ${target}.`);
+    }
+    const context = { checkerNames, configPath, resolverConfigPath };
+    const contextVersion = contexts.get(configPath)!;
+    byTarget.set(target, {
+      ...context,
+      target,
+      policyDigest: imports.get(configPath)!,
+    });
+    const hasCompanion = existsSync(resolverConfigPath);
+    const owners = collectSourceProjectOwners(
+      config,
+      entry,
+      workspaceLookup,
+      hasCompanion,
+    );
+    slices.push(
+      { kind: 'source-project-context', target, dataVersion: contextVersion },
+      {
+        kind: 'source-project-ownership',
+        target,
+        payload: owners,
+        dataVersion: hashGovernanceInput([
+          context,
+          hasCompanion,
+          project.ownedFileNames,
+          companionFileNames,
+          owners,
+        ]),
+      },
+    );
+    addFilteredPath(observed, configPath);
+    addFilteredPath(observed, resolverConfigPath);
+    for (const file of fileNames) addFilteredPath(observed, file);
+    for (const file of companionFileNames) addFilteredPath(observed, file);
   }
-  const liveFactSet = await snapshotFacts.prepare(
-    activeSnapshot,
+  const manifest = {
+    graphVersion,
+    configPaths,
+    projects: byTarget.values().toArray(),
+  };
+  return {
+    directory: { manifest, byTarget },
+    preparation: { snapshot, entries, inputs },
+    slices,
+    stamps: captureStamps(addObservedParentDirectories(observed, root)),
+  };
+}
+
+// Only the selected paths are collected. The original entry set still defines
+// the workspace boundary, including projects with no requested payload.
+export async function collectSourceRows(options: {
+  readonly preparation: SourcePreparation;
+  readonly targetPaths: ReadonlySet<string>;
+  readonly cache: ReadonlyMap<string, CachedSourceProjectFacts>;
+  readonly snapshotFacts: SnapshotFacts;
+  readonly snapshotId: string;
+  readonly signal: AbortSignal;
+  readonly root: string;
+}): Promise<{
+  rows: Map<string, CachedSourceProjectFacts>;
+  metrics: FactMetrics;
+  observed: Set<string>;
+}> {
+  const {
+    preparation,
+    targetPaths,
+    cache,
+    snapshotFacts,
+    snapshotId,
+    signal,
+    root,
+  } = options;
+  const { snapshot, entries, inputs } = preparation;
+  const known = new Map<string, string>();
+  for (const path of targetPaths) {
+    const row = cache.get(path);
+    if (row) known.set(path, row.digest);
+  }
+  const live = await snapshotFacts.prepare(
+    snapshot,
     {
-      configVersion,
+      configVersion: effectiveConfigVersion(snapshot.config),
       domain: 'source',
-      generation: activeSnapshot.generation,
+      generation: snapshot.generation,
       known,
       snapshotId,
     },
     signal,
+    false,
+    { entries, inputs, targetPaths },
   );
-
-  const factsMap = new Map<string, SourceProjectFactsRecord>();
-  for (const { projectPath, matchedDigest } of liveFactSet.manifest.matches) {
-    const cached = sourceProjectFactsCache.get(projectPath);
-    if (cached === undefined || cached.digest !== matchedDigest) {
+  const rows = new Map<string, CachedSourceProjectFacts>();
+  const reuse = (path: string, digest: string) => {
+    const cached = cache.get(path);
+    if (cached?.digest !== digest)
       throw new Error('Missing cached daemon source project facts.');
-    }
-    factsMap.set(projectPath, {
-      configPath: projectPath,
-      digest: cached.digest,
-      imports: cached.imports,
-    });
-  }
-  let offset = 0;
-  while (offset < liveFactSet.manifest.projects.length) {
-    const page = liveFactSet.read(offset);
-    const pageCount = page.graphFacts.length + page.sourceFacts.length;
-    if (pageCount === 0) break;
-    offset += pageCount;
-    for (const row of page.sourceFacts) {
-      if (!('imports' in row)) {
-        const cached = sourceProjectFactsCache.get(row.projectPath);
-        if (cached === undefined || cached.digest !== row.matchedDigest) {
-          throw new Error('Missing cached daemon source project facts.');
-        }
-        factsMap.set(row.projectPath, {
-          configPath: row.projectPath,
-          digest: cached.digest,
-          imports: cached.imports,
-        });
-        continue;
-      }
-      const digest = row.digest ?? sourceImportDigest(row.imports);
-      sourceProjectFactsCache.set(row.projectPath, {
-        digest,
-        imports: row.imports,
-      });
-      factsMap.set(row.projectPath, {
-        configPath: row.projectPath,
-        digest,
-        imports: row.imports,
-      });
-    }
-  }
-  await liveFactSet.complete();
-  for (const projectPath of sourceProjectFactsCache.keys()) {
-    if (!factsMap.has(projectPath)) {
-      sourceProjectFactsCache.delete(projectPath);
-    }
-  }
-
-  const tsconfigFindings: SourceFinding[] = [];
-  const tsconfigChecks = createCheckCounter();
-  const configPaths = collectSourceConfigPaths(graph);
-  await addTsconfigGovernanceProblems({
-    checks: tsconfigChecks,
-    config,
-    configPaths,
-    findings: tsconfigFindings,
-    generatedGraph: graph,
-    projectConfigCache: preflight.providers.projectConfigs,
-    workspaceLookup,
-  });
-  const tsconfigDigest = hashGovernanceInput([
-    'daemon-tsconfig-governance-v1',
-    tsconfigChecks.value,
-    tsconfigFindings,
-  ]);
-
-  const projects: SourceProjectManifestEntry[] = [];
-  for (const entry of sourceProjectEntries) {
-    const configPath = entry.project.configPath;
-    const facts = factsMap.get(configPath);
-    if (facts === undefined) {
-      throw new Error(`Missing daemon source facts for ${configPath}.`);
-    }
-    const ownershipFindings: SourceFinding[] = [];
-    const ownershipChecks = createCheckCounter();
-    addSourceProjectOwnerProblems({
-      checks: ownershipChecks,
-      config,
-      findings: ownershipFindings,
-      sourceProjectEntries: [entry],
-      workspaceLookup,
-    });
-    projects.push({
-      checkerNames: [...entry.checkerNames],
-      configPath,
-      factsDigest: facts.digest,
-      ownershipChecks: ownershipChecks.value,
-      ownershipFindings,
-      resolverConfigPath: entry.project.resolverConfigPath,
-    });
-  }
-
-  const pathAliases = [...collectSourceToDtsAliases(graph)].sort(
-    ([left], [right]) => compareCodeUnits(left, right),
-  );
-  const manifestSourceConfigPaths = graph.ownershipPlan.typeConfigs
-    .keys()
-    .toArray()
-    .sort(compareCodeUnits);
-  const routeProjectCount = graphRoute.projectExtensionsByPath.size;
-  const workspaceDigest = computeWorkspaceDigest({
-    packageOwners,
-    workspaceContext,
-    workspaceDependencyDeclarations,
-    workspacePackages,
-  });
-  const dataVersion = hashGovernanceInput([
-    'source-projects-manifest-v1',
-    config.rootDir,
-    derivedGraphVersion,
-    routeProjectCount,
-    manifestSourceConfigPaths,
-    pathAliases,
-    tsconfigDigest,
-    projects,
-    workspaceDigest,
-  ]);
-
-  const observed = new Set(baseObservedPaths);
-  addFilteredPath(observed, root);
-  for (const file of liveFactSet.observedPaths()) {
-    addFilteredPath(observed, file);
-  }
-  for (const file of configPaths) addFilteredPath(observed, file);
-  for (const entry of sourceProjectEntries) {
-    addFilteredPath(observed, entry.project.configPath);
-    addFilteredPath(observed, entry.project.resolverConfigPath);
-    for (const file of entry.fileNames) addFilteredPath(observed, file);
-    for (const file of entry.companionFileNames) {
-      addFilteredPath(observed, file);
-    }
-  }
-
-  const manifest: SourceProjectsManifestData = {
-    dataVersion,
-    derivedGraphVersion,
-    factsMetrics: liveFactSet.manifest.metrics,
-    packageOwners,
-    pathAliases,
-    projects,
-    rootDir: config.rootDir,
-    routeProjectCount,
-    sourceConfigPaths: manifestSourceConfigPaths,
-    tsconfigGovernance: {
-      checks: tsconfigChecks.value,
-      digest: tsconfigDigest,
-      findings: tsconfigFindings,
-    },
-    workspaceContext,
-    workspaceDependencyDeclarations,
-    workspacePackages,
+    rows.set(path, cached);
   };
+  for (const match of live.manifest.matches)
+    reuse(match.projectPath, match.matchedDigest);
+  let offset = 0;
+  while (offset < live.manifest.projects.length) {
+    const { sourceFacts } = live.read(offset);
+    if (sourceFacts.length === 0)
+      throw new Error('Incomplete source fact page.');
+    offset += sourceFacts.length;
+    for (const row of sourceFacts) {
+      if ('imports' in row)
+        rows.set(row.projectPath, {
+          digest: row.digest ?? sourceImportDigest(row.imports),
+          imports: row.imports,
+        });
+      else reuse(row.projectPath, row.matchedDigest);
+    }
+  }
+  await live.complete();
+  const observed = new Set<string>();
+  for (const file of live.observedPaths()) addFilteredPath(observed, file);
   return {
-    factsMap,
-    factsMetrics: liveFactSet.manifest.metrics,
-    manifest,
-    stamps: captureStamps(addObservedParentDirectories(observed, root)),
+    rows,
+    metrics: live.manifest.metrics,
+    observed: addObservedParentDirectories(observed, root),
   };
 }
 
 export async function buildSourceKnipPlanEntry(options: {
   readonly activeSnapshot: ComputedSnapshot;
   readonly baseObservedPaths: ReadonlySet<string>;
-  readonly fileDigestCache: Map<string, CachedFileDigest>;
+  readonly entries?: readonly SourceProjectEntry[];
   readonly graphRoute: NonNullable<PrepareResponse['graphRoute']>;
   readonly root: string;
   readonly workspaceLookup: WorkspaceLookupIndex;
@@ -638,7 +608,6 @@ export async function buildSourceKnipPlanEntry(options: {
   const {
     activeSnapshot,
     baseObservedPaths,
-    fileDigestCache,
     graphRoute,
     root,
     workspaceLookup,
@@ -647,7 +616,6 @@ export async function buildSourceKnipPlanEntry(options: {
   const {
     config,
     graph,
-    packageOwners,
     preflight,
     workspaceContext,
     workspaceDependencyDeclarations,
@@ -656,38 +624,16 @@ export async function buildSourceKnipPlanEntry(options: {
   if (graph.purpose !== 'complete') {
     throw new Error('Source Knip plan requires a complete graph.');
   }
-  if (!isSourceKnipEnabled(config)) {
-    const payload: SourceKnipPlanData = {
-      dataVersion: hashGovernanceInput([
-        'source-knip-plan-v1',
-        config.rootDir,
-        false,
-      ]),
-      enabled: false,
-      generatedFiles: new Map(),
-      generatedKnipConfigs: [],
-      generatedKnipDiagnostics: [],
-      ownerModuleSets: [],
-      packageOwners,
+  const sourceProjectEntries =
+    options.entries ??
+    (await prepareSourceProjectEntries({
+      generatedGraph: graph,
+      graphRoute,
+      pathIndex: workspacePathIndex,
+      providers: preflight.providers,
       rootDir: config.rootDir,
-      workspaceContext,
-      workspaceDependencyDeclarations,
-      workspacePackages,
-    };
-    return {
-      payload,
-      stamps: captureStamps(baseObservedPaths),
-    };
-  }
-
-  const sourceProjectEntries = await prepareSourceProjectEntries({
-    generatedGraph: graph,
-    graphRoute,
-    pathIndex: workspacePathIndex,
-    providers: preflight.providers,
-    rootDir: config.rootDir,
-    workspaceLookup,
-  });
+      workspaceLookup,
+    }));
   const ownerModuleSets = collectOwnerSourceModuleSets({
     pathIndex: workspacePathIndex,
     sourceProjectEntries,
@@ -708,77 +654,37 @@ export async function buildSourceKnipPlanEntry(options: {
     }
   }
 
-  const digestPaths = new Set<string>(
-    sourceProjectEntries.flatMap((entry) => [
-      entry.project.configPath,
-      ...entry.fileNames,
-    ]),
-  );
-  for (const file of closure) digestPaths.add(file);
-  preparePhysicalPathBatch(digestPaths);
-  const workspaceRoot = workspaceContext.workspaceRootDir;
-  for (const entry of workspaceContext.descriptorCandidates) {
-    digestPaths.add(entry.path);
-  }
-  for (const workspacePackage of workspacePackages) {
-    digestPaths.add(path.join(workspacePackage.directory, 'package.json'));
-  }
-  for (const lockfile of lockfileNames) {
-    digestPaths.add(path.join(workspaceRoot, lockfile));
-  }
-  const observedDigests = [...digestPaths]
-    .sort(compareCodeUnits)
-    .map(
-      (file) =>
-        [
-          file,
-          generatedFiles.get(file) ??
-            readCachedFileDigest(file, fileDigestCache),
-        ] as const,
-    );
-  const membership = computeSourceMembershipDigest(
-    graph.checkers,
-    sourceProjectEntries,
-  );
-  const workspaceDigest = computeWorkspaceDigest({
-    packageOwners,
-    workspaceContext,
-    workspaceDependencyDeclarations,
-    workspacePackages,
-  });
-  const rootKnipConfigPath = getRootKnipConfigPath(config);
-  const rootKnipConfigDigest = readRootKnipConfigDigest(rootKnipConfigPath);
-  const dataVersion = hashGovernanceInput([
-    'source-knip-plan-v1',
-    config.rootDir,
-    true,
-    generatedKnipConfigs,
-    generatedKnipDiagnostics,
-    rootKnipConfigDigest,
-    membership,
-    workspaceDigest,
-    observedDigests,
-  ]);
-
+  // External plugins can read additional workspace files. The client runs
+  // Knip on every check. Only retain the inputs needed to reuse its plan.
   const observed = new Set(baseObservedPaths);
   addFilteredPath(observed, root);
   addFilteredPath(observed, config.governanceRoot.rootDir);
-  addFilteredPath(observed, rootKnipConfigPath);
-  for (const file of digestPaths) addFilteredPath(observed, file);
-  for (const entry of sourceProjectEntries) {
-    addFilteredPath(observed, entry.project.resolverConfigPath);
+  addFilteredPath(observed, getRootKnipConfigPath(config));
+  for (const file of closure) addFilteredPath(observed, file);
+  for (const { project, fileNames } of sourceProjectEntries) {
+    addFilteredPath(observed, project.configPath);
+    addFilteredPath(observed, project.resolverConfigPath);
+    for (const file of fileNames) addFilteredPath(observed, file);
   }
+  for (const entry of workspaceContext.descriptorCandidates)
+    addFilteredPath(observed, entry.path);
+  for (const workspacePackage of workspacePackages)
+    addFilteredPath(
+      observed,
+      path.join(workspacePackage.directory, 'package.json'),
+    );
+  for (const lockfile of lockfileNames)
+    addFilteredPath(
+      observed,
+      path.join(workspaceContext.workspaceRootDir, lockfile),
+    );
 
   return {
     payload: {
-      dataVersion,
-      enabled: true,
       generatedFiles: generatedFilesSlice,
       generatedKnipConfigs,
       generatedKnipDiagnostics,
       ownerModuleSets,
-      packageOwners,
-      rootDir: config.rootDir,
       workspaceContext,
       workspaceDependencyDeclarations,
       workspacePackages,

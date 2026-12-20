@@ -241,7 +241,7 @@ describe('check attempt freshness', () => {
       const secondSnapshot = createSnapshot('second');
       await completeAttempt(namespace, second, secondSnapshot);
       const oldWriter = vi.fn(writeCheckIssueSnapshotOnly);
-      await completeCheckAttempt({
+      const publication = await completeCheckAttempt({
         attempt: first,
         namespace,
         snapshot: createSnapshot('first'),
@@ -249,6 +249,7 @@ describe('check attempt freshness', () => {
         writeSnapshot: oldWriter,
       });
 
+      expect(publication).toBe('superseded');
       expect(oldWriter).not.toHaveBeenCalled();
       await expect(
         queryLatestCheckAttempt(rootDirectory),
@@ -336,7 +337,7 @@ describe('check attempt freshness', () => {
           warn,
           writeSnapshot: writeCheckIssueSnapshotOnly,
         }),
-      ).resolves.toBeUndefined();
+      ).resolves.toBe('published');
       expect(warn).toHaveBeenCalledWith(
         expect.stringContaining('cleanup unavailable'),
       );

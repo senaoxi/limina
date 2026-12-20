@@ -149,7 +149,14 @@ export async function serveMcp(flags: GlobalFlags): Promise<void> {
       const signal = AbortSignal.any([request, connection.signal]);
       return answer(async () => {
         const result = await runTool(binding, command, signal);
-        return { status: result.passed ? 'passed' : 'failed', ...result };
+        return {
+          status: result.aborted
+            ? 'aborted'
+            : result.passed
+              ? 'passed'
+              : 'failed',
+          ...result,
+        };
       }, signal);
     };
     server.registerTool(

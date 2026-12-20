@@ -5,6 +5,7 @@ import type {
 } from '#config/runner';
 import { planCapabilitySubscriptions } from '#core';
 import { shouldUseColor } from '#utils/reporting';
+import { requestSignal } from '#utils/request-signal';
 import { currentProfile } from '../application/analysis/observability';
 import { defaultTaskFailureCode } from '../check-reporting/codes';
 import {
@@ -25,8 +26,13 @@ import {
   type TaskProgressReporter,
 } from '../execution/progress';
 import { runObservedTask } from '../execution/task-observers';
-import { formatErrorMessage } from '../logger';
+import { formatErrorMessage, withDeferredCommandReports } from '../logger';
 import { LiminaPreflightManager } from '../preflight';
+import {
+  beginDaemonFinish,
+  currentDaemonSession,
+  markDaemonPublished,
+} from '../preflight/daemon-bridge';
 import { loadStandaloneContext } from './command-runtime';
 import { createCliFlow, runCheckWithCliFlowCleanup } from './flow';
 import { currentInvocation, finishCommand } from './invocation';
@@ -57,6 +63,7 @@ interface StandaloneCommand {
   configCommand?: LiminaCommand;
   analysisCache?: boolean | 'read-only';
   validate?(): void;
+  publish?(session: StandaloneIssueSession): Promise<void>;
   run(
     config: ResolvedLiminaConfig,
     options: StandaloneOptions,
@@ -160,7 +167,7 @@ async function isExecuteStandaloneCommand(
         }),
     });
     const issues: LiminaCheckIssue[] = [];
-    state.session = {
+    const session = {
       command,
       commandContext,
       config,
@@ -169,6 +176,7 @@ async function isExecuteStandaloneCommand(
       task,
       title,
     };
+    state.session = session;
     if (observer !== undefined) state.profileTaskStartedAt = performance.now();
     const detail =
       flags.verbose === true &&
@@ -176,9 +184,8 @@ async function isExecuteStandaloneCommand(
         ? flow.tree(task.replace(':', ' '))
         : undefined;
     detail?.start();
-    let isPassed = false;
-    try {
-      isPassed = await options.run(config, {
+    const isActionPassed = async () => {
+      const didPass = await options.run(config, {
         clearScreen: false,
         deferSnapshot: true,
         flow,
@@ -187,6 +194,16 @@ async function isExecuteStandaloneCommand(
         progress: createTaskProgressReporter(detail),
         report: { command, verbose: flags.verbose },
       });
+      requestSignal()?.throwIfAborted();
+      await beginDaemonFinish();
+      await options.publish?.(session);
+      return didPass;
+    };
+    let isPassed = false;
+    try {
+      isPassed = await (currentDaemonSession()?.completion
+        ? withDeferredCommandReports(isActionPassed)
+        : isActionPassed());
       return isPassed;
     } finally {
       if (isPassed) detail?.pass();
@@ -245,7 +262,11 @@ export async function runStandaloneCommand(
         isExecuteStandaloneCommand(options, flow, state),
       );
     } finally {
-      if (!state.commandPassed && state.session !== undefined) {
+      if (
+        !state.commandPassed &&
+        state.session !== undefined &&
+        !requestSignal()?.aborted
+      ) {
         await writeStandaloneFailureSession(state.session, state.commandError);
       }
     }
@@ -260,4 +281,5 @@ export async function runStandaloneCommand(
     }
   }
   finishCommand(state.commandPassed, state.session?.issues ?? []);
+  markDaemonPublished();
 }

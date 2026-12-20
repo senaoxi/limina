@@ -22,6 +22,10 @@ export type GovernanceCommand =
   | { name: 'proof'; action: 'check'; flags: ProofFlags };
 
 export interface CommandResult {
+  aborted?: {
+    reason: 'workspace-changed' | 'configuration-changed';
+    files: readonly string[];
+  };
   passed: boolean;
   issueCount: number;
   issues: readonly unknown[];

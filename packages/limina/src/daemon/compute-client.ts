@@ -9,7 +9,10 @@ import type { GovernanceCommand } from '../cli/invocation';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import type { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
-import { DaemonComputeDisconnectedError } from '../preflight/daemon-bridge';
+import {
+  DaemonComputeDisconnectedError,
+  DaemonGovernanceAbortedError,
+} from '../preflight/daemon-bridge';
 import type {
   GovernanceFactsResponse,
   PrepareConsumerRequest,
@@ -32,6 +35,8 @@ import type {
   Message,
   messages,
   PrepareRequest,
+  ReadGovernanceDataRequest,
+  ReadGovernanceDataResponse,
   ReportGovernanceTask,
   RequestGovernanceTask,
   RequestGovernanceTaskResponse,
@@ -63,9 +68,11 @@ export class DaemonComputeClient {
   readonly #pending = new Map<string, PendingReply>();
   readonly #closures = new Map<string, Map<string, RegisteredExecutionInput>>();
   readonly #signal: AbortSignal;
+  readonly #governance = new AbortController();
   #closed = false;
   #closeError: Error | undefined;
   readonly #onAbort: () => void;
+  readonly governanceSignal: AbortSignal;
 
   constructor(
     socket: Socket,
@@ -74,6 +81,7 @@ export class DaemonComputeClient {
   ) {
     this.#socket = socket;
     this.#signal = signal;
+    this.governanceSignal = AbortSignal.any([signal, this.#governance.signal]);
     this.#onAbort = () => this.close();
     signal.addEventListener('abort', this.#onAbort, { once: true });
     this.#pump(input);
@@ -82,6 +90,14 @@ export class DaemonComputeClient {
   async #pump(input: ReturnType<typeof messages>): Promise<void> {
     try {
       for await (const message of input) {
+        // Notifications have no request id. Keep the socket alive for cleanup
+        // and the final acknowledgement while foreground work unwinds.
+        if (message.kind === 'workspace-changed') {
+          const error = new DaemonGovernanceAbortedError(message.files);
+          this.#governance.abort(error);
+          this.#rejectPending(error);
+          continue;
+        }
         if (
           !(
             'id' in message &&
@@ -147,11 +163,15 @@ export class DaemonComputeClient {
     this.#signal.removeEventListener('abort', this.#onAbort);
     this.#closed = true;
     this.#closeError ??= error;
+    this.#rejectPending(error);
+  }
+
+  #rejectPending(error: Error): void {
     this.#waiting?.responses.reject(error);
     this.#waiting = undefined;
     for (const pending of this.#pending.values()) {
       pending.profile?.finish(
-        this.#signal.aborted ? 'cancelled' : 'disconnected',
+        this.governanceSignal.aborted ? 'cancelled' : 'disconnected',
       );
       pending.reject(error);
     }
@@ -165,6 +185,7 @@ export class DaemonComputeClient {
     queuedAt?: number,
   ): Promise<Extract<Message, { kind: T }>> {
     this.#signal.throwIfAborted();
+    if (message.kind !== 'end-command') this.governanceSignal.throwIfAborted();
     this.#flushInputs();
     if (this.isClosed) {
       return Promise.reject(
@@ -242,6 +263,28 @@ export class DaemonComputeClient {
     await this.#request({ id: randomUUID(), kind: 'acquire' }, 'admitted');
   }
 
+  async beginFinish(): Promise<void> {
+    await this.#request(
+      { id: randomUUID(), kind: 'begin-finish' },
+      'finish-approved',
+    );
+  }
+
+  async endCommand(
+    isPublished: boolean,
+    exportPaths?: readonly string[],
+  ): Promise<void> {
+    await this.#request(
+      {
+        id: randomUUID(),
+        kind: 'end-command',
+        published: isPublished,
+        exportPaths,
+      },
+      'command-ended',
+    );
+  }
+
   async bindWorkspace(
     request: BindWorkspaceRequest,
   ): Promise<BindWorkspaceResponse> {
@@ -260,30 +303,25 @@ export class DaemonComputeClient {
     );
   }
 
+  async readGovernanceData(
+    request: ReadGovernanceDataRequest,
+  ): Promise<ReadGovernanceDataResponse> {
+    return (
+      await this.#request(
+        { id: randomUUID(), kind: 'read-governance-data', request },
+        'governance-data',
+      )
+    ).response;
+  }
+
   async requestGovernanceTask(
     request: RequestGovernanceTask,
   ): Promise<RequestGovernanceTaskResponse> {
     const reply = await this.#request(
-      { id: randomUUID(), kind: 'request-governance-task', request },
+      { id: request.requestId, kind: 'request-governance-task', request },
       ['governance-task-skip', 'governance-task-execute'] as const,
     );
-    if (reply.kind === 'governance-task-skip') {
-      return {
-        dataVersion: reply.dataVersion,
-        kind: 'skip',
-        ...(reply.summary !== undefined && { summary: reply.summary }),
-        ...(reply.telemetry !== undefined && { telemetry: reply.telemetry }),
-      };
-    }
-    return {
-      dataVersion: reply.dataVersion,
-      kind: 'execute',
-      ...(reply.reuseClientData !== undefined && {
-        reuseClientData: reply.reuseClientData,
-      }),
-      ...(reply.payload !== undefined && { payload: reply.payload }),
-      ...(reply.telemetry !== undefined && { telemetry: reply.telemetry }),
-    };
+    return reply.response;
   }
 
   async reportGovernanceTask(request: ReportGovernanceTask): Promise<boolean> {

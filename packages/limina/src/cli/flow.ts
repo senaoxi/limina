@@ -1,3 +1,4 @@
+import { requestSignal } from '#utils/request-signal';
 import {
   createLiminaCheckFlowReporter,
   createLiminaFlowReporter,
@@ -58,7 +59,7 @@ export async function closeCliFlow(
 
 export async function isRunCliFlowWithCleanup(
   flow: CliFlowBoundary,
-  messages: { failed: string; passed: string },
+  messages: { aborted?: string; failed: string; passed: string },
   isExecute: () => Promise<boolean>,
 ): Promise<boolean> {
   let isPassed = false;
@@ -69,7 +70,11 @@ export async function isRunCliFlowWithCleanup(
   } catch (error) {
     executionError = error;
   }
-  const message = isPassed ? messages.passed : messages.failed;
+  const message = requestSignal()?.aborted
+    ? (messages.aborted ?? messages.failed)
+    : isPassed
+      ? messages.passed
+      : messages.failed;
   try {
     await closeCliFlow(flow, message);
   } catch (error) {
@@ -86,7 +91,11 @@ export function runCheckWithCliFlowCleanup(
 ): Promise<boolean> {
   return isRunCliFlowWithCleanup(
     flow,
-    { failed: `${command} failed`, passed: `${command} passed` },
+    {
+      aborted: `${command} aborted`,
+      failed: `${command} failed`,
+      passed: `${command} passed`,
+    },
     isExecute,
   );
 }

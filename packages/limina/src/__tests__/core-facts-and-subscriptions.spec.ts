@@ -983,6 +983,24 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     expect(proofFilesPlan.requiresStageB2).toBe(false);
     expect(proofFilesPlan.products).toEqual(['workspace']);
 
+    const allowlist = planRuleSubscriptions(['proof:allowlist']);
+    expect(allowlist.requiresSemanticFacts).toBe(false);
+    expect(allowlist.products).toEqual(['config', 'workspace']);
+    expect(
+      planRuleSubscriptions(['proof:checker-targets']).requiresStageB2,
+    ).toBe(true);
+    for (const rule of [
+      'source:tsconfig-scope',
+      'source:tsconfig-overlap',
+      'source:project-ownership',
+      'source:import-policy',
+    ] as const) {
+      const plan = planRuleSubscriptions([rule]);
+      expect(plan.requiresStageB2).toBe(false);
+      expect(plan.products).toContain('ownership');
+      expect(plan.products).not.toContain('resource');
+    }
+
     const sourceImportPlan = planRuleSubscriptions(['source:import-authority']);
     expect(sourceImportPlan.requiresSemanticFacts).toBe(true);
     expect(sourceImportPlan.requiresStageB2).toBe(false);

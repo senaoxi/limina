@@ -1,9 +1,5 @@
 import { isSourceKnipEnabled, type ResolvedLiminaConfig } from '#config/runner';
-import {
-  collectGeneratedSourceConfigPaths,
-  collectGovernedSourceConfigPaths,
-  type GeneratedTsconfigGraphResult,
-} from '#core/build-graph/runner';
+import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import type { PackageOwner, WorkspacePackage } from '#core/workspace/actions';
 import { observeAnalysisRead, readAnalysisInput } from '#utils/analysis-input';
 import { compareCodeUnits } from '#utils/collections';
@@ -18,8 +14,12 @@ import {
   computeWorkspaceDigest,
   hashGovernanceInput,
 } from '../governance/digests';
+import {
+  computeSourceImportPolicyDigests,
+  createGeneratedGraphPathAliases,
+  sourceConfigPaths,
+} from '../governance/source-inputs';
 import type { SourceVerdictCacheData } from '../governance/verdict-cache';
-import { getSourceOwnerIdentity } from './import-authority-grants';
 import {
   getRootKnipConfigPath,
   observeRootKnipConfigFile,
@@ -151,63 +151,6 @@ function knipDigest(
   });
 }
 
-export function sourceConfigPaths(
-  graph: GeneratedTsconfigGraphResult,
-): string[] {
-  return [
-    ...new Set([
-      ...collectGeneratedSourceConfigPaths(graph),
-      ...collectGovernedSourceConfigPaths(graph),
-    ]),
-  ];
-}
-
-export function computeSourceImportPolicyDigests(options: {
-  readonly config: ResolvedLiminaConfig;
-  readonly entries: readonly {
-    readonly checkerNames: readonly string[];
-    readonly configPath: string;
-    readonly resolverConfigPath: string;
-  }[];
-  readonly packageOwners: readonly PackageOwner[];
-  readonly solutionConfigPaths: Iterable<string>;
-  readonly sourceConfigPaths: Iterable<string>;
-  readonly workspaceDigest: string;
-}): Map<string, string> {
-  const { config, entries, packageOwners, workspaceDigest } = options;
-  // Hash the original patterns. Compiled matcher functions cannot distinguish
-  // two grants with different include patterns after serialization.
-  const policy = hashGovernanceInput({
-    allow: config.source?.importAuthority?.allow,
-    forbidCrossPackageRelativeImports:
-      config.source?.forbidCrossPackageRelativeImports,
-    ownerIdentities: packageOwners
-      .map((owner) => getSourceOwnerIdentity({ config, owner }))
-      .sort(compareCodeUnits),
-    rootDir: config.rootDir,
-    rules: config.source?.rules,
-    runtimeModules: config.source?.runtimeModules,
-    solutionConfigPaths: [...options.solutionConfigPaths].sort(
-      compareCodeUnits,
-    ),
-    sourceConfigPaths: [...options.sourceConfigPaths].sort(compareCodeUnits),
-    workspaceDigest,
-  });
-  const imports = new Map<string, string>();
-  for (const { configPath, resolverConfigPath, checkerNames } of entries) {
-    imports.set(
-      configPath,
-      hashGovernanceInput({
-        configPath,
-        resolverConfigPath,
-        checkerNames,
-        policy,
-      }),
-    );
-  }
-  return imports;
-}
-
 function sourcePlanEvidence(inputs: SourceInputs): SourceProjectEvidence {
   const { config, entries, generatedGraph } = inputs;
   const workspaceDigest = computeWorkspaceDigest(inputs);
@@ -235,14 +178,10 @@ function sourcePlanEvidence(inputs: SourceInputs): SourceProjectEvidence {
     sourceConfig: config.source,
     workspaceDigest,
   });
-  const imports = computeSourceImportPolicyDigests({
+  const { imports } = computeSourceImportPolicyDigests({
     config,
-    entries: entries.map(({ project, checkerNames }) => ({
-      checkerNames,
-      configPath: project.configPath,
-      resolverConfigPath: project.resolverConfigPath,
-    })),
-    packageOwners: inputs.packageOwners,
+    entries,
+    pathAliases: createGeneratedGraphPathAliases(generatedGraph),
     solutionConfigPaths: generatedGraph.ownershipPlan.solutions.keys(),
     sourceConfigPaths: generatedGraph.ownershipPlan.typeConfigs.keys(),
     workspaceDigest,

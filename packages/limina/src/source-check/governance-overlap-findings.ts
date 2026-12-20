@@ -12,14 +12,11 @@ import type { CheckCounter } from '../execution/stats';
 import { createSourceDiagnosticFinding } from './finding-utilities';
 import type { SourceFinding } from './findings';
 import type {
-  GovernanceUnit,
-  GovernanceUnitsByFile,
+  TsconfigGovernanceCollection,
+  TsconfigOverlapFacts,
 } from './tsconfig-governance-types';
 import { addNearestTsconfigOwnershipProblem } from './tsconfig-ownership-finding';
-import {
-  createTsconfigOwnershipResolver,
-  type TsconfigOwnershipResolver,
-} from './tsconfig-ownership-resolution';
+import { createTsconfigOwnershipResolver } from './tsconfig-ownership-resolution';
 
 function createProjectFileSetReader(options: {
   cache: Map<string, Set<string>>;
@@ -63,27 +60,23 @@ function getOwnershipFailureReason(
   return reasons[status];
 }
 
-function addOwnershipResolutionFinding(options: {
+interface OverlapOptions {
   config: ResolvedLiminaConfig;
-  fileName: string;
   findings: SourceFinding[];
-  resolveOwnership: TsconfigOwnershipResolver;
-  units: Map<string, GovernanceUnit>;
-}): void {
-  const ownerRootDirectory = options.units.values().toArray()[0]!.owner
-    .directory;
-  const resolution = options.resolveOwnership({
-    fileName: options.fileName,
-    ownerRootDir: ownerRootDirectory,
-  });
-  if (resolution.status === 'matched') {
-    return;
-  }
+  facts: TsconfigOverlapFacts;
+}
 
+function addOwnershipResolutionFinding({
+  config,
+  findings,
+  facts,
+}: OverlapOptions): void {
+  const { fileName, resolution } = facts;
+  if (!resolution || resolution.status === 'matched') return;
   addNearestTsconfigOwnershipProblem({
-    config: options.config,
-    fileName: options.fileName,
-    findings: options.findings,
+    config,
+    fileName,
+    findings,
     matchedOwnerConfigPaths: resolution.matchedOwnerConfigPaths,
     reason: getOwnershipFailureReason(resolution.status),
     searchedTsconfigPaths: resolution.searchedTsconfigPaths,
@@ -92,39 +85,20 @@ function addOwnershipResolutionFinding(options: {
   });
 }
 
-function collectConfigPaths(
-  config: ResolvedLiminaConfig,
-  units: Map<string, GovernanceUnit>,
-): string[] {
-  return units
-    .values()
-    .flatMap((unit) => unit.configPaths)
-    .toArray()
-    .sort((left, right) =>
-      compareCodeUnits(
-        toRelativePath(config.rootDir, left),
-        toRelativePath(config.rootDir, right),
-      ),
-    );
-}
-
-function addGovernanceUnitFinding(options: {
-  config: ResolvedLiminaConfig;
-  fileName: string;
-  findings: SourceFinding[];
-  units: Map<string, GovernanceUnit>;
-}): void {
-  if (options.units.size <= 1) {
-    return;
-  }
-
-  const configPaths = collectConfigPaths(options.config, options.units);
+function addGovernanceUnitFinding(options: OverlapOptions): void {
+  if (options.facts.configPaths.length <= 1) return;
+  const configPaths = [...options.facts.configPaths].sort((left, right) =>
+    compareCodeUnits(
+      toRelativePath(options.config.rootDir, left),
+      toRelativePath(options.config.rootDir, right),
+    ),
+  );
   const title = 'Source module belongs to multiple tsconfig governance units';
   const reason =
     'a module may belong to only one ordinary typecheck tsconfig*.json governance unit.';
   const lines = [
     `${title}:`,
-    `  file: ${toRelativePath(options.config.rootDir, options.fileName)}`,
+    `  file: ${toRelativePath(options.config.rootDir, options.facts.fileName)}`,
     '  configs:',
     ...configPaths.map(
       (configPath) =>
@@ -138,10 +112,10 @@ function addGovernanceUnitFinding(options: {
       code: LIMINA_CHECK_ISSUE_CODES.sourceTsconfigGovernance,
       facts: {
         configPaths,
-        filePath: options.fileName,
+        filePath: options.facts.fileName,
         kind: 'multiple-governance-units',
       },
-      filePath: options.fileName,
+      filePath: options.facts.fileName,
       lines,
       reason,
       title,
@@ -149,22 +123,8 @@ function addGovernanceUnitFinding(options: {
   );
 }
 
-function collectUniqueOwners(units: Map<string, GovernanceUnit>): string[] {
-  return uniqueValues(
-    units
-      .values()
-      .map((unit) => unit.owner.packageJsonPath)
-      .toArray(),
-  );
-}
-
-function addMultipleOwnerFinding(options: {
-  config: ResolvedLiminaConfig;
-  fileName: string;
-  findings: SourceFinding[];
-  units: Map<string, GovernanceUnit>;
-}): void {
-  const uniqueOwners = collectUniqueOwners(options.units);
+function addMultipleOwnerFinding(options: OverlapOptions): void {
+  const uniqueOwners = uniqueValues(options.facts.packageManifestPaths);
   if (uniqueOwners.length <= 1) {
     return;
   }
@@ -180,7 +140,7 @@ function addMultipleOwnerFinding(options: {
     'source ownership prohibits overlap between module sets governed by different workspace source owners.';
   const lines = [
     `${title}:`,
-    `  file: ${toRelativePath(options.config.rootDir, options.fileName)}`,
+    `  file: ${toRelativePath(options.config.rootDir, options.facts.fileName)}`,
     '  source owners:',
     ...sortedOwners.map(
       (packageJsonPath) =>
@@ -193,11 +153,11 @@ function addMultipleOwnerFinding(options: {
     createSourceDiagnosticFinding({
       code: LIMINA_CHECK_ISSUE_CODES.sourceOwnerInvalid,
       facts: {
-        filePath: options.fileName,
+        filePath: options.facts.fileName,
         kind: 'multiple-owners',
         packageManifestPaths: sortedOwners,
       },
-      filePath: options.fileName,
+      filePath: options.facts.fileName,
       lines,
       reason,
       title,
@@ -205,30 +165,28 @@ function addMultipleOwnerFinding(options: {
   );
 }
 
-function addFileGovernanceFindings(options: {
-  checks: CheckCounter;
-  config: ResolvedLiminaConfig;
-  fileName: string;
-  findings: SourceFinding[];
-  resolveOwnership: TsconfigOwnershipResolver;
-  units: Map<string, GovernanceUnit>;
-}): void {
-  options.checks.add();
-  addOwnershipResolutionFinding(options);
-  addGovernanceUnitFinding(options);
-  addMultipleOwnerFinding(options);
-}
-
 export function addGovernanceOverlapFindings(options: {
   checks: CheckCounter;
   config: ResolvedLiminaConfig;
-  context: CheckerProjectParseContext;
   findings: SourceFinding[];
-  governanceUnitsByFile: GovernanceUnitsByFile;
-  projectFileSetsByConfigPath: Map<string, Set<string>>;
-  projectConfigCache?: CheckerProjectConfigCache;
-  workspaceLookup: WorkspaceLookupIndex;
+  overlap: readonly TsconfigOverlapFacts[];
 }): void {
+  options.checks.add(options.overlap.length);
+  for (const facts of options.overlap) {
+    const entry = { config: options.config, findings: options.findings, facts };
+    addOwnershipResolutionFinding(entry);
+    addGovernanceUnitFinding(entry);
+    addMultipleOwnerFinding(entry);
+  }
+}
+
+export function collectTsconfigOverlap(
+  options: TsconfigGovernanceCollection & {
+    config: ResolvedLiminaConfig;
+    projectConfigCache?: CheckerProjectConfigCache;
+    workspaceLookup: WorkspaceLookupIndex;
+  },
+): TsconfigOverlapFacts[] {
   const getProjectFileSet = createProjectFileSetReader({
     cache: options.projectFileSetsByConfigPath,
     config: options.config,
@@ -247,14 +205,15 @@ export function addGovernanceOverlapFindings(options: {
     ),
   );
 
-  for (const [fileName, units] of entries) {
-    addFileGovernanceFindings({
-      checks: options.checks,
-      config: options.config,
-      fileName,
-      findings: options.findings,
-      resolveOwnership,
-      units,
-    });
-  }
+  return entries.map(
+    ([fileName, { configPaths, ownerRootDir, packageManifestPaths }]) => {
+      const resolution = resolveOwnership({ fileName, ownerRootDir });
+      return {
+        fileName,
+        configPaths,
+        packageManifestPaths,
+        ...(resolution.status !== 'matched' && { resolution }),
+      };
+    },
+  );
 }

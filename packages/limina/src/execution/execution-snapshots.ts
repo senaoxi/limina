@@ -14,6 +14,7 @@ import {
   failCheckAttemptPersistence,
   type PublishedCheckAttempt,
 } from '../check-reporting/snapshot/check-attempt-io';
+import { markDaemonPublished } from '../preflight/daemon-bridge';
 import type { RunExecutionPlanOptions } from './executor-types';
 import { nowIso } from './task-observers';
 import type { ExecutionTask, StartedTaskResult } from './tasks';
@@ -132,16 +133,17 @@ async function enqueueCheckSnapshot(options: {
     status: 'completed' as const,
     version: CHECK_ISSUE_SNAPSHOT_VERSION,
   };
-  await options.writer.enqueue(() =>
-    completeCheckAttempt({
+  await options.writer.enqueue(async () => {
+    const publication = await completeCheckAttempt({
       attempt: options.attempt,
       namespace: options.execution.preflight.artifactNamespace,
       snapshot,
       sourceSnapshotPersisted: options.sourceSnapshotPersisted,
       warn: (message) => options.execution.flow?.warn(message),
       writeSnapshot: writeCheck,
-    }),
-  );
+    });
+    if (publication === 'published') markDaemonPublished();
+  });
 }
 
 export async function writeExecutionSnapshots(options: {

@@ -1,4 +1,5 @@
 import { isSourceKnipEnabled, type ResolvedLiminaConfig } from '#config/runner';
+import type { PackageOwner } from '#core/workspace/actions';
 import { currentProfile } from '../application/analysis/observability';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { ExecutionPhaseItemSnapshot } from '../check-reporting/snapshot';
@@ -6,22 +7,26 @@ import {
   measureTaskProgress,
   reportGovernanceWork,
 } from '../execution/progress';
-import { createGeneratedGraphPathAliases } from '../governance/source-config-rules';
+import type { CheckCounter } from '../execution/stats';
 import {
   sourceImportDigest,
   type SourceImportInput,
 } from '../governance/source-imports';
+import {
+  createGeneratedGraphPathAliases,
+  sourceConfigPaths,
+} from '../governance/source-inputs';
 import type { SourceImportVerdictEntry } from '../governance/verdict-cache';
 import { assertGovernanceInputsStable } from '../preflight/daemon-bridge';
 import type { CaptureTaskReadView } from '../preflight/task-read-view';
 import { createSourceDiagnosticFinding } from './finding-utilities';
+import type { SourceFinding } from './findings';
 import { addImportAuthorityOwnerConfigProblems } from './import-authority-config-findings';
 import {
   compileImportAuthorityAllowRules,
   getSourceOwnerIdentity,
 } from './import-authority-grants';
 import { resolveKnipCliPath } from './knip';
-import { sourceConfigPaths } from './plan';
 import { isFinishSourceCheck } from './result-reporting';
 import { normalizeSourceRules } from './rule-normalization';
 import {
@@ -285,36 +290,59 @@ export function evaluateSourceProjectImports(options: {
   };
 }
 
-function collectOwnerIdentities(
-  state: SourceImportAuthorityPhaseInput,
-): Set<string> {
-  return new Set(
-    state.packageOwners.map((owner) =>
-      getSourceOwnerIdentity({ config: state.config, owner }),
-    ),
-  );
+export function compileSourcePolicy(options: {
+  checks: CheckCounter;
+  config: ResolvedLiminaConfig;
+  findings: SourceFinding[];
+  packageOwners: readonly PackageOwner[];
+  projectPathAliases: ReadonlyMap<string, string>;
+  projectPaths: readonly string[];
+  solutionConfigPaths: ReadonlySet<string>;
+  sourceConfigPaths: Iterable<string>;
+  validate?: boolean;
+  warn?: (message: string) => void;
+}): Pick<
+  SourceImportOptions,
+  'importAuthorityAllowRules' | 'runtimeModuleRules' | 'sourceRules'
+> {
+  const { checks, config, findings } = options;
+  const compiled = compileImportAuthorityAllowRules(config);
+  if (options.validate !== false) {
+    checks.add(compiled.checks);
+    findings.push(...compiled.findings);
+    addImportAuthorityOwnerConfigProblems({
+      checks,
+      config,
+      findings,
+      ownerIdentities: new Set(
+        options.packageOwners.map((owner) =>
+          getSourceOwnerIdentity({ config, owner }),
+        ),
+      ),
+    });
+  }
+  const sourceRules = normalizeSourceRules({
+    ...options,
+    checks: options.validate === false ? undefined : checks,
+    findings: options.validate === false ? [] : findings,
+    warnOnUnmatched: options.validate,
+  });
+  return {
+    importAuthorityAllowRules: compiled.rules,
+    runtimeModuleRules: compileRuntimeModuleRules(config),
+    sourceRules,
+  };
 }
 
 async function runSourceImportAuthorityPhase(
   state: SourceImportAuthorityPhaseInput,
 ): Promise<void> {
   state.checkItems.start('source import authority');
-  const compiled = compileImportAuthorityAllowRules(state.config);
-  state.checks.add(compiled.checks);
-  state.findings.push(...compiled.findings);
-  const runtimeModuleRules = compileRuntimeModuleRules(state.config);
-  const ownerIdentities = collectOwnerIdentities(state);
-
-  addImportAuthorityOwnerConfigProblems({
+  const policy = compileSourcePolicy({
     checks: state.checks,
     config: state.config,
     findings: state.findings,
-    ownerIdentities,
-  });
-  const sourceRules = normalizeSourceRules({
-    checks: state.checks,
-    config: state.config,
-    findings: state.findings,
+    packageOwners: state.packageOwners,
     projectPathAliases: createGeneratedGraphPathAliases(state.generatedGraph),
     projectPaths: state.sourceProjectEntries.map(
       (entry) => entry.project.configPath,
@@ -342,13 +370,11 @@ async function runSourceImportAuthorityPhase(
   const base = {
     checks: state.checks,
     config: state.config,
-    importAuthorityAllowRules: compiled.rules,
+    ...policy,
     packages: state.packages,
     pathIndex: state.workspacePathIndex,
     findings: state.findings,
     rootPackage: state.rootPackage,
-    runtimeModuleRules,
-    sourceRules,
     workspaceLookup: state.workspaceLookup,
   };
   let hitCount = 0;

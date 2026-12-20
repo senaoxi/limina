@@ -1,10 +1,5 @@
-import type { NativeCompilationObligation } from '../../domain/analysis/native-obligation';
 import type { CandidateBuildPlan } from './analysis-admission';
-import type { CompilationInputs } from './compilation-prerequisite';
-import {
-  projectCompilationPrerequisite,
-  type ProjectedCompilationPrerequisite,
-} from './compilation-prerequisite';
+import type { ProjectedCompilationPrerequisite } from './compilation-prerequisite';
 import {
   type CompilationReferenceIdentity,
   projectionConsumers,
@@ -67,83 +62,73 @@ function hasMatchingReference(
         reference.toConfigPath === binding.to),
   ].every(Boolean);
 }
+type Prerequisite = Pick<
+  ProjectedCompilationPrerequisite,
+  'obligation' | 'targetIdentities' | 'requiredRelation'
+>;
+
 function hasDeclarationReference(
   candidate: CandidateBuildPlan,
   source: GovernedSourceUnit,
-  prerequisite: Pick<
-    ProjectedCompilationPrerequisite,
-    'obligation' | 'targetIdentities'
-  >,
+  prerequisite: Prerequisite,
+  references: readonly CompilationReferenceIdentity[] | undefined,
 ): boolean {
-  const projection = projections.get(candidate)!;
   const provider = projectedProvider(source, {
-    sources: projection.sources,
+    sources: projections.get(candidate)!.sources,
     target: prerequisite.obligation.targetConfigId!,
     files: prerequisite.targetIdentities.map((target) => target.lexicalPath),
   });
-  return (
-    provider !== undefined && hasBoundReference(candidate, { source, provider })
-  );
-}
-function hasBoundReference(
-  candidate: CandidateBuildPlan,
-  pair: Pick<ReferenceBinding, 'source' | 'provider'>,
-): boolean {
-  if (!hasDeclarationProjections(pair)) return false;
+  if (
+    !provider ||
+    !('dtsConfigPath' in source.buildProjection) ||
+    !('dtsConfigPath' in provider.buildProjection)
+  )
+    return false;
   const binding = {
-    ...pair,
-    from: declarationPath(pair.source),
-    to: declarationPath(pair.provider),
+    source,
+    provider,
+    from: source.buildProjection.dtsConfigPath,
+    to: provider.buildProjection.dtsConfigPath,
   };
-  const references = projections.get(candidate)!.references;
   return references === undefined
-    ? pair.source.declarationReferences.has(binding.to)
+    ? source.declarationReferences.has(binding.to)
     : references.some((reference) => hasMatchingReference(reference, binding));
 }
-export function hasProjectedCompilationReference(
-  snapshot: CompilationInputs,
-  obligation: NativeCompilationObligation,
-  candidate: CandidateBuildPlan,
-): boolean {
-  const prerequisite = projectCompilationPrerequisite(
-    snapshot,
-    obligation,
-    candidate,
-  );
-  return (
-    prerequisite !== undefined &&
-    hasProjectedPrerequisiteReference(prerequisite, candidate)
-  );
+
+function pairKey(from: string, to: string): string {
+  return `${from}\0${to}`;
 }
 
-export function hasProjectedPrerequisiteReference(
-  prerequisite: Pick<
-    ProjectedCompilationPrerequisite,
-    'obligation' | 'targetIdentities' | 'requiredRelation'
-  >,
-  candidate: CandidateBuildPlan,
-): boolean {
-  if (prerequisite.requiredRelation === 'framework-schedule') return true;
-  const obligation = prerequisite.obligation;
-  const sources = projectionConsumers(candidate, obligation.consumerConfigId);
-  return [
-    sources.length > 0,
-    sources.every((source) =>
-      hasDeclarationReference(candidate, source, prerequisite),
-    ),
-  ].every(Boolean);
-}
-
-function declarationPath(source: GovernedSourceUnit): string {
-  return 'dtsConfigPath' in source.buildProjection
-    ? source.buildProjection.dtsConfigPath
-    : '';
-}
-function hasDeclarationProjections(
-  pair: Pick<ReferenceBinding, 'source' | 'provider'>,
-): boolean {
-  return [
-    'dtsConfigPath' in pair.source.buildProjection,
-    'dtsConfigPath' in pair.provider.buildProjection,
-  ].every(Boolean);
+// All evidence pages in one synchronous assessment see the same candidate.
+// Index its edges once, keeping every Checker-specific binding for each pair.
+export function indexCompilationRelations(candidate: CandidateBuildPlan) {
+  const keys = (pairs: CandidateBuildPlan['references']) =>
+    new Set(pairs.map(({ from, to }) => pairKey(from, to)));
+  const declarations = keys(candidate.references);
+  const schedules = keys(candidate.schedules);
+  const references = projections.get(candidate)?.references;
+  const bindings =
+    references &&
+    Map.groupBy(references, ({ from, to }) =>
+      pairKey(from.sourceConfigPath, to.sourceConfigPath),
+    );
+  return (prerequisite: Prerequisite): boolean => {
+    const { consumerConfigId, targetConfigId } = prerequisite.obligation;
+    if (targetConfigId === null) return false;
+    const key = pairKey(consumerConfigId, targetConfigId);
+    if (prerequisite.requiredRelation === 'framework-schedule')
+      return schedules.has(key);
+    if (!declarations.has(key)) return false;
+    const sources = projectionConsumers(candidate, consumerConfigId);
+    // An execution projection with no matching edge cannot fall back to the
+    // original declaration graph.
+    const matches = bindings?.get(key);
+    return (
+      (bindings === undefined || matches !== undefined) &&
+      sources.length > 0 &&
+      sources.every((source) =>
+        hasDeclarationReference(candidate, source, prerequisite, matches),
+      )
+    );
+  };
 }

@@ -10,7 +10,12 @@ import {
   formatFrameworkInferenceWarnings,
 } from '../check-reporting/framework-inference';
 import { DEFAULT_VISIBLE_ISSUE_LIMIT } from '../check-reporting/inventory-presentation';
+import {
+  abortCheckAttempt,
+  publishCheckAttempt,
+} from '../check-reporting/snapshot/check-attempt-io';
 import { formatCheckRunSummaryHuman } from '../check-reporting/summary';
+import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import type { RunExecutionResult } from '../execution/executor';
 import { createCheckRunRecorder } from '../execution/run-recorder';
 import { ExecutionTrace } from '../execution/trace';
@@ -93,6 +98,23 @@ function writeCheckSummary(options: {
 
 function createCommandLabel(pipeline: string | undefined): string {
   return pipeline === undefined ? 'limina check' : `limina check ${pipeline}`;
+}
+
+// Admission and workspace binding precede the executor's normal attempt.
+export async function recordEarlyCheckAbort(
+  rootDirectory: string,
+  pipeline: string | undefined,
+  error: unknown,
+): Promise<void> {
+  const namespace = createLiminaArtifactNamespace({
+    rootDir: rootDirectory,
+    generation: 0,
+  });
+  const attempt = await publishCheckAttempt({
+    command: createCommandLabel(pipeline),
+    namespace,
+  });
+  await abortCheckAttempt({ attempt, error, namespace });
 }
 
 async function observeExpectedProfileRuntime(): Promise<void> {

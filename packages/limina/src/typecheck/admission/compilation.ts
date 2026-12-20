@@ -45,14 +45,15 @@ export function executionCompilationObservations(
   target: TypecheckTarget,
 ): ExecutionCompilationObservations {
   const analysis = requireAnalysis(graph);
+  const references = closure.references.filter((edge) =>
+    isCurrentReference(graph, edge),
+  );
   const candidate = {
     configPaths: analysis.candidate!.configPaths,
-    references: closure.references
-      .filter((edge) => isCurrentReference(graph, edge))
-      .map((edge) => ({
-        from: edge.from.sourceConfigPath,
-        to: edge.to.sourceConfigPath,
-      })),
+    references: references.map((edge) => ({
+      from: edge.from.sourceConfigPath,
+      to: edge.to.sourceConfigPath,
+    })),
     schedules: graph.dependencyEdges
       .filter((edge) => edge.kind === 'framework-schedule')
       .map((edge) => ({ from: edge.fromConfigPath, to: edge.toConfigPath })),
@@ -62,9 +63,7 @@ export function executionCompilationObservations(
       .values()
       .flatMap((units) => units.values())
       .toArray(),
-    references: closure.references.filter((edge) =>
-      isCurrentReference(graph, edge),
-    ),
+    references,
     consumers: closure.projects,
   });
   if (workflowMode() === 'active')
@@ -116,20 +115,8 @@ function referenceConfig(
     kind: string;
   },
 ): string | undefined {
-  const { identity } = input;
-  const source =
-    input.kind === 'declaration'
-      ? graph.sourceToDts.get(identity.checkerName)
-      : outputPaths(graph, identity.checkerName);
-  return source?.get(identity.sourceConfigPath);
-}
-function outputPaths(
-  graph: PreparedTsconfigGraph,
-  checker: string,
-): Map<string, string> {
-  return new Map(
-    [...(graph.configToOutputBuild.get(checker) ?? [])].map(
-      ([config, module]) => [config, module.path],
-    ),
-  );
+  const { checkerName, sourceConfigPath } = input.identity;
+  return input.kind === 'declaration'
+    ? graph.sourceToDts.get(checkerName)?.get(sourceConfigPath)
+    : graph.configToOutputBuild.get(checkerName)?.get(sourceConfigPath)?.path;
 }

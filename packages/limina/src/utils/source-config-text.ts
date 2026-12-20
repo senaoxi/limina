@@ -120,7 +120,11 @@ export function readRawSourceConfig(
   // preserve inherited values that structuredClone would discard.
   if (scope.snapshot === undefined && /__proto__|\\/u.test(text))
     return parse();
-  const resident = residentAnalysis();
+  // A staged config belongs to this read scope. Watching its future disk
+  // path would invalidate the very snapshot that installs it.
+  const resident = virtualFiles?.has(normalizeAbsolutePath(configPath))
+    ? undefined
+    : residentAnalysis();
   const key = `tsconfig:${configPath}`;
   let cached =
     scope.raw.get(configPath) ??
