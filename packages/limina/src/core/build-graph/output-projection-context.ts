@@ -2,6 +2,7 @@ import { isNativeTypeScriptProjectInput } from '#checkers';
 import { analysisHash } from '#utils/analysis-hash';
 import { normalizeAbsolutePath } from '#utils/path';
 import ts from 'typescript';
+import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { configInputIdentity } from '../tsconfig/input-identity';
 import { createWorkspaceSourceBoundaryFromProjects } from '../typescript-semantic';
 import type { TypeScriptSemanticProject } from '../typescript-semantic/contracts';
@@ -10,16 +11,85 @@ import { parseVueOutputConfig } from '../vue-semantic/output-identity';
 import type { GeneratedGraphPreparationState } from './prepare-state';
 import type { SourceProject } from './types';
 
+interface ConfigLinks {
+  readonly extended: readonly string[];
+  readonly references: readonly string[];
+}
+
+function configLinks(parsed: ts.ParsedCommandLine | undefined): ConfigLinks {
+  const file = parsed?.options.configFile as ts.TsConfigSourceFile | undefined;
+  return {
+    extended: file?.extendedSourceFiles ?? [],
+    references:
+      parsed?.projectReferences?.map(ts.resolveProjectReferencePath) ?? [],
+  };
+}
+
 export interface StagedOutputView {
   readonly files: ReadonlyMap<string, string>;
-  readonly identity: string | undefined;
+  configIdentity(
+    configPath: string,
+    parsed: ts.ParsedCommandLine,
+    virtualFiles: ReadonlyMap<string, string>,
+    callerOverlay?: ReadonlyMap<string, string>,
+  ): string | undefined;
 }
 
 export function createStagedOutputView(
   files: ReadonlyMap<string, string>,
 ): StagedOutputView {
   const staged = new Map(files);
-  return { files: staged, identity: configInputIdentity(staged) };
+  const links = new Map<string, { links: ConfigLinks; inputs: EpochInputs }>();
+  function readLinks(file: string, virtualFiles: ReadonlyMap<string, string>) {
+    const read = () =>
+      configLinks(
+        parseTypeScriptProjectConfig({
+          configPath: file,
+          virtualFiles,
+          tsModule: ts,
+        }),
+      );
+    // A caller overlay can give the same path a different reference closure.
+    if (virtualFiles !== staged) return read();
+    const previous = links.get(file);
+    if (previous) {
+      // Each output still needs the reads that selected its dependencies.
+      previous.inputs.publish();
+      return previous.links;
+    }
+    const inputs = new EpochInputs();
+    const current = inputs.collect(read);
+    links.set(file, { links: current, inputs });
+    return current;
+  }
+
+  return {
+    files: staged,
+    configIdentity(configPath, parsed, virtualFiles, callerOverlay) {
+      const scoped = new Map(callerOverlay);
+      const visited = new Set<string>();
+      const root = normalizeAbsolutePath(configPath);
+      const queue = [root];
+      while (queue.length > 0) {
+        const file = queue.pop()!;
+        if (visited.has(file)) continue;
+        visited.add(file);
+        const content = virtualFiles.get(file);
+        if (content === undefined) continue;
+        scoped.set(file, content);
+        const current =
+          file === root ? configLinks(parsed) : readLinks(file, virtualFiles);
+        for (const extended of current.extended) {
+          const path = normalizeAbsolutePath(extended);
+          const text = virtualFiles.get(path);
+          if (text !== undefined) scoped.set(path, text);
+        }
+        for (const reference of current.references)
+          queue.push(normalizeAbsolutePath(reference));
+      }
+      return configInputIdentity(scoped);
+    },
+  };
 }
 
 const cachedOutputBoundary = new WeakMap<
@@ -62,7 +132,7 @@ export function outputSemanticProject(
   const stagedOutputIdentity =
     project.semanticAuthority.family === 'typescript'
       ? analysisHash({
-          files: stagedOutputConfigIdentity(
+          files: staged.configIdentity(
             configPath,
             parsed,
             virtualFiles,
@@ -86,52 +156,4 @@ export function outputSemanticProject(
     workspaceSourceBoundary,
     stagedOutputIdentity,
   };
-}
-
-function stagedOutputConfigIdentity(
-  configPath: string,
-  parsed: ts.ParsedCommandLine,
-  virtualFiles: ReadonlyMap<string, string>,
-  callerOverlay: ReadonlyMap<string, string> | undefined,
-): string | undefined {
-  const scoped = new Map<string, string>();
-  if (callerOverlay !== undefined)
-    for (const [file, content] of callerOverlay) scoped.set(file, content);
-  const visited = new Set<string>();
-  const queue: { path: string; commandLine?: ts.ParsedCommandLine }[] = [
-    { path: configPath, commandLine: parsed },
-  ];
-  while (queue.length > 0) {
-    const next = queue.pop()!;
-    const normalized = normalizeAbsolutePath(next.path);
-    if (visited.has(normalized)) continue;
-    visited.add(normalized);
-    const content = virtualFiles.get(normalized);
-    if (content !== undefined) scoped.set(normalized, content);
-    const commandLine =
-      next.commandLine ??
-      (content === undefined
-        ? undefined
-        : parseTypeScriptProjectConfig({
-            configPath: normalized,
-            virtualFiles,
-            tsModule: ts,
-          }));
-    if (commandLine === undefined) continue;
-    const configFile = commandLine.options.configFile as
-      | ts.TsConfigSourceFile
-      | undefined;
-    const extendedSourceFiles = configFile?.extendedSourceFiles ?? [];
-    for (const extended of extendedSourceFiles) {
-      const normalizedExtended = normalizeAbsolutePath(extended);
-      const extendedContent = virtualFiles.get(normalizedExtended);
-      if (extendedContent !== undefined)
-        scoped.set(normalizedExtended, extendedContent);
-    }
-    const projectReferences = commandLine.projectReferences ?? [];
-    for (const reference of projectReferences) {
-      queue.push({ path: ts.resolveProjectReferencePath(reference) });
-    }
-  }
-  return configInputIdentity(scoped);
 }

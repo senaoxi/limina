@@ -1,12 +1,17 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { spawn } from 'node:child_process';
 import { createConnection } from 'node:net';
-import path from 'node:path';
+import path from 'pathe';
 import { currentProfile } from '../application/analysis/observability';
 import { executeGovernance } from '../cli/governance';
 import type { CommandResult, GovernanceCommand } from '../cli/invocation';
-import { prepareDaemonConfigTransfer } from '../preflight/config-observation';
+import { publishVerdict } from '../governance/verdict-store';
 import {
+  ConfigObservation,
+  prepareDaemonConfigTransfer,
+} from '../preflight/config-observation';
+import {
+  DaemonGovernanceAbortedError,
   type DaemonSessionContext,
   withDaemonSession,
 } from '../preflight/daemon-bridge';
@@ -221,7 +226,8 @@ export async function dispatch(options: {
     return executeGovernance(command, config, signal, structured);
   };
   const startAt = performance.now();
-  const transfer = prepareDaemonConfigTransfer(config);
+  const observation = new ConfigObservation(config);
+  const transfer = prepareDaemonConfigTransfer(config, observation);
   const data = transfer?.payload;
   if (!transfer || !data || data.length > 32 * 1024 * 1024)
     return local(new EndpointFailure('prepare', 'caller-environment'));
@@ -249,8 +255,12 @@ export async function dispatch(options: {
     connection.input,
     signal,
   );
+  const completion: NonNullable<DaemonSessionContext['completion']> = {
+    state: 'pending',
+    verdicts: [],
+  };
   const session: DaemonSessionContext = {
-    cachedGovernanceData: new Map(),
+    completion,
     capabilitiesForPrepare: commandCapabilitiesForPrepare,
     client,
     command,
@@ -264,10 +274,20 @@ export async function dispatch(options: {
     rehydrateValidatedWorkspace,
     replayProfileTelemetry: replayDaemonProfileTelemetry,
   };
+  let isAdmitted = false;
   try {
     const queuedAt = performance.now();
     try {
       await client.acquire();
+      isAdmitted = true;
+      try {
+        observation.assertStable();
+      } catch {
+        throw new DaemonGovernanceAbortedError(
+          [path.relative(config.rootDir, config.configPath)],
+          'configuration-changed',
+        );
+      }
       await client.bindWorkspace({
         config: data,
         configHash: transfer.configHash,
@@ -275,7 +295,8 @@ export async function dispatch(options: {
         rootDir: config.rootDir,
       });
     } catch (error) {
-      signal.throwIfAborted();
+      client.governanceSignal.throwIfAborted();
+      if (error instanceof DaemonGovernanceAbortedError) throw error;
       client.close();
       return local(endpointFailure('queue', error));
     }
@@ -285,11 +306,50 @@ export async function dispatch(options: {
       'us',
       Math.round((performance.now() - queuedAt) * 1000),
     );
-    signal.throwIfAborted();
-    return await withDaemonSession(session, () =>
-      executeGovernance(command, config, signal, structured),
+    const result = await withDaemonSession(session, () =>
+      executeGovernance(command, config, client.governanceSignal, structured),
     );
+    if (completion.state === 'published' && !client.isClosed) {
+      for (const { namespace, file, baseline, bytes } of completion.verdicts) {
+        await publishVerdict({ namespace }, file, baseline, bytes);
+      }
+    }
+    return result;
+  } catch (error) {
+    const cause = client.governanceSignal.reason ?? error;
+    const shouldRecordAttempt =
+      isAdmitted && command.name === 'check' && completion.state === 'pending';
+    completion.state = 'pending';
+    if (!(cause instanceof DaemonGovernanceAbortedError)) throw error;
+    if (shouldRecordAttempt) {
+      try {
+        const { recordEarlyCheckAbort } = await import('../cli/check-run');
+        await recordEarlyCheckAbort(config.rootDir, command.pipeline, cause);
+      } catch {
+        // Preserve the original cancellation if its status cannot be persisted.
+      }
+    }
+    if (!structured) {
+      process.stderr.write(`${cause.message} ${cause.files.join(', ')}\n`);
+    }
+    return {
+      passed: false,
+      issueCount: 0,
+      issues: [],
+      aborted: { reason: cause.reason, files: cause.files },
+    };
   } finally {
-    client.close();
+    try {
+      if (isAdmitted && !client.isClosed)
+        await client.endCommand(
+          completion.state === 'published',
+          completion.exportPaths,
+        );
+    } catch {
+      // The server discards unsettled receipts on disconnect. Cleanup cannot
+      // replace the foreground result or turn an abort into a local retry.
+    } finally {
+      client.close();
+    }
   }
 }

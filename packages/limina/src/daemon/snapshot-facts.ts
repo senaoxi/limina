@@ -7,6 +7,7 @@ import {
 } from '../core/analysis-cache/epoch-inputs';
 import { assertObservedGraphInputsStable } from '../core/analysis-cache/execution-inputs';
 import { visitGraphProjectDependencies } from '../core/facts/graph-projects';
+import type { SourceProjectEntry } from '../core/facts/source-entries';
 import {
   collectSourceProjectFacts,
   prepareSourceProjectEntries,
@@ -18,6 +19,7 @@ import {
   projectSourceImports,
   sourceImportDigest,
 } from '../governance/source-imports';
+import { sourcePageSize } from '../governance/subscriptions';
 import { collectGraphProjects } from '../graph-check/project-inputs';
 import type { ComputedSnapshot } from './compute-service';
 import type { GovernanceFactsResponse } from './compute-snapshot';
@@ -68,7 +70,7 @@ export class LiveFactSet {
       offset >= this.#rows.length
     )
       throw new Error('Invalid fact page.');
-    const batch = this.#rows.slice(offset, offset + 8);
+    const batch = this.#rows.slice(offset, offset + sourcePageSize);
     this.#offset += batch.length;
     return {
       graphFacts: batch.filter((row) => 'declaration' in row),
@@ -115,24 +117,23 @@ export class SnapshotFacts {
     capabilities: readonly GovernanceCapabilityId[],
     signal: AbortSignal,
   ): Promise<void> {
-    for (const domain of ['graph', 'source', 'proof'] as const) {
-      if (!capabilities.includes(`${domain}:check`)) continue;
-      await setImmediate(undefined, { signal });
-      const live = await this.prepare(
-        snapshot,
-        {
-          configVersion: effectiveConfigVersion(snapshot.config),
-          domain,
-          generation: snapshot.generation,
-          snapshotId: randomUUID(),
-        },
-        signal,
-        true,
-      );
-      if (domain === 'proof') await live.validate();
-      signal.throwIfAborted();
-      this.#stats.precomputed += live.manifest.metrics.collected;
-    }
+    // Prewarm analysis only. Source requests still need a qualified project
+    // boundary before they can adopt any of the detached rows.
+    if (!capabilities.includes('source:check')) return;
+    await setImmediate(undefined, { signal });
+    const live = await this.prepare(
+      snapshot,
+      {
+        configVersion: effectiveConfigVersion(snapshot.config),
+        domain: 'source',
+        generation: snapshot.generation,
+        snapshotId: randomUUID(),
+      },
+      signal,
+      true,
+    );
+    signal.throwIfAborted();
+    this.#stats.precomputed += live.manifest.metrics.collected;
   }
 
   async prepare(
@@ -140,6 +141,11 @@ export class SnapshotFacts {
     request: FactRequest,
     signal: AbortSignal,
     isBackground = false,
+    source?: {
+      readonly entries: readonly SourceProjectEntry[];
+      readonly inputs: EpochInputs;
+      readonly targetPaths: ReadonlySet<string>;
+    },
   ): Promise<LiveFactSet> {
     signal.throwIfAborted();
     const start = performance.now();
@@ -187,7 +193,9 @@ export class SnapshotFacts {
     const graphRoute =
       snapshot.graphRoute ??
       (await preflight.ensureSourceGraphProjectExtensions());
-    const inputs = new EpochInputs(preflight.getAnalysisCache()?.cache.inputs);
+    const inputs =
+      source?.inputs ??
+      new EpochInputs(preflight.getAnalysisCache()?.cache.inputs);
     const context =
       domain === 'graph'
         ? {
@@ -205,16 +213,18 @@ export class SnapshotFacts {
           }
         : {
             domain,
-            entries: await inputs.run(async () =>
-              prepareSourceProjectEntries({
-                generatedGraph: graph,
-                graphRoute,
-                pathIndex: await preflight.ensureWorkspacePathIndex(),
-                providers,
-                rootDir: config.rootDir,
-                workspaceLookup,
-              }),
-            ),
+            entries:
+              source?.entries ??
+              (await inputs.run(async () =>
+                prepareSourceProjectEntries({
+                  generatedGraph: graph,
+                  graphRoute,
+                  pathIndex: await preflight.ensureWorkspacePathIndex(),
+                  providers,
+                  rootDir: config.rootDir,
+                  workspaceLookup,
+                }),
+              )),
           };
     const known = request.known ?? new Map<string, string>();
     const boundary =
@@ -245,7 +255,16 @@ export class SnapshotFacts {
       isBackground,
       factContext,
     );
-    await evidence.select(known);
+    // A partial read uses the complete workspace for resolution but cannot
+    // replace a complete impact index. Unrequested rows retain their own
+    // checkpoint until a later full qualification.
+    const isPartial =
+      source !== undefined && source.targetPaths.size < boundary.length;
+    if (isPartial) {
+      for (const target of source.targetPaths) evidence.targets.add(target);
+    } else {
+      await evidence.select(known);
+    }
     signal.throwIfAborted();
     const validationUs = elapsedUs(start);
     const collectionStart = performance.now();
@@ -311,7 +330,7 @@ export class SnapshotFacts {
     };
     const rows = evidence.work.values().toArray();
     const metrics: FactMetrics = {
-      visited: boundary.length,
+      visited: source?.targetPaths.size ?? boundary.length,
       collected: evidence.targets.size,
       reused: evidence.matches.size,
       adopted: evidence.adopted,
@@ -330,7 +349,7 @@ export class SnapshotFacts {
     };
     if (isBackground) await validate();
     signal.throwIfAborted();
-    evidence.retain();
+    if (!isPartial) evidence.retain();
     if (!isBackground) {
       this.#stats.requests++;
       this.#stats.collected += metrics.collected;

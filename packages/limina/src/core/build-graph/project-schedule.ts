@@ -8,6 +8,7 @@ import type { CheckerOwnershipDiscovery } from './checker-ownership-discovery';
 import { declarationDependencyTarget } from './checker-ownership-fact-qualification';
 import type { CheckerDependencyFact } from './checker-ownership-types';
 import type { FileOwnerLookup } from './file-owner-lookup';
+import { lockedProjectSubscriptionKey } from './locked-project-state';
 
 interface ProjectNode {
   readonly providers: ReadonlySet<string>;
@@ -118,8 +119,7 @@ export function projectSchedule(
     cache.configVersion,
     isConsumer,
     configs,
-    caches.subscriptionPlan?.capabilities,
-    caches.subscriptionPlan?.products,
+    ...lockedProjectSubscriptionKey(caches.subscriptionPlan),
     consumerBoundary,
   ]);
   const prior = resident.borrow<Topology>(key);

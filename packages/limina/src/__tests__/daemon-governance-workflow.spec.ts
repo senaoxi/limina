@@ -17,6 +17,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   utimesSync,
@@ -34,6 +35,7 @@ import {
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import type { LiminaCheckIssue } from '../check-reporting/snapshot';
+import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import type { DaemonComputeClient } from '../daemon/compute-client';
 import { DaemonComputeService } from '../daemon/compute-service';
 import {
@@ -41,7 +43,7 @@ import {
   rehydrateValidatedWorkspace,
 } from '../daemon/compute-snapshot';
 import type {
-  GovernanceProjectTaskResponse,
+  ReadGovernanceDataRequest,
   RegionFileOwnersData,
   ReportGovernanceTask,
   RequestGovernanceTask,
@@ -63,6 +65,11 @@ import type { SourceCheckIssue } from '../source-check/report';
 import { isRunSourceCheckImpl } from '../source-check/runner';
 import { ensureBuilt } from '../typecheck/checker/build-runner';
 import { createDefaultRunner } from '../typecheck/targets';
+import {
+  coverageRule,
+  graphRule,
+  graphSuccess,
+} from './helpers/daemon-governance';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver } from './helpers/path';
 import {
@@ -173,6 +180,32 @@ function startService(root: string) {
     session.close();
   });
   return { service, session };
+}
+
+// Keep host notifications (including delayed fixture creation) separate
+// from tests that inject a precise sequence of watcher events.
+function manualChanges(session: WorkspaceSession) {
+  const record = session.recordChange.bind(session);
+  vi.spyOn(session, 'recordChange').mockImplementation(() => {});
+  return record;
+}
+
+function observeFixtureWrites(
+  session: WorkspaceSession,
+  workspace: ReturnType<typeof createWorkspace>,
+): void {
+  const record = manualChanges(session);
+  const write = workspace.write;
+  vi.spyOn(workspace, 'write').mockImplementation((name, content) => {
+    const file = write(name, content);
+    record(file);
+    return file;
+  });
+}
+
+function publishCommand(service: DaemonComputeService): void {
+  expect(service.beginFinish()).toBe(true);
+  service.endCommand(true);
 }
 
 describe('daemon governance workflow', () => {
@@ -287,23 +320,16 @@ export default {
       ).toEqual({ configHash: initial.configHash, reset: false });
 
       await service.validateWorkspace(signal);
+      service.admitCommand(vi.fn());
       const firstTask = await service.requestGovernanceTask(
-        {
-          cache: true,
-          dataKind: 'derived-reference-graph',
-          taskId: 'builtin:graph-check',
-        },
+        graphRule('firstTask'),
         signal,
       );
       expect(firstTask.kind).toBe('execute');
       expect(
-        service.reportGovernanceTask({
-          dataKind: 'derived-reference-graph',
-          dataVersion: firstTask.dataVersion,
-          status: 'ok',
-          taskId: 'builtin:graph-check',
-        }),
+        service.reportGovernanceTask(graphSuccess('firstTask', firstTask)),
       ).toBe(true);
+      publishCommand(service);
       expect(service.status().taskMemoSize).toBe(1);
 
       // Mutate local imported module -> hash changes -> daemon resets.
@@ -430,6 +456,7 @@ export default {
         'src/index.ts': 'export const value = 1;\n',
       });
       const config = makeConfig(workspace.root, {
+        cache: undefined,
         regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
       });
       const run = await runDefaultCheckWithResult(config, {
@@ -441,8 +468,9 @@ export default {
       expect(byLabel.get('graph:check')?.status).toBe('blocked');
       expect(byLabel.get('source:check')?.status).toBe('blocked');
 
-      const { service } = startService(workspace.root);
+      const { service, session } = startService(workspace.root);
       const signal = new AbortController().signal;
+      observeFixtureWrites(session, workspace);
       const transfer = transferConfig(config)!;
       await service.bindWorkspace(
         { config: transfer, configHash: 'h1', rootDir: workspace.root },
@@ -457,14 +485,7 @@ export default {
       );
       // Daemon refuses to deliver intermediate derived graphs or prepared snapshots.
       await expect(
-        service.requestGovernanceTask(
-          {
-            cache: true,
-            dataKind: 'derived-reference-graph',
-            taskId: 'builtin:graph-check',
-          },
-          signal,
-        ),
+        service.requestGovernanceTask(graphRule('query-2'), signal),
       ).rejects.toBeInstanceOf(LiminaStructuredError);
       await expect(
         service.prepare(
@@ -491,29 +512,20 @@ export default {
       );
       utimesSync(workspace.file('tsconfig.json'), future, future);
       await expect(service.validateWorkspace(signal)).resolves.toBeUndefined();
+      service.admitCommand(vi.fn());
       const requestAfterRepair = await service.requestGovernanceTask(
-        {
-          cache: true,
-          dataKind: 'derived-reference-graph',
-          taskId: 'builtin:graph-check',
-        },
+        graphRule('requestAfterRepair'),
         signal,
       );
       expect(requestAfterRepair.kind).toBe('execute');
       expect(
-        service.reportGovernanceTask({
-          dataKind: 'derived-reference-graph',
-          dataVersion: requestAfterRepair.dataVersion,
-          status: 'ok',
-          taskId: 'builtin:graph-check',
-        }),
+        service.reportGovernanceTask(
+          graphSuccess('requestAfterRepair', requestAfterRepair),
+        ),
       ).toBe(true);
+      publishCommand(service);
       const cachedSkip = await service.requestGovernanceTask(
-        {
-          cache: true,
-          dataKind: 'derived-reference-graph',
-          taskId: 'builtin:graph-check',
-        },
+        graphRule('cachedSkip'),
         signal,
       );
       expect(cachedSkip.kind).toBe('skip');
@@ -733,14 +745,7 @@ export default {
       );
       let daemonCycleError: unknown;
       try {
-        await service.requestGovernanceTask(
-          {
-            cache: true,
-            dataKind: 'derived-reference-graph',
-            taskId: 'builtin:graph-check',
-          },
-          signal,
-        );
+        await service.requestGovernanceTask(graphRule('query-5'), signal);
       } catch (error) {
         daemonCycleError = error;
       }
@@ -794,10 +799,12 @@ export default {
         'shared.d.ts': 'declare global { const SHARED: number; }\nexport {};\n',
       });
       const config = makeConfig(workspace.root, {
+        cache: undefined,
         regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
       });
-      const { service } = startService(workspace.root);
+      const { service, session } = startService(workspace.root);
       const signal = new AbortController().signal;
+      observeFixtureWrites(session, workspace);
       await service.bindWorkspace(
         {
           config: transferConfig(config)!,
@@ -807,37 +814,28 @@ export default {
         signal,
       );
 
+      const notify = vi.fn();
+      service.admitCommand(notify);
       const first = await service.requestGovernanceTask(
-        {
-          cache: true,
-          dataKind: 'derived-reference-graph',
-          taskId: 'custom:graph',
-        },
+        graphRule('first'),
         signal,
       );
       expect(first.kind).toBe('execute');
       if (first.kind !== 'execute') throw new Error('Expected execute reply.');
       expect(first.payload).toBeDefined();
-      expect(
-        service.reportGovernanceTask({
-          dataKind: 'derived-reference-graph',
-          dataVersion: first.dataVersion,
-          status: 'ok',
-          taskId: 'custom:graph',
-        }),
-      ).toBe(true);
+      expect(notify).not.toHaveBeenCalled();
+      expect(service.reportGovernanceTask(graphSuccess('first', first))).toBe(
+        true,
+      );
 
+      publishCommand(service);
       // Body-only edit preserves derived-reference-graph dataVersion -> skip.
       workspace.write(
         'a/index.ts',
         'export function a(): number { return 42; }\n',
       );
       const afterBodyEdit = await service.requestGovernanceTask(
-        {
-          cache: true,
-          dataKind: 'derived-reference-graph',
-          taskId: 'custom:graph',
-        },
+        graphRule('afterBodyEdit'),
         signal,
       );
       expect(afterBodyEdit).toMatchObject({
@@ -848,31 +846,24 @@ export default {
       // cache: false always executes; matching clientHasVersion omits payload.
       const uncached = await service.requestGovernanceTask(
         {
+          ...graphRule('uncached'),
           cache: false,
           clientHasVersion: first.dataVersion,
-          dataKind: 'derived-reference-graph',
-          taskId: 'custom:graph',
         },
         signal,
       );
-      expect(uncached).toEqual({
+      expect(uncached).toMatchObject({
+        versions: first.versions,
         dataVersion: first.dataVersion,
         kind: 'execute',
         reuseClientData: true,
       });
 
       // region-file-owners reports 0 (missing), 1 (a/index.ts), and 2 (shared.d.ts).
-      const ownersReply = await service.requestGovernanceTask(
-        {
-          cache: false,
-          dataKind: 'region-file-owners',
-          taskId: 'custom:owners',
-        },
+      const ownersReply = await service.readGovernanceData(
+        { kind: 'region-file-owners', checkId: 'ownersReply' },
         signal,
       );
-      expect(ownersReply.kind).toBe('execute');
-      if (ownersReply.kind !== 'execute')
-        throw new Error('Expected execute reply.');
       const owners = (ownersReply.payload as RegionFileOwnersData).ownersByFile;
       expect(owners[workspace.file('missing.ts')]).toBeUndefined();
       expect(owners[workspace.file('a', 'index.ts')]).toEqual([
@@ -964,8 +955,9 @@ export default {
       const config = makeConfig(workspace.root, {
         regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
       });
-      const { service } = startService(workspace.root);
+      const { service, session } = startService(workspace.root);
       const signal = new AbortController().signal;
+      vi.spyOn(session, 'recordChange').mockImplementation(() => {});
       await service.bindWorkspace(
         {
           config: transferConfig(config)!,
@@ -974,12 +966,9 @@ export default {
         },
         signal,
       );
+      service.admitCommand(vi.fn());
       const request = await service.requestGovernanceTask(
-        {
-          cache: true,
-          dataKind: 'derived-reference-graph',
-          taskId: 'builtin:graph-check',
-        },
+        graphRule('request'),
         signal,
       );
       expect(request.kind).toBe('execute');
@@ -996,14 +985,789 @@ export default {
       utimesSync(workspace.file('tsconfig.json'), future, future);
 
       expect(
-        service.reportGovernanceTask({
-          dataKind: 'derived-reference-graph',
-          dataVersion: request.dataVersion,
-          status: 'ok',
-          taskId: 'builtin:graph-check',
-        }),
+        service.reportGovernanceTask(graphSuccess('request', request)),
       ).toBe(false);
       expect(service.status().taskMemoSize).toBe(0);
+    });
+
+    async function graphPair(options: { cache?: false } = {}) {
+      const workspace = createWorkspace({
+        'package.json': JSON.stringify({ name: 'root', private: true }),
+        'pnpm-workspace.yaml': 'packages:\n  - .\n',
+        'tsconfig.json': JSON.stringify({
+          files: [],
+          references: [{ path: './a' }, { path: './b' }],
+        }),
+        'a/tsconfig.json': JSON.stringify({
+          compilerOptions: tsOptions(),
+          files: ['index.ts'],
+        }),
+        'b/tsconfig.json': JSON.stringify({
+          compilerOptions: tsOptions(),
+          files: ['index.ts'],
+        }),
+        'a/index.ts': 'export const a = 1;\n',
+        'b/index.ts': 'export const b = 2;\n',
+      });
+      const config = transferConfig(
+        makeConfig(workspace.root, {
+          cache: options.cache,
+          regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+        }),
+      )!;
+      const { service, session } = startService(workspace.root);
+      const signal = new AbortController().signal;
+      await service.bindWorkspace(
+        { config, configHash: 'graph', rootDir: workspace.root },
+        signal,
+      );
+      const request = {
+        cache: true,
+        dependencies: ['derived-reference-graph'],
+        subtaskId: 'graph:project-references',
+        taskId: 'graph:check',
+      } as const;
+      return { config, request, service, session, signal, workspace };
+    }
+
+    it.each([false, true])(
+      'never attaches fresh stamps to a stale prepared graph without watcher notification (force %s)',
+      async (isForced) => {
+        const { config, request, service, session, signal, workspace } =
+          await graphPair();
+        vi.spyOn(session, 'recordChange').mockImplementation(() => {});
+        const { snapshotId } = await service.prepare(
+          {
+            canPublish: false,
+            config,
+            force: isForced,
+            profile: false,
+            purpose: 'complete',
+            subscriptionCapabilities: ['graph:check'],
+          },
+          signal,
+        );
+        workspace.write(
+          'a/index.ts',
+          "export { b as a } from '../b/index.js';\n",
+        );
+        await expect(
+          service.requestGovernanceTask(
+            { ...request, requestId: 'stale', checkId: 'stale', snapshotId },
+            signal,
+          ),
+        ).rejects.toBeInstanceOf(AnalysisInputDriftError);
+        service.releaseSnapshot(snapshotId, true);
+        const fresh = await service.requestGovernanceTask(
+          { ...request, requestId: 'fresh', checkId: 'fresh' },
+          signal,
+        );
+        expect(fresh).toMatchObject({
+          kind: 'execute',
+          payload: {
+            edges: [
+              {
+                from: workspace.file('a/tsconfig.json'),
+                to: workspace.file('b/tsconfig.json'),
+              },
+            ],
+          },
+        });
+      },
+    );
+
+    async function sourcePair(options: { cache?: false } = {}) {
+      const pair = await graphPair(options);
+      const { service, session, workspace, signal } = pair;
+      observeFixtureWrites(session, workspace);
+      const a = workspace.file('a', 'tsconfig.json');
+      const b = workspace.file('b', 'tsconfig.json');
+      const open = async (checkId: string) => {
+        service.admitCommand(vi.fn());
+        const { payload } = await service.readGovernanceData(
+          {
+            checkId,
+            kind: 'source-projects-manifest',
+            cache: true,
+          },
+          signal,
+        );
+        if (!('projects' in payload))
+          throw new Error('Missing Source directory.');
+        expect(payload.projects.map((project) => project.target)).toEqual([
+          a,
+          b,
+        ]);
+        const graphVersion = payload.graphVersion;
+        return {
+          page: {
+            kind: 'source-project-facts',
+            checkId,
+            graphVersion,
+            includeImports: true,
+            targets: [a],
+          } as const,
+          rule: {
+            cache: true,
+            checkId,
+            graphVersion,
+            taskId: 'source:check',
+            subtaskId: 'source:import-authority',
+            target: a,
+            requestId: `${checkId}-a`,
+            dependencies: [
+              'source-import-policy',
+              'source-project-context',
+              'source-project-facts',
+            ],
+          } as const,
+        };
+      };
+      return { ...pair, a, b, open };
+    }
+
+    it('collects only requested Source nodes, preserves complete project boundaries and rejects stale reads', async () => {
+      const { service, signal, open, a, b } = await sourcePair();
+      const { page, rule } = await open('first');
+      expect(service.status().governance.collected).toBe(0);
+      const read = (overrides: Partial<typeof page> = {}) =>
+        service.readGovernanceData({ ...page, ...overrides }, signal);
+      await expect(
+        read({ graphVersion: page.graphVersion + 1 }),
+      ).rejects.toThrow('Stale source graph');
+      await expect(
+        service.readGovernanceData({ ...page, targets: [a, a] }, signal),
+      ).rejects.toThrow('Invalid source fact page');
+      await expect(
+        service.readGovernanceData(
+          { ...page, targets: [a, `${a}.missing`] },
+          signal,
+        ),
+      ).rejects.toThrow('Unknown source graph node');
+      await expect(
+        service.readGovernanceData({ ...page, snapshotId: 'other' }, signal),
+      ).rejects.toThrow('Mismatched governance read');
+      expect(service.status().governance.collected).toBe(0);
+      const { payload } = await read();
+      if (!('rows' in payload)) throw new Error('Missing project facts.');
+      expect(payload.rows.map((row) => row.target)).toEqual([a]);
+      expect(service.status().governance.collected).toBe(1);
+      expect((await read()).payload).toEqual(payload);
+      expect(service.status().governance.collected).toBe(1);
+      const first = await service.requestGovernanceTask(rule, signal);
+      expect(first).toMatchObject({
+        kind: 'execute',
+        dataVersion: payload.rows[0]!.factsDigest,
+      });
+      expect(first).not.toHaveProperty('payload');
+      const second = await service.requestGovernanceTask(
+        { ...rule, target: b, requestId: 'first-b' },
+        signal,
+      );
+      expect(second.kind).toBe('execute');
+      expect(service.status().governance.collected).toBe(2);
+      expect(
+        service.reportGovernanceTask({
+          ...rule,
+          requestId: 'first-b',
+          versions: first.versions,
+          status: 'ok',
+          summary: { checks: 0, counts: { importFiles: 0 } },
+        }),
+      ).toBe(false);
+      publishCommand(service);
+      expect(service.status().taskMemoSize).toBe(0);
+      const next = await open('second');
+      await expect(read()).rejects.toThrow('Unknown source read');
+      expect(
+        (await service.requestGovernanceTask(next.rule, signal)).kind,
+      ).toBe('execute');
+      service.endCommand(false);
+    });
+
+    it('keeps the full resolution boundary when a later command first reads the other Source project', async () => {
+      const { service, signal, open, b, workspace } = await sourcePair();
+      const first = await open('only-a');
+      await service.readGovernanceData(first.page, signal);
+      expect(service.status().governance.collected).toBe(1);
+      publishCommand(service);
+
+      workspace.write('b/index.ts', "export { a } from '../a/index.js';\n");
+      const next = await open('only-b');
+      const { payload } = await service.readGovernanceData(
+        { ...next.page, targets: [b] },
+        signal,
+      );
+      if (!('rows' in payload)) throw new Error('Missing project facts.');
+      expect(payload.rows).toMatchObject([
+        {
+          target: b,
+          imports: [
+            {
+              importRecord: { specifier: '../a/index.js' },
+              resolvedFilePath: workspace.file('a/index.ts'),
+            },
+          ],
+        },
+      ]);
+      expect(service.status().governance.collected).toBe(2);
+      publishCommand(service);
+      expect(service.status().taskMemoSize).toBe(0);
+    });
+
+    it('cannot opt a Source request back into a globally disabled cache', async () => {
+      const { service, signal, open } = await sourcePair({ cache: false });
+      const { rule } = await open('off');
+      const result = await service.requestGovernanceTask(rule, signal);
+      expect(result.kind).toBe('execute');
+      expect(
+        service.reportGovernanceTask({
+          ...rule,
+          versions: result.versions,
+          status: 'ok',
+          summary: { checks: 0, counts: { importFiles: 0 } },
+        }),
+      ).toBe(false);
+      publishCommand(service);
+      expect(service.status().taskMemoSize).toBe(0);
+    });
+
+    it('settles Source verdicts per request, unordered dependency set and canonical target', async () => {
+      const { service, signal, open, a, b } = await sourcePair();
+      const send = (request: RequestGovernanceTask) =>
+        service.requestGovernanceTask(request, signal);
+      const { rule } = await open('T1');
+      const requiredKinds = rule.dependencies;
+      for (const dependencies of [
+        requiredKinds.slice(1),
+        [...requiredKinds, ...requiredKinds],
+        [...requiredKinds, 'proof-coverage' as const],
+      ]) {
+        await expect(send({ ...rule, dependencies })).rejects.toThrow(
+          'Invalid source rule subscription',
+        );
+      }
+      await expect(send({ ...rule, target: undefined })).rejects.toThrow(
+        'Invalid source rule subscription',
+      );
+      await expect(send({ ...rule, graphVersion: 0 })).rejects.toThrow(
+        'Stale source graph',
+      );
+      const first = await send(rule);
+      expect(first.kind).toBe('execute');
+      expect(first.versions.map(({ kind, target }) => [kind, target])).toEqual([
+        ['source-import-policy', undefined],
+        ['source-project-context', a],
+        ['source-project-facts', a],
+      ]);
+      await expect(send(rule)).rejects.toThrow(
+        'Duplicate governance request ID',
+      );
+      const summary = { checks: 1, counts: { importFiles: 1 } };
+      const ok = {
+        ...rule,
+        versions: first.versions,
+        status: 'ok' as const,
+        summary,
+      };
+      expect(service.reportGovernanceTask({ ...ok, target: b })).toBe(false);
+      expect(
+        service.reportGovernanceTask({ ...ok, versions: ok.versions.slice(1) }),
+      ).toBe(false);
+      expect(service.reportGovernanceTask(ok)).toBe(true);
+      expect(service.reportGovernanceTask(ok)).toBe(false);
+      const other = { ...rule, requestId: 'T1-b', target: b };
+      const failed = await send(other);
+      expect(
+        service.reportGovernanceTask({
+          ...other,
+          versions: failed.versions,
+          status: 'error',
+        }),
+      ).toBe(true);
+      publishCommand(service);
+      expect(service.status().taskMemoSize).toBe(1);
+
+      const { rule: second } = await open('T2');
+      expect(
+        await send({ ...second, dependencies: requiredKinds.toReversed() }),
+      ).toMatchObject({ kind: 'skip', summary });
+      expect(
+        (await send({ ...second, requestId: 'T2-b', target: b })).kind,
+      ).toBe('execute');
+      const extra = {
+        ...second,
+        requestId: 'plus',
+        dependencies: [...requiredKinds, 'source-project-ownership'] as const,
+      };
+      const added = await send(extra);
+      expect(added.kind).toBe('execute');
+      expect(
+        service.reportGovernanceTask({
+          ...extra,
+          versions: added.versions,
+          status: 'ok',
+          summary,
+        }),
+      ).toBe(true);
+      publishCommand(service);
+
+      const { rule: third } = await open('T3');
+      expect(
+        (await send({ ...third, dependencies: extra.dependencies })).kind,
+      ).toBe('skip');
+      expect((await send({ ...third, requestId: 'minus' })).kind).toBe(
+        'execute',
+      );
+      const forced = {
+        ...third,
+        requestId: 'forced',
+        cache: false,
+        dependencies: extra.dependencies,
+      };
+      const miss = await send(forced);
+      expect(miss.kind).toBe('execute');
+      expect(
+        service.reportGovernanceTask({
+          ...forced,
+          versions: miss.versions,
+          status: 'error',
+        }),
+      ).toBe(true);
+      publishCommand(service);
+      const { rule: retry } = await open('T4');
+      expect(
+        (await send({ ...retry, dependencies: extra.dependencies })).kind,
+      ).toBe('execute');
+      const uncached = { ...retry, requestId: 'uncached', cache: false };
+      const off = await send(uncached);
+      expect(
+        service.reportGovernanceTask({
+          ...uncached,
+          versions: off.versions,
+          status: 'ok',
+          summary,
+        }),
+      ).toBe(false);
+      publishCommand(service);
+      expect(service.status().taskMemoSize).toBe(0);
+    });
+
+    it('drops provisional project receipts on region edits while keeping analysis available to the next command', async () => {
+      const { service, signal, open, workspace } = await sourcePair();
+      const { rule } = await open('before');
+      const first = await service.requestGovernanceTask(rule, signal);
+      const receipt = {
+        ...rule,
+        versions: first.versions,
+        status: 'ok' as const,
+        summary: { checks: 0, counts: { importFiles: 0 } },
+      };
+      expect(service.reportGovernanceTask(receipt)).toBe(true);
+      workspace.write('b/index.ts', 'export const b = 3;\n');
+      expect(service.beginFinish()).toBe(false);
+      service.endCommand(false);
+      const next = await open('after');
+      const result = await service.requestGovernanceTask(next.rule, signal);
+      expect(result).toMatchObject({
+        kind: 'execute',
+        versions: first.versions,
+      });
+      expect(service.reportGovernanceTask(receipt)).toBe(false);
+      service.endCommand(false);
+    });
+
+    it('rechecks a subscribed graph after the journal evicts a changed input', async () => {
+      const { request, service, session, signal, workspace } =
+        await graphPair();
+      observeFixtureWrites(session, workspace);
+      service.admitCommand(vi.fn());
+      const first = await service.requestGovernanceTask(
+        { ...request, requestId: 'original', checkId: 'original' },
+        signal,
+      );
+      expect(
+        service.reportGovernanceTask({
+          ...request,
+          requestId: 'original',
+          versions: first.versions,
+          status: 'ok',
+          summary: { checks: 0, projects: 2 },
+        }),
+      ).toBe(true);
+      publishCommand(service);
+      const start = session.changes.version;
+      workspace.write(
+        'a/index.ts',
+        "export { b as a } from '../b/index.js';\n",
+      );
+      for (let index = 0; index < 4096; index++) {
+        session.changes.record(
+          workspace.file('other', String(index)),
+          'updated',
+        );
+      }
+      const changes = session.changes.since(start);
+      expect(changes.overflow).toBe(true);
+      expect(changes.files).not.toContain(workspace.file('a/index.ts'));
+
+      service.admitCommand(vi.fn());
+      const next = await service.requestGovernanceTask(
+        { ...request, requestId: 'after-overflow', checkId: 'after-overflow' },
+        signal,
+      );
+      expect(next).toMatchObject({
+        kind: 'execute',
+        payload: {
+          edges: [
+            {
+              from: workspace.file('a/tsconfig.json'),
+              to: workspace.file('b/tsconfig.json'),
+            },
+          ],
+        },
+      });
+      expect(next.versions[0]!.commitId).toBeGreaterThan(
+        first.versions[0]!.commitId,
+      );
+      service.endCommand(false);
+    });
+
+    it.each(['edited', 'retired'])(
+      'rejects a late candidate from a command that was %s without replacing the last good graph',
+      async (cause) => {
+        const { config, request, service, session, signal, workspace } =
+          await graphPair();
+        observeFixtureWrites(session, workspace);
+        service.admitCommand(vi.fn());
+        const first = await service.requestGovernanceTask(
+          { ...request, requestId: 'first', checkId: 'first' },
+          signal,
+        );
+        publishCommand(service);
+        workspace.write(
+          'a/index.ts',
+          "export { b as a } from '../b/index.js';\n",
+        );
+        const notify = vi.fn();
+        service.admitCommand(notify);
+        const { snapshotId } = await service.prepare(
+          {
+            canPublish: false,
+            config,
+            force: false,
+            profile: false,
+            purpose: 'complete',
+            subscriptionCapabilities: ['graph:check'],
+          },
+          signal,
+        );
+        const lookup =
+          LiminaPreflightManager.prototype.ensureWorkspaceLookupIndex;
+        vi.spyOn(
+          LiminaPreflightManager.prototype,
+          'ensureWorkspaceLookupIndex',
+        ).mockImplementationOnce(async function (this: LiminaPreflightManager) {
+          const index = await lookup.call(this);
+          if (cause === 'edited') workspace.write('a/extra.ts', 'export {};\n');
+          else service.endCommand(false);
+          return index;
+        });
+        await expect(
+          service.requestGovernanceTask(
+            { ...request, requestId: 'late', checkId: 'late', snapshotId },
+            signal,
+          ),
+        ).rejects.toBeInstanceOf(AnalysisInputDriftError);
+        expect(notify).toHaveBeenCalledTimes(cause === 'edited' ? 1 : 0);
+        service.releaseSnapshot(snapshotId, true);
+        service.endCommand(false);
+
+        workspace.write('a/index.ts', 'export const a = 1;\n');
+        service.admitCommand(vi.fn());
+        const restored = await service.requestGovernanceTask(
+          { ...request, requestId: 'restored', checkId: 'restored' },
+          signal,
+        );
+        expect(restored).toMatchObject({
+          kind: 'execute',
+          versions: first.versions,
+          dataVersion: first.dataVersion,
+        });
+        service.endCommand(false);
+      },
+    );
+
+    it('keeps the graph checkpoint when a later edit aborts pending receipts, then admits the queued client at its own version', async () => {
+      const { request, service, session, signal, workspace } =
+        await graphPair();
+      observeFixtureWrites(session, workspace);
+      const notify = vi.fn();
+      const read = (checkId: string) =>
+        service.requestGovernanceTask(
+          { ...request, checkId, requestId: checkId },
+          signal,
+        );
+      const receipt = (
+        checkId: string,
+        reply: Awaited<ReturnType<typeof read>>,
+      ) =>
+        ({
+          requestId: checkId,
+          versions: reply.versions,
+          status: 'ok',
+          subtaskId: request.subtaskId,
+          summary: { checks: 0, projects: 2 },
+          taskId: request.taskId,
+        }) as const;
+
+      workspace.write('a/index.ts', 'export const a = 10;\n');
+      workspace.write('b/index.ts', 'export const b = 11;\n');
+      const admitted = session.changes.version;
+      service.admitCommand(notify);
+      const first = await read('T1');
+      expect(service.reportGovernanceTask(receipt('T1', first))).toBe(true);
+      expect(service.status().taskMemoSize).toBe(0);
+      workspace.write('a/index.ts', 'export const a = 12;\n');
+      workspace.write('a/index.ts', 'export const a = 13;\n');
+      expect(notify.mock.calls).toEqual([[['a/index.ts']]]);
+      expect(service.beginFinish()).toBe(false);
+      service.endCommand(true);
+      expect(service.status().taskMemoSize).toBe(0);
+      expect(session.changes.since(admitted).files).toEqual([
+        workspace.file('a/index.ts'),
+      ]);
+
+      service.admitCommand(notify);
+      const changes = vi.spyOn(session.changes, 'since');
+      const next = await read('T3');
+      expect(changes).toHaveBeenCalledWith(admitted);
+      expect(next).toMatchObject({ kind: 'execute', versions: first.versions });
+      expect(service.reportGovernanceTask(receipt('T1', first))).toBe(false);
+      expect(service.reportGovernanceTask(receipt('T3', next))).toBe(true);
+      expect(service.beginFinish()).toBe(true);
+      expect(service.beginFinish()).toBe(false);
+      expect(service.status().taskMemoSize).toBe(0);
+      workspace.write(
+        'a/index.ts',
+        "export { b as a } from '../b/index.js';\n",
+      );
+      expect(notify).toHaveBeenCalledTimes(1);
+      service.endCommand(true);
+      expect(service.status().taskMemoSize).toBe(1);
+
+      service.admitCommand(notify);
+      const last = await read('T2');
+      expect(last.kind).toBe('execute');
+      expect(last.versions[0]!.commitId).toBeGreaterThan(
+        next.versions[0]!.commitId,
+      );
+      service.endCommand(false);
+    });
+
+    it('counts edits observed before the first region index and leaves managed outputs and external evidence in the journal', async () => {
+      const { service, session, signal, workspace } = await graphPair();
+      const record = manualChanges(session);
+      const notify = vi.fn();
+      service.admitCommand(notify);
+      record(workspace.file('a/index.ts'));
+      await service.validateWorkspace(signal);
+      expect(notify.mock.calls).toEqual([[['a/index.ts']]]);
+      expect(service.beginFinish()).toBe(false);
+      service.endCommand(false);
+
+      const start = session.changes.version;
+      service.admitCommand(notify);
+      const output = workspace.file(
+        '.limina/dts/checkers/tsc/a/generated.d.ts',
+      );
+      const external = workspace.file('node_modules/external/index.d.ts');
+      session.observePaths([output]);
+      record(output);
+      record(external);
+      expect(notify).toHaveBeenCalledTimes(1);
+      expect(session.changes.since(start).files).toEqual([output, external]);
+      record(workspace.file('a/input.d.ts'));
+      expect(notify).toHaveBeenLastCalledWith(['a/input.d.ts']);
+      service.endCommand(false);
+    });
+
+    it('classifies region edits when graph export is the first command', async () => {
+      const { service, session, signal, workspace, config } = await graphPair();
+      const record = manualChanges(session);
+      const notify = vi.fn();
+      service.admitCommand(notify);
+      await service.prepare(
+        {
+          canPublish: false,
+          config,
+          force: false,
+          profile: false,
+          purpose: 'complete',
+          needGraphExport: { view: 'source' },
+          subscriptionCapabilities: ['dependency-graph'],
+        },
+        signal,
+      );
+      record(workspace.file('a/index.ts'));
+      expect(notify.mock.calls).toEqual([[['a/index.ts']]]);
+      expect(service.beginFinish()).toBe(false);
+      service.endCommand(false);
+    });
+
+    it.each(['reports/dag/export.json', 'reports/dag/source.ts'])(
+      'ignores delayed export and mkdir events but stops on an edit to %s',
+      async (edited) => {
+        const { service, session, signal, workspace } = await graphPair();
+        const record = manualChanges(session);
+        const notify = vi.fn();
+        service.admitCommand(notify);
+        await service.validateWorkspace(signal);
+        expect(service.beginFinish()).toBe(true);
+        const directory = workspace.file('reports');
+        const output = workspace.write('reports/dag/export.json', '{}');
+        service.endCommand(true, [output, directory]);
+
+        service.admitCommand(notify);
+        const start = session.changes.version;
+        record(directory, 'unknown');
+        record(output);
+        expect(session.changes.since(start).files).toEqual([directory, output]);
+        expect(notify).not.toHaveBeenCalled();
+        record(workspace.write(edited, '/* user edit */'));
+        expect(notify.mock.calls).toEqual([[[edited]]]);
+        expect(service.beginFinish()).toBe(false);
+        service.endCommand(false);
+      },
+    );
+
+    it.each(['missing-approval', 'disconnect', 'failed-publication'] as const)(
+      'never settles an unpublished success on %s',
+      async (ending) => {
+        const { request, service, session, signal, workspace } =
+          await graphPair();
+        observeFixtureWrites(session, workspace);
+        service.admitCommand(vi.fn());
+        const reply = await service.requestGovernanceTask(
+          { ...request, requestId: 'first', checkId: 'first' },
+          signal,
+        );
+        const receipt = {
+          taskId: request.taskId,
+          subtaskId: request.subtaskId,
+          requestId: 'first',
+          versions: reply.versions,
+          status: 'ok',
+          summary: { checks: 0, projects: 2 },
+        } as const;
+        expect(service.reportGovernanceTask(receipt)).toBe(true);
+        if (ending === 'failed-publication')
+          expect(service.beginFinish()).toBe(true);
+        service.endCommand(ending === 'missing-approval');
+        expect(service.reportGovernanceTask(receipt)).toBe(false);
+        expect(service.status().taskMemoSize).toBe(0);
+        service.admitCommand(vi.fn());
+        const retry = await service.requestGovernanceTask(
+          { ...request, requestId: 'retry', checkId: 'retry' },
+          signal,
+        );
+        expect(retry).toMatchObject({
+          kind: 'execute',
+          versions: reply.versions,
+        });
+        service.endCommand(false);
+      },
+    );
+
+    it('matches Graph receipts to an issued rule and a commit even when the projection changes back', async () => {
+      const { request, service, session, signal, workspace } =
+        await graphPair();
+      observeFixtureWrites(session, workspace);
+      const read = (checkId: string) =>
+        service.requestGovernanceTask(
+          { ...request, checkId, requestId: checkId },
+          signal,
+        );
+      const notify = vi.fn();
+      service.admitCommand(notify);
+      const before = await read('first');
+      expect(notify).not.toHaveBeenCalled();
+      const receipt = {
+        requestId: 'first',
+        versions: before.versions,
+        status: 'ok',
+        subtaskId: request.subtaskId,
+        summary: { checks: 0, projects: 2 },
+        taskId: request.taskId,
+      } as const;
+      expect(
+        service.reportGovernanceTask({ ...receipt, subtaskId: 'graph:routes' }),
+      ).toBe(false);
+      expect(
+        service.reportGovernanceTask({
+          ...receipt,
+          versions: [{ ...before.versions[0]!, commitId: -1 }],
+        }),
+      ).toBe(false);
+      expect(service.reportGovernanceTask(receipt)).toBe(true);
+      expect(service.reportGovernanceTask(receipt)).toBe(false);
+      publishCommand(service);
+      await expect(
+        service.requestGovernanceTask(
+          {
+            ...request,
+            requestId: 'missing',
+            checkId: 'missing',
+            dependencies: [],
+          },
+          signal,
+        ),
+      ).rejects.toThrow('Invalid graph rule subscription');
+      await expect(
+        service.requestGovernanceTask(
+          {
+            ...request,
+            requestId: 'extra',
+            checkId: 'extra',
+            dependencies: [
+              'derived-reference-graph',
+              'source-project-ownership',
+            ],
+          },
+          signal,
+        ),
+      ).rejects.toThrow('Invalid graph rule subscription');
+      workspace.write(
+        'a/index.ts',
+        "export { b as a } from '../b/index.js';\n",
+      );
+      const changed = await read('second');
+      expect(changed.dataVersion).not.toBe(before.dataVersion);
+      expect(changed.versions[0]!.commitId).toBeGreaterThan(
+        before.versions[0]!.commitId,
+      );
+      workspace.write('a/index.ts', 'export const a = 1;\n');
+      service.admitCommand(vi.fn());
+      const restored = await read('third');
+      expect(restored).toMatchObject({
+        kind: 'execute',
+        dataVersion: before.dataVersion,
+      });
+      expect(restored.versions[0]!.commitId).toBeGreaterThan(
+        changed.versions[0]!.commitId,
+      );
+      expect(service.reportGovernanceTask(receipt)).toBe(false);
+      expect(
+        service.reportGovernanceTask({ ...receipt, requestId: 'third' }),
+      ).toBe(false);
+      expect(
+        service.reportGovernanceTask({
+          ...receipt,
+          requestId: 'third',
+          versions: restored.versions,
+          summary: { checks: 0 },
+        }),
+      ).toBe(false);
     });
 
     it('evaluates graph:check via slim derived-reference-graph without prepare/openFacts, skips body-only edits, and enforces force/degraded/caller-environment/error guards', async () => {
@@ -1029,6 +1793,7 @@ export default {
       const config = loadCurrentConfig();
       const configPayload = transferConfig(config)!;
       const { service, session } = startService(workspace.root);
+      observeFixtureWrites(session, workspace);
       const signal = new AbortController().signal;
       await service.bindWorkspace(
         {
@@ -1084,9 +1849,10 @@ export default {
       }) => {
         const currentConfig = loadCurrentConfig();
         let stats: LiminaCheckRunTaskStats | undefined;
-        return withDaemonSession(
+        const notify = vi.fn();
+        service.admitCommand(notify);
+        const result = await withDaemonSession(
           {
-            cachedGovernanceData: new Map(),
             capabilitiesForPrepare: () => ['graph:check'],
             client,
             command: { action: 'check', flags: {}, name: 'graph' },
@@ -1124,6 +1890,9 @@ export default {
             }
           },
         );
+        expect(notify).not.toHaveBeenCalled();
+        publishCommand(service);
+        return result;
       };
 
       // 1. Cold run receives slim derived-reference-graph without calling prepare/openFacts or writing disk.
@@ -1134,18 +1903,44 @@ export default {
       expect(existsSync(workspace.file('.limina', 'manifest.json'))).toBe(
         false,
       );
+      const coldRequests = requestSpy.mock.calls.map(([request]) => request);
+      expect(coldRequests.map((request) => request.subtaskId)).toEqual([
+        'graph:routes',
+        'graph:project-references',
+        'graph:reference-completeness',
+      ]);
+      for (const request of coldRequests) {
+        expect(request).toMatchObject({
+          cache: true,
+          dependencies: ['derived-reference-graph'],
+          taskId: 'graph:check',
+        });
+      }
+      const coldReplies = await Promise.all(
+        requestSpy.mock.results.map((result) => result.value),
+      );
       expect(
-        requestSpy.mock.calls.some(
-          ([request]) =>
-            request.taskId === 'builtin:graph-check' &&
-            request.dataKind === 'derived-reference-graph',
-        ),
-      ).toBe(true);
-      const okReport = reportSpy.mock.calls.find(
-        ([request]) =>
-          request.taskId === 'builtin:graph-check' && request.status === 'ok',
-      )?.[0];
-      expect(okReport).toBeDefined();
+        coldReplies.filter((reply) => reply.payload !== undefined),
+      ).toHaveLength(1);
+      const commitId = coldReplies[0].versions[0]!.commitId;
+      expect(commitId).toBeGreaterThan(0);
+      expect(
+        reportSpy.mock.calls.map(([report]) => [
+          report.subtaskId,
+          report.versions[0]!.commitId,
+          report.status,
+          report.summary?.checks,
+        ]),
+      ).toEqual([
+        ['graph:routes', commitId, 'ok', 1],
+        ['graph:project-references', commitId, 'ok', 0],
+        ['graph:reference-completeness', commitId, 'ok', 0],
+      ]);
+      expect(service.reportGovernanceTask(reportSpy.mock.calls[0]![0])).toBe(
+        false,
+      );
+      requestSpy.mockClear();
+      reportSpy.mockClear();
 
       // 2. Unchanged warm run (including pinned providers and sibling outside root) skips and preserves exact phase counts.
       const sibling = `${workspace.root}-sibling`;
@@ -1181,103 +1976,85 @@ export default {
           })),
       );
 
-      // 3. Body-only edit and new internal file preserve topology dataVersion -> skip.
+      const warmReplies = await Promise.all(
+        requestSpy.mock.results.map((result) => result.value),
+      );
+      expect(
+        warmReplies.map((reply) => [
+          reply.kind,
+          reply.versions[0]!.commitId,
+          reply.payload,
+        ]),
+      ).toEqual([
+        ['skip', commitId, undefined],
+        ['skip', commitId, undefined],
+        ['skip', commitId, undefined],
+      ]);
+      expect(reportSpy).not.toHaveBeenCalled();
+      const requestRule = (checkId: string, index = 0, canCache = true) =>
+        service.requestGovernanceTask(
+          {
+            ...coldRequests[index]!,
+            cache: canCache,
+            checkId,
+            requestId: `${checkId}-${index}`,
+          },
+          signal,
+        );
+
+      // 3. A new observation need not create a new graph commit.
       const future = new Date(Date.now() + 5000);
       workspace.write('src/index.ts', 'export const value: number = 2;\n');
       utimesSync(workspace.file('src/index.ts'), future, future);
-      expect(
-        (
-          await service.requestGovernanceTask(
-            {
-              cache: true,
-              dataKind: 'derived-reference-graph',
-              taskId: 'builtin:graph-check',
-            },
-            signal,
-          )
-        ).kind,
-      ).toBe('skip');
+      await expect(requestRule('body')).resolves.toMatchObject({
+        versions: coldReplies[0].versions,
+        kind: 'skip',
+      });
       workspace.write('src/extra.ts', 'export const extra = 2;\n');
-      expect(
-        (
-          await service.requestGovernanceTask(
-            {
-              cache: true,
-              dataKind: 'derived-reference-graph',
-              taskId: 'builtin:graph-check',
-            },
-            signal,
-          )
-        ).kind,
-      ).toBe('skip');
+      await expect(requestRule('extra')).resolves.toMatchObject({
+        versions: coldReplies[0].versions,
+        kind: 'skip',
+      });
 
-      // 4. --force bypasses skip (sends execute, still without calling prepare/openFacts).
-      const forcedReply = await service.requestGovernanceTask(
-        {
-          cache: false,
-          dataKind: 'derived-reference-graph',
-          taskId: 'builtin:graph-check',
-        },
-        signal,
-      );
-      expect(forcedReply.kind).toBe('execute');
+      // 4. A single opt-out cannot suppress the other two hits.
+      expect((await requestRule('mixed')).kind).toBe('skip');
+      expect((await requestRule('mixed', 1, false)).kind).toBe('execute');
+      expect((await requestRule('mixed', 2)).kind).toBe('skip');
       const forced = await runWithSession({ force: true, pinProviders: true });
       expect(forced.isPassed).toBe(true);
       expect(prepareSpy).toHaveBeenCalledTimes(0);
       expect(openFactsSpy).toHaveBeenCalledTimes(0);
+      expect(reportSpy).not.toHaveBeenCalled();
 
-      // 5. Degraded watcher blocks skipping.
+      // 5. Degraded watchers block skipping.
       const degradedSpy = vi
         .spyOn(session, 'isDegraded', 'get')
         .mockReturnValue(true);
-      const whileDegraded = await service.requestGovernanceTask(
-        {
-          cache: true,
-          dataKind: 'derived-reference-graph',
-          taskId: 'builtin:graph-check',
-        },
-        signal,
-      );
-      expect(whileDegraded.kind).toBe('execute');
+      expect((await requestRule('degraded')).kind).toBe('execute');
       degradedSpy.mockRestore();
 
-      // 6. Error report clears the memoized pass for that dataVersion.
+      // 6. A failed forced check revokes its previous success on this commit.
+      service.admitCommand(vi.fn());
+      const forcedReply = await requestRule('forced-error', 0, false);
       expect(
         service.reportGovernanceTask({
-          dataKind: 'derived-reference-graph',
-          dataVersion: okReport!.dataVersion,
+          requestId: 'forced-error-0',
+          versions: forcedReply.versions,
           status: 'error',
-          taskId: 'builtin:graph-check',
+          subtaskId: 'graph:routes',
+          taskId: 'graph:check',
         }),
       ).toBe(true);
-      expect(
-        (
-          await service.requestGovernanceTask(
-            {
-              cache: true,
-              dataKind: 'derived-reference-graph',
-              taskId: 'builtin:graph-check',
-            },
-            signal,
-          )
-        ).kind,
-      ).toBe('execute');
+      publishCommand(service);
+      expect((await requestRule('after-error')).kind).toBe('execute');
 
-      // 7. A snapshot that did not access the caller environment still skips under
-      //    missingCallerEnvironment.
+      // 7. A graph that did not use the caller environment can still be reused.
       const environmentController = new AbortController();
       await runWithSession({ pinProviders: true });
       expect(
         (
           await missingCallerEnvironment.run(environmentController, () =>
-            service.requestGovernanceTask(
-              {
-                cache: true,
-                dataKind: 'derived-reference-graph',
-                taskId: 'builtin:graph-check',
-              },
-              signal,
-            ),
+            requestRule('environment'),
           )
         ).kind,
       ).toBe('skip');
@@ -1343,6 +2120,7 @@ export default {
         });
       const { service, session } = startService(workspace.root);
       const signal = new AbortController().signal;
+      observeFixtureWrites(session, workspace);
       let activeConfig = makeProofConfig();
       let activeHash = 'proof-h1';
       let activePayload = transferConfig(activeConfig)!;
@@ -1391,9 +2169,10 @@ export default {
       }) => {
         let stats: LiminaCheckRunTaskStats | undefined;
         const issues: LiminaCheckIssue[] = [];
-        return withDaemonSession(
+        const notify = vi.fn();
+        service.admitCommand(notify);
+        const result = await withDaemonSession(
           {
-            cachedGovernanceData: new Map(),
             capabilitiesForPrepare: () => ['proof:check'],
             client,
             command: { action: 'check', flags: {}, name: 'proof' },
@@ -1435,6 +2214,9 @@ export default {
             }
           },
         );
+        expect(notify).not.toHaveBeenCalled();
+        publishCommand(service);
+        return result;
       };
 
       const cold = await runProof({ pinProviders: true });
@@ -1444,19 +2226,39 @@ export default {
       expect(existsSync(workspace.file('.limina', 'manifest.json'))).toBe(
         false,
       );
+      const proofRules = [
+        'proof:project-routes',
+        'proof:checker-targets',
+        'proof:allowlist',
+        'proof:source-coverage',
+      ];
+      const coldRequests = requestSpy.mock.calls.map(([request]) => request);
+      expect(coldRequests.map((request) => request.subtaskId)).toEqual(
+        proofRules,
+      );
       expect(
-        requestSpy.mock.calls.some(
-          ([request]) =>
-            request.taskId === 'builtin:proof-check' &&
-            request.dataKind === 'proof-coverage',
-        ),
-      ).toBe(true);
+        new Set(coldRequests.map((request) => request.requestId)).size,
+      ).toBe(4);
+      expect(coldRequests[3]?.dependencies).toEqual([
+        'proof-coverage',
+        'proof-allowlist',
+        'proof-allowlist-paths',
+      ]);
       expect(
-        reportSpy.mock.calls.some(
-          ([request]) =>
-            request.taskId === 'builtin:proof-check' && request.status === 'ok',
-        ),
-      ).toBe(true);
+        reportSpy.mock.calls.map(([report]) => [
+          report.requestId,
+          report.subtaskId,
+          report.status,
+        ]),
+      ).toEqual(
+        coldRequests.map((request) => [
+          request.requestId,
+          request.subtaskId,
+          'ok',
+        ]),
+      );
+      requestSpy.mockClear();
+      reportSpy.mockClear();
 
       // Warm rerun skips and preserves exact non-phase check items.
       const warm = await runProof({ pinProviders: true });
@@ -1473,6 +2275,14 @@ export default {
             unit,
           }));
       expect(itemShape(warm.stats)).toEqual(itemShape(cold.stats));
+      expect(
+        await Promise.all(
+          requestSpy.mock.results.map(
+            async (result) => (await result.value).kind,
+          ),
+        ),
+      ).toEqual(proofRules.map(() => 'skip'));
+      expect(reportSpy).not.toHaveBeenCalled();
 
       // Body-only edit keeps proof-coverage dataVersion unchanged -> skip.
       const future = new Date(Date.now() + 5000);
@@ -1481,12 +2291,7 @@ export default {
       expect(
         (
           await service.requestGovernanceTask(
-            {
-              allowlistPaths: [],
-              cache: true,
-              dataKind: 'proof-coverage',
-              taskId: 'builtin:proof-check',
-            },
+            { ...coverageRule('query-11'), allowlistPaths: [] },
             signal,
           )
         ).kind,
@@ -1512,10 +2317,8 @@ export default {
         (
           await service.requestGovernanceTask(
             {
+              ...coverageRule('query-12'),
               allowlistPaths: [workspace.file('scripts/extra.ts')],
-              cache: true,
-              dataKind: 'proof-coverage',
-              taskId: 'builtin:proof-check',
             },
             signal,
           )
@@ -1527,10 +2330,9 @@ export default {
         (
           await service.requestGovernanceTask(
             {
+              ...coverageRule('query-13'),
               allowlistPaths: [workspace.file('scripts/extra.ts')],
               cache: false,
-              dataKind: 'proof-coverage',
-              taskId: 'builtin:proof-check',
             },
             signal,
           )
@@ -1543,10 +2345,8 @@ export default {
         (
           await service.requestGovernanceTask(
             {
+              ...coverageRule('query-14'),
               allowlistPaths: [workspace.file('scripts/extra.ts')],
-              cache: true,
-              dataKind: 'proof-coverage',
-              taskId: 'builtin:proof-check',
             },
             signal,
           )
@@ -1621,8 +2421,9 @@ export default {
             ...overrides,
           },
         });
-      const { service } = startService(workspace.root);
+      const { service, session } = startService(workspace.root);
       const signal = new AbortController().signal;
+      observeFixtureWrites(session, workspace);
       let activeConfig = makeSourceConfig();
       let activeHash = 'source-h1';
       let activePayload = transferConfig(activeConfig)!;
@@ -1647,6 +2448,7 @@ export default {
       const prepareSpy = vi.spyOn(service, 'prepare');
       const openFactsSpy = vi.spyOn(service, 'openFacts');
       const requestSpy = vi.spyOn(service, 'requestGovernanceTask');
+      const readSpy = vi.spyOn(service, 'readGovernanceData');
       const outsideSession = AsyncLocalStorage.snapshot();
       const client = {
         isClosed: false,
@@ -1654,6 +2456,8 @@ export default {
           outsideSession(() => service.openFacts(request, signal)),
         prepare: (request: Parameters<DaemonComputeClient['prepare']>[0]) =>
           outsideSession(() => service.prepare(request, signal)),
+        readGovernanceData: (request: ReadGovernanceDataRequest) =>
+          outsideSession(() => service.readGovernanceData(request, signal)),
         reportGovernanceTask: (request: ReportGovernanceTask) =>
           Promise.resolve(
             outsideSession(() => service.reportGovernanceTask(request)),
@@ -1664,19 +2468,13 @@ export default {
           outsideSession(() => service.validateWorkspace(signal)),
       } as unknown as DaemonComputeClient;
 
-      const sharedCache = new Map();
-      const runSource = async (options?: {
-        cache?: Map<
-          RequestGovernanceTask['dataKind'],
-          { readonly dataVersion: string; readonly payload: unknown }
-        >;
-        runGraphFirst?: boolean;
-      }) => {
+      const runSource = async (options?: { runGraphFirst?: boolean }) => {
         let stats: LiminaCheckRunTaskStats | undefined;
         let snapshotIssues: readonly SourceCheckIssue[] | undefined;
-        return withDaemonSession(
+        const notify = vi.fn();
+        service.admitCommand(notify);
+        const result = await withDaemonSession(
           {
-            cachedGovernanceData: options?.cache ?? new Map(),
             capabilitiesForPrepare: () => ['graph:check', 'source:check'],
             client,
             command: { action: 'check', flags: {}, name: 'source' },
@@ -1726,50 +2524,87 @@ export default {
             }
           },
         );
+        expect(notify).not.toHaveBeenCalled();
+        publishCommand(service);
+        return result;
       };
 
-      // 1. Cold run after graph:check reuses derived-reference-graph from session memory (1 RPC total).
-      const cold = await runSource({ cache: sharedCache, runGraphFirst: true });
+      // Source consumes the projection held by the three Graph rules without a fourth request.
+      const cold = await runSource({ runGraphFirst: true });
       expect(cold.isPassed).toBe(true);
       expect(cold.snapshotIssues).toEqual([]);
       expect(prepareSpy).toHaveBeenCalledTimes(0);
       expect(openFactsSpy).toHaveBeenCalledTimes(0);
       const derivedRequests = requestSpy.mock.calls.filter(
-        ([request]) => request.dataKind === 'derived-reference-graph',
+        ([request]) => request.taskId === 'graph:check',
       );
-      expect(derivedRequests).toHaveLength(1);
+      expect(derivedRequests.map(([request]) => request.subtaskId)).toEqual([
+        'graph:routes',
+        'graph:project-references',
+        'graph:reference-completeness',
+      ]);
 
-      // 2. Warm rerun skips outer source-projects without requesting source-project-facts.
-      requestSpy.mockClear();
+      const a = workspace.file('packages', 'pkg-a', 'tsconfig.json');
+      const b = workspace.file('packages', 'pkg-b', 'tsconfig.json');
+      const sourceRequests = requestSpy.mock.calls
+        .map(([request]) => request)
+        .filter((request) => request.taskId === 'source:check');
+      expect(
+        sourceRequests.map(({ subtaskId, target }) => [subtaskId, target]),
+      ).toEqual([
+        ['source:routes', undefined],
+        ['source:tsconfig-scope', a],
+        ['source:tsconfig-scope', b],
+        ['source:tsconfig-overlap', undefined],
+        ['source:project-ownership', a],
+        ['source:project-ownership', b],
+        ['source:import-policy', undefined],
+        ['source:import-authority', a],
+        ['source:import-authority', b],
+      ]);
+      expect(
+        new Set(sourceRequests.map((request) => request.requestId)).size,
+      ).toBe(9);
+      const clear = () => {
+        requestSpy.mockClear();
+        readSpy.mockClear();
+      };
+      const executed = async () => {
+        const replies = await Promise.all(
+          requestSpy.mock.results.map((result) => result.value),
+        );
+        return requestSpy.mock.calls
+          .filter((_, index) => replies[index].kind === 'execute')
+          .map(([{ subtaskId, target }]) => [subtaskId, target]);
+      };
+      const transferred = () =>
+        readSpy.mock.calls.flatMap(([read]) =>
+          read.kind === 'source-project-facts' && read.includeImports
+            ? read.targets
+            : [],
+        );
+      expect(transferred()).toEqual([a, b]);
+
+      clear();
       const warm = await runSource();
       expect(warm.isPassed).toBe(true);
       expect(warm.snapshotIssues).toEqual([]);
       expect(warm.stats?.passed).toBe(cold.stats?.passed);
-      expect(
-        requestSpy.mock.calls.some(
-          ([request]) => request.dataKind === 'source-project-facts',
-        ),
-      ).toBe(false);
+      expect(requestSpy).toHaveBeenCalledTimes(9);
+      expect(await executed()).toEqual([]);
+      expect(transferred()).toEqual([]);
 
-      // 3. Body-only edit in pkg-a preserves manifest dataVersion -> outer skip.
+      // Body-only changes preserve every rule's inputs.
+      clear();
       const future = new Date(Date.now() + 5000);
       workspace.write(
         'packages/pkg-a/src/index.ts',
         'export const a: number = 42;\n',
       );
       utimesSync(workspace.file('packages/pkg-a/src/index.ts'), future, future);
-      expect(
-        (
-          await service.requestGovernanceTask(
-            {
-              cache: true,
-              dataKind: 'source-projects-manifest',
-              taskId: 'builtin:source-projects',
-            },
-            signal,
-          )
-        ).kind,
-      ).toBe('skip');
+      expect((await runSource()).isPassed).toBe(true);
+      expect(await executed()).toEqual([]);
+      expect(transferred()).toEqual([]);
 
       // 4. Local import edit in pkg-a transfers imports ONLY for pkg-a; pkg-b skips.
       const future2 = new Date(Date.now() + 10_000);
@@ -1782,25 +2617,16 @@ export default {
         future2,
         future2,
       );
-      requestSpy.mockClear();
+      clear();
       const afterImport = await runSource();
       expect(afterImport.isPassed).toBe(true);
-      const batchCallIndex = requestSpy.mock.calls.findIndex(
-        ([request]) => request.dataKind === 'source-project-facts',
-      );
-      expect(batchCallIndex).toBeGreaterThanOrEqual(0);
-      const batchReply = await requestSpy.mock.results[batchCallIndex]!.value;
-      expect(batchReply.kind).toBe('execute');
-      const batchRows =
-        batchReply.payload as readonly GovernanceProjectTaskResponse[];
-      expect(batchRows).toHaveLength(2);
-      const executeRows = batchRows.filter((row) => row.kind === 'execute');
-      const skipRows = batchRows.filter((row) => row.kind === 'skip');
-      expect(executeRows).toHaveLength(1);
-      expect(executeRows[0]?.configPath).toContain('pkg-a');
-      expect(executeRows[0]?.imports).toBeDefined();
-      expect(skipRows).toHaveLength(1);
-      expect(skipRows[0]?.configPath).toContain('pkg-b');
+      expect(await executed()).toEqual([['source:import-authority', a]]);
+      expect(transferred()).toEqual([a]);
+      expect(
+        readSpy.mock.calls.some(
+          ([read]) => read.kind === 'source-import-policy',
+        ),
+      ).toBe(true);
 
       // 5. Rule failure never skips a subsequent failing run while keeping pkg-b skipped.
       const future3 = new Date(Date.now() + 15_000);
@@ -1814,53 +2640,51 @@ export default {
         future3,
       );
       expect((await runSource()).isPassed).toBe(false);
-      requestSpy.mockClear();
+      clear();
       expect((await runSource()).isPassed).toBe(false);
-      expect(
-        requestSpy.mock.calls.some(
-          ([request]) => request.dataKind === 'source-project-facts',
-        ),
-      ).toBe(true);
+      expect(await executed()).toEqual([['source:import-authority', a]]);
+      expect(transferred()).toEqual([a]);
 
       // 6. Config hash reset clears memo and source-knip-plan tracks enabled plan & edits,
       //    ignoring transient `.tsbuild` creation/removal inside package directories.
       await rebind('source-h2', { knip: true });
+      service.admitCommand(vi.fn());
+      const knipRule = (id: string): RequestGovernanceTask => ({
+        cache: true,
+        checkId: id,
+        requestId: id,
+        taskId: 'source:check',
+        subtaskId: 'source:knip',
+        dependencies: ['source-knip-plan'],
+      });
       const knipCold = await service.requestGovernanceTask(
-        {
-          cache: true,
-          dataKind: 'source-knip-plan',
-          taskId: 'builtin:source-knip',
-        },
+        knipRule('knipCold'),
         signal,
       );
       expect(knipCold.kind).toBe('execute');
       if (knipCold.kind !== 'execute') {
         throw new Error('Expected execute reply for cold Knip plan.');
       }
-      expect((knipCold.payload as SourceKnipPlanData).enabled).toBe(true);
+      expect(
+        (knipCold.payload as SourceKnipPlanData).ownerModuleSets,
+      ).toHaveLength(2);
       const transientTsbuild = workspace.file('packages/pkg-a/.tsbuild');
       mkdirSync(transientTsbuild, { recursive: true });
       rmSync(transientTsbuild, { force: true, recursive: true });
       expect(
         service.reportGovernanceTask({
-          dataKind: 'source-knip-plan',
-          dataVersion: knipCold.dataVersion,
+          requestId: 'knipCold',
+          taskId: 'source:check',
+          subtaskId: 'source:knip',
+          versions: knipCold.versions,
           status: 'ok',
           summary: { checks: 0 },
-          taskId: 'builtin:source-knip',
         }),
       ).toBe(true);
+      publishCommand(service);
       expect(
-        (
-          await service.requestGovernanceTask(
-            {
-              cache: true,
-              dataKind: 'source-knip-plan',
-              taskId: 'builtin:source-knip',
-            },
-            signal,
-          )
-        ).kind,
+        (await service.requestGovernanceTask(knipRule('query-17'), signal))
+          .kind,
       ).toBe('skip');
       const future4 = new Date(Date.now() + 20_000);
       workspace.write('packages/pkg-b/src/index.ts', 'export const b = 999;\n');
@@ -1870,16 +2694,8 @@ export default {
         future4,
       );
       expect(
-        (
-          await service.requestGovernanceTask(
-            {
-              cache: true,
-              dataKind: 'source-knip-plan',
-              taskId: 'builtin:source-knip',
-            },
-            signal,
-          )
-        ).kind,
+        (await service.requestGovernanceTask(knipRule('query-18'), signal))
+          .kind,
       ).toBe('execute');
       expect(prepareSpy).toHaveBeenCalledTimes(0);
       expect(openFactsSpy).toHaveBeenCalledTimes(0);
@@ -1911,7 +2727,6 @@ export default {
       });
       const outcome = await withDaemonSession(
         {
-          cachedGovernanceData: new Map(),
           capabilitiesForPrepare: () => [],
           client,
           command: { flags: {}, name: 'check' },
@@ -2016,6 +2831,11 @@ export default {
           options.requestSignal ?? signal,
         );
 
+      // macOS can deliver fixture creation events after the first watch starts.
+      // Keep the initial read-only pair quiet, then observe all subsequent edits.
+      const setupEvents = vi
+        .spyOn(session, 'recordChange')
+        .mockImplementation(() => {});
       // 1. Read-only prepare caches snapshot and reuses it across releaseSnapshot
       //    and after the originating client's AbortController disconnects.
       const firstClient = new AbortController();
@@ -2040,6 +2860,7 @@ export default {
       ).toBe(1);
       expect(second.cachePublication).toBeUndefined();
       service.releaseSnapshot(second.snapshotId);
+      setupEvents.mockRestore();
 
       // 2. Upgrading to canPublish misses so detached analysis cache is staged and published.
       const writer = await prepare({ canPublish: true });
@@ -2089,41 +2910,35 @@ export default {
       ).toMatchObject({ kind: 'materialized' });
       service.releaseSnapshot(publishedHit.snapshotId);
 
-      // 4. Materialization base-revision transition (empty -> materialized) replans once, then hits.
+      // 4. Reuse the graph at the revision actually installed by this daemon.
       const postMaterialize = await prepare({ canPublish: true });
       expect(
         metricValue(
           postMaterialize.telemetry?.metrics,
           'daemon.prepare.reused',
         ),
-      ).toBe(0);
-      if (postMaterialize.cachePublication?.kind === 'write') {
-        const postPreflight = new LiminaPreflightManager({
-          analysisCache: false,
-          config,
-        });
-        try {
-          const published = await publishDetachedAnalysisCache({
-            assertCurrent: async () => {
-              const [check] = await service.validateInputs({
-                mode: 'graph',
-                snapshotId: postMaterialize.snapshotId,
-              });
-              expect(check?.ok).toBe(true);
-            },
-            namespace: postPreflight.artifactNamespace,
-            publication: postMaterialize.cachePublication,
-          });
-          if (published.published) {
-            service.commitPublication({
-              publishedIndexBytes: published.publishedIndexBytes!,
-              snapshotId: postMaterialize.snapshotId,
-            });
-          }
-        } finally {
-          postPreflight.dispose();
-        }
-      }
+      ).toBe(1);
+      expect(postMaterialize.cachePublication).toBeUndefined();
+      const installed = publishedHit.graph!.artifactPlan;
+      expect(installed.baseRevision).not.toBe(installed.desiredRevision);
+      expect(postMaterialize.graph).toMatchObject({
+        changed: false,
+        artifactPlan: {
+          baseRevision: installed.desiredRevision,
+          baseOwnedPaths: installed.ownedPaths,
+          desiredRevision: installed.desiredRevision,
+        },
+      });
+      expect(
+        await service.materializeArtifacts(
+          { snapshotId: postMaterialize.snapshotId },
+          signal,
+        ),
+      ).toEqual({
+        kind: 'materialized',
+        changed: false,
+        desiredRevision: installed.desiredRevision,
+      });
       service.releaseSnapshot(postMaterialize.snapshotId);
 
       const steadyHit = await prepare({ canPublish: true });
@@ -2131,8 +2946,24 @@ export default {
         metricValue(steadyHit.telemetry?.metrics, 'daemon.prepare.reused'),
       ).toBe(1);
 
-      // 5. External manifest drift makes materializeArtifacts return needs-replan and evicts cache.
+      // Identical bytes through a new link still fail the normal plan checks.
       const manifestPath = workspace.file('.limina', 'manifest.json');
+      const original = workspace.file('.limina', 'original.json');
+      renameSync(manifestPath, original);
+      try {
+        symlinkSync(original, manifestPath, 'file');
+        await expect(
+          service.materializeArtifacts(
+            { snapshotId: steadyHit.snapshotId },
+            signal,
+          ),
+        ).rejects.toThrow(/crosses a symbolic link/u);
+      } finally {
+        rmSync(manifestPath, { force: true });
+        renameSync(original, manifestPath);
+      }
+
+      // 5. External manifest drift makes materializeArtifacts return needs-replan and evicts cache.
       const manifestBackup = readFileSync(manifestPath);
       writeFileSync(manifestPath, `${manifestBackup.toString('utf8')}\n`);
       expect(

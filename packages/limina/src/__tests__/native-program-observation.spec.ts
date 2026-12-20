@@ -35,6 +35,7 @@ import { nativeCollectionStatus } from '../domain/analysis/native-collection';
 import { summarizeCompilationObligation } from '../domain/analysis/native-obligation';
 import { projectNativeReferences } from '../domain/analysis/native-reference-projection';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
+import { sourceImportDigest } from '../governance/source-imports';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { observeNativeIssuance } from './helpers/issued-observation';
 import { collectSourceConfigCoverage } from './helpers/native-coverage';
@@ -243,7 +244,7 @@ async function seedAndRestoreBoundedContext(
   expect(snapshot).toBeDefined();
   const warm = new NativeAnalysisCache(cacheName, snapshot, 'config-1');
   const restored = warm.restoreContext(input);
-  return { cold, fixture, input, restored, snapshot: snapshot!, warm };
+  return { cold, first, fixture, input, restored, snapshot: snapshot!, warm };
 }
 
 function findObligation(snapshot: Snapshot, requestId: string) {
@@ -1166,7 +1167,7 @@ describe('compiler-owned Native Program observations', () => {
   });
 
   it('restores neutral syntax independently of Native request kinds and rejects erased syntax', async () => {
-    const { fixture, restored, snapshot, warm } =
+    const { first, fixture, restored, snapshot, warm } =
       await seedAndRestoreBoundedContext(
         {
           'tsconfig.json': projectConfig(['main.ts', 'dep.ts']),
@@ -1189,6 +1190,17 @@ describe('compiler-owned Native Program observations', () => {
       { kind: 'static', specifier: './dep.js', line: 2, ordinal: 0 },
       { kind: 'commonjs', specifier: './dep.js', line: 3, ordinal: 0 },
     ]);
+    // A disk round trip alone must not invalidate the project's import check.
+    const digest = (cache: NativeAnalysisCache) =>
+      sourceImportDigest(
+        cache
+          .readSourceSyntax(fixture.path('main.ts'))!
+          .map((importRecord) => ({
+            importRecord,
+            resolvedFilePath: null,
+          })),
+      );
+    expect(digest(warm)).toBe(digest(first));
     expect(warm.metrics.semanticPrograms).toBe(0);
     const erased = structuredClone(snapshot);
     erased.files[fixture.path('main.ts')]!.requests = [];

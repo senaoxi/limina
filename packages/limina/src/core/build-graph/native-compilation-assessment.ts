@@ -3,15 +3,14 @@ import {
   summarizeCompilationObligation,
 } from '../../domain/analysis/native-obligation';
 import type { CandidateBuildPlan } from './analysis-admission';
-import type { CompilationInputs } from './compilation-prerequisite';
-import { compilationRelationFor } from './compilation-prerequisite';
-import { hasProjectedCompilationReference } from './compilation-reference';
+import {
+  type CompilationInputs,
+  projectCompilationPrerequisite,
+} from './compilation-prerequisite';
+import type { indexCompilationRelations } from './compilation-reference';
 
 interface AssessmentIndex {
   readonly lockedContexts: ReadonlySet<string>;
-  readonly candidateConfigs: ReadonlySet<string>;
-  readonly referencePairs: ReadonlySet<string>;
-  readonly schedulePairs: ReadonlySet<string>;
   readonly resolutionsByRequestId: ReadonlyMap<
     string,
     CompilationInputs['resolutions'][number][]
@@ -19,45 +18,20 @@ interface AssessmentIndex {
   readonly coveredTargetPaths: ReadonlySet<string>;
 }
 
-function pairKey(from: string, to: string): string {
-  return `${from}\0${to}`;
-}
-
-function buildAssessmentIndex(
-  snapshot: CompilationInputs,
-  candidate: CandidateBuildPlan,
-): AssessmentIndex {
+function buildAssessmentIndex(snapshot: CompilationInputs): AssessmentIndex {
   const lockedContexts = new Set<string>();
   for (const item of snapshot.contexts)
     if (item.authority.phase === 'locked') lockedContexts.add(item.id);
-  const candidateConfigs = new Set(candidate.configPaths);
-  const referencePairs = new Set<string>();
-  for (const pair of candidate.references)
-    referencePairs.add(pairKey(pair.from, pair.to));
-  const schedulePairs = new Set<string>();
-  for (const pair of candidate.schedules)
-    schedulePairs.add(pairKey(pair.from, pair.to));
-  const resolutionsByRequestId = new Map<
-    string,
-    CompilationInputs['resolutions'][number][]
-  >();
-  for (const resolution of snapshot.resolutions) {
-    let bucket = resolutionsByRequestId.get(resolution.requestId);
-    if (bucket === undefined) {
-      bucket = [];
-      resolutionsByRequestId.set(resolution.requestId, bucket);
-    }
-    bucket.push(resolution);
-  }
+  const resolutionsByRequestId = Map.groupBy(
+    snapshot.resolutions,
+    (resolution) => resolution.requestId,
+  );
   const coveredTargetPaths = new Set<string>();
   for (const coverage of snapshot.coverage)
     if (coverage.members.length > 0)
       coveredTargetPaths.add(coverage.target.lexicalPath);
   return {
     lockedContexts,
-    candidateConfigs,
-    referencePairs,
-    schedulePairs,
     resolutionsByRequestId,
     coveredTargetPaths,
   };
@@ -71,10 +45,12 @@ export function assessRelations(
     denied: string[];
     configs: ReadonlySet<string>;
     inactive: ReadonlySet<string>;
+    candidateConfigs: ReadonlySet<string>;
+    hasReference: ReturnType<typeof indexCompilationRelations>;
   },
 ): void {
   const configs = result.configs;
-  const index = buildAssessmentIndex(snapshot, candidate);
+  const index = buildAssessmentIndex(snapshot);
   for (const obligation of snapshot.obligations) {
     if (
       !index.lockedContexts.has(obligation.consumerContextId) ||
@@ -86,52 +62,34 @@ export function assessRelations(
       obligation.requestIds.every((id) => result.inactive.has(id))
     )
       continue;
-    assessObligation({ snapshot, candidate, result, index }, obligation);
+    const state = summarizeCompilationObligation(obligation);
+    if (state === 'not-required') continue;
+    if (
+      obligation.targetConfigId !== null &&
+      result.candidateConfigs.has(obligation.targetConfigId)
+    ) {
+      const prerequisite = projectCompilationPrerequisite(
+        snapshot,
+        obligation,
+        candidate,
+      );
+      if (prerequisite && result.hasReference(prerequisite)) continue;
+    }
+    if (state === 'unknown') {
+      if (hasCandidateImpact(snapshot, obligation, index))
+        result.unknown.push(unknownReason(obligation, index));
+    } else {
+      result.denied.push(
+        `Unsatisfied compilation obligation: ${obligation.id}`,
+      );
+    }
   }
 }
-function assessObligation(
-  input: {
-    snapshot: CompilationInputs;
-    candidate: CandidateBuildPlan;
-    result: { unknown: string[]; denied: string[] };
-    index: AssessmentIndex;
-  },
+
+function unknownReason(
   obligation: NativeCompilationObligation,
-): void {
-  const { snapshot, candidate, result, index } = input;
-  const state = summarizeCompilationObligation(obligation);
-  if (state === 'required' || state === 'already-satisfied')
-    assessRequired({ snapshot, candidate, index }, obligation, result.denied);
-  else if (state === 'unknown')
-    assessUnknown({ snapshot, candidate, index }, obligation, result.unknown);
-}
-function assessRequired(
-  input: {
-    snapshot: CompilationInputs;
-    candidate: CandidateBuildPlan;
-    index: AssessmentIndex;
-  },
-  obligation: NativeCompilationObligation,
-  denied: string[],
-): void {
-  if (!hasReference(input.snapshot, input.candidate, obligation, input.index))
-    denied.push(`Unsatisfied compilation obligation: ${obligation.id}`);
-}
-function assessUnknown(
-  input: {
-    snapshot: CompilationInputs;
-    candidate: CandidateBuildPlan;
-    index: AssessmentIndex;
-  },
-  obligation: NativeCompilationObligation,
-  unknown: string[],
-): void {
-  const { snapshot, candidate, index } = input;
-  if (
-    hasReference(snapshot, candidate, obligation, index) ||
-    !hasCandidateImpact(snapshot, obligation, index)
-  )
-    return;
+  index: AssessmentIndex,
+): string {
   const targets: string[] = [];
   for (const requestId of obligation.requestIds) {
     const bucket = index.resolutionsByRequestId.get(requestId);
@@ -146,33 +104,7 @@ function assessUnknown(
       'local-type-implementation-input-requires-membership'
       ? `\nLocal types implementation input requires declared source membership or a qualified provider reference: ${targets.join(', ')}. Declare the input in source files/include or provide a supported project mapping.`
       : '';
-  unknown.push(
-    `Unproved necessary compilation relation: ${obligation.id}${membership}`,
-  );
-}
-
-function hasReference(
-  snapshot: CompilationInputs,
-  candidate: CandidateBuildPlan,
-  obligation: NativeCompilationObligation,
-  index: AssessmentIndex,
-): boolean {
-  const relation = compilationRelationFor(snapshot, obligation, candidate);
-  if (
-    relation === undefined ||
-    obligation.targetConfigId === null ||
-    !index.candidateConfigs.has(obligation.targetConfigId)
-  )
-    return false;
-  const pairs =
-    relation === 'declaration-reference'
-      ? index.referencePairs
-      : index.schedulePairs;
-  return (
-    pairs.has(
-      pairKey(obligation.consumerConfigId, obligation.targetConfigId),
-    ) && hasProjectedCompilationReference(snapshot, obligation, candidate)
-  );
+  return `Unproved necessary compilation relation: ${obligation.id}${membership}`;
 }
 
 export function hasCandidateImpact(

@@ -1,5 +1,4 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import {
   isLiminaArtifactPath,
   isOrdinaryTypecheckConfigPath,
@@ -45,16 +44,6 @@ export interface SourceConfigFieldInvalid {
 export interface SourceConfigPatternUnmatched {
   readonly field: string;
   readonly pattern: string;
-}
-
-export function createGeneratedGraphPathAliases(
-  generatedGraph: GeneratedTsconfigGraphResult,
-): Map<string, string> {
-  return new Map(
-    generatedGraph.sourceToDts
-      .values()
-      .flatMap((sourceToDts) => [...sourceToDts]),
-  );
 }
 
 export function buildSourceConfigUniverse(options: {

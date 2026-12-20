@@ -1,4 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { requestSignal } from '#utils/request-signal';
 import { createElapsedTimer } from 'logaria/helper';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import type { LiminaCheckIssue } from '../check-reporting/snapshot';
@@ -137,6 +138,7 @@ export async function runTypecheckLifecycleCommand<
 
   try {
     const result = await spec.execute(spec.options, runtime.preflight);
+    requestSignal()?.throwIfAborted();
     if (result.disabled) {
       runtime.task?.skip?.('disabled: no framework targets');
       return result;
@@ -150,6 +152,7 @@ export async function runTypecheckLifecycleCommand<
     failCommandTask(runtime.task, `${spec.label} finished with failures`);
     return result;
   } catch (error) {
+    requestSignal()?.throwIfAborted();
     const issues =
       error instanceof LiminaStructuredError
         ? error.issues

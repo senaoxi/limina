@@ -10,7 +10,7 @@ import {
   qualifiedCompilationFacts,
 } from './candidate-completeness-seal';
 import { projectSupplementalPrerequisite } from './compilation-prerequisite';
-import { hasProjectedPrerequisiteReference } from './compilation-reference';
+import { indexCompilationRelations } from './compilation-reference';
 import { assessDeclarationContexts } from './declaration-context-admission';
 import { joinEvidenceDiagnostics } from './diagnostic-budget';
 import {
@@ -180,6 +180,8 @@ function assessObservedPrerequisites(
     denied: [] as string[],
     configs,
     inactive: new Set(analysis.inactiveDeclarationRequests),
+    candidateConfigs: new Set(candidate.configPaths),
+    hasReference: indexCompilationRelations(candidate),
   };
   for (const evidence of evidenceEntries)
     if (requiresNativeObligationCheck(evidence, configs))
@@ -209,21 +211,10 @@ function assessObservedPrerequisites(
       );
       continue;
     }
-    const pairs =
-      prerequisite.requiredRelation === 'declaration-reference'
-        ? candidate.references
-        : candidate.schedules;
-    const isCovered =
-      hasProjectedPrerequisiteReference(prerequisite, candidate) &&
-      pairs.some(
-        (pair) =>
-          pair.from === assessment.obligation.consumerConfigId &&
-          pair.to === assessment.obligation.targetConfigId,
-      );
-    if (!isCovered)
+    if (!result.hasReference(prerequisite))
       result.denied.push(
         `Unsatisfied supplemental obligation: ${assessment.obligation.id}`,
       );
   }
-  return result;
+  return { unknown: result.unknown, denied: result.denied };
 }

@@ -14,6 +14,7 @@ export async function runSourceAction(
 ): Promise<void> {
   if (action !== 'check')
     throw new Error(`Unknown source action "${action}". Expected check.`);
+  let completedSourceIssues: readonly SourceCheckIssue[] | undefined;
   await runStandaloneCommand({
     domain: 'source',
     task: 'source:check',
@@ -21,7 +22,6 @@ export async function runSourceAction(
     flags,
     analysisCache: 'read-only',
     async run(config, options) {
-      let completedSourceIssues: readonly SourceCheckIssue[] | undefined;
       const {
         preflight,
         report: { command },
@@ -31,13 +31,15 @@ export async function runSourceAction(
         command,
         rootDir: config.rootDir,
       });
-      const isPassed = await isRunSourceCheck(config, {
+      return isRunSourceCheck(config, {
         ...options,
         onSourceSnapshot: (sourceIssues) => {
           completedSourceIssues = sourceIssues;
         },
         report: createSourceIssueReportOptions(flags, command),
       });
+    },
+    async publish({ config, preflight, command }) {
       if (completedSourceIssues !== undefined) {
         await writeCompletedStandaloneSourceCheckSnapshots({
           artifactNamespace: preflight.artifactNamespace,
@@ -46,7 +48,6 @@ export async function runSourceAction(
           issues: completedSourceIssues,
         });
       }
-      return isPassed;
     },
   });
 }

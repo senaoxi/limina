@@ -10,6 +10,10 @@ import {
   abortCheckAttempt,
   publishCheckAttempt,
 } from '../check-reporting/snapshot/check-attempt-io';
+import {
+  beginDaemonFinish,
+  currentDaemonSession,
+} from '../preflight/daemon-bridge';
 import { createPreflightGenerationController } from '../preflight/generation';
 import { resolveTaskConcurrency } from './config';
 import {
@@ -166,6 +170,8 @@ async function runExecutionPlanWithController(
         namespace: options.preflight.artifactNamespace,
       }),
   );
+  const completion = currentDaemonSession()?.completion;
+  if (completion) completion.state = 'attempt-started';
   const execution = await (async () => {
     try {
       const context = createSchedulerContext(plan, options, controller);
@@ -190,6 +196,7 @@ async function runExecutionPlanWithController(
               issues: collectExecutionIssues(publicationInputs),
               source: selectSourceOutcome(publicationInputs),
             };
+      await beginDaemonFinish();
       context.state.finish(completedOutcome);
       finishCheckRecording(options.checkRunRecorder, completedOutcome);
       if (workflowMode() === 'shadow') {

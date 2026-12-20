@@ -224,10 +224,11 @@ async function persistCompletionFailure(
 
 async function publishCompletedUnderLease(
   options: CompleteCheckAttemptOptions,
-): Promise<void> {
-  if (!(await isPrepareCompletedPublication(options))) return;
+): Promise<'published' | 'superseded'> {
+  if (!(await isPrepareCompletedPublication(options))) return 'superseded';
   try {
     await writeCompletedInventory(options);
+    return 'published';
   } catch (error) {
     await persistCompletionFailure(options, error);
     throw error;
@@ -250,17 +251,19 @@ async function isPrepareCompletedPublication(
 
 export async function completeCheckAttempt(
   options: CompleteCheckAttemptOptions,
-): Promise<void> {
+): Promise<'published' | 'superseded'> {
   const lease = await acquireCrossProcessWriteLease(
     options.namespace.canonicalRootDir,
     CHECK_INDEX_LEASE,
   );
+  let publication: 'published' | 'superseded';
   try {
-    await publishCompletedUnderLease(options);
+    publication = await publishCompletedUnderLease(options);
   } finally {
     await lease.release();
   }
   await cleanupCompletedAttemptRetention(options);
+  return publication;
 }
 
 async function cleanupCompletedAttemptRetention(

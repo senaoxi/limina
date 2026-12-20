@@ -1,4 +1,5 @@
 import { loadConfig } from '#config/runner';
+import { receiveConfig, transferConfig } from '#config/transfer';
 import { ResidentAnalysis } from '#utils/resident-analysis';
 import { createHash } from 'node:crypto';
 import {
@@ -16,20 +17,24 @@ import path from 'node:path';
 import { deserialize, serialize } from 'node:v8';
 import { afterEach, expect, it } from 'vitest';
 import { analysisHash } from '../core/analysis-cache/identity';
+import type { SourceProjectEntry } from '../core/facts/source-entries';
 import {
   createLiminaArtifactNamespace,
   resolveArtifactNamespacePath,
 } from '../domain/artifacts/namespace';
+import { computeSourceImportPolicyDigests } from '../governance/source-inputs';
 import {
   canUseVerdictCache,
   type GraphVerdictCacheData,
   hashFileContentList,
+  type PendingVerdict,
   type ProofVerdictCacheData,
   readVerdictCache,
   type SourceVerdictCacheData,
   verdictCacheRevision,
   writeVerdictCache,
 } from '../governance/verdict-cache';
+import { publishVerdict } from '../governance/verdict-store';
 import { createFixturePathResolver } from './helpers/path';
 
 const roots: string[] = [];
@@ -62,6 +67,85 @@ function createWorkspace(
   writeFileSync(file('src', 'index.ts'), 'export const value = 1;\n');
   return { file, root };
 }
+
+it('shares Source policy across config transfer while separating aliases and per-project compiler options', async () => {
+  const { file, root } = createWorkspace(
+    'export default {source:{knip:false,forbidCrossPackageRelativeImports:true}};\n',
+  );
+  const config = await loadConfig({ command: 'check', cwd: root });
+  const entry = (name: string): SourceProjectEntry => ({
+    checkerNames: ['tsc'],
+    companionFileNames: [],
+    fileNames: [],
+    project: {
+      analysisGeneration: 0,
+      checkerPresets: ['tsc'],
+      configClosure: [],
+      extensions: [],
+      configPath: file(name, 'tsconfig.dts.json'),
+      resolverConfigPath: file(name, 'tsconfig.json'),
+      fileNames: [],
+      ownedFileNames: [],
+      options: { strict: true },
+      references: new Set(),
+      resolverProjectReferences: [],
+    },
+  });
+  const a = entry('a');
+  const b = entry('b');
+  const aliases = new Map(
+    [a, b].map(({ project }) => [
+      project.resolverConfigPath,
+      project.configPath,
+    ]),
+  );
+  const options = {
+    config,
+    entries: [a, b],
+    pathAliases: aliases,
+    solutionConfigPaths: [],
+    sourceConfigPaths: aliases.keys().toArray(),
+    workspaceDigest: 'workspace',
+  };
+  const first = computeSourceImportPolicyDigests(options);
+  const transferred = receiveConfig(transferConfig(config)!);
+  expect(transferred.source).toEqual({ knip: false });
+  expect(
+    computeSourceImportPolicyDigests({ ...options, config: transferred }),
+  ).toEqual(first);
+  const remapped = computeSourceImportPolicyDigests({
+    ...options,
+    pathAliases: new Map(aliases).set(
+      a.project.resolverConfigPath,
+      file('a', 'other.json'),
+    ),
+  });
+  expect(remapped.policy).not.toBe(first.policy);
+  expect(remapped.contexts).toEqual(first.contexts);
+  for (const { project } of [a, b])
+    expect(remapped.imports.get(project.configPath)).not.toBe(
+      first.imports.get(project.configPath),
+    );
+  a.project.references.add(b.project.configPath);
+  const linked = computeSourceImportPolicyDigests(options);
+  expect(linked.policy).toBe(first.policy);
+  expect(linked.contexts.get(a.project.configPath)).not.toBe(
+    first.contexts.get(a.project.configPath),
+  );
+  expect(linked.contexts.get(b.project.configPath)).toBe(
+    first.contexts.get(b.project.configPath),
+  );
+  a.project.references.clear();
+  a.project.options.strict = false;
+  const changed = computeSourceImportPolicyDigests(options);
+  expect(changed.policy).toBe(first.policy);
+  expect(changed.imports.get(a.project.configPath)).not.toBe(
+    first.imports.get(a.project.configPath),
+  );
+  expect(changed.imports.get(b.project.configPath)).toBe(
+    first.imports.get(b.project.configPath),
+  );
+});
 
 it('gates verdict cache activation on config.cache, --force, and custom mocks', async () => {
   const { root } = createWorkspace();
@@ -402,6 +486,48 @@ it('skips unchanged writes and publishes the new physical revision only after va
   await writeVerdictCache(writer, 'graph', graphVerdict('initial'));
   expect(events).toEqual([]);
   expect(readFileSync(cachePath)).toEqual(initial);
+});
+
+it('detaches the candidate from the task view and preserves its original disk parent', async () => {
+  const { scope } = await graphStore();
+  const pending: PendingVerdict[] = [];
+  let isReleased = false;
+  const writer = {
+    ...scope,
+    pending,
+    assertCurrent() {
+      if (isReleased) throw new Error('Released view');
+    },
+  };
+  const first = graphVerdict('initial');
+  const next = graphVerdict('next');
+  const external = graphVerdict('external');
+  expect(readVerdictCache(writer, 'graph')).toBeUndefined();
+  await writeVerdictCache(writer, 'graph', first);
+  isReleased = true;
+  expect(readVerdictCache(scope, 'graph')).toBeUndefined();
+  const commit = async (candidate: PendingVerdict) =>
+    publishVerdict(
+      { namespace: candidate.namespace },
+      candidate.file,
+      candidate.baseline,
+      candidate.bytes,
+    );
+  expect(pending).toHaveLength(1);
+  await commit(pending[0]!);
+  expect(readVerdictCache({ ...scope }, 'graph')).toEqual(first);
+
+  const another = { ...writer };
+  isReleased = false;
+  expect(readVerdictCache(another, 'graph')).toEqual(first);
+  await writeVerdictCache(another, 'graph', next);
+  isReleased = true;
+  const competing = { ...scope };
+  expect(readVerdictCache(competing, 'graph')).toEqual(first);
+  await writeVerdictCache(competing, 'graph', external);
+  expect(pending).toHaveLength(2);
+  await expect(commit(pending[1]!)).resolves.toBeUndefined();
+  expect(readVerdictCache({ ...scope }, 'graph')).toEqual(external);
 });
 
 it('aborts publication on input drift and releases the per-domain lease', async () => {

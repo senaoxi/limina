@@ -8,6 +8,7 @@ import {
 } from '../../commands/graph';
 import { stringifyDependencyGraph } from '../../dependency-graph/runner';
 import { runObservedTask } from '../../execution/task-observers';
+import { markDaemonPublished } from '../../preflight/daemon-bridge';
 import { loadCliConfig } from '../command-runtime';
 import { currentInvocation } from '../invocation';
 import { parseDependencyGraphView } from '../parse';
@@ -78,6 +79,7 @@ export async function runGraphAction(
 ): Promise<void> {
   if (action === 'export') {
     await runGraphExportAction(flags);
+    markDaemonPublished();
     return;
   }
   if (action !== 'check' && action !== 'prepare') {

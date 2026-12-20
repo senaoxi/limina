@@ -101,7 +101,15 @@ export interface ProofVerdictCacheData {
 
 export type VerdictDomain = 'graph' | 'proof' | 'source';
 
+export interface PendingVerdict {
+  readonly namespace: LiminaArtifactNamespace;
+  readonly file: string;
+  readonly baseline: string;
+  readonly bytes: Buffer;
+}
+
 export interface VerdictCacheScope extends VerdictPublication {
+  readonly pending?: PendingVerdict[];
   readonly config: ResolvedLiminaConfig;
   readonly enabled: boolean;
 }
@@ -365,12 +373,17 @@ export async function writeVerdictCache<TData>(
     return undefined;
   }
   const checksum = createHash('sha256').update(payload).digest();
-  return publishVerdict(
-    scope,
-    verdictFilePath(scope.namespace, configPath, domain),
-    baseline,
-    Buffer.concat([checksum, payload]),
-  );
+  const file = verdictFilePath(scope.namespace, configPath, domain);
+  const bytes = Buffer.concat([checksum, payload]);
+  if (scope.pending) {
+    // A TaskReadView is released before command publication. Only retain the
+    // serialized candidate and its physical parent, never callbacks into it.
+    if (scope.beforePublish || scope.canPublish) return undefined;
+    scope.assertCurrent?.();
+    scope.pending.push({ namespace: scope.namespace, file, baseline, bytes });
+    return undefined;
+  }
+  return publishVerdict(scope, file, baseline, bytes);
 }
 
 export function hashFileContentList(

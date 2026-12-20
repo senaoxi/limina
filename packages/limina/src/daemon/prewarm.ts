@@ -197,7 +197,7 @@ export class IdlePrewarm {
   }
 
   bind(
-    request: PrepareRequest,
+    request: Pick<PrepareRequest, 'force'>,
     config: ResolvedLiminaConfig,
     configBuffer: Buffer,
     capabilities: readonly GovernanceCapabilityId[],

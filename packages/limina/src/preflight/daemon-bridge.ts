@@ -1,5 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { randomUUID } from 'node:crypto';
 import {
   type AnalysisObserver,
   currentProfile,
@@ -22,20 +23,43 @@ import type {
 import type { FactBinding, FactManifest } from '../daemon/fact-manifest';
 import type {
   DerivedReferenceGraphData,
-  GovernanceDataKind,
-  GovernanceProjectTaskReport,
-  GovernanceProjectTaskRequest,
   GovernanceTaskSummary,
+  GovernanceVersion,
+  ReadGovernanceDataRequest,
+  ReportGovernanceTask,
+  RequestGovernanceTask,
 } from '../daemon/protocol';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import type { ArtifactPlan } from '../domain/artifacts/plan';
+import { hasRuleSummary, ruleDependencies } from '../governance/subscriptions';
 import type {
+  PendingVerdict,
   VerdictCacheScope,
   VerdictDomain,
 } from '../governance/verdict-cache';
 import { validateManagedOutputDrift } from './analysis-cache';
 
 export type { GovernanceTaskSummary } from '../daemon/protocol';
+
+export class DaemonGovernanceAbortedError extends Error {
+  override readonly name = 'DaemonGovernanceAbortedError';
+
+  readonly files: readonly string[];
+  readonly reason: 'workspace-changed' | 'configuration-changed';
+
+  constructor(
+    files: readonly string[],
+    reason: 'workspace-changed' | 'configuration-changed' = 'workspace-changed',
+  ) {
+    super(
+      reason === 'configuration-changed'
+        ? 'Governance aborted because configuration changed while waiting.'
+        : 'Governance aborted because files changed in an active region.',
+    );
+    this.files = files;
+    this.reason = reason;
+  }
+}
 
 export class DaemonComputeDisconnectedError extends Error {
   override readonly name = 'DaemonComputeDisconnectedError';
@@ -61,10 +85,12 @@ export class DaemonComputeDisconnectedError extends Error {
 }
 
 export interface DaemonSessionContext {
-  readonly cachedGovernanceData?: Map<
-    GovernanceDataKind,
-    { readonly dataVersion: string; readonly payload: unknown }
-  >;
+  readonly completion?: {
+    state: 'pending' | 'attempt-started' | 'published';
+    readonly verdicts: PendingVerdict[];
+    exportPaths?: readonly string[];
+  };
+  cachedGraph?: DerivedReferenceGraphData;
   readonly capabilitiesForPrepare: (
     command: GovernanceCommand,
   ) => readonly GovernanceCapabilityId[];
@@ -111,6 +137,19 @@ export function currentDaemonSession(): DaemonSessionContext | undefined {
   return activeSessions.getStore();
 }
 
+export async function beginDaemonFinish(): Promise<void> {
+  const session = currentDaemonSession();
+  if (!session?.completion) return;
+  session.client.governanceSignal.throwIfAborted();
+  if (session.client.isClosed) return;
+  await session.client.beginFinish();
+}
+
+export function markDaemonPublished(): void {
+  const completion = currentDaemonSession()?.completion;
+  if (completion) completion.state = 'published';
+}
+
 export function withDaemonSession<T>(
   session: DaemonSessionContext,
   operation: () => T,
@@ -118,80 +157,64 @@ export function withDaemonSession<T>(
   return activeSessions.run(session, operation);
 }
 
-export interface GovernanceTaskRunResult<TResult> {
-  readonly projectReports?: readonly GovernanceProjectTaskReport[];
-  readonly shouldReport?: boolean;
-  readonly snapshotId?: string;
-  readonly status: 'error' | 'ok';
-  readonly summary?: GovernanceTaskSummary;
-  readonly value: TResult;
-}
+type RuleResult = Pick<ReportGovernanceTask, 'status' | 'summary'>;
 
-export type DaemonGovernanceTaskOutcome<TResult> =
+export type GovernanceDelivery<T> = {
+  readonly dataVersion: string;
+  readonly versions: readonly GovernanceVersion[];
+} & (
+  | { readonly kind: 'skip'; readonly summary: GovernanceTaskSummary }
   | {
-      readonly dataVersion: string;
-      readonly kind: 'skip';
-      readonly summary?: GovernanceTaskSummary;
+      readonly kind: 'execute';
+      readonly payload: T;
+      readonly report: (result: RuleResult) => Promise<boolean>;
     }
-  | {
-      readonly dataVersion: string;
-      readonly kind: 'executed';
-      readonly reported: boolean;
-      readonly status: 'error' | 'ok';
-      readonly value: TResult;
-    };
+);
 
-export async function runGovernanceTaskThroughDaemon<
-  TPayload,
-  TResult,
->(options: {
-  readonly allowlistPaths?: readonly string[];
-  readonly cache: boolean;
-  readonly configPath?: string;
-  readonly dataKind: GovernanceDataKind;
-  readonly projectTasks?: readonly GovernanceProjectTaskRequest[];
-  readonly run: (
-    payload: TPayload,
-    dataVersion: string,
-  ) =>
-    | GovernanceTaskRunResult<TResult>
-    | Promise<GovernanceTaskRunResult<TResult>>;
-  readonly snapshotId?: string;
-  readonly taskId: string;
-}): Promise<DaemonGovernanceTaskOutcome<TResult> | undefined> {
+export type GraphRuleDelivery = GovernanceDelivery<DerivedReferenceGraphData>;
+
+// All reads happen before client-visible work. A plain disconnect can fall
+// back to local governance, while a workspace abort must propagate.
+export async function readGovernanceData<T>(
+  options: ReadGovernanceDataRequest,
+): Promise<T | undefined> {
   const session = currentDaemonSession();
-  if (
-    session === undefined ||
-    session.client.isClosed ||
-    (options.configPath !== undefined &&
-      session.config.configPath !== options.configPath)
-  ) {
+  if (!session || session.client.isClosed) return undefined;
+  try {
+    const response = await session.client.readGovernanceData({
+      ...options,
+      profile: session.profile || currentProfile() !== undefined,
+    });
+    session.replayProfileTelemetry(currentProfile(), response.telemetry);
+    return response.payload as T;
+  } catch (error) {
+    if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
+    error.reportFallback();
     return undefined;
   }
-  const cacheMap = session.cachedGovernanceData;
-  const cached =
-    options.projectTasks === undefined
-      ? cacheMap?.get(options.dataKind)
-      : undefined;
-  const isUseCache = options.cache && !session.force;
-  const isProfile = session.profile || currentProfile() !== undefined;
+}
+
+export async function requestGovernanceRule<T>(
+  options: Omit<RequestGovernanceTask, 'requestId' | 'dependencies'>,
+): Promise<GovernanceDelivery<T> | undefined> {
+  const session = currentDaemonSession();
+  if (!session || session.client.isClosed) return undefined;
+  const { taskId, subtaskId, target } = options;
+  const requestId = randomUUID();
+  const dependencies = ruleDependencies[subtaskId];
+  const canCache = options.cache && !session.force;
+  // Only the three Graph rules share an IPC payload. Project rows are read
+  // separately by source node, never cached by data kind alone.
+  const cached = taskId === 'graph:check' ? session.cachedGraph : undefined;
   let reply;
   try {
     reply = await session.client.requestGovernanceTask({
-      ...(options.allowlistPaths !== undefined && {
-        allowlistPaths: options.allowlistPaths,
-      }),
-      cache: isUseCache,
-      ...(cached !== undefined && { clientHasVersion: cached.dataVersion }),
-      dataKind: options.dataKind,
-      ...(isProfile && { profile: true }),
-      ...(options.projectTasks !== undefined && {
-        projectTasks: options.projectTasks,
-      }),
-      ...(options.snapshotId !== undefined && {
-        snapshotId: options.snapshotId,
-      }),
-      taskId: options.taskId,
+      ...options,
+      cache: canCache,
+      requestId,
+      dependencies,
+      ...(cached && { clientHasVersion: cached.dataVersion }),
+      profile: session.profile || currentProfile() !== undefined,
     });
   } catch (error) {
     if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
@@ -199,109 +222,42 @@ export async function runGovernanceTaskThroughDaemon<
     return undefined;
   }
   session.replayProfileTelemetry(currentProfile(), reply.telemetry);
+  const { dataVersion, versions } = reply;
+  if (versions.length !== dependencies.length) return undefined;
   if (reply.kind === 'skip') {
-    return {
-      dataVersion: reply.dataVersion,
-      kind: 'skip',
-      ...(reply.summary !== undefined && { summary: reply.summary }),
-    };
+    return hasRuleSummary(subtaskId, reply.summary)
+      ? { dataVersion, versions, kind: 'skip', summary: reply.summary }
+      : undefined;
   }
-  let payload: TPayload;
-  if (
-    cached !== undefined &&
-    reply.reuseClientData &&
-    cached.dataVersion === reply.dataVersion
-  ) {
-    payload = cached.payload as TPayload;
-  } else {
-    payload = reply.payload as TPayload;
-    if (options.projectTasks === undefined && reply.payload !== undefined) {
-      cacheMap?.set(options.dataKind, {
-        dataVersion: reply.dataVersion,
-        payload: reply.payload,
-      });
-    }
-  }
-  const result = await options.run(payload, reply.dataVersion);
-  let isReported = false;
-  if (
-    result.shouldReport !== false ||
-    (result.projectReports !== undefined && result.projectReports.length > 0)
-  ) {
-    try {
-      isReported = await session.client.reportGovernanceTask({
-        dataKind: options.dataKind,
-        dataVersion: reply.dataVersion,
-        ...(result.projectReports !== undefined && {
-          projectReports: result.projectReports,
-        }),
-        ...(result.snapshotId !== undefined && {
-          snapshotId: result.snapshotId,
-        }),
-        status: result.status,
-        ...(result.summary !== undefined && { summary: result.summary }),
-        taskId: options.taskId,
-      });
-    } catch (error) {
-      if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
-      error.reportFallback();
-    }
+  if (reply.reuseClientData && cached?.dataVersion !== dataVersion)
+    return undefined;
+  const payload = reply.reuseClientData ? cached : reply.payload;
+  if (taskId === 'graph:check' && payload !== undefined) {
+    session.cachedGraph = payload as DerivedReferenceGraphData;
   }
   return {
-    dataVersion: reply.dataVersion,
-    kind: 'executed',
-    reported: isReported,
-    status: result.status,
-    value: result.value,
+    kind: 'execute',
+    versions,
+    dataVersion,
+    payload: payload as T,
+    async report(result) {
+      if (!canCache && result.status === 'ok') return false;
+      try {
+        return await session.client.reportGovernanceTask({
+          requestId,
+          taskId,
+          subtaskId,
+          target,
+          versions,
+          ...result,
+        });
+      } catch (error) {
+        if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
+        error.reportFallback();
+        return false;
+      }
+    },
   };
-}
-
-export async function ensureCachedDerivedReferenceGraph(options: {
-  readonly configPath: string;
-  readonly expectedVersion: string;
-  readonly snapshotId?: string;
-}): Promise<DerivedReferenceGraphData | undefined> {
-  const session = currentDaemonSession();
-  if (
-    session === undefined ||
-    session.client.isClosed ||
-    session.config.configPath !== options.configPath
-  ) {
-    return undefined;
-  }
-  const cached = session.cachedGovernanceData?.get('derived-reference-graph');
-  if (cached !== undefined && cached.dataVersion === options.expectedVersion) {
-    return cached.payload as DerivedReferenceGraphData;
-  }
-  let reply;
-  try {
-    reply = await session.client.requestGovernanceTask({
-      cache: false,
-      ...(cached !== undefined && { clientHasVersion: cached.dataVersion }),
-      dataKind: 'derived-reference-graph',
-      ...(options.snapshotId !== undefined && {
-        snapshotId: options.snapshotId,
-      }),
-      taskId: 'builtin:derived-reference-graph-read',
-    });
-  } catch (error) {
-    if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
-    error.reportFallback();
-    return undefined;
-  }
-  session.replayProfileTelemetry(currentProfile(), reply.telemetry);
-  if (reply.kind === 'skip') {
-    return cached?.payload as DerivedReferenceGraphData | undefined;
-  }
-  if (cached !== undefined && reply.reuseClientData) {
-    return cached.payload as DerivedReferenceGraphData;
-  }
-  if (reply.payload === undefined) return undefined;
-  session.cachedGovernanceData?.set('derived-reference-graph', {
-    dataVersion: reply.dataVersion,
-    payload: reply.payload,
-  });
-  return reply.payload as DerivedReferenceGraphData;
 }
 
 export function bindHydratedGraph(

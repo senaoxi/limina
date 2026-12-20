@@ -24,7 +24,11 @@ import {
   messages,
   send,
 } from '../daemon/protocol';
-import { DaemonComputeDisconnectedError } from '../preflight/daemon-bridge';
+import {
+  DaemonComputeDisconnectedError,
+  DaemonGovernanceAbortedError,
+} from '../preflight/daemon-bridge';
+import { createFixturePathResolver } from './helpers/path';
 
 function frame(message: Message): Buffer {
   const bytes = serialize(message);
@@ -175,6 +179,9 @@ it('holds command admission until disconnect and skips a cancelled waiter', asyn
   try {
     const started = await Promise.race([once(server, 'message'), closed]);
     expect(started[0]).toBe('ready');
+    expect((await open('compute', protocol - 1)).message.kind).toBe(
+      'incompatible',
+    );
     expect((await open('stop', protocol - 1)).message.kind).toBe(
       'incompatible',
     );
@@ -267,6 +274,165 @@ async function openComputeClient() {
     },
   };
 }
+
+it('pairs independent project verdicts by request ID and keeps paged reads separate from receipts', async () => {
+  const { client, peer, wire, close } = await openComputeClient();
+  try {
+    const request = {
+      checkId: 'source',
+      taskId: 'source:check',
+      subtaskId: 'source:import-authority',
+      dependencies: [
+        'source-import-policy',
+        'source-project-context',
+        'source-project-facts',
+      ],
+      graphVersion: 1,
+      cache: true,
+    } as const;
+    const file = createFixturePathResolver(tmpdir());
+    const a = file('a', 'tsconfig.json');
+    const b = file('b', 'tsconfig.json');
+    const first = client.requestGovernanceTask({
+      ...request,
+      requestId: 'R6',
+      target: a,
+    });
+    const second = client.requestGovernanceTask({
+      ...request,
+      requestId: 'R7',
+      target: b,
+    });
+    for (const [id, target] of [
+      ['R6', a],
+      ['R7', b],
+    ]) {
+      const message = await wire.next();
+      expect(message.value).toEqual({
+        id,
+        kind: 'request-governance-task',
+        request: { ...request, requestId: id, target },
+      });
+    }
+    const versions = (target: string) => [
+      { kind: 'source-import-policy' as const, commitId: 2 },
+      { kind: 'source-project-context' as const, target, commitId: 3 },
+      { kind: 'source-project-facts' as const, target, commitId: 4 },
+    ];
+    const summary = { checks: 1, counts: { importFiles: 1 } };
+    send(peer, {
+      kind: 'governance-task-skip',
+      id: 'R7',
+      response: {
+        kind: 'skip',
+        dataVersion: 'b',
+        versions: versions(b),
+        summary,
+      },
+    });
+    send(peer, {
+      kind: 'governance-task-execute',
+      id: 'R6',
+      response: { kind: 'execute', dataVersion: 'a', versions: versions(a) },
+    });
+    expect(await first).toEqual({
+      kind: 'execute',
+      dataVersion: 'a',
+      versions: versions(a),
+    });
+    expect(await second).toEqual({
+      kind: 'skip',
+      dataVersion: 'b',
+      versions: versions(b),
+      summary,
+    });
+    const data = client.readGovernanceData({
+      kind: 'source-project-facts',
+      checkId: 'source',
+      graphVersion: 1,
+      targets: [a],
+      includeImports: true,
+    });
+    const read = await wire.next();
+    if (read.done || read.value.kind !== 'read-governance-data')
+      throw new Error('Missing project read.');
+    expect(read.value.request).toMatchObject({ targets: [a] });
+    const payload = { rows: [{ target: a, factsDigest: 'a', imports: [] }] };
+    send(peer, {
+      kind: 'governance-data',
+      id: read.value.id,
+      response: { payload },
+    });
+    expect(await data).toEqual({ payload });
+    const receipt = {
+      requestId: 'R6',
+      taskId: request.taskId,
+      subtaskId: request.subtaskId,
+      target: a,
+      status: 'ok' as const,
+      summary,
+      versions: versions(a),
+    };
+    const accepted = client.reportGovernanceTask(receipt);
+    const report = await wire.next();
+    if (report.done || report.value.kind !== 'report-governance-task')
+      throw new Error('Missing project receipt.');
+    expect(report.value.request).toEqual(receipt);
+    send(peer, {
+      kind: 'governance-task-reported',
+      id: report.value.id,
+      accepted: true,
+    });
+    expect(await accepted).toBe(true);
+  } finally {
+    close();
+  }
+});
+
+it('cancels foreground requests on an unsolicited edit and ignores late replies until cleanup', async () => {
+  const { client, peer, wire, close } = await openComputeClient();
+  try {
+    const first = client.validateWorkspace();
+    const second = client.beginFinish();
+    const validation = await wire.next();
+    const finishing = await wire.next();
+    if (
+      validation.done ||
+      validation.value.kind !== 'validate-workspace' ||
+      finishing.done ||
+      finishing.value.kind !== 'begin-finish'
+    )
+      throw new Error('Missing foreground requests.');
+    send(peer, { kind: 'workspace-changed', files: ['src/index.ts'] });
+    send(peer, { kind: 'workspace-validated', id: validation.value.id });
+    send(peer, { kind: 'finish-approved', id: finishing.value.id });
+    const outcomes = await Promise.allSettled([first, second]);
+    expect(client.governanceSignal.reason).toBeInstanceOf(
+      DaemonGovernanceAbortedError,
+    );
+    expect(client.governanceSignal.reason).toMatchObject({
+      reason: 'workspace-changed',
+      files: ['src/index.ts'],
+    });
+    expect(outcomes).toEqual([
+      { status: 'rejected', reason: client.governanceSignal.reason },
+      { status: 'rejected', reason: client.governanceSignal.reason },
+    ]);
+    expect(client.isClosed).toBe(false);
+    await expect(client.validateWorkspace()).rejects.toBe(
+      client.governanceSignal.reason,
+    );
+    const ended = client.endCommand(false);
+    const end = await wire.next();
+    if (end.done || end.value.kind !== 'end-command')
+      throw new Error('Only cleanup is allowed after cancellation.');
+    expect(end.value.published).toBe(false);
+    send(peer, { kind: 'command-ended', id: end.value.id });
+    await ended;
+  } finally {
+    close();
+  }
+});
 
 it('transfers an unchanged execution closure once and resends any changed selection', async () => {
   const { client, peer, wire, close } = await openComputeClient();

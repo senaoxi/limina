@@ -29,6 +29,17 @@ export interface LockedProjectSlot {
   readonly key: string;
   readonly definition: string;
 }
+// Locked project rows depend only on whether runtime-only facts are collected
+// and whether declaration reference inputs are primed for graph consumers.
+export function lockedProjectSubscriptionKey(
+  plan: LockedProjectOptions['caches']['subscriptionPlan'],
+): readonly [boolean, boolean] {
+  return [
+    plan?.products.includes('runtime-only') === true,
+    plan?.products.includes('graph') !== false,
+  ];
+}
+
 export function lockedProjectSlot(
   options: LockedProjectOptions,
 ): LockedProjectSlot | undefined {
@@ -41,8 +52,7 @@ export function lockedProjectSlot(
     analysis.configVersion,
     project.configPath,
     project.analysisGeneration,
-    caches.subscriptionPlan?.capabilities,
-    caches.subscriptionPlan?.products,
+    ...lockedProjectSubscriptionKey(caches.subscriptionPlan),
   ]);
   // Check the current discovery result before using normalized roots or memo
   // keys. File contents and non-root lookups have separate compiler proofs.

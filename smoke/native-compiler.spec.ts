@@ -58,7 +58,7 @@ describe('packed Native compiler compatibility', () => {
           expect(result.exitCode).toBe(0);
         }
         if (version === '5.9.3' || version === '6.0.3')
-          await assertResidentPreparation(fixture.fixtureDir);
+          await assertResidentReuse(fixture.fixtureDir);
         await writeFile(
           path.join(fixture.fixtureDir, 'app/src/peer.ts'),
           'export const value: string = 1;\n',
@@ -93,7 +93,7 @@ describe('packed Native compiler compatibility', () => {
   );
 });
 
-async function assertResidentPreparation(cwd: string): Promise<void> {
+async function assertResidentReuse(cwd: string): Promise<void> {
   const binary = path.join(cwd, 'node_modules/limina/bin/limina.js');
   const options = {
     cwd,
@@ -103,11 +103,11 @@ async function assertResidentPreparation(cwd: string): Promise<void> {
       NODE_OPTIONS: '',
     },
   };
-  const prepare = async (name: string) => {
+  const profile = async (name: string, ...command: string[]) => {
     const output = path.join(cwd, '..', name);
     await runCommand(
       process.execPath,
-      [binary, 'graph', 'prepare', '--profile-output', output],
+      [binary, ...command, '--profile-output', output],
       options,
     );
     const entries = await readdir(output);
@@ -122,11 +122,11 @@ async function assertResidentPreparation(cwd: string): Promise<void> {
         .reduce((total, row) => total + row.value, 0);
   };
   try {
-    const first = await prepare('cold');
-    const prepared = first('graph.locked-projects.prepared');
-    expect(prepared).toBeGreaterThan(0);
-    const second = await prepare('repeat');
-    expect(second('daemon.locked-projects.reused')).toBe(prepared);
+    const first = await profile('cold', 'graph', 'prepare');
+    expect(first('graph.locked-projects.prepared')).toBe(2);
+    // Reusing the complete snapshot bypasses individual project preparation.
+    const second = await profile('repeat', 'graph', 'prepare');
+    expect(second('daemon.prepare.reused')).toBe(1);
     expect(second('graph.locked-projects.pending')).toBe(0);
     expect(second('graph.locked-projects.prepared')).toBe(0);
     const readEdges = async () => {
@@ -139,10 +139,16 @@ async function assertResidentPreparation(cwd: string): Promise<void> {
     const source = path.join(cwd, 'app/src/index.ts');
     const previous = await readFile(source);
     await writeFile(source, 'export const value = 2;\n');
-    const changed = await prepare('changed');
-    expect(changed('graph.locked-projects.prepared')).toBeGreaterThan(0);
+    const changed = await profile('changed', 'graph', 'prepare');
+    expect(changed('graph.locked-projects.prepared')).toBe(1);
+    expect(changed('daemon.locked-projects.reused')).toBe(1);
     expect(await readEdges()).not.toContain('./peer.js');
+    await profile('source', 'source', 'check');
     await writeFile(source, previous);
+    // Restoring the import changes one subscriber but neither project's owners.
+    const restored = await profile('restored', 'source', 'check');
+    expect(restored('governance.source.import-authority.hit')).toBe(1);
+    expect(restored('governance.source.project-ownership.hit')).toBe(2);
   } finally {
     await runCommand(process.execPath, [binary, 'daemon', 'stop'], options);
   }

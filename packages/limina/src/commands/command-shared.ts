@@ -13,6 +13,7 @@ import {
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import type { TaskProgressReporter } from '../execution/progress';
 import type { LiminaFlowReporter } from '../flow';
+import { reportCommandResult } from '../logger';
 
 export interface CommandLifecycleOptions {
   clearScreen?: boolean;
@@ -80,9 +81,16 @@ export function createCommandFlowTask(
   label: string,
   shouldSuppressForProgress = true,
 ): CommandTaskHandle | undefined {
-  return shouldSuppressForProgress && options.progress !== undefined
-    ? undefined
-    : options.flow?.start(label, { depth: options.flowDepth ?? 0 });
+  const task =
+    shouldSuppressForProgress && options.progress !== undefined
+      ? undefined
+      : options.flow?.start(label, { depth: options.flowDepth ?? 0 });
+  if (!task) return task;
+  return {
+    pass: () => reportCommandResult(() => task.pass()),
+    fail: (...failure) => reportCommandResult(() => task.fail(...failure)),
+    skip: (reason) => reportCommandResult(() => task.skip(reason)),
+  };
 }
 
 export function failCommandTask(

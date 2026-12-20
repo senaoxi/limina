@@ -11,7 +11,7 @@ import type {
 import type { OwnerSourceModuleSet } from './unused/types';
 
 export function collectOwnerSourceModuleSets(options: {
-  sourceProjectEntries: { fileNames: string[] }[];
+  sourceProjectEntries: readonly { fileNames: string[] }[];
   workspaceLookup: WorkspaceLookupIndex;
   workspaceContext: ValidatedWorkspaceContext;
   pathIndex: WorkspaceRegionPathIndex;

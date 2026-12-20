@@ -136,13 +136,13 @@ function hasSameTarget(
   left: NativeFileIdentity,
   right: NativeFileIdentity,
 ): boolean {
-  if (left.physical.state !== 'verified' || right.physical.state !== 'verified')
-    return false;
-  return [
-    compilerFileKey(left.lexicalPath) === compilerFileKey(right.lexicalPath),
-    left.physical.canonicalId === right.physical.canonicalId,
-    left.physical.inputVersion === right.physical.inputVersion,
-  ].every(Boolean);
+  return (
+    left.physical.state === 'verified' &&
+    right.physical.state === 'verified' &&
+    left.physical.canonicalId === right.physical.canonicalId &&
+    left.physical.inputVersion === right.physical.inputVersion &&
+    compilerFileKey(left.lexicalPath) === compilerFileKey(right.lexicalPath)
+  );
 }
 function targetCoverage(
   snapshot: CompilationInputs,
@@ -175,15 +175,6 @@ function frameworkRelation(
     ? 'declaration-reference'
     : 'framework-schedule';
 }
-export function compilationRelationFor(
-  snapshot: CompilationInputs,
-  obligation: NativeCompilationObligation,
-  candidate: CandidateBuildPlan,
-): CompilationRelation | undefined {
-  return projectCompilationPrerequisite(snapshot, obligation, candidate)
-    ?.requiredRelation;
-}
-
 function projectionSource(
   input: ProjectionInput,
 ): GovernedSourceUnit | undefined {

@@ -30,6 +30,7 @@ interface SourceNormalizationState {
   readonly findings: SourceFinding[];
   readonly rules: NormalizedSourceRule[];
   readonly universe: SourceConfigUniverse;
+  readonly warn: (message: string) => void;
   readonly warnOnUnmatched: boolean;
 }
 
@@ -184,7 +185,7 @@ function normalizeSourceRule(options: {
     onInvalidField,
     onInvalidPattern,
     onUnmatched: ({ field, pattern }) => {
-      SourceLogger.warn(
+      state.warn(
         `Source rule pattern "${pattern}" at ${field} matched 0 active source configs.`,
       );
     },
@@ -233,6 +234,7 @@ export function normalizeSourceRules(options: {
   projectPaths: readonly string[];
   solutionConfigPaths?: ReadonlySet<string>;
   sourceConfigPaths?: Iterable<string>;
+  warn?: (message: string) => void;
   warnOnUnmatched?: boolean;
 }): NormalizedSourceRules {
   const rawRules: unknown = options.config.source?.rules;
@@ -263,6 +265,7 @@ export function normalizeSourceRules(options: {
     findings: options.findings,
     rules: [],
     universe,
+    warn: options.warn ?? SourceLogger.warn,
     warnOnUnmatched: options.warnOnUnmatched !== false,
   };
   for (const [index, rawRule] of rawRules.entries()) {
