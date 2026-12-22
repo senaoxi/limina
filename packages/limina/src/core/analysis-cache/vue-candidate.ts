@@ -31,6 +31,7 @@ export function vueCandidateHistory(
   prepared: {
     toolchain: VueSemanticToolchain;
     payload: string;
+    identityPayload?: string;
     overlay?: { files: ReadonlyMap<string, string>; namespace: string };
     cwd: string;
     executionEntry: string;
@@ -65,7 +66,11 @@ export function vueCandidateHistory(
     prepared.cwd,
     prepared.executionEntry,
     createHash('sha256')
-      .update(prepared.overlay?.namespace ?? prepared.payload)
+      .update(
+        prepared.overlay?.namespace ??
+          prepared.identityPayload ??
+          prepared.payload,
+      )
       .digest('hex'),
   ]);
   return {

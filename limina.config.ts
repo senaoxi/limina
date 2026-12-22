@@ -9,8 +9,12 @@ export default defineConfig({
     scope: { extendNestedPackageScopes: true },
     source: {
       include: ['...', 'docs/.vitepress/**/*.{ts,tsx,mts,cts,vue}'],
+      exclude: ['...', 'examples/**'],
     },
     checkers: {
+      auto: {
+        exclude: ['examples/**/tsconfig.json'],
+      },
       tsgo: {
         include: ['smoke/tsconfig.json'],
       },
