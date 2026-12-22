@@ -88,8 +88,10 @@ export function currentSnapshotScopes(
 
   const previousSummaries = storedSourceScopeSummaries(cache.previous);
   const untouchedScopes = new Map<string, StoredSourceScopeSummary>();
+  const seenNativeScopes = new Set<string>();
 
   for (const scope of cache.currentRecordScopes()) {
+    if (scope !== null) seenNativeScopes.add(scope);
     const summary =
       scope === null ? undefined : previousSummaries?.scopes.get(scope);
     if (
@@ -137,6 +139,19 @@ export function currentSnapshotScopes(
     keys.projects = Object.keys(projects);
     for (const id of keys.projects) addIds(members, projects[id]!.members);
     keys.queries = Object.keys(current.queries);
+  }
+  if (previousSummaries !== undefined) {
+    for (const [scope, summary] of previousSummaries.scopes) {
+      if (
+        !seenNativeScopes.has(scope) &&
+        summary.keys.contexts.size === 0 &&
+        summary.keys.projects.size === 0 &&
+        summary.keys.importers.size === 0 &&
+        summary.keys.queries.size === 0
+      ) {
+        untouchedScopes.set(scope, summary);
+      }
+    }
   }
   for (const keys of scopes.values())
     keys.queries = keys.queries?.filter((id) => used.has(id));
@@ -268,12 +283,20 @@ export function currentSnapshotScopes(
         summary === undefined ||
         previous === undefined ||
         previousSummaries === undefined ||
-        summary.block === undefined ||
-        summary.vueContextIds.length > 0
+        summary.block === undefined
       )
         return undefined;
       const keys = scopes.get(scope) ?? {};
-      if ((keys.vueContexts?.length ?? 0) > 0) return undefined;
+      const vueContextIds = keys.vueContexts ?? [];
+      if (vueContextIds.length !== summary.vueContextIds.length)
+        return undefined;
+      for (const id of vueContextIds) {
+        if (
+          !summary.vueContextIds.includes(id) ||
+          !isAnalysisRecord(previous.vueContexts, id, cache.vue.records[id])
+        )
+          return undefined;
+      }
       const sourceConfigIds = keys.sourceConfigs ?? [];
       if (sourceConfigIds.length !== summary.sourceConfigIds.length)
         return undefined;
@@ -296,40 +319,61 @@ export function currentSnapshotScopes(
       }
       const expectedInputs = new Set<string>();
       const paths = new Set<string>();
-      for (const id of summary.referencedInputs) {
-        const input = cache.inputs.records[id];
-        if (input === undefined) continue;
-        if (
-          !summary.shardInputs.has(id) ||
-          !isAnalysisRecord(previous.inputs, id, input)
-        )
-          return undefined;
-        expectedInputs.add(id);
-        paths.add(input.path);
-      }
-      const expectedFiles = new Set<string>();
-      for (const member of summary.members) {
-        const file = cache.files[member];
-        if (file !== undefined) {
-          if (
-            !summary.shardFiles.has(member) ||
-            !isAnalysisRecord(previous.files, member, file)
-          )
-            return undefined;
-          expectedFiles.add(member);
-        }
-        for (const kind of ['content', 'binding'] as const) {
-          const id = JSON.stringify(['physical', kind, member]);
+      const areReferencedInputsCurrent = (ids: readonly string[]): boolean => {
+        for (const id of ids) {
+          if (expectedInputs.has(id)) continue;
           const input = cache.inputs.records[id];
           if (input === undefined) continue;
           if (
             !summary.shardInputs.has(id) ||
             !isAnalysisRecord(previous.inputs, id, input)
           )
-            return undefined;
+            return false;
           expectedInputs.add(id);
+          paths.add(input.path);
         }
-      }
+        return true;
+      };
+      if (
+        !areReferencedInputsCurrent(summary.referencedInputs) ||
+        !areReferencedInputsCurrent(summary.vueReferencedInputs)
+      )
+        return undefined;
+      const expectedFiles = new Set<string>();
+      const seenMembers = new Set<string>();
+      const areMembersCurrent = (memberList: readonly string[]): boolean => {
+        for (const member of memberList) {
+          if (seenMembers.has(member)) continue;
+          seenMembers.add(member);
+          const file = cache.files[member];
+          if (file !== undefined) {
+            if (
+              !summary.shardFiles.has(member) ||
+              !isAnalysisRecord(previous.files, member, file)
+            )
+              return false;
+            expectedFiles.add(member);
+          }
+          for (const kind of ['content', 'binding'] as const) {
+            const id = JSON.stringify(['physical', kind, member]);
+            if (expectedInputs.has(id)) continue;
+            const input = cache.inputs.records[id];
+            if (input === undefined) continue;
+            if (
+              !summary.shardInputs.has(id) ||
+              !isAnalysisRecord(previous.inputs, id, input)
+            )
+              return false;
+            expectedInputs.add(id);
+          }
+        }
+        return true;
+      };
+      if (
+        !areMembersCurrent(summary.members) ||
+        !areMembersCurrent(summary.vueMembers)
+      )
+        return undefined;
       for (const filePath of paths) {
         const bindingId = JSON.stringify(['physical', 'binding', filePath]);
         if (expectedInputs.has(bindingId)) continue;

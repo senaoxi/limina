@@ -1,6 +1,7 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
+import { requestSignal } from '#utils/request-signal';
 import { workflowMode } from '#utils/workflow-mode';
 import { setImmediate } from 'node:timers/promises';
 import { currentProfile } from '../../application/analysis/observability';
@@ -257,10 +258,13 @@ async function collectAllProjectFacts(
     pending.size,
   );
   for (const configPath of schedule.order) {
+    requestSignal()?.throwIfAborted();
     const run = pending.get(configPath);
     if (!run) continue;
     ready.set(configPath, run());
-    if (workflowMode() === 'active') await setImmediate();
+    if (workflowMode() !== 'active') continue;
+    await setImmediate();
+    requestSignal()?.throwIfAborted();
   }
   // A queue can change execution order. Keep diagnostics and generated edges
   // in canonical configuration order regardless of the admission path.

@@ -1,5 +1,6 @@
 import { receiveConfig } from '#config/transfer';
 import { planCapabilitySubscriptions } from '#core';
+import { withRequestSignal } from '#utils/request-signal';
 import { ResidentAnalysis } from '#utils/resident-analysis';
 import { workflowMode } from '#utils/workflow-mode';
 import { execFileSync } from 'node:child_process';
@@ -755,6 +756,88 @@ describe.runIf(workflowMode() === 'active')(
         expect(forced.work).toContain('vue-declaration-candidate-process');
         expect(changed.edges).toEqual(forced.edges);
         expect(changed.outputs).toEqual(forced.outputs);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
+    it('reuses Vue declaration candidate history across profile toggle and propagates request aborts', async () => {
+      const { fixture, config } = await createProducerWorkspace();
+      try {
+        const payload = observeConfig(config.configPath);
+        const cache = new ResidentAnalysis(() => {});
+        const run = (options: {
+          profile: boolean;
+          force?: boolean;
+          signal?: AbortSignal;
+        }) =>
+          cache.run(async () => {
+            const preflight = new LiminaPreflightManager({
+              config: receiveConfig(payload),
+              analysisCache: true,
+              forceAnalysisCache: options.force === true,
+            });
+            const observer = options.profile
+              ? new AnalysisObserver('check', performance.now())
+              : undefined;
+            const execute = () =>
+              observer === undefined
+                ? preflight.ensureProducerBuildPlan()
+                : runWithProfile(observer, () =>
+                    preflight.ensureProducerBuildPlan(),
+                  );
+            try {
+              const graph = await (options.signal === undefined
+                ? execute()
+                : withRequestSignal(options.signal, execute));
+              observer?.stop(true);
+              return {
+                edges: graph.dependencyEdges,
+                outputs: graph.declarationOutputs,
+                work: observer?.snapshot().work.map((entry) => entry.op) ?? [],
+              };
+            } finally {
+              preflight.dispose();
+            }
+          });
+
+        const unprofiled = await run({ profile: false });
+        const profiled = await run({ profile: true });
+        expect(profiled.work).not.toContain(
+          'vue-declaration-candidate-process',
+        );
+        expect(profiled.edges).toEqual(unprofiled.edges);
+        expect(profiled.outputs).toEqual(unprofiled.outputs);
+
+        const controller = new AbortController();
+        const reason = new Error('preempted-for-test');
+        controller.abort(reason);
+        const abortedObserver = new AnalysisObserver(
+          'check',
+          performance.now(),
+        );
+        await expect(
+          cache.run(async () => {
+            const preflight = new LiminaPreflightManager({
+              config: receiveConfig(payload),
+              analysisCache: true,
+              forceAnalysisCache: true,
+            });
+            try {
+              return await withRequestSignal(controller.signal, () =>
+                runWithProfile(abortedObserver, () =>
+                  preflight.ensureProducerBuildPlan(),
+                ),
+              );
+            } finally {
+              preflight.dispose();
+            }
+          }),
+        ).rejects.toBe(reason);
+        abortedObserver.stop(false);
+        expect(
+          abortedObserver.snapshot().work.map((entry) => entry.op),
+        ).not.toContain('vue-declaration-candidate-process');
       } finally {
         await fixture.cleanup();
       }

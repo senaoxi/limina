@@ -14,7 +14,7 @@ import {
   hasActivePathBindingReplay,
   PathBindingReplay,
 } from '#utils/path-binding';
-import { requireCallerEnvironment } from '#utils/request-signal';
+import { requestSignal, requireCallerEnvironment } from '#utils/request-signal';
 import { isPlainRecord } from '#utils/values';
 import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
@@ -319,12 +319,15 @@ export async function runVueCandidateJobsConcurrently(
 ): Promise<VueWorkerOutcome[]> {
   const results: VueWorkerOutcome[] = Array.from({ length: jobs.length });
   if (jobs.length === 0) return results;
+  const signal = requestSignal();
+  signal?.throwIfAborted();
   const maxConcurrency = vueCandidateConcurrency(jobs.length);
   let nextIndex = 0;
   let inFlight = 0;
   const retrySequential: number[] = [];
   const worker = async () => {
     while (nextIndex < jobs.length) {
+      if (signal?.aborted) break;
       const index = nextIndex;
       nextIndex += 1;
       inFlight += 1;
@@ -334,7 +337,11 @@ export async function runVueCandidateJobsConcurrently(
           value: await jobs[index]!.runProcess(),
         };
       } catch (error) {
-        if (error instanceof EvidenceBudgetError && inFlight > 1) {
+        if (
+          !signal?.aborted &&
+          error instanceof EvidenceBudgetError &&
+          inFlight > 1
+        ) {
           retrySequential.push(index);
         } else {
           results[index] = { kind: 'error', error };
@@ -345,7 +352,9 @@ export async function runVueCandidateJobsConcurrently(
     }
   };
   await Promise.all(Array.from({ length: maxConcurrency }, () => worker()));
+  signal?.throwIfAborted();
   for (const index of retrySequential) {
+    signal?.throwIfAborted();
     try {
       results[index] = {
         kind: 'ok',
@@ -355,7 +364,14 @@ export async function runVueCandidateJobsConcurrently(
       results[index] = { kind: 'error', error };
     }
   }
+  signal?.throwIfAborted();
   return results;
+}
+
+function toAbortError(reason: unknown): Error {
+  return reason instanceof Error
+    ? reason
+    : new Error(String(reason ?? 'Aborted'));
 }
 
 function spawnVueCandidateProcessAsync(options: {
@@ -363,6 +379,15 @@ function spawnVueCandidateProcessAsync(options: {
   payload: string;
   maxBuffer: number;
 }): Promise<VueWorkerProcessResult> {
+  const signal = requestSignal();
+  if (signal?.aborted) {
+    return Promise.resolve({
+      stdout: '',
+      stderr: '',
+      status: null,
+      error: toAbortError(signal.reason),
+    });
+  }
   return new Promise((resolve) => {
     const child = spawn(process.execPath, ['-e', vueCandidateWorker], {
       cwd: options.cwd,
@@ -375,9 +400,19 @@ function spawnVueCandidateProcessAsync(options: {
     let failure: Error | undefined;
     let isSettled = false;
 
+    const fail = (error: Error) => {
+      failure ??= error;
+      if (!child.killed) child.kill();
+    };
+
+    const onAbort = () => {
+      fail(toAbortError(signal?.reason));
+    };
+
     const finish = (status: number | null) => {
       if (isSettled) return;
       isSettled = true;
+      signal?.removeEventListener('abort', onAbort);
       resolve({
         stdout: Buffer.concat(stdoutChunks).toString('utf8'),
         stderr: Buffer.concat(stderrChunks).toString('utf8'),
@@ -386,10 +421,7 @@ function spawnVueCandidateProcessAsync(options: {
       });
     };
 
-    const fail = (error: Error) => {
-      failure ??= error;
-      if (!child.killed) child.kill();
-    };
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     child.stdout.on('data', (chunk: Buffer) => {
       stdoutBytes += chunk.length;
@@ -458,10 +490,9 @@ function prepareVueCompilerContext(
           role: purpose,
         });
   const isTrackOverlay = purpose === 'producer-output-mapping' && isMappingOnly;
-  const request = {
+  const cacheRequest = {
     trackOverlay: isTrackOverlay,
     vueTsc: toolchain.paths.vueTsc,
-    profile: observer !== undefined,
     pluginRequests: plugins,
     expectPlugin:
       isPlainRecord(input.executionIdentity?.vueOptions) &&
@@ -489,9 +520,16 @@ function prepareVueCompilerContext(
     // rechecks member bindings at the observation handoff.
     coverage: isMappingOnly ? undefined : input.coverage,
   };
+  // `profile` only toggles stderr program-timing output and never changes the
+  // worker's compiler observation on stdout; keep it out of the cache identity.
+  const request = {
+    ...cacheRequest,
+    profile: observer !== undefined,
+  };
   return {
     cwd: path.dirname(input.sourceConfig),
     executionEntry,
+    identityPayload: JSON.stringify(cacheRequest),
     isMappingOnly,
     observer,
     payload: JSON.stringify(request),
@@ -501,8 +539,8 @@ function prepareVueCompilerContext(
       ? {
           files: input.files,
           namespace: JSON.stringify({
-            ...request,
-            files: request.files.map(([file]) => file),
+            ...cacheRequest,
+            files: cacheRequest.files.map(([file]) => file),
           }),
         }
       : undefined,
@@ -629,6 +667,7 @@ function recordVueWorkerResult(
     count: 1,
     durationMs: performance.now() - start,
   });
+  requestSignal()?.throwIfAborted();
   if (result.error || result.status !== 0)
     throw new DeclarationObservationUnavailable(
       `Vue declaration candidate failed: ${result.error?.message ?? result.stdout ?? result.stderr}`,

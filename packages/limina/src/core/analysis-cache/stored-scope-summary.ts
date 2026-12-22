@@ -14,6 +14,8 @@ export interface StoredSourceScopeSummary {
   >;
   readonly members: readonly string[];
   readonly referencedInputs: readonly string[];
+  readonly vueMembers: readonly string[];
+  readonly vueReferencedInputs: readonly string[];
   readonly shardInputs: ReadonlySet<string>;
   readonly shardFiles: ReadonlySet<string>;
   readonly sourceConfigIds: readonly string[];
@@ -87,7 +89,20 @@ export function summarizeStoredSourceScope(
     addInputs(referencedInputs, context.environment.dependencies);
     addInputs(referencedInputs, context.sharedEnvironment.dependencies);
   }
-  if (contextIds.size === 0) return undefined;
+  const vueContextIds: string[] = [];
+  const vueMembers = new Set<string>();
+  const vueReferencedInputs = new Set<string>();
+  for (const [id, vue] of Object.entries(rows.vueContexts)) {
+    if (vue.project.configPath !== scope) return undefined;
+    vueContextIds.push(id);
+    addInputs(vueReferencedInputs, vue.dependencies);
+    addInputs(vueReferencedInputs, vue.environment.dependencies);
+    addIds(vueMembers, vue.members);
+    for (const resolution of Object.values(vue.moduleResolutions)) {
+      addInputs(vueReferencedInputs, resolution.dependencies);
+    }
+  }
+  if (contextIds.size === 0 && vueContextIds.length === 0) return undefined;
 
   const projectIds = new Set<string>();
   for (const [id, project] of Object.entries(rows.projects)) {
@@ -127,10 +142,12 @@ export function summarizeStoredSourceScope(
     },
     members: [...members],
     referencedInputs: [...referencedInputs],
+    vueMembers: [...vueMembers],
+    vueReferencedInputs: [...vueReferencedInputs],
     shardInputs: new Set(Object.keys(rows.inputs)),
     shardFiles: new Set(Object.keys(rows.files)),
     sourceConfigIds: Object.keys(rows.sourceConfigs),
-    vueContextIds: Object.keys(rows.vueContexts),
+    vueContextIds,
     astroContextIds: Object.keys(rows.astroContexts),
     block,
   };

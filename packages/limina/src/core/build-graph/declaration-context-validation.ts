@@ -1,6 +1,7 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
 import { normalizeAbsolutePath } from '#utils/path';
 import { PathBindingReplay } from '#utils/path-binding';
+import { requestSignal } from '#utils/request-signal';
 import { isPlainRecord } from '#utils/values';
 import { workflowMode } from '#utils/workflow-mode';
 import { setImmediate } from 'node:timers/promises';
@@ -207,6 +208,7 @@ export async function validateDeclarationContexts(
             ? undefined
             : new EpochInputReplay();
         for (const project of projects.values()) {
+          requestSignal()?.throwIfAborted();
           try {
             const packageFiles = declarationPackageFiles({
               ...project,
@@ -309,7 +311,10 @@ export async function validateDeclarationContexts(
                 });
               }
               input.captureProofs?.set(project.generatedConfig, reusedProof);
-              if (workflowMode() === 'active') await setImmediate();
+              if (workflowMode() === 'active') {
+                await setImmediate();
+                requestSignal()?.throwIfAborted();
+              }
               continue;
             }
             const replaySources =
@@ -481,7 +486,9 @@ export async function validateDeclarationContexts(
             slots.push({ kind: 'error', error });
             break;
           }
-          if (workflowMode() === 'active') await setImmediate();
+          if (workflowMode() !== 'active') continue;
+          await setImmediate();
+          requestSignal()?.throwIfAborted();
         }
         if (vueJobs.length === 0) return;
         const workerResults = await runVueCandidateJobsConcurrently(vueJobs);

@@ -1967,3 +1967,182 @@ it('detects orphan pruning in isUnchangedCache and reuses untouched src blocks o
       ?.version,
   ).toBe(nextDependencyB.expectedVersion);
 });
+
+it('reuses untouched pure-Vue src blocks on incremental publication and rejects changed Vue inputs', async () => {
+  const workspace = createFixture();
+  const scopeA = workspace.file('vue-a', 'tsconfig.json');
+  const scopeB = workspace.file('vue-b', 'tsconfig.json');
+  const inputA = workspace.file('vue-a', 'src', 'index.ts');
+  const moduleDependencyA = workspace.file('vue-a', 'src', 'dep.ts');
+  const inputB = workspace.file('vue-b', 'src', 'index.ts');
+  mkdirSync(path.dirname(inputA), { recursive: true });
+  mkdirSync(path.dirname(inputB), { recursive: true });
+  writeFileSync(inputA, 'export const a = 1;\n');
+  writeFileSync(moduleDependencyA, 'export const dep = 1;\n');
+  writeFileSync(inputB, 'export const b = 2;\n');
+
+  const makeVueRecord = (
+    configPath: string,
+    member: string,
+    dependency: ReturnType<NativeAnalysisCache['inputs']['observe']>,
+    moduleDependency?: ReturnType<NativeAnalysisCache['inputs']['observe']>,
+  ): { id: string; record: AnalysisSnapshot['vueContexts'][string] } => {
+    const identity = encodeData({ kind: 'vue', configPath });
+    const id = analysisHash(identity);
+    return {
+      id,
+      record: {
+        adapter: VUE_ANALYSIS_ADAPTER,
+        project: { configPath },
+        identity,
+        dependencies:
+          moduleDependency === undefined
+            ? [dependency]
+            : [dependency, moduleDependency],
+        environment: createEnvironmentRecord(),
+        members: [member],
+        generated: {},
+        declarationCoverage: {},
+        queries: {},
+        queryIds: [],
+        moduleResolutions:
+          moduleDependency === undefined
+            ? {}
+            : {
+                m1: {
+                  members: [member],
+                  dependencies: [moduleDependency],
+                  result: encodeData({ ok: true }),
+                  targetOwners: [configPath],
+                },
+              },
+        moduleContextId: id,
+        complete: true,
+      },
+    };
+  };
+
+  const seedCache = workspace.cache();
+  const dependencyA = seedCache.inputs.observe(inputA, 'content');
+  const resolutionDependencyA = seedCache.inputs.observe(
+    moduleDependencyA,
+    'content',
+  );
+  const dependencyB = seedCache.inputs.observe(inputB, 'content');
+  const vueA = makeVueRecord(
+    scopeA,
+    inputA,
+    dependencyA,
+    resolutionDependencyA,
+  );
+  const vueB = makeVueRecord(scopeB, inputB, dependencyB);
+  seedCache.vue.records[vueA.id] = vueA.record;
+  seedCache.vue.records[vueB.id] = vueB.record;
+  const seeded = await workspace.seedStore(seedCache);
+  const indexBefore = JSON.parse(
+    readFileSync(seeded.path, 'utf8'),
+  ) as AnalysisSnapshotIndex;
+  const reopened = openStoredAnalysisSnapshot(
+    indexBefore,
+    (reference) => readFileSync(analysisBlockPath(seeded.path, reference)),
+    'fixture',
+    'fixture-config',
+  );
+  expect(reopened).toBeDefined();
+
+  const blockABefore = indexBefore.storage.blocks.find(
+    (block) => block.scope === scopeA && block.kind === 'src',
+  )!;
+  const blockBBefore = indexBefore.storage.blocks.find(
+    (block) => block.scope === scopeB && block.kind === 'src',
+  )!;
+  const blockAMtimeBefore = statSync(
+    analysisBlockPath(seeded.path, blockABefore),
+  ).mtimeMs;
+
+  // Unchanged pair reports unchanged.
+  const sameCache = workspace.cache(reopened);
+  sameCache.inputs.observe(inputA, 'content');
+  sameCache.inputs.observe(moduleDependencyA, 'content');
+  sameCache.inputs.observe(inputB, 'content');
+  sameCache.vue.records[vueA.id] = readAnalysisRecord(
+    reopened!.vueContexts,
+    vueA.id,
+  )!;
+  sameCache.vue.records[vueB.id] = readAnalysisRecord(
+    reopened!.vueContexts,
+    vueB.id,
+  )!;
+  expect(isUnchangedCache(sameCache)).toBe(true);
+
+  // Removing a pure-Vue scope is never treated as unchanged.
+  const deletedCache = workspace.cache(reopened);
+  deletedCache.inputs.observe(inputB, 'content');
+  deletedCache.vue.records[vueB.id] = readAnalysisRecord(
+    reopened!.vueContexts,
+    vueB.id,
+  )!;
+  expect(isUnchangedCache(deletedCache)).toBe(false);
+  expect(
+    snapshotPublication(deletedCache).readUntouchedSrcBlock?.(scopeA),
+  ).toBeUndefined();
+
+  // Changing scopeB reuses scopeA's stored Vue src block directly.
+  writeFileSync(inputB, 'export const b = 22;\n');
+  const changedBCache = workspace.cache(reopened);
+  changedBCache.inputs.observe(inputA, 'content');
+  changedBCache.inputs.observe(moduleDependencyA, 'content');
+  const nextDependencyB = changedBCache.inputs.observe(inputB, 'content');
+  changedBCache.vue.records[vueA.id] = readAnalysisRecord(
+    reopened!.vueContexts,
+    vueA.id,
+  )!;
+  changedBCache.vue.records[vueB.id] = makeVueRecord(
+    scopeB,
+    inputB,
+    nextDependencyB,
+  ).record;
+  const pubB = snapshotPublication(changedBCache);
+  expect(pubB.readUntouchedSrcBlock?.(scopeA)?.block.reference.digest).toBe(
+    blockABefore.digest,
+  );
+  expect(pubB.readUntouchedSrcBlock?.(scopeB)).toBeUndefined();
+
+  const publisher = workspace.store();
+  publisher.read({ restore: false });
+  await publisher.publish(changedBCache);
+  const indexAfter = JSON.parse(
+    readFileSync(seeded.path, 'utf8'),
+  ) as AnalysisSnapshotIndex;
+  const blockAAfter = indexAfter.storage.blocks.find(
+    (block) => block.scope === scopeA && block.kind === 'src',
+  )!;
+  const blockBAfter = indexAfter.storage.blocks.find(
+    (block) => block.scope === scopeB && block.kind === 'src',
+  )!;
+  expect(blockAAfter.digest).toBe(blockABefore.digest);
+  expect(statSync(analysisBlockPath(seeded.path, blockAAfter)).mtimeMs).toBe(
+    blockAMtimeBefore,
+  );
+  expect(blockBAfter.digest).not.toBe(blockBBefore.digest);
+
+  // Changing a moduleResolutions dependency invalidates scopeA's Vue src block reuse.
+  writeFileSync(moduleDependencyA, 'export const dep = 99;\n');
+  const changedModuleDependencyCache = workspace.cache(reopened);
+  changedModuleDependencyCache.inputs.observe(inputA, 'content');
+  changedModuleDependencyCache.inputs.observe(moduleDependencyA, 'content');
+  changedModuleDependencyCache.inputs.observe(inputB, 'content');
+  changedModuleDependencyCache.vue.records[vueA.id] = readAnalysisRecord(
+    reopened!.vueContexts,
+    vueA.id,
+  )!;
+  changedModuleDependencyCache.vue.records[vueB.id] = readAnalysisRecord(
+    reopened!.vueContexts,
+    vueB.id,
+  )!;
+  expect(
+    snapshotPublication(changedModuleDependencyCache).readUntouchedSrcBlock?.(
+      scopeA,
+    ),
+  ).toBeUndefined();
+});
