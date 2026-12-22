@@ -153,7 +153,7 @@ function createBuildArtifactFinding(options: {
   const title = getBuildArtifactTitle(hasReference);
   const reason =
     'this import resolved to a file not owned by the source graph, so it is not a source project-reference edge.';
-  const fix = `point the dependency package export at source files, or treat this relationship as artifact consumption; ${formatArtifactDependencyPolicy(options.targetPackage)}`;
+  const fix = `point the dependency package export at source files, or treat this relationship as artifact consumption; ${formatArtifactDependencyPolicy(options.targetPackage.manifest.private === true)}`;
   const detailLines = [
     `${title}:`,
     `  importing project: ${toRelativePath(options.importOptions.context.config.rootDir, options.importOptions.project.configPath)}`,

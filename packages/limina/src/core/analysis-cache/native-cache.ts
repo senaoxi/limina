@@ -377,12 +377,23 @@ export class NativeAnalysisCache {
   }
 
   invalidateSourceConfig(configPath: string): void {
-    if (this.#invalidatedSources.has(configPath)) return;
-    this.#invalidatedSources.add(configPath);
-    this.#rebuiltSyntax.delete(configPath);
-    this.vue.invalidateSource(configPath);
-    this.astro.invalidate(configPath);
-    this.declarationCandidates.invalidateSource(configPath);
+    this.invalidateSourceConfigs([configPath]);
+  }
+
+  // A package or history gap can dirty many projects at once. Walk shared
+  // context and query tables once for the whole set of invalidations.
+  invalidateSourceConfigs(paths: Iterable<string>): void {
+    const configs = new Set<string>();
+    for (const configPath of paths) {
+      if (this.#invalidatedSources.has(configPath)) continue;
+      configs.add(configPath);
+      this.#invalidatedSources.add(configPath);
+      this.#rebuiltSyntax.delete(configPath);
+      this.vue.invalidateSource(configPath);
+      this.astro.invalidate(configPath);
+      this.declarationCandidates.invalidateSource(configPath);
+    }
+    if (configs.size === 0) return;
     const contexts = () =>
       effectiveAnalysisRecords(
         this.#records.borrowed.contexts,
@@ -391,8 +402,9 @@ export class NativeAnalysisCache {
     const owners = new Set<string>();
     for (const [id, { project }] of contexts()) {
       if (
-        project.configPath === configPath ||
-        project.sourceConfigPath === configPath
+        configs.has(project.configPath) ||
+        (project.sourceConfigPath !== undefined &&
+          configs.has(project.sourceConfigPath))
       )
         owners.add(id);
     }

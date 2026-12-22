@@ -71,7 +71,7 @@ export function resumeNativeReferences(
   request: ProjectDependencyRequest,
   prior: ReferenceGraphFacts,
   key: string,
-  hasBoundaryChanged: boolean,
+  rebindReads: EpochInputs | undefined,
 ): ReferenceGraphFacts | undefined {
   const { caches } = request;
   if (!caches?.referenceFacts || caches.referenceFacts.has(key))
@@ -90,13 +90,13 @@ export function resumeNativeReferences(
 
   // The current snapshot owns this invocation's execution inputs and any
   // archive binding. Only the immutable projection crosses the boundary.
-  const original = hasBoundaryChanged
-    ? previousCoverageEvidence(context)
-    : snapshot;
+  const original = rebindReads ? previousCoverageEvidence(context) : snapshot;
   if (!original || !hasMatchingNativeEvidence(original, prior.nativeEvidence))
     return undefined;
-  const facts = hasBoundaryChanged
-    ? rebindNativeReferenceFacts(context, request.context, snapshot, prior)
+  const facts = rebindReads
+    ? rebindReads.collect(() =>
+        rebindNativeReferenceFacts(context, request.context, snapshot, prior),
+      )
     : { ...prior, nativeEvidence: snapshot };
   if (!facts) return undefined;
   caches.typeScriptSemanticFactsCache.set(key, context);

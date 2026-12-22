@@ -4,7 +4,7 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { endpoint, newToken } from '../../src/daemon/endpoint';
+import { endpoint, newToken, readOwner } from '../../src/daemon/endpoint';
 import { messages, send } from '../../src/daemon/protocol';
 import {
   profileMetric,
@@ -37,6 +37,7 @@ it('reuses pure exports across PATH differences and keeps different NODE_PATH lo
     expect(first.code, first.stderr).toBe(0);
     const initial = await status();
     expect(initial).toMatchObject({ running: true, requests: 1 });
+    expect(initial.lastBatch).toBeUndefined();
     const subdirectory = fixture.path('repo/packages/library');
     const second = await run(
       [...graph, '--output', 'from-caller.json', '--profile'],
@@ -82,7 +83,7 @@ it('reuses pure exports across PATH differences and keeps different NODE_PATH lo
   }
 });
 
-it('reports private owner failures once and recovers dead owners only on start', async () => {
+it('reports owner failures privately and lets concurrent analysis clients recover one dead owner', async () => {
   const fixture = await prepareFixture('managed-outputs');
   const { cwd, fixtureName } = fixture;
   const location = endpoint(cwd);
@@ -115,7 +116,7 @@ it('reports private owner failures once and recovers dead owners only on start',
       [JSON.stringify({ pid: exited.pid, token }), 'process-exited'],
     ] as const) {
       writeFileSync(location.file, text);
-      for (const command of ['status', 'stop']) {
+      for (const command of ['status', 'stop', 'restart']) {
         const result = await action(command);
         expect(result.code).toBe(1);
         expect(result.stdout).toBe('');
@@ -129,25 +130,26 @@ it('reports private owner failures once and recovers dead owners only on start',
         expect(readFileSync(location.file, 'utf8')).toBe(text);
       }
     }
-    const results = await Promise.all([
-      action('start'),
-      action('start'),
-      action('start'),
-    ]);
-    const [pid] = results.map((result) => JSON.parse(result.stdout).pid);
-    expect(pid).not.toBe(exited.pid);
-    for (const result of results) {
-      expect(result.code, result.stderr).toBe(0);
-      expect(JSON.parse(result.stdout)).toMatchObject({
-        pid,
-        running: true,
-        requests: 0,
+    const analyze = () =>
+      runLimina({
+        args: ['--config', fixture.configPath, 'graph', 'check'],
+        cwd,
+        fixtureName,
+        env: environment,
       });
-    }
-    expect(JSON.parse((await action('status')).stdout)).toMatchObject({
-      pid,
+    const results = await Promise.all([analyze(), analyze(), analyze()]);
+    for (const result of results) expect(result.code, result.stderr).toBe(0);
+    const owner = readOwner(location);
+    expect(owner?.pid).toEqual(expect.any(Number));
+    expect(owner?.pid).not.toBe(exited.pid);
+    expect(owner?.token).not.toBe(token);
+    const status = await action('status');
+    expect(status.code, status.stderr).toBe(0);
+    expect(JSON.parse(status.stdout)).toMatchObject({
+      pid: owner?.pid,
       running: true,
-      requests: 0,
+      requests: results.length,
+      lastBatch: { status: 'committed' },
     });
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

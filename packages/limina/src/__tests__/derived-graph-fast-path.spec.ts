@@ -13,7 +13,7 @@ import {
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import { setTimeout as delay, setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -273,8 +273,26 @@ async function createFastPathFixture(
   };
 }
 
+// Exercise the standalone projection of a running command. Queued batch
+// work is covered separately and cannot be satisfied by this projection.
+async function readStandaloneGraph(
+  service: DaemonComputeService,
+  signal: AbortSignal,
+  id: string,
+) {
+  service.admitCommand(vi.fn());
+  try {
+    return await service.requestGovernanceTask(
+      { ...graphRule(id), profile: true },
+      signal,
+    );
+  } finally {
+    service.endCommand(false);
+  }
+}
+
 describe('derived-graph fast path and P0 prewarm', () => {
-  it('skips graph/proof SnapshotFacts in prewarm and caches derived-reference-graph before source facts prewarm', async () => {
+  it('skips graph/proof SnapshotFacts and publishes the derived graph only after source facts commit', async () => {
     process.env.LIMINA_DAEMON_PREWARM = 'true';
     process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '20';
     const { configBuffer, file, recordChange, service, signal } =
@@ -339,33 +357,19 @@ describe('derived-graph fast path and P0 prewarm', () => {
     expect(graphFacts.metrics.adopted).toBe(0);
     service.releaseSnapshot(nextPrepared.snapshotId);
 
-    // Preempting SnapshotFacts.prewarm still preserves derived-reference-graph
-    // because #cachePrewarmedSnapshot runs before #facts.prewarm.
-    const originalPrewarm = SnapshotFacts.prototype.prewarm;
-    const enteredPrewarm = Promise.withResolvers<void>();
-    vi.spyOn(SnapshotFacts.prototype, 'prewarm').mockImplementation(
-      async function (
-        this: SnapshotFacts,
-        snapshot,
-        capabilities,
-        prewarmSignal,
-      ) {
-        enteredPrewarm.resolve();
-        await new Promise<void>((_, reject) => {
-          prewarmSignal.addEventListener(
-            'abort',
-            () => reject(prewarmSignal.reason),
-            { once: true },
-          );
-        });
-        return originalPrewarm.call(
-          this,
-          snapshot,
-          capabilities,
-          prewarmSignal,
-        );
-      },
-    );
+    // Hold the first draft after it has built the derived graph. The reader
+    // must wait through a second edit instead of consuming that draft.
+    const entered = Promise.withResolvers<AbortSignal>();
+    const resume = Promise.withResolvers<void>();
+    const prewarm = vi
+      .spyOn(SnapshotFacts.prototype, 'prewarm')
+      .mockImplementationOnce(
+        async (_snapshot, _capabilities, prewarmSignal) => {
+          entered.resolve(prewarmSignal);
+          await resume.promise;
+          prewarmSignal.throwIfAborted();
+        },
+      );
 
     writeFileSync(
       localFile,
@@ -381,12 +385,27 @@ describe('derived-graph fast path and P0 prewarm', () => {
       ].join('\n'),
     );
     recordChange(localFile);
-    await enteredPrewarm.promise;
-
-    const task = await service.requestGovernanceTask(
+    const draft = await Promise.race([entered.promise, waitForIdle(service)]);
+    if (!draft) throw new Error('Expected the source preparation to start.');
+    const waiting = service.requestGovernanceTask(
       { ...graphRule('task'), profile: true },
       signal,
     );
+    await setImmediate();
+    const before = service.status().prewarm;
+    const other = file('packages', 'b', 'src', 'index.ts');
+    writeFileSync(other, 'export const marker: number = 2;\n');
+    recordChange(other);
+    resume.resolve();
+    const task = await waiting;
+    expect(before).toMatchObject({ active: true, completed: 1, aborts: 0 });
+    expect(draft.aborted).toBe(true);
+    expect(prewarm).toHaveBeenCalledTimes(2);
+    expect(service.status().prewarm).toMatchObject({
+      completed: 2,
+      preemptions: 1,
+      lastBatch: { files: 2, status: 'committed' },
+    });
     expect(task.kind).toBe('execute');
     expect(
       sumMetric(task.telemetry?.metrics, 'daemon.derived-graph.fast-path'),
@@ -396,7 +415,7 @@ describe('derived-graph fast path and P0 prewarm', () => {
     ).toBe(0);
   });
 
-  it('accelerates body-only, touch, and atomic-rename edits in prewarm and foreground without poisoning other tasks or prepare', async () => {
+  it('commits a complete batch before standalone reads and isolates graph-only acceleration from other tasks', async () => {
     process.env.LIMINA_DAEMON_PREWARM = 'true';
     process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '20';
     const { configBuffer, file, recordChange, service, signal } =
@@ -433,9 +452,9 @@ describe('derived-graph fast path and P0 prewarm', () => {
     expect(service.status().prewarm.completed).toBe(1);
     expect(service.status().governance.precomputed).toBe(0);
     expect(service.status().derivedGraphFastPath).toMatchObject({
-      hits: 1,
+      hits: 0,
       misses: 0,
-      residentPrograms: 1,
+      residentPrograms: 0,
     });
     expect(
       await service.requestGovernanceTask(graphRule('query-3'), signal),
@@ -446,7 +465,7 @@ describe('derived-graph fast path and P0 prewarm', () => {
     });
 
     // 2. Immediate t=0 foreground body-only edit reuses resident ts.Program.
-    process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '60000';
+    process.env.LIMINA_DAEMON_PREWARM = 'false';
     writeFileSync(
       localFile,
       [
@@ -460,17 +479,14 @@ describe('derived-graph fast path and P0 prewarm', () => {
       ].join('\n'),
     );
     recordChange(localFile);
-    const immediate = await service.requestGovernanceTask(
-      { ...graphRule('immediate'), profile: true },
-      signal,
-    );
+    const immediate = await readStandaloneGraph(service, signal, 'immediate');
     expect(immediate.kind).toBe('skip');
     expect(immediate.dataVersion).toBe(first.dataVersion);
     expect(
       sumMetric(immediate.telemetry?.metrics, 'daemon.derived-graph.fast-path'),
     ).toBe(1);
     expect(service.status().derivedGraphFastPath).toMatchObject({
-      hits: 2,
+      hits: 1,
       misses: 0,
       residentPrograms: 1,
     });
@@ -479,10 +495,7 @@ describe('derived-graph fast path and P0 prewarm', () => {
     const futureTime = new Date(Date.now() + 5000);
     utimesSync(localFile, futureTime, futureTime);
     recordChange(localFile);
-    const touched = await service.requestGovernanceTask(
-      { ...graphRule('touched'), profile: true },
-      signal,
-    );
+    const touched = await readStandaloneGraph(service, signal, 'touched');
     expect(touched.kind).toBe('skip');
     expect(
       sumMetric(touched.telemetry?.metrics, 'daemon.derived-graph.fast-path'),
@@ -505,15 +518,12 @@ describe('derived-graph fast path and P0 prewarm', () => {
     recordChange(temporaryFile);
     recordChange(file('packages', 'a', 'src'));
     recordChange(localFile);
-    const atomic = await service.requestGovernanceTask(
-      { ...graphRule('atomic'), profile: true },
-      signal,
-    );
+    const atomic = await readStandaloneGraph(service, signal, 'atomic');
     expect(atomic.kind).toBe('skip');
     expect(
       sumMetric(atomic.telemetry?.metrics, 'daemon.derived-graph.fast-path'),
     ).toBe(1);
-    expect(service.status().derivedGraphFastPath.hits).toBe(4);
+    expect(service.status().derivedGraphFastPath.hits).toBe(3);
 
     // 5. Fast path must NEVER poison source:check, proof:check, prepare(), or --force.
     const sourceManifest = await service.readGovernanceData(
@@ -596,10 +606,7 @@ describe('derived-graph fast path and P0 prewarm', () => {
 
     let check = 0;
     const runGraphTask = () =>
-      service.requestGovernanceTask(
-        { ...graphRule(String(++check)), profile: true },
-        signal,
-      );
+      readStandaloneGraph(service, signal, String(++check));
 
     const seed = await runGraphTask();
     expect(seed.kind).toBe('execute');
@@ -865,10 +872,7 @@ describe('derived-graph fast path and P0 prewarm', () => {
     writeFileSync(sharedFile, 'export const sharedValue: number = 2;\n');
     recordChange(sharedFile);
 
-    const second = await service.requestGovernanceTask(
-      { ...graphRule('second'), profile: true },
-      signal,
-    );
+    const second = await readStandaloneGraph(service, signal, 'second');
     expect(
       sumMetric(second.telemetry?.metrics, 'daemon.derived-graph.fast-path'),
     ).toBe(0);

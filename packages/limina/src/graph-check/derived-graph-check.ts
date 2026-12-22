@@ -1,5 +1,4 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import { toRelativePath } from '#utils/path';
 import { randomUUID } from 'node:crypto';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { LiminaCheckItemUnit } from '../check-reporting/snapshot';
@@ -19,12 +18,7 @@ import type { LiminaPreflightManager } from '../preflight/manager';
 import type { CaptureTaskReadView } from '../preflight/task-read-view';
 import { createDeniedProjectReferenceFinding } from './access-denied';
 import { getProjectCheckerName } from './finding-utilities';
-import type {
-  GraphConfigInvalidFinding,
-  GraphFinding,
-  GraphWorkspaceDependencyUndeclaredFinding,
-  GraphWorkspacePackageNameMissingFinding,
-} from './findings';
+import type { GraphConfigInvalidFinding, GraphFinding } from './findings';
 import { isFinishGraphCheck } from './result-reporting';
 import {
   getDeniedRefRules as getDeniedReferenceRules,
@@ -35,119 +29,10 @@ import {
   GRAPH_CHECK_ITEM_NAMES,
   type RunGraphCheckImplOptions,
 } from './runner-types';
-
-function addNamelessPackageFinding(options: {
-  checkerName: string | undefined;
-  config: ResolvedLiminaConfig;
-  findings: GraphFinding[];
-  from: string;
-  packageManifestPath: string;
-  packageRole: 'referencing' | 'referenced';
-  to: string;
-}): void {
-  const { config, from, packageManifestPath, packageRole, to } = options;
-  const detailLines = [
-    'Project reference crosses workspace package without package identity:',
-    `  ${packageRole} package.json: ${toRelativePath(config.rootDir, packageManifestPath)}`,
-    `  referencing project: ${toRelativePath(config.rootDir, from)}`,
-    `  referenced project: ${toRelativePath(config.rootDir, to)}`,
-    '  reason: cross-package graph references need non-empty package.json names so Limina can validate dependency identity.',
-    '  fix: add a non-empty package.json name when this workspace package should participate in package dependency graph checks.',
-  ];
-  options.findings.push({
-    checkerName: options.checkerName,
-    code: LIMINA_CHECK_ISSUE_CODES.graphWorkspacePackageNameMissing,
-    evidence: [
-      {
-        label: `${packageRole} package manifest`,
-        value: packageManifestPath,
-      },
-    ],
-    facts: {
-      packageManifestPath,
-      packageRole,
-      referencedProjectPath: to,
-      referencingProjectPath: from,
-    },
-    filePath: from,
-    locations: [
-      { filePath: from, label: 'referencing project' },
-      { filePath: to, label: 'referenced project' },
-      { label: `${packageRole} package`, packageManifestPath },
-    ],
-    packageManifestPath,
-    presentation: {
-      detailLines,
-      fix: 'Add a non-empty package.json name when this workspace package should participate in package dependency graph checks.',
-      reason:
-        'Cross-package graph references need non-empty package.json names so Limina can validate dependency identity.',
-      title:
-        'Project reference crosses workspace package without package identity',
-    },
-    task: 'graph:check',
-  } satisfies GraphWorkspacePackageNameMissingFinding);
-}
-
-function addUndeclaredWorkspaceDependencyFinding(options: {
-  checkerName: string | undefined;
-  config: ResolvedLiminaConfig;
-  findings: GraphFinding[];
-  from: string;
-  packageManifestPath: string;
-  referencedPackageName: string;
-  referencingPackageName: string;
-  to: string;
-}): void {
-  const {
-    config,
-    from,
-    packageManifestPath,
-    referencedPackageName,
-    referencingPackageName,
-    to,
-  } = options;
-  const detailLines = [
-    'Project reference crosses workspace packages without a declared dependency:',
-    `  referencing project: ${toRelativePath(config.rootDir, from)}`,
-    `  referenced project: ${toRelativePath(config.rootDir, to)}`,
-    `  referencing package: ${referencingPackageName}`,
-    `  referenced package: ${referencedPackageName}`,
-    `  package manifest: ${toRelativePath(config.rootDir, packageManifestPath)}`,
-    `  reason: this reference has a package-name request or an explicit implicitRefs entry, so ${referencingPackageName} must declare ${referencedPackageName} in dependencies, devDependencies, peerDependencies, or optionalDependencies.`,
-    `  fix: declare "${referencedPackageName}" in the referencing package manifest. If this package intentionally consumes built artifacts, remove the project reference.`,
-  ];
-  options.findings.push({
-    checkerName: options.checkerName,
-    code: LIMINA_CHECK_ISSUE_CODES.graphWorkspaceDependencyUndeclared,
-    evidence: [
-      { label: 'referenced package', value: referencedPackageName },
-      { label: 'package manifest', value: packageManifestPath },
-    ],
-    facts: {
-      packageManifestPath,
-      referencedPackageName,
-      referencedProjectPath: to,
-      referencingPackageName,
-      referencingProjectPath: from,
-    },
-    filePath: from,
-    locations: [
-      { filePath: from, label: 'referencing project' },
-      { filePath: to, label: 'referenced project' },
-      { label: 'referencing package', packageManifestPath },
-    ],
-    packageManifestPath,
-    packageName: referencingPackageName,
-    presentation: {
-      detailLines,
-      fix: `Declare "${referencedPackageName}" in the referencing package manifest. If this package intentionally consumes built artifacts, remove the project reference.`,
-      reason: `This reference has a package-name request or an explicit implicitRefs entry, so ${referencingPackageName} must declare ${referencedPackageName}.`,
-      title:
-        'Project reference crosses workspace packages without a declared dependency',
-    },
-    task: 'graph:check',
-  } satisfies GraphWorkspaceDependencyUndeclaredFinding);
-}
+import {
+  addNamelessPackageFinding,
+  addUndeclaredWorkspaceDependencyFinding,
+} from './workspace-reference-findings';
 
 // Obtain the individual decisions first. A disconnect can still fall back to
 // local evaluation here without publishing partial progress or findings.
@@ -211,6 +96,10 @@ export async function runDerivedGraphCheck(
   const projectCheckerNamesByPath = new Map(
     Object.entries(graph?.nodeCheckers ?? {}),
   );
+  // Match rules against source configurations and report the same projects
+  // as a local check of the generated declaration graph.
+  const projectPath = (source: string) =>
+    graph?.declarationProjects?.[source] ?? source;
   const receipts: (() => Promise<boolean>)[] = [];
   function phase(
     delivery: GraphRuleDelivery,
@@ -276,14 +165,18 @@ export async function runDerivedGraphCheck(
         if (!nodeSet.has(edge.to)) continue;
         checks.add();
         for (const rule of getDeniedReferenceRules(rules, edge.from, edge.to)) {
+          const from = projectPath(edge.from);
+          const checker = data.nodeCheckers[edge.from];
+          if (checker !== undefined)
+            projectCheckerNamesByPath.set(from, checker);
           findings.push(
             createDeniedProjectReferenceFinding(
               {
                 config,
-                project: { configPath: edge.from },
+                project: { configPath: from },
                 projectCheckerNamesByPath,
               },
-              edge.to,
+              projectPath(edge.to),
               rule,
             ),
           );
@@ -323,20 +216,20 @@ export async function runDerivedGraphCheck(
             checkerName,
             config,
             findings,
-            from: edge.from,
+            from: projectPath(edge.from),
             packageManifestPath: sourcePackage.manifestPath,
             packageRole: 'referencing',
-            to: edge.to,
+            to: projectPath(edge.to),
           });
         } else if (!targetPackage.name) {
           addNamelessPackageFinding({
             checkerName,
             config,
             findings,
-            from: edge.from,
+            from: projectPath(edge.from),
             packageManifestPath: targetPackage.manifestPath,
             packageRole: 'referenced',
-            to: edge.to,
+            to: projectPath(edge.to),
           });
         } else if (
           !sourcePackage.declaredDependencies.includes(targetPackage.name)
@@ -345,11 +238,12 @@ export async function runDerivedGraphCheck(
             checkerName,
             config,
             findings,
-            from: edge.from,
+            from: projectPath(edge.from),
             packageManifestPath: sourcePackage.manifestPath,
+            isPrivateTarget: targetPackage.isPrivate,
             referencedPackageName: targetPackage.name,
             referencingPackageName: sourcePackage.name,
-            to: edge.to,
+            to: projectPath(edge.to),
           });
         }
       }

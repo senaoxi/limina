@@ -4,6 +4,7 @@ import path from 'node:path';
 import ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
 import { copyVirtualFiles } from '../../domain/artifacts/virtual-files';
+import { recordBatchProgram } from '../analysis-cache/batch-observation';
 import { trackCompilerHostReads } from '../analysis-cache/framework-program-reads';
 import { observeWork, profileContextScope } from '../analysis-profile';
 import {
@@ -386,6 +387,7 @@ export function createBoundedProgram(options: {
           ? undefined
           : [...options.project.references],
     };
+    recordBatchProgram();
     program =
       observer === undefined
         ? tsModule.createProgram(request)

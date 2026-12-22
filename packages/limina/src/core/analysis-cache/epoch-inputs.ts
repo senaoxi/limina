@@ -24,6 +24,7 @@ import {
 import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import { workflowMode } from '#utils/workflow-mode';
 import ts from 'typescript';
+import { currentBatchObservation } from './batch-observation';
 import { AnalysisInputDriftError, type DiscoveryRecord } from './contracts';
 import { pathBindingHash, PathBindingReplay } from './directory-fingerprint';
 import {
@@ -1152,6 +1153,7 @@ export class EpochInputs {
   #revision = 0;
   #publishedBatches?: WeakMap<EpochInputs, number>;
   #outputIndex?: OutputReadIndex;
+  readonly #owner = currentBatchObservation();
   readonly #physicalInputs?: AnalysisInputs;
   constructor(inputs?: AnalysisInputs) {
     this.#physicalInputs = inputs;
@@ -1252,6 +1254,15 @@ export class EpochInputs {
         ),
       ),
     );
+  }
+  // Keep live aliases within one run, but never append new compiler reads
+  // to a committed input set when restoring a context into a draft.
+  forCurrentBatch(): EpochInputs {
+    const current = currentBatchObservation();
+    if (!current || this.#owner === current) return this;
+    const copy = new EpochInputs(this.#physicalInputs);
+    copy.append(this);
+    return copy;
   }
   bind(input: AnalysisRead, replay: EpochInputReplay): void {
     this.#recordObservation(replay.observe(input));
@@ -1373,6 +1384,22 @@ export class EpochInputs {
         key === JSON.stringify([descriptor.kind, path])
       )
         yield { path, version: observation.version };
+    }
+  }
+  *contentPaths(): Iterable<string> {
+    for (const { input } of this.#reads.values()) {
+      if (input.virtual || input.pathOnly) continue;
+      switch (input.descriptor?.kind) {
+        case 'content':
+        case 'typescript-content':
+        case 'config-text':
+        case 'source-digest':
+        case 'file-digest':
+        case 'file-size':
+        case undefined: {
+          yield input.path;
+        }
+      }
     }
   }
   get revision(): number {

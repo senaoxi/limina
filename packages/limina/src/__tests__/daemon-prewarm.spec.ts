@@ -20,6 +20,7 @@ import { promisify } from 'node:util';
 import { afterEach, expect, it, vi } from 'vitest';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import { receiveConfig } from '../config/transfer';
+import { ProjectBatch } from '../core/analysis-cache/project-batch';
 import { DaemonComputeService } from '../daemon/compute-service';
 import { endpoint } from '../daemon/endpoint';
 import { captureStamps } from '../daemon/governance-data';
@@ -30,7 +31,11 @@ import {
 } from '../daemon/publication-blocks';
 import { WorkspaceSession } from '../daemon/session';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
-import { publishDetachedAnalysisCache } from '../preflight/analysis-cache-store';
+import { AnalysisCacheController } from '../preflight/analysis-cache';
+import {
+  AnalysisCacheStore,
+  publishDetachedAnalysisCache,
+} from '../preflight/analysis-cache-store';
 import {
   coverageRule,
   graphRule,
@@ -243,6 +248,134 @@ async function createServiceFixture(
   };
 }
 
+function bindGraph({
+  configBuffer,
+  configHash,
+  root,
+  service,
+}: Awaited<ReturnType<typeof createServiceFixture>>) {
+  return service.bindWorkspace(
+    {
+      config: configBuffer,
+      configHash,
+      rootDir: root,
+      analysis: {
+        force: false,
+        profile: false,
+        subscriptionCapabilities: ['graph:check'],
+      },
+    },
+    new AbortController().signal,
+  );
+}
+
+it('reuses a bound graph after a timestamp-only source save and detects missing notifications', async () => {
+  const fixture = await createServiceFixture();
+  const { configBuffer, session, service, file } = fixture;
+  const source = file('src', 'index.ts');
+  await bindGraph(fixture);
+  const before = service.status().prewarm;
+  expect(before).toMatchObject({
+    completed: 1,
+    lastBatch: { full: 1, status: 'committed' },
+  });
+  const record = session.recordChange.bind(session);
+  // Suppress platform watcher delivery. The first edit supplies a real event,
+  // the second has to be found by the foreground qualification itself.
+  vi.spyOn(session, 'recordChange').mockImplementation((path, kind) => {
+    if (path !== source) record(path, kind);
+  });
+  const later = new Date(Date.now() + 60_000);
+  utimesSync(source, later, later);
+  expect(session.matchesOrdinarySource(source)).toBe(true);
+  record(source);
+  expect(session.changes.version).toBe(before.consumedThrough);
+  await bindGraph(fixture);
+  expect(service.status().prewarm.attempts).toBe(before.attempts);
+  const response = await service.prepare(
+    {
+      canPublish: false,
+      config: configBuffer,
+      force: false,
+      profile: true,
+      purpose: 'auto',
+      subscriptionCapabilities: ['graph:check'],
+    },
+    new AbortController().signal,
+  );
+  expect(response.telemetry?.metrics).toContainEqual(
+    expect.objectContaining({ key: 'daemon.prepare.reused' }),
+  );
+  service.releaseSnapshot(response.snapshotId);
+  writeFileSync(source, 'export const value: number = 2;\n');
+  await bindGraph(fixture);
+  expect(service.status().prewarm).toMatchObject({
+    completed: 2,
+    lastBatch: { overflow: true, full: 1 },
+  });
+  record(source);
+  await bindGraph(fixture);
+  expect(service.status().prewarm.attempts).toBe(2);
+});
+
+it.each(['project', 'validation'] as const)(
+  'discards every draft when an edit arrives at the %s boundary',
+  async (point) => {
+    const fixture = await createServiceFixture({ chain: true });
+    const { session, service, file } = fixture;
+    await bindGraph(fixture);
+    const record = session.recordChange.bind(session);
+    vi.spyOn(session, 'recordChange').mockImplementation(() => {});
+    const pending = file('packages', 'a', 'src', 'index.ts');
+    const arriving = file('packages', 'c', 'src', 'local.ts');
+    const edit = () => {
+      expect(service.status().prewarm.completed).toBe(1);
+      writeFileSync(arriving, 'export const value: number = 3;\n');
+      record(arriving);
+    };
+    if (point === 'project') {
+      const collect = ProjectBatch.prototype.collected;
+      vi.spyOn(ProjectBatch.prototype, 'collected').mockImplementationOnce(
+        function (this: ProjectBatch, config) {
+          collect.call(this, config);
+          edit();
+        },
+      );
+    } else {
+      const validate =
+        AnalysisCacheController.prototype.validateRemainingInputs;
+      vi.spyOn(
+        AnalysisCacheController.prototype,
+        'validateRemainingInputs',
+      ).mockImplementationOnce(async function (
+        this: AnalysisCacheController,
+        outputs,
+      ) {
+        await validate.call(this, outputs);
+        edit();
+      });
+    }
+    writeFileSync(pending, 'export const local = true;\n');
+    record(pending);
+    await bindGraph(fixture);
+    expect(service.status().prewarm).toMatchObject({
+      completed: 2,
+      attempts: 3,
+      failed: 0,
+      preemptions: 1,
+      pending: false,
+      lastBatch: {
+        status: 'committed',
+        incremental: 2,
+        reused: 1,
+        files: 2,
+        preemptions: 1,
+        lookups: 0,
+      },
+    });
+  },
+);
+
 async function waitForIdle(service: DaemonComputeService): Promise<void> {
   let state = service.status().prewarm;
   while (state.active || state.scheduled) {
@@ -340,6 +473,7 @@ it('drops idle work when the active loader environment differs from the bound re
   expect(service.status().prewarm.bound).toBe(true);
   try {
     vi.stubEnv('TERM', `${process.env.TERM ?? ''}-changed`);
+    writeFileSync(file('src', 'index.ts'), 'export const value: number = 2;\n');
     session.recordChange(file('src', 'index.ts'));
     await waitForIdle(service);
     expect(service.status().prewarm).toMatchObject({
@@ -364,6 +498,7 @@ it.each(['disabled', 'force', 'cache:false'])(
     const { file, service, session } = fixture;
     await prepareGraph(fixture, scenario === 'force');
     const before = session.changes.version;
+    writeFileSync(file('src', 'index.ts'), 'export const value: number = 3;\n');
     session.recordChange(file('src', 'index.ts'));
     expect(session.changes.since(before).files).toEqual([
       file('src', 'index.ts'),
@@ -373,7 +508,7 @@ it.each(['disabled', 'force', 'cache:false'])(
       prewarm: {
         active: false,
         enabled: scenario !== 'disabled',
-        bound: false,
+        bound: scenario === 'disabled',
         scheduled: false,
         completed: 0,
       },
@@ -404,6 +539,7 @@ it('does not watch limina config closure or cache.dependencies and resets prewar
   const next = await captureTransfer();
   expect(next.configHash).not.toBe(configHash);
 
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 4;\n');
   session.recordChange(file('src', 'index.ts'));
   expect(service.status().prewarm.scheduled).toBe(true);
 
@@ -437,6 +573,7 @@ it('does not consume an edit arriving during an older speculative pass', async (
   const { file, service, session } = fixture;
   await prepareGraph(fixture);
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 5;\n');
   session.recordChange(file('src', 'index.ts'));
   vi.advanceTimersByTime(150);
   expect(service.status().prewarm.active).toBe(true);
@@ -452,12 +589,47 @@ it('does not consume an edit arriving during an older speculative pass', async (
   });
 });
 
+it('receives edits while staging project scopes and abandons the partial index', async () => {
+  const fixture = await createServiceFixture();
+  const { file, service, session } = fixture;
+  await prepareGraph(fixture);
+  const events: string[] = [];
+  const save = (value: number) => {
+    const target = file('src', 'index.ts');
+    writeFileSync(target, `export const value: number = ${value};\n`);
+    session.recordChange(target);
+  };
+  const remember = AnalysisCacheStore.prototype.remember;
+  vi.spyOn(AnalysisCacheStore.prototype, 'remember').mockImplementationOnce(
+    async function (this: AnalysisCacheStore, cache) {
+      setImmediate(() => {
+        events.push('edit');
+        save(3);
+      });
+      await remember.call(this, cache);
+      events.push('finished');
+    },
+  );
+  save(2);
+  await waitForIdle(service);
+  expect(events).toEqual(['edit', 'finished']);
+  expect(service.status().prewarm).toMatchObject({
+    attempts: 2,
+    preemptions: 1,
+    completed: 1,
+    consumedThrough: session.changes.version,
+    pending: false,
+  });
+  expect(session.cache.status().stagedBytes).toBe(0);
+});
+
 it('retains an edit across foreground cancellation until the next idle turn', async () => {
   const fixture = await createServiceFixture();
   const { file, service, session } = fixture;
   await prepareGraph(fixture);
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
   service.setActiveClients(1);
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 6;\n');
   session.recordChange(file('src', 'index.ts'));
   expect(service.status().prewarm).toMatchObject({
     pending: true,
@@ -467,6 +639,7 @@ it('retains an edit across foreground cancellation until the next idle turn', as
   vi.advanceTimersByTime(150);
   expect(service.status().prewarm.active).toBe(true);
   service.setActiveClients(1);
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 7;\n');
   session.recordChange(file('src', 'index.ts'));
   vi.useRealTimers();
   await waitForIdle(service);
@@ -653,6 +826,8 @@ it.each([
     const first = await prepare();
     service.releaseSnapshot(first.snapshotId);
     const leaf = file('packages', input);
+    if (existsSync(leaf))
+      writeFileSync(leaf, `${readFileSync(leaf, 'utf8')}\n`);
     session.recordChange(leaf);
     await waitForIdle(service);
     expect(service.status().prewarm.completed).toBeGreaterThan(0);
@@ -1204,11 +1379,14 @@ it('caches prewarmed complete snapshots and derived graphs without skipping publ
   );
   expect(
     sumMetric(publishable.telemetry?.metrics, 'daemon.prepare.reused'),
-  ).toBe(0);
+  ).toBe(1);
+  expect(publishable.generation).toBe(readOnlyWarm.generation);
   expect(publishable.cachePublication?.kind).toBe('write');
+  // The writer stages the committed candidate directly. No second graph pass.
   expect(
     sumMetric(publishable.telemetry?.metrics, 'daemon.locked-projects.reused'),
-  ).toBe(3);
+  ).toBe(0);
+  expect(service.status().prewarm.completed).toBe(1);
   expect(
     sumMetric(publishable.telemetry?.metrics, 'graph.locked-projects.pending'),
   ).toBe(0);
@@ -1273,6 +1451,9 @@ it('isolates resident owners and locked-project slots across full prepare and st
   );
   recordChange(file('packages', 'c', 'src', 'local.ts'));
 
+  // Inspect the paths inside an admitted command. No additional foreground
+  // parsing should race an execution that already has a stable boundary.
+  service.admitCommand(vi.fn());
   const standaloneGraph = await service.requestGovernanceTask(
     { ...graphRule('standaloneGraph'), profile: true },
     signal,
@@ -1339,11 +1520,13 @@ it('isolates resident owners and locked-project slots across full prepare and st
   // Body-only edits take the derived-graph fast path without re-running full
   // graph preparation, while a declaration-changing edit still reuses
   // `graph:prepare`'s un-evicted locked-project rows across `proof:check`.
+  service.endCommand(false);
   writeFileSync(
     file('packages', 'c', 'src', 'local.ts'),
     'export const value: number = 3;\n',
   );
   recordChange(file('packages', 'c', 'src', 'local.ts'));
+  service.admitCommand(vi.fn());
   const fastStandalone = await service.requestGovernanceTask(
     { ...graphRule('fastStandalone'), profile: true },
     signal,
@@ -1355,11 +1538,13 @@ it('isolates resident owners and locked-project slots across full prepare and st
     ),
   ).toBe(1);
 
+  service.endCommand(false);
   writeFileSync(
     file('packages', 'c', 'src', 'local.ts'),
     'export const value: number = 3;\nexport const extra: number = 4;\n',
   );
   recordChange(file('packages', 'c', 'src', 'local.ts'));
+  service.admitCommand(vi.fn());
   const standaloneAgain = await service.requestGovernanceTask(
     { ...graphRule('standaloneAgain'), profile: true },
     signal,
@@ -1451,7 +1636,7 @@ it('arms idle prewarm from standalone governance checks without narrowing an exi
   );
   service.releaseSnapshot(prepared.snapshotId);
 
-  process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '60000';
+  service.setActiveClients(1);
   writeFileSync(
     file('packages', 'c', 'src', 'local.ts'),
     'export const value: number = 3;\n',
@@ -1459,14 +1644,15 @@ it('arms idle prewarm from standalone governance checks without narrowing an exi
   recordChange(file('packages', 'c', 'src', 'local.ts'));
   await service.requestGovernanceTask(graphRule('query-12'), signal);
 
-  process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '30';
+  expect(service.status().prewarm.completed).toBe(2);
+  service.setActiveClients(0);
   writeFileSync(
     file('packages', 'c', 'src', 'local.ts'),
     'export const value: number = 4;\n',
   );
   recordChange(file('packages', 'c', 'src', 'local.ts'));
   await waitForIdle(service);
-  expect(service.status().prewarm.completed).toBe(2);
+  expect(service.status().prewarm.completed).toBe(3);
 
   const reusedFull = await service.prepare(
     {

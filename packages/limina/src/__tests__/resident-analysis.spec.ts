@@ -322,6 +322,50 @@ it('keeps changes that arrive while an older project queue is running', () => {
   expect(cache.pendingProjects('build').size).toBe(0);
 });
 
+it.each(['failure', 'event', 'commit'] as const)(
+  'publishes same-key replacements and subscriptions together (%s)',
+  async (outcome) => {
+    const cache = new ResidentAnalysis(() => {});
+    const retain = (name: string) => {
+      cache.retain('project', name, 100, [], 'projection');
+      cache.retainSchedule(
+        'order',
+        name,
+        10,
+        new Map([[name, new Set(['A'])]]),
+      );
+    };
+    cache.run(() => retain('old'), 'prewarm');
+    const gate = Promise.withResolvers<void>();
+    let published = 'old';
+    const next = cache.runBatch(async () => {
+      retain('next');
+      expect(cache.borrow('project')).toBe('next');
+      await gate.promise;
+      return () => {
+        published = 'next';
+      };
+    });
+    expect(cache.get('project')).toBe('old');
+    if (outcome === 'event') cache.invalidate('another', true);
+    if (outcome === 'failure') {
+      gate.reject(new Error('final validation failed'));
+      await expect(next).rejects.toThrow('final validation failed');
+    } else {
+      gate.resolve();
+      expect(await next).toBe(outcome === 'commit');
+    }
+    const expected = outcome === 'commit' ? 'next' : 'old';
+    expect(published).toBe(expected);
+    expect(cache.get('project')).toBe(expected);
+    expect(cache.get('order')).toBe(expected);
+    cache.invalidate(expected);
+    expect([...cache.pendingProjects('order')]).toEqual(['A']);
+    cache.clear();
+    expect(cache.status().bytes).toBe(0);
+  },
+);
+
 it.each(['event', 'failure', 'overlap'] as const)(
   'commits the project queue only after its owner succeeds (%s)',
   async (interruption) => {

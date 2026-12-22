@@ -1595,6 +1595,59 @@ describe('bounded compiler context replacement and incremental inputs', () => {
     expect(run4.contexts[0]!.members).not.toContain(inner);
   });
 
+  it.each([
+    ['ordinary', '', 0],
+    ['no-default-lib', '/// <reference no-default-lib="true" />\n', 'compiler'],
+    ['explicit library', '/// <reference lib="es2015.collection" />\n', 1],
+  ] as const)(
+    'rechecks the library environment on deletion of a root with %s syntax',
+    (_name, directive, programs) => {
+      const f = fixture({
+        'src/keep.ts': 'export const keep = 1;',
+        'src/retire.ts': `${directive}export const retire = 2;`,
+        'tsconfig.json': tsconfig({
+          compilerOptions: { ...TSCONFIG_OPTIONS, noLib: false, lib: ['ES5'] },
+          include: ['src'],
+        }),
+      });
+      const observe = (files: string[], previous?: NativeAnalysisCache) =>
+        runClosure(
+          [
+            f.semanticProject(files, {
+              options: { noLib: false, lib: ['lib.es5.d.ts'] },
+            }),
+          ],
+          previous,
+          (context) =>
+            context.nativeEvidence?.requests
+              .filter((request) => request.channel === 'library')
+              .map((request) => request.specifier),
+        );
+      const seed = observe(['src/keep.ts', 'src/retire.ts']);
+      rmSync(f.file('src/retire.ts'));
+      const incremental = observe(['src/keep.ts'], seed.cache);
+      const cold = observe(['src/keep.ts']);
+      expect(cold.contexts[0]).toContain('lib.es5.d.ts');
+      // Some supported compilers parse the directive but leave hasNoDefaultLib false.
+      const expected =
+        programs === 'compiler'
+          ? Number(
+              ts.createSourceFile(
+                'retire.ts',
+                directive,
+                ts.ScriptTarget.Latest,
+              ).hasNoDefaultLib,
+            )
+          : programs;
+      expect(incremental.cache.metrics.semanticPrograms).toBe(expected);
+      expect(incremental.contexts).toEqual(cold.contexts);
+      expect(validatedSnapshot(incremental.cache.snapshot())).toBeDefined();
+      const restored = observe(['src/keep.ts'], incremental.cache);
+      expectRestored(restored.cache);
+      expect(restored.contexts).toEqual(cold.contexts);
+    },
+  );
+
   it('incrementally observes added and deleted governed roots without editing tsconfig and restores cleanly on the next run', () => {
     const f = fixture({
       'src/clean.ts': 'export const clean = 1;',
@@ -1656,7 +1709,12 @@ describe('bounded compiler context replacement and incremental inputs', () => {
     ];
     const afterDeleteProject = f.semanticProject(afterDeleteFiles);
     const run3 = runStep(afterDeleteProject, run2.cache);
-    expectPartial(run3.cache, 3);
+    expect(run3.cache.metrics).toMatchObject({
+      semanticPrograms: 0,
+      partialContexts: 1,
+      restoredImporters: 4,
+    });
+    expect(run3.importerTarget).toBe(f.file('src/helper.ts'));
     expect(run3.members).toEqual(sortedFiles(afterDeleteFiles));
     expect(validatedSnapshot(run3.cache.snapshot())).toBeDefined();
 

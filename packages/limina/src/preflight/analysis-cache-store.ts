@@ -3,10 +3,12 @@ import { residentAnalysis } from '#utils/resident-analysis';
 import { createHash } from 'node:crypto';
 import { renameSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
+import { setImmediate } from 'node:timers/promises';
 import path from 'pathe';
 import type { AnalysisMetricsRecorder } from '../application/analysis/analysis-run';
 import { currentProfile } from '../application/analysis/observability';
 import { writeJsonAtomically } from '../check-reporting/atomic-writer';
+import { activeProjectBatch } from '../core/analysis-cache/batch-observation';
 import {
   AnalysisInputDriftError,
   type AnalysisSnapshot,
@@ -27,11 +29,10 @@ import {
 } from '../core/analysis-cache/snapshot-records';
 import {
   ANALYSIS_STORAGE,
-  analysisBlockKey,
   type AnalysisBlockReadFilter,
   type AnalysisBlockReference,
   type AnalysisSnapshotIndex,
-  captureProjectBlocks,
+  captureProjectScopes,
   checkBlockDigest,
 } from '../core/analysis-cache/snapshot-shards';
 import {
@@ -549,7 +550,7 @@ export class AnalysisCacheStore {
   }
   // A read-only projection owns one flat set of replacement blocks. It
   // never changes the writer baseline or inherits publication authority.
-  remember(cache: NativeAnalysisCache): void {
+  async remember(cache: NativeAnalysisCache): Promise<void> {
     const resident = residentAnalysis();
     const base = this.#baseline;
     if (
@@ -569,7 +570,7 @@ export class AnalysisCacheStore {
       const snapshot = snapshotPublication(cache);
       const inherited = new Set(baseBlocks.map((block) => block.digest));
       const bytes = new Map<string, Buffer>();
-      const blocks = captureProjectBlocks(snapshot, (block, rows) => {
+      const scopes = captureProjectScopes(snapshot, (block, rows) => {
         if (!inherited.has(block.reference.digest)) {
           const release = resident.reserveStaging(block.bytes.length);
           if (!release) throw new Error('Resident delta generation changed.');
@@ -579,13 +580,16 @@ export class AnalysisCacheStore {
         }
         return block.reference;
       });
-      const keys = new Set(blocks.map(analysisBlockKey));
-      if (
-        baseBlocks.some((block) => !keys.has(analysisBlockKey(block))) ||
-        !this.#isBaselineCurrent() ||
-        requestSignal()?.aborted
-      )
-        return;
+      const batch = activeProjectBatch();
+      const signal = requestSignal();
+      let step = scopes.next();
+      while (!step.done) {
+        if (batch) await setImmediate(undefined, { signal });
+        step = scopes.next();
+      }
+      const blocks = step.value;
+      // The new index alone selects live scopes. Keep every physical parent
+      // block for verification, including scopes retired by this batch.
       const index = Buffer.from(
         JSON.stringify({
           header: {
@@ -603,23 +607,25 @@ export class AnalysisCacheStore {
         index,
         blocks: bytes,
       };
-      staged?.commit();
-      const estimate =
-        index.length +
-        candidate.configTimes.size * 256 +
-        baseBlocks.length * 256 +
-        bytes.values().reduce((sum, block) => sum + block.length, 0);
-      for (const release of reservations) release();
-      resident.retain(this.#candidateKey(), candidate, estimate, [
-        this.path,
-        this.#options.configPath,
-      ]);
-      currentProfile()?.metric(
-        'snapshot.delta-bytes',
-        ['invocation'],
-        'bytes',
-        estimate,
-      );
+      if (this.#isBaselineCurrent() && !requestSignal()?.aborted) {
+        staged?.commit();
+        const estimate =
+          index.length +
+          candidate.configTimes.size * 256 +
+          baseBlocks.length * 256 +
+          bytes.values().reduce((sum, block) => sum + block.length, 0);
+        for (const release of reservations) release();
+        resident.retain(this.#candidateKey(), candidate, estimate, [
+          this.path,
+          this.#options.configPath,
+        ]);
+        currentProfile()?.metric(
+          'snapshot.delta-bytes',
+          ['invocation'],
+          'bytes',
+          estimate,
+        );
+      }
     } catch {
       // A non-publishable read-only projection cannot fail a completed analysis.
     } finally {

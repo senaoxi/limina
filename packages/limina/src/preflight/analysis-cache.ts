@@ -10,7 +10,10 @@ import {
   AnalysisInputDriftError,
   type StoredSnapshotStartup,
 } from '../core/analysis-cache/contracts';
-import type { EpochInputs } from '../core/analysis-cache/epoch-inputs';
+import type {
+  EpochInputReplay,
+  EpochInputs,
+} from '../core/analysis-cache/epoch-inputs';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { cacheCause } from '../core/analysis-cache/profile-decisions';
 import { hasStoredNativeBindings } from '../core/analysis-cache/snapshot-schema';
@@ -219,7 +222,7 @@ export class AnalysisCacheController {
       );
     // Detached writers stage the complete graph once, after the producer
     // handoff. Only read-only requests need a separate in-memory delta.
-    if (this.#publication === 'read-only') this.#store.remember(epoch);
+    if (this.#publication === 'read-only') await this.#store.remember(epoch);
     return result;
   }
 
@@ -332,9 +335,12 @@ export class AnalysisCacheController {
     }
   }
 
-  async validateRemainingInputs(outputs: ReadonlySet<string>): Promise<void> {
+  async validateRemainingInputs(
+    outputs: ReadonlySet<string>,
+    replay?: EpochInputReplay,
+  ): Promise<void> {
     const epoch = this.cache;
-    await epoch.epoch.assertStable(outputs);
+    await epoch.epoch.assertStable(outputs, replay);
     this.#assertEpoch(epoch);
     epoch.inputs.assertStable(outputs);
     this.assertConfigurationStable();

@@ -60,6 +60,7 @@ export interface DerivedReferenceGraphEdge {
 }
 
 export interface DerivedReferenceGraphPackage {
+  readonly isPrivate: boolean;
   readonly declaredDependencies: readonly string[];
   readonly manifestPath: string;
   readonly name?: string;
@@ -74,6 +75,7 @@ export interface DerivedReferenceGraphRouteDiagnostic {
 }
 
 export interface DerivedReferenceGraphData {
+  readonly declarationProjects?: Readonly<Record<string, string>>;
   readonly dataVersion: string;
   readonly edges: readonly DerivedReferenceGraphEdge[];
   readonly nodeCheckers: Readonly<Record<string, string>>;
@@ -173,6 +175,12 @@ export interface SourceKnipPlanData {
 }
 
 export interface BindWorkspaceRequest {
+  readonly restartClosure?: string;
+  readonly checkPipeline?: boolean;
+  readonly analysis?: Pick<
+    PrepareRequest,
+    'force' | 'profile' | 'subscriptionCapabilities'
+  >;
   readonly config: Uint8Array;
   readonly configHash: string;
   readonly regions?: RegionsConfig;
@@ -180,6 +188,7 @@ export interface BindWorkspaceRequest {
 }
 
 export interface BindWorkspaceResponse {
+  readonly telemetry?: DaemonProfileTelemetry;
   readonly configHash: string;
   readonly reset: boolean;
 }
@@ -258,7 +267,7 @@ export interface ReportGovernanceTask extends GovernanceRequestIdentity {
   readonly summary?: GovernanceTaskSummary;
 }
 
-export type Control = 'status' | 'stop' | 'compute';
+export type Control = 'status' | 'stop' | 'restart' | 'compute';
 
 export type Message =
   | ResponseTiming
@@ -279,6 +288,8 @@ export type Message =
         | 'busy'
         | 'caller-environment';
     }
+  | { kind: 'restart-binding'; request: BindWorkspaceRequest }
+  | { kind: 'reload-required' }
   | { kind: 'acquire'; id: string }
   | { kind: 'foreground-required'; id: string }
   | { kind: 'admitted'; id: string }

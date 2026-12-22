@@ -2,6 +2,7 @@ import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import type ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
+import { recordBatchProgram } from '../analysis-cache/batch-observation';
 import { analysisHash } from '../analysis-cache/identity';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import { observeWork, profileContextScope } from '../analysis-profile';
@@ -172,12 +173,14 @@ export function collectLibrarySelections(
   const program = observeWork(
     observer,
     'library-selection-program-create',
-    () =>
-      compiler.createProgram({
+    () => {
+      recordBatchProgram();
+      return compiler.createProgram({
         rootNames: [probe],
         options,
         host: compilerHost,
-      }),
+      });
+    },
     scope,
   ) as NativeObservedProgram;
   return [...names].map(([fileName, libraryName]) => {

@@ -48,6 +48,10 @@ export interface AnalysisRead {
   */
   workspaceTopology?: boolean;
   virtual?: true;
+  /**
+  A replayed probe with no descriptor that only qualifies the path.
+  */
+  pathOnly?: true;
   stagedFile?: true;
   descriptor?: AnalysisReadDescriptor;
   membership?: { mayChangeWith(file: string): boolean };

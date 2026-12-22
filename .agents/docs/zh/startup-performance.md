@@ -32,6 +32,8 @@ Hyperfine 仅用于基准测试，来自上游 Rust 项目（MIT OR Apache-2.0�
 
 准备已安装相同依赖的两份独立工作区 A 和 B，初始都不含生成产物。构建 Limina 后执行 `pnpm run bench:daemon --standalone A --resident B --pairs 30 check`。[计时脚本](../../../packages/limina/bench/daemon.ts)排除首次配对，交替执行两组命令，报告完整 CLI 进程耗时的 P50 和 P95。两组须保持相同的 Checker 增量状态。编辑后立即发起请求与等待空闲计算完成后再请求，要分别计时。
 
+对照两版常驻服务时，执行 `pnpm run bench:daemon --baseline 'A/{pair}' --baseline-cli old/dist/bin/limina.js --resident 'B/{pair}' --pairs 10 --replay edits.json graph check`。配对从 0 开始，每对使用两个独立、已安装依赖、无生成产物且未启动服务的临时工作区。[回放脚本](../../../packages/limina/bench/daemon-replay.ts)会直接编辑文件，交替安排先运行的版本。JSON 数组中的步骤示例为 `[{"name":"leaf","wait":"settled","edits":[{"path":"src/index.ts","contents":"export const n = 2;"}]}]`。`null` 表示删除文件，`afterMs` 表示写入前的等待时间。`immediate` 在写入后立刻计时前台命令，`settled` 先等到观察到完成。输入不一致、发生本地回退或进程身份改变时，舍弃本轮。两边都能观察到的轮询时间上界与新版提供的保存至提交时间分列。堆和 RSS 最大值来自状态查询采样，可能漏掉瞬时峰值。每步的批次计数用于核对实际工作量，与计时分布分开报告。
+
 评估 Daemon 重构时，另做两版常驻服务的配对测试。固定项目版本，分别在等价的全新安装上运行。先核对命令结果、所选项目图和常驻进程身份，再比较耗时。分开记录冷启动、产物落盘后的首次重跑、稳定热运行、单个叶项目编辑和共享策略变更。三客户端突发、违规和中止命令各自单独统计。准入排队时间与进程总耗时分列。
 
 另行开启性能报告解释各阶段耗时。按治理点和项目统计[治理请求](../../../packages/limina/src/daemon/compute-client.ts)与跳过次数。用 `governance.source.facts` 区分新采集、采用后台事实和签名匹配。重新采集的签名仍可能与上次相同。对照 `daemon.prepare.reused`、项目准备次数、Checker 实际执行和构建输入校验耗时。每个治理点命中只省去它自己的工作。[IPC 指标](../../../packages/limina/src/daemon/compute-client.ts)在 `daemon.ipc.<message>` 下记录字节数、帧数和客户端编解码与往返耗时。另记在途请求峰值和取数批次。往返耗时包含服务端工作，多条请求可能重叠。后台 CPU、抢占和 RSS 分别记录。仅凭预计算完成次数无法判断下一条命令节省了多少工作。

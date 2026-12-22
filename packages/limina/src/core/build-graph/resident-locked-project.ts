@@ -180,7 +180,7 @@ export function currentLockedProject(options: LockedProjectOptions):
       request,
       row.collection,
       state.nativeKey!,
-      state !== row.state,
+      state === row.state ? undefined : reads,
     );
     if (!collection) return undefined;
     if (state !== row.state) {

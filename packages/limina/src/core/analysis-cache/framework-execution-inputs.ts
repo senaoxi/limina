@@ -31,6 +31,7 @@ import {
   VirtualResolutionInputs,
   withVirtualResolutionFiles,
 } from '../typescript-semantic/virtual-resolution-host';
+import { recordBatchProgram } from './batch-observation';
 import {
   EpochInputs,
   preparePhysicalTypeScriptContentObservation,
@@ -300,7 +301,10 @@ function collectConsumption(
       observeWork(
         observer,
         'framework-execution-input-program-create',
-        () => ts.createProgram(request),
+        () => {
+          recordBatchProgram();
+          return ts.createProgram(request);
+        },
         scope,
       ),
   );
@@ -438,7 +442,13 @@ export function retainFrameworkExecutionInputs(
   published: GovernedSourceUnit,
 ): void {
   const observations = scopes.get(source);
-  if (observations !== undefined) scopes.set(published, observations);
+  if (observations !== undefined)
+    scopes.set(
+      published,
+      observations instanceof EpochInputs
+        ? observations.forCurrentBatch()
+        : observations,
+    );
 }
 
 export async function completeFrameworkExecutionInputs(

@@ -16,6 +16,7 @@ import {
   parseVueConfigWithToolchain,
 } from '../../checker/vue-semantic-identity';
 import { createUnsupportedVueToolchainCompatibilityError } from '../../checker/vue-semantic-toolchain';
+import { recordBatchProgram } from '../analysis-cache/batch-observation';
 import { observeVueExecutionSystem } from '../analysis-cache/vue-execution-inputs';
 import type { VueInputTrace } from '../analysis-cache/vue-inputs';
 import {
@@ -393,6 +394,7 @@ export class VueSemanticContext {
         languageService: this.languageService,
         observer: this.#onProgramCreated,
       };
+      recordBatchProgram();
       const program =
         observer === undefined
           ? createMeasuredProgram(request)

@@ -169,7 +169,7 @@ export const GRAPH_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
   [LIMINA_CHECK_ISSUE_CODES.graphWorkspaceDependencyUndeclared]: {
     kind: 'unit',
     producers: [
-      'packages/limina/src/graph-check/workspace-reference-dependencies.ts#addWorkspaceReferenceDependencyProblems',
+      'packages/limina/src/graph-check/workspace-reference-findings.ts#addUndeclaredWorkspaceDependencyFinding',
     ],
     reason:
       'Public preparation derives cross-package references from imports; the graph runner test supplies an isolated validated reference edge and executes the real dependency producer.',
@@ -208,7 +208,7 @@ export const GRAPH_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
   [LIMINA_CHECK_ISSUE_CODES.graphWorkspacePackageNameMissing]: {
     kind: 'unit',
     producers: [
-      'packages/limina/src/graph-check/workspace-reference-dependencies.ts#addNamelessWorkspaceReferenceProblem',
+      'packages/limina/src/graph-check/workspace-reference-findings.ts#addNamelessPackageFinding',
     ],
     reason:
       'Public preparation cannot stably retain a cross-package reference whose package identity is missing; the graph runner test injects that validated boundary and executes the real producer.',

@@ -125,9 +125,11 @@ async function shutdown(
 
 function status() {
   const { rss, heapUsed, external } = process.memoryUsage();
+  const compute = computeService.status();
   return {
     ...session.status(),
-    ...computeService.status(),
+    ...compute,
+    lastBatch: compute.prewarm.lastBatch,
     active: state.active,
     drainReason: state.draining,
     draining: Boolean(state.draining),
@@ -231,7 +233,11 @@ async function dispatchComputeMessage(options: {
   socket: Socket;
 }): Promise<void> {
   const { controller, message, ownedSnapshots, socket } = options;
-  if (message.kind !== 'release-snapshot' && !computeService.isCommandRunning) {
+  if (
+    message.kind !== 'release-snapshot' &&
+    !computeService.isCommandRunning &&
+    !(message.kind === 'bind-workspace' && computeService.isCommandWaiting)
+  ) {
     if ('id' in message && socket.writable)
       options.respond({
         id: message.id,
@@ -411,6 +417,27 @@ async function serve(socket: Socket) {
     send(socket, { kind: 'status', status: status() });
     return;
   }
+  if (hello.operation === 'restart') {
+    if (state.clients || state.stopping || state.draining) {
+      send(socket, { kind: 'busy' });
+      return;
+    }
+    const caller = callerIdentity(location.root);
+    const request = computeService.restartBinding();
+    if (
+      !request ||
+      monitor.checkClientHello(hello.runtime) ||
+      monitor.checkIdle() ||
+      hello.caller?.environment !== caller.environment ||
+      hello.caller.resolution !== caller.resolution
+    ) {
+      send(socket, { kind: 'reload-required' });
+      return;
+    }
+    await shutdown('stop');
+    send(socket, { kind: 'restart-binding', request });
+    return;
+  }
   if (hello.operation === 'stop') {
     if (state.clients) {
       send(socket, { kind: 'busy' });
@@ -473,7 +500,7 @@ async function serve(socket: Socket) {
         computeService.admitCommand((files) => {
           if (socket.writable)
             send(socket, { kind: 'workspace-changed', files });
-        });
+        }, true);
         admissionReply.reply({ id: admission.id, kind: 'admitted' });
         for await (const message of input) {
           const { profile, reply } = prepareReply(socket, message);

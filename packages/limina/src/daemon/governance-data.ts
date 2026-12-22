@@ -230,6 +230,7 @@ function isDirectoryStampCurrent(
 export function areStampsCurrent(
   stamps: Map<string, string>,
   excluded?: ReadonlySet<string>,
+  hasSameContent?: (file: string) => boolean,
 ): boolean {
   for (const [file, expected] of stamps) {
     if (excluded?.has(file)) continue;
@@ -237,7 +238,16 @@ export function areStampsCurrent(
       if (!isDirectoryStampCurrent(file, expected, stamps)) return false;
       continue;
     }
-    if (statStamp(file) !== expected) return false;
+    const current = statStamp(file);
+    if (current === expected) continue;
+    if (
+      !expected.startsWith('f:') ||
+      !current.startsWith('f:') ||
+      !hasSameContent?.(file) ||
+      statStamp(file) !== current
+    )
+      return false;
+    stamps.set(file, current);
   }
   return true;
 }
