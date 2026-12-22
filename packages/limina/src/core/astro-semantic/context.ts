@@ -24,6 +24,7 @@ import {
   type ProfileScope,
 } from '../../application/analysis/observability';
 import { isUnpatchedTypeScriptReadFile } from '../../checker/astro-semantic-runtime';
+import { recordBatchProgram } from '../analysis-cache/batch-observation';
 import { EpochInputReplay, EpochInputs } from '../analysis-cache/epoch-inputs';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import {
@@ -255,6 +256,7 @@ export class AstroSemanticContext {
       this.#boundedHost.begin();
       const passNumber = ++pass;
       const passReads = new EpochInputs();
+      recordBatchProgram();
       const program = passReads.collect(() =>
         observer === undefined
           ? this.#requireProgram()

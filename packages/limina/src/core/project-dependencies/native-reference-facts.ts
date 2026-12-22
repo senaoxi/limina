@@ -322,8 +322,7 @@ export function rebindNativeReferenceFacts(
   if (
     !context.nativeInventory ||
     !context.readDependencyFact ||
-    prior.unresolvedNativeRecords.length > 0 ||
-    prior.observations.length > 0
+    prior.observations.some((observation) => observation.kind !== 'missing')
   )
     return undefined;
   const roots = new Set(
@@ -343,6 +342,14 @@ export function rebindNativeReferenceFacts(
     target.push(
       graphDependency(nativeFileRequest(importRecord, fact, 'borrow-owned')),
     );
+  }
+  // Unresolved occurrences can still describe resources. Bind each one to
+  // the current compiler evidence and recheck its supplemental inputs below.
+  for (const { record, evidence } of prior.unresolvedNativeRecords) {
+    const fact = context.readDependencyFact(record);
+    if (!evidence || !fact.nativeEvidence || fact.resolution.target)
+      return undefined;
+    selected.missing.push(nativeFileRequest(record, fact, 'borrow-owned'));
   }
   return referenceFacts(project, snapshot, selected);
 }

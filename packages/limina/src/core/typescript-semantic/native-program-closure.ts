@@ -4,6 +4,7 @@ import {
   currentProfile,
 } from '../../application/analysis/observability';
 import type { NativeEvidenceFailure } from '../../domain/analysis/native-evidence';
+import { recordBatchProgram } from '../analysis-cache/batch-observation';
 import { observeWork, profileContextScope } from '../analysis-profile';
 import { measureBoundedProgram } from './metrics';
 import type { NativeProgramObservationOptions } from './native-observation-adapter';
@@ -93,6 +94,7 @@ export function createBoundedProgramClosure(
         }),
       );
     const passNumber = observer === undefined ? undefined : ++pass;
+    recordBatchProgram();
     const rawProgram = measureBoundedProgram(
       observer === undefined
         ? create

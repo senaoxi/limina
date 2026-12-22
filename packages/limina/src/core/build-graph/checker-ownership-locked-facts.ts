@@ -4,6 +4,7 @@ import { shadowComparison } from '#utils/workflow-mode';
 import { isDeepStrictEqual } from 'node:util';
 import { currentProfile } from '../../application/analysis/observability';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
+import { activeProjectBatch } from '../analysis-cache/batch-observation';
 import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { recordCacheHit } from '../analysis-cache/profile-decisions';
 import { canProject } from '../analysis-cache/resident-projection';
@@ -331,6 +332,12 @@ function completeLockedProject(
 ): LockedFacts {
   const { options, request, frameworkToolchain, resident } = prepared;
   const { context } = request;
+  if (context.semanticAuthority.family !== 'typescript')
+    activeProjectBatch()?.frameworkInputs(
+      context.sourceConfigPath ?? context.configPath,
+      capture,
+      collection.dependencies,
+    );
   recordSourceWork(options.caches, context, collection, frameworkToolchain);
   const nativeFailures = collection.nativeEvidence?.failures ?? [];
   const run = coreCollectionRun(options.caches);

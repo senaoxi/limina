@@ -2,22 +2,59 @@ import { projects } from '@limina/ecosystem-ci';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { parse as parseYaml } from 'yaml';
+import { replayFile } from './daemon-replay';
 import { measurePairs, type WalltimeRun } from './paired-walltime';
 import {
   observeCheckSnapshot,
   observeGraphPrepareArtifacts,
   readAnalysisCacheIndexState,
 } from './walltime-harness';
+
+test('daemon replay confines edits to regular files in a disposable workspace', (t) => {
+  const temporary = mkdtempSync(path.join(tmpdir(), 'limina-replay-'));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const root = path.join(temporary, 'copy');
+  mkdirSync(root);
+  mkdirSync(path.join(root, 'src'));
+  writeFileSync(path.join(root, 'file.ts'), '');
+  const shared = path.join(temporary, 'outside.ts');
+  writeFileSync(shared, '');
+  linkSync(shared, path.join(root, 'shared.ts'));
+  symlinkSync(temporary, path.join(root, 'link'), 'junction');
+  for (const file of [
+    '../outside.ts',
+    'dir/../../outside.ts',
+    '/root.ts',
+    'link/outside.ts',
+    'shared.ts',
+    'src',
+    'file.ts/child.ts',
+    'nested/node_modules/a.ts',
+    '.git/config',
+    '.limina/cache/file',
+  ])
+    assert.throws(() => replayFile(root, file), {
+      code: 'ERR_ASSERTION',
+      message: file,
+    });
+  assert.equal(replayFile(root, 'file.ts'), path.join(root, 'file.ts'));
+  assert.equal(
+    replayFile(root, 'src/new.ts'),
+    path.join(root, 'src', 'new.ts'),
+  );
+});
 
 function writeAnalysisCacheIndex(
   fixtureRoot: string,

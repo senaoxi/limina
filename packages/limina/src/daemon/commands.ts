@@ -1,8 +1,5 @@
 import { effectiveConfigVersion } from '#config/analysis-version';
-import { assertConfigLoaderStartup } from '#config/loader-identity';
-import { resolveExecutionConfigLocation } from '#config/loader-paths';
 import type { ResolvedLiminaConfig } from '#config/runner';
-import { resolveGovernanceRoot } from '#utils/workspace-root';
 import { loadCliConfig } from '../cli/command-runtime';
 import type { GovernanceCommand } from '../cli/invocation';
 import { loadCliActions } from '../cli/load-actions';
@@ -15,19 +12,8 @@ export async function runDaemonAction(
   action: string,
   flags: GlobalFlags & { json?: boolean },
 ): Promise<void> {
-  if (action === 'status' || action === 'stop') {
-    const { rootDir } = locateCheckIssueWorkspace({ configPath: flags.config });
-    return manage(rootDir, action, flags.json === true);
-  }
-  assertConfigLoaderStartup('native');
-  const { configPath } = resolveExecutionConfigLocation({
-    configPath: flags.config,
-  });
-  return manage(
-    resolveGovernanceRoot(configPath).rootDir,
-    action,
-    flags.json === true,
-  );
+  const { rootDir } = locateCheckIssueWorkspace({ configPath: flags.config });
+  return manage(rootDir, action, flags.json === true);
 }
 
 function canPrepareBuildPipelineInDaemon(

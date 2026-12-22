@@ -24,7 +24,7 @@ import path from 'node:path';
 import { resolveInternalProcessEntry } from '../execution/internal-process-entry';
 import { type ExitReason, type IncompatibleTrigger, recordExit } from './exit';
 
-export const protocol = 18;
+export const protocol = 19;
 export const handshakeTimeoutMs = 10_000;
 const isWindows = process.platform === 'win32';
 const ownerFileMode = 0o600;
@@ -264,7 +264,8 @@ const advice = {
   'corrupt-record':
     'Inspect the daemon owner record before starting another service.',
   'permission-denied': 'Check the runtime directory and process permissions.',
-  'process-exited': 'Run limina daemon start to recover the workspace service.',
+  'process-exited':
+    'Run an eligible Limina command such as limina check to recover the workspace service.',
   'address-missing': 'Check whether the recorded daemon is still running.',
   'connection-refused':
     'Check the recorded daemon and retry once it is listening.',
@@ -273,7 +274,9 @@ const advice = {
     'Check the Limina and Node versions and retry after active commands finish.',
   'caller-environment':
     'Use the original working directory and NODE_PATH or run locally.',
-  busy: 'Wait for active commands to finish before stopping the daemon.',
+  busy: 'Wait for active commands to finish before stopping or restarting the daemon.',
+  'reload-required':
+    'Run an eligible Limina command such as limina check to reload the workspace configuration.',
   disconnected: 'Check daemon status and retry.',
   unavailable: 'Check the local Limina installation and runtime directory.',
 } as const;

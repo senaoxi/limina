@@ -16,7 +16,6 @@ type Owner =
   | 'export'
   | 'publication'
   | 'prewarm'
-  | 'prewarm-facts'
   | Domain
   | `${Domain}:prepare`
   | `verdict:${Domain}`;
@@ -46,6 +45,8 @@ interface Request {
   closed: boolean;
   work?: WorkingSet;
   schedules?: Map<string, () => void>;
+  staged?: Map<string, Entry>;
+  publish?: () => void;
 }
 const scopes = new AsyncLocalStorage<Request>();
 export function residentAnalysis(): ResidentAnalysis | undefined {
@@ -138,7 +139,49 @@ export class ResidentAnalysis {
       this.#evictions++;
     }
   }
+  #entry(key: string): Entry | undefined {
+    const request = scopes.getStore();
+    return (
+      (request?.cache === this ? request.staged?.get(key) : undefined) ??
+      this.#entries.get(key)
+    );
+  }
+  #install(key: string, entry: Entry, isObserved = false): void {
+    const { paths, bytes, retention } = entry;
+    const isUnchanged = this.#entries.get(key)?.paths === paths;
+    this.#remove(key, isUnchanged);
+    if (retention === 'projection') this.#projectionBytes += bytes;
+    else if (retention === 'index') this.#indexBytes += bytes;
+    this.#entries.set(key, entry);
+    this.#bytes += bytes;
+    if (isUnchanged) return;
+    for (const file of paths) {
+      const records = this.#byPath.get(file) ?? new Set();
+      records.add(key);
+      this.#byPath.set(file, records);
+      if (!isObserved) this.#observe(file);
+    }
+  }
+  // A preparation and its dependent projections share one working set.
+  // The last await is in prepare. Publish the graph and all its replacement
+  // rows on the same turn, or leave the previous subscriptions intact.
+  async runBatch(prepare: () => Promise<() => void>): Promise<boolean> {
+    let isCommitted = false;
+    await this.run(async () => {
+      const request = scopes.getStore()!;
+      request.staged = new Map();
+      const publish = await prepare();
+      request.publish = () => {
+        publish();
+        isCommitted = true;
+      };
+    }, 'prewarm');
+    return isCommitted;
+  }
   run<T>(operation: () => T, owner?: Owner): T {
+    const enclosing = scopes.getStore();
+    if (enclosing?.cache === this && enclosing.staged && !enclosing.closed)
+      return operation();
     const work = owner && { owner, keys: new Map<string, symbol>() };
     if (work) this.#active.set(work.owner, work);
     const borrowed = new Map<Entry, string>();
@@ -160,11 +203,22 @@ export class ResidentAnalysis {
               for (const publish of schedules.values()) publish();
             });
           }
-          isCommitted = this.#current(request);
+          if (this.#current(request)) {
+            request.publish?.();
+            if (request.staged)
+              for (const [key, entry] of request.staged)
+                this.#install(key, entry, true);
+            isCommitted = true;
+          }
         }
       } finally {
         schedules?.clear();
-        if (work) this.#finish(work, isCommitted);
+        request.publish = undefined;
+        request.staged?.clear();
+        if (work) {
+          if (!isCommitted && request.staged) work.keys.clear();
+          this.#finish(work, isCommitted);
+        }
         request.closed = true;
         for (const [entry, key] of borrowed) {
           entry.borrowers--;
@@ -213,14 +267,14 @@ export class ResidentAnalysis {
   }
 
   reuse(key: string): boolean {
-    const entry = this.#entries.get(key);
+    const entry = this.#entry(key);
     if (!entry) return false;
     const request = scopes.getStore();
     if (this.#current(request)) request.work?.keys.set(key, entry.id);
     return true;
   }
   get<T>(key: string): T | undefined {
-    const entry = this.#entries.get(key);
+    const entry = this.#entry(key);
     if (!entry) {
       this.#misses++;
       return undefined;
@@ -239,6 +293,7 @@ export class ResidentAnalysis {
     const value = this.get<T>(key);
     if (value === undefined || (isEligible && !isEligible(value)))
       return undefined;
+    if (request.staged?.has(key)) return value;
     const entry = this.#entries.get(key);
     if (entry && !request.borrowed.has(entry)) {
       request.borrowed.set(entry, key);
@@ -270,7 +325,7 @@ export class ResidentAnalysis {
           ? previous.paths
           : projects.keys();
       this.retain(key, value, estimate, files, 'index');
-      const entry = this.#entries.get(key);
+      const entry = this.#entry(key);
       if (entry && entry !== previous)
         entry.schedule = { projects, pending: new Set() };
     });
@@ -286,12 +341,8 @@ export class ResidentAnalysis {
     const request = scopes.getStore();
     if (!this.#current(request)) return;
     const existing = this.#entries.get(key)?.paths;
-    const isUnchanged = existing === files;
-    this.#remove(key, isUnchanged);
-    const paths = isUnchanged ? existing : new Set(files);
+    const paths = existing === files ? existing : new Set(files);
     const bytes = residentEntryBytes(key, estimate, paths.size);
-    if (retention === 'projection') this.#projectionBytes += bytes;
-    else if (retention === 'index') this.#indexBytes += bytes;
     const entry: Entry = {
       id: Symbol(),
       value,
@@ -301,16 +352,13 @@ export class ResidentAnalysis {
       retention,
       invalidated: false,
     };
-    this.#entries.set(key, entry);
     request.work?.keys.set(key, entry.id);
-    this.#bytes += bytes;
-    if (isUnchanged) return;
-    for (const file of paths) {
-      const records = this.#byPath.get(file) ?? new Set();
-      records.add(key);
-      this.#byPath.set(file, records);
-      this.#observe(file);
+    if (request.staged) {
+      request.staged.set(key, entry);
+      if (paths !== existing) for (const file of paths) this.#observe(file);
+      return;
     }
+    this.#install(key, entry);
   }
   invalidate(file: string, isObserved = false): void {
     const keys = this.#byPath.get(file);

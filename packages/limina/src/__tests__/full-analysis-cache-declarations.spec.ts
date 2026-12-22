@@ -680,7 +680,7 @@ console.log(JSON.stringify({ ...result, programs, freshLookups }));`;
   expect(graphMeaning(warm.graph)).toEqual(graphMeaning(cold.graph));
 });
 
-it('restores unaffected sibling projects and runs incremental observation when a peer adds or deletes a governed file', () => {
+it('restores unaffected sibling projects and observes only added roots when a peer adds or retires unreferenced files', () => {
   const workspace = fixture({
     'package-lock.json': defaultFixtureFiles['package-lock.json'],
   });
@@ -714,26 +714,24 @@ it('restores unaffected sibling projects and runs incremental observation when a
 
   const seed = workspace.runCache();
   expect(cacheCount(seed, 'semanticPrograms')).toBe(2);
-  const expectIncrementalStep = (expectedRestoredImporters: number) => {
+  const expectIncrementalStep = (expectedPrograms: number) => {
     const result = workspace.runCache();
     expect(graphMeaning(result.graph)).toEqual(
       graphMeaning(workspace.runCache({ cache: false }).graph),
     );
-    expect(cacheCount(result, 'semanticPrograms')).toBe(1);
+    expect(cacheCount(result, 'semanticPrograms')).toBe(expectedPrograms);
     expect(cacheCount(result, 'restoredContexts')).toBe(1);
     expect(cacheCount(result, 'partialContexts')).toBe(1);
-    expect(cacheCount(result, 'restoredImporters')).toBe(
-      expectedRestoredImporters,
-    );
+    expect(cacheCount(result, 'restoredImporters')).toBe(2);
   };
 
   // Add a governed file in packages/a without touching any tsconfig.json.
   workspace.write('packages/a/src/added.ts', 'export const added = 1;');
-  expectIncrementalStep(2);
+  expectIncrementalStep(1);
 
   // Delete an unreferenced governed file in packages/a without touching any tsconfig.json.
   rmSync(workspace.file('packages/a/src/unused.ts'));
-  expectIncrementalStep(1);
+  expectIncrementalStep(0);
 
   // Next unchanged run restores both packages with 0 Programs.
   const settled = workspace.runCache();

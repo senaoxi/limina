@@ -37,6 +37,7 @@ import {
 import { remainingNativeObligations } from './native-request-obligations';
 import {
   type NativeReferenceObservation,
+  noNativeReferences,
   observedDeclarationRedirect,
   observeNativeReference,
 } from './reference-redirect';
@@ -60,8 +61,15 @@ export interface ComposedNativeMember {
   restored: boolean;
 }
 
+export type CompositionAdapter = Pick<
+  NativeObservationAdapter,
+  'options' | 'frontier' | 'references'
+> & {
+  readonly program?: ts.Program;
+};
+
 interface Composition {
-  adapter: NativeObservationAdapter;
+  adapter: CompositionAdapter;
   roots: NativeContextInventory['roots'];
   partitions: readonly NativeCompletenessPartition[];
   members: readonly ComposedNativeMember[];
@@ -81,6 +89,8 @@ export function projectComposedNativeContext(
   input: Composition,
 ): NativeDependencyContext | undefined {
   const { adapter } = input;
+  if (!adapter.program && adapter.options.project.projectReferences?.length)
+    return undefined;
   const members = new Set(input.members.map(({ file }) => file));
   const rows = [
     ...input.members.flatMap((member) => member.rows),
@@ -110,18 +120,21 @@ export function projectComposedNativeContext(
     ),
   );
   adapter.frontier.identities.assertStable();
-  return new NativeDependencyContext(adapter.options, adapter, undefined, {
-    evidence,
-    records,
-    syntax,
-    inventory: composedInventory(input, current, records, syntax),
-    facts: projectNativeProgramFacts({
-      snapshot: evidence,
-      frontier: adapter.frontier,
-      references,
-      entries: records,
-      origin: (id) => origins.get(id),
-    }),
+  return new NativeDependencyContext({
+    context: adapter.options.context,
+    captured: {
+      evidence,
+      records,
+      syntax,
+      inventory: composedInventory(input, current, records, syntax),
+      facts: projectNativeProgramFacts({
+        snapshot: evidence,
+        frontier: adapter.frontier,
+        references,
+        entries: records,
+        origin: (id) => origins.get(id),
+      }),
+    },
   });
 }
 
@@ -213,7 +226,7 @@ function loadAliases(
 }
 
 function inheritedAttempt(
-  { frontier }: NativeObservationAdapter,
+  { frontier }: CompositionAdapter,
   row: NativeObservationRow,
   target: NativeFileIdentity,
   include: string | undefined,
@@ -257,7 +270,7 @@ function hasQualifiedStop(
 }
 
 function currentRequest(
-  adapter: NativeObservationAdapter,
+  adapter: CompositionAdapter,
   original: NativeRequest,
 ): NativeRequest | undefined {
   const context = adapter.options.context;
@@ -293,7 +306,7 @@ function currentRequest(
 }
 
 function currentFile(
-  { frontier }: NativeObservationAdapter,
+  { frontier }: CompositionAdapter,
   previous: NativeFileIdentity | null,
 ): NativeFileIdentity | null | undefined {
   if (previous === null) return null;
@@ -343,7 +356,7 @@ function hasQualifiedSourceClassifications(
 }
 
 function currentReferences(
-  adapter: NativeObservationAdapter,
+  adapter: CompositionAdapter,
   entries: readonly NativeRequestResult[],
 ): ReadonlyMap<string, NativeReferenceObservation> {
   const references = new Map(adapter.references);
@@ -354,13 +367,18 @@ function currentReferences(
     ];
     for (const path of paths)
       if (path != null && !references.has(path))
-        references.set(path, observeNativeReference(adapter.program, path, ts));
+        references.set(
+          path,
+          adapter.program
+            ? observeNativeReference(adapter.program, path, ts)
+            : noNativeReferences(),
+        );
   }
   return references;
 }
 
 function projectObligations(
-  adapter: NativeObservationAdapter,
+  adapter: CompositionAdapter,
   rows: readonly CurrentRow[],
   references: ReadonlyMap<string, NativeReferenceObservation>,
 ): NativeCompilationObligation[] | undefined {
@@ -461,7 +479,7 @@ function composeEvidence(
       frontier,
       coverage: coverage.values().toArray(),
       entries,
-      projectReferences: adapter.program.getProjectReferences() ?? [],
+      projectReferences: adapter.program?.getProjectReferences() ?? [],
       roots: project.fileNames,
       completeness: [...input.partitions, ...partitions],
       failures: [],

@@ -23,6 +23,7 @@ import {
   normalizeAbsolutePath,
 } from '#utils/path';
 import {
+  CallerEnvironmentRequired,
   missingCallerEnvironment,
   requireCallerEnvironment,
   withCallerEnvironmentTracker,
@@ -53,6 +54,10 @@ import {
   assertRemainingGraphInputsStable,
   getObservedGraphInputPaths,
 } from '../core/analysis-cache/execution-inputs';
+import {
+  ProjectBatch,
+  type ProjectVersion,
+} from '../core/analysis-cache/project-batch';
 import { resolveOwnershipEntries } from '../core/build-graph/checker-ownership-entries';
 import { FileOwnerLookup } from '../core/build-graph/file-owner-lookup';
 import { readImplicitReferences } from '../core/build-graph/generated/config-readers';
@@ -71,6 +76,7 @@ import { createSvelteDeclarationBindings } from '../core/build-graph/svelte-cons
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
 import { findPackageImportMatch } from '../core/packages/authority';
 import { expandPackageImportTargets } from '../core/packages/import-targets';
+import { nativeCompilerPathPolicy } from '../core/typescript-semantic/compiler-path-key';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import type { WorkspaceRegionPathIndex } from '../core/workspace/validated-context';
 import { collectDependencyGraph } from '../dependency-graph/runner';
@@ -122,6 +128,7 @@ import {
 } from './derived-graph-fast-path';
 import {
   areFileMetadataStampsEqual,
+  callerIdentity,
   endpoint,
   type FileMetadataStamp,
   readFileMetadataStamp,
@@ -147,7 +154,12 @@ import {
   type SourcePreparation,
   statStamp,
 } from './governance-data';
-import { IdlePrewarm, type PrewarmBinding } from './prewarm';
+import {
+  type BatchAttempt,
+  BatchScheduler,
+  type PrewarmBinding,
+} from './prewarm';
+
 import type {
   BindWorkspaceRequest,
   BindWorkspaceResponse,
@@ -235,6 +247,7 @@ type CachedPrepareResponseTemplate = Omit<
 >;
 
 interface CachedPreparedSnapshot {
+  readonly batch?: true;
   readonly changeVersion: number;
   readonly configHash: string;
   readonly producerBaseline?: ProducerBuildInputs;
@@ -543,11 +556,14 @@ interface IssuedRule {
 }
 
 interface ActiveCommand {
-  readonly startVersion: number;
+  profile?: boolean;
+  batchTelemetry?: DaemonProfileTelemetry;
+  failure?: { workspace: boolean; error: unknown };
+  startVersion: number;
   readonly notify: (files: readonly string[]) => void;
   readonly pending: Map<string, GovernanceTaskMemoEntry | null>;
   readonly issued: Map<string, IssuedRule | null>;
-  phase: 'running' | 'aborted' | 'finishing';
+  phase: 'waiting' | 'running' | 'aborted' | 'finishing';
 }
 
 interface GovernanceTaskMemoEntry {
@@ -600,6 +616,20 @@ function sourceFactMetricsToTelemetry(
     unit: key.endsWith('Us') ? 'us' : 'items',
     value,
   }));
+}
+
+function reuseTelemetry(): DaemonProfileTelemetry {
+  return {
+    decisions: [],
+    metrics: [
+      {
+        key: 'daemon.prepare.reused',
+        scope: ['invocation'],
+        unit: 'calls',
+        value: 1,
+      },
+    ],
+  };
 }
 
 function mergeProfileTelemetry(
@@ -695,18 +725,16 @@ function buildDerivedReferenceGraphData(options: {
   const { config, graph, graphRoute, workspaceLookup } = options;
   const rootDirectory = config.rootDir;
   const dtsToSource = new Map<string, string>();
-  const dtsSourceNodes = new Set<string>();
+  const dtsSourceNodes = new Map<string, string>();
   const nodeCheckers = new Map<string, string>();
   for (const [checkerName, units] of graph.governedSources) {
     for (const unit of units.values()) {
       const sourcePath = normalizeAbsolutePath(unit.configPath);
       nodeCheckers.set(sourcePath, checkerName);
       if (!('dtsConfigPath' in unit.buildProjection)) continue;
-      dtsSourceNodes.add(sourcePath);
-      dtsToSource.set(
-        normalizeAbsolutePath(unit.buildProjection.dtsConfigPath),
-        sourcePath,
-      );
+      const dtsPath = normalizeAbsolutePath(unit.buildProjection.dtsConfigPath);
+      dtsSourceNodes.set(sourcePath, dtsPath);
+      dtsToSource.set(dtsPath, sourcePath);
     }
   }
   const packageTargets = new Set<string>();
@@ -720,7 +748,7 @@ function buildDerivedReferenceGraphData(options: {
     const to = dtsToSource.get(rawTo) ?? rawTo;
     packageTargets.add(`${from}\0${to}`);
   }
-  for (const sourcePath of dtsSourceNodes) {
+  for (const sourcePath of dtsSourceNodes.keys()) {
     for (const reference of readImplicitReferences(config, sourcePath)
       .implicitRefs) {
       packageTargets.add(
@@ -782,9 +810,14 @@ function buildDerivedReferenceGraphData(options: {
         compareCodeUnits(left.to, right.to) ||
         compareCodeUnits(left.kind, right.kind),
     );
+  const declarationProjects: Record<string, string> = {};
   const nodePackageMap = new Map<string, string>();
   const packageMap = new Map<string, DerivedReferenceGraphPackage>();
   for (const edge of edges) {
+    const from = dtsSourceNodes.get(edge.from);
+    const to = dtsSourceNodes.get(edge.to);
+    if (from) declarationProjects[edge.from] = from;
+    if (to) declarationProjects[edge.to] = to;
     if (
       edge.requiresPackageDeclaration !== true ||
       !nodeCheckers.has(edge.from) ||
@@ -810,6 +843,7 @@ function buildDerivedReferenceGraphData(options: {
     if (!packageMap.has(sourceDirectory)) {
       const importer = workspaceLookup.findImporterForFile(edge.from);
       packageMap.set(sourceDirectory, {
+        isPrivate: sourcePackage.manifest.private === true,
         declaredDependencies: [
           ...(importer?.declaredWorkspaceDependencies ?? []),
         ].sort(compareCodeUnits),
@@ -824,6 +858,7 @@ function buildDerivedReferenceGraphData(options: {
     if (packageMap.has(targetDirectory)) continue;
     const importer = workspaceLookup.findImporterForFile(edge.to);
     packageMap.set(targetDirectory, {
+      isPrivate: targetPackage.manifest.private === true,
       declaredDependencies: [
         ...(importer?.declaredWorkspaceDependencies ?? []),
       ].sort(compareCodeUnits),
@@ -862,7 +897,8 @@ function buildDerivedReferenceGraphData(options: {
         compareCodeUnits(left.title, right.title),
     );
   const dataVersion = analysisHash([
-    'derived-reference-graph-v2',
+    'derived-reference-graph-v3',
+    declarationProjects,
     rootDirectory,
     nodes,
     checkersRecord,
@@ -874,6 +910,7 @@ function buildDerivedReferenceGraphData(options: {
   ]);
   return {
     dataVersion,
+    ...(edges.length > 0 && { declarationProjects }),
     edges,
     nodeCheckers: checkersRecord,
     ...(nodePackageMap.size > 0 && { nodePackages }),
@@ -933,7 +970,14 @@ export class DaemonComputeService {
   #consumerSnapshotCache: CachedConsumerSnapshot | undefined;
   readonly #derivedGraphFastPath = new DerivedGraphFastPath();
   readonly #monitor: DaemonRuntimeMonitor | undefined;
-  readonly #prewarm: IdlePrewarm;
+  readonly #prewarm: BatchScheduler;
+  #projects?: ProjectVersion;
+  #missedChange?: string;
+  #workspaceAdmitted = false;
+  #draftBoundary?: {
+    regions?: WorkspaceRegionPathIndex;
+    validation?: CachedHardBoundary;
+  };
   #activeClients = 0;
   readonly #taskMemo = new Map<string, GovernanceTaskMemoEntry>();
   #command: ActiveCommand | undefined;
@@ -962,7 +1006,7 @@ export class DaemonComputeService {
     this.#session = options.session;
     this.#monitor = options.monitor;
     this.#facts = new SnapshotFacts(options.session);
-    this.#prewarm = new IdlePrewarm({
+    this.#prewarm = new BatchScheduler({
       root: options.root,
       session: options.session,
       ...(options.monitor !== undefined && {
@@ -971,28 +1015,9 @@ export class DaemonComputeService {
       ...(options.onIncompatible !== undefined && {
         onIncompatible: options.onIncompatible,
       }),
-      run: (binding, signal) => this.#runBackgroundPrewarm(binding, signal),
+      run: (binding, signal, attempt) =>
+        this.#runBatch(binding, signal, attempt),
     });
-  }
-
-  #isPrewarmSnapshotCurrent(
-    snapshot: ComputedSnapshot,
-    configHash: string,
-    configBuffer: Buffer,
-    signal: AbortSignal,
-  ): boolean {
-    return (
-      !signal.aborted &&
-      this.#liveHandles.size === 0 &&
-      this.#boundConfigHash === configHash &&
-      this.#isCachedSnapshotConfigEligible(
-        snapshot.config,
-        false,
-        configBuffer,
-      ) &&
-      this.#session.cache.generation === snapshot.generation &&
-      this.#session.changes.version === snapshot.changeVersion
-    );
   }
 
   #scheduleDerivedGraphTextWarm(): void {
@@ -1117,67 +1142,56 @@ export class DaemonComputeService {
     return result;
   }
 
-  async #cachePrewarmedSnapshot(
+  async #prepareBatchPublication(
     snapshot: ComputedSnapshot,
     configBuffer: Buffer,
     signal: AbortSignal,
-    seedFiles?: readonly string[],
-  ): Promise<void> {
+  ): Promise<{ stamps?: Map<string, string>; publish?(): void }> {
     const configHash = this.#boundConfigHash;
     if (
       configHash === undefined ||
-      !this.#isPrewarmSnapshotCurrent(
-        snapshot,
-        configHash,
+      !this.#isCachedSnapshotConfigEligible(
+        snapshot.config,
+        false,
         configBuffer,
-        signal,
       )
-    ) {
-      return;
-    }
-    snapshot.preflight.assertExecutionConfigurationStable();
-    const storeRevision = readPhysicalRevision(snapshot.storePath);
-    const stamps = collectSnapshotStamps(snapshot, this.#root);
-    const responseTemplate = buildPrepareResponseTemplate(snapshot);
-    if (
-      !this.#isPrewarmSnapshotCurrent(
-        snapshot,
-        configHash,
-        configBuffer,
-        signal,
-      )
-    ) {
-      return;
-    }
-    // Prewarm is strictly read-only and never stages a disk publication, so
-    // leave publishedStoreRevision undefined; canPublish callers still stage.
-    this.#setPreparedSnapshotCache({
+    )
+      return {};
+    const producerBaseline =
+      snapshot.graph.purpose === 'producer-build'
+        ? captureProducerBuildInputs(
+            snapshot.graph,
+            snapshot.preflight.providers.projectDependencies.analysisCache
+              ?.inputs,
+          )
+        : undefined;
+    const entry: CachedPreparedSnapshot = {
+      batch: true,
       changeVersion: snapshot.changeVersion,
       configHash,
+      producerBaseline,
       publishedStoreRevision: undefined,
-      responseTemplate,
+      responseTemplate: buildPrepareResponseTemplate(snapshot),
       snapshot,
-      stamps,
-      storeRevision,
-    });
+      stamps: collectSnapshotStamps(
+        snapshot,
+        this.#root,
+        producerBaseline?.inputs.keys(),
+      ),
+      storeRevision: readPhysicalRevision(snapshot.storePath),
+    };
     if (
+      snapshot.graph.purpose !== 'complete' ||
       !snapshot.capabilities.includes('graph:check') ||
       snapshot.graphRoute === undefined
-    ) {
-      return;
-    }
+    )
+      return {
+        stamps: entry.stamps,
+        publish: () => this.#setPreparedSnapshotCache(entry),
+      };
     const workspaceLookup =
       await snapshot.preflight.ensureWorkspaceLookupIndex();
-    if (
-      !this.#isPrewarmSnapshotCurrent(
-        snapshot,
-        configHash,
-        configBuffer,
-        signal,
-      )
-    ) {
-      return;
-    }
+    signal.throwIfAborted();
     const derivedStamps = captureStamps(
       collectDerivedObservedPaths(snapshot, this.#root),
       this.#latestData.get('derived-reference-graph')?.stamps,
@@ -1196,16 +1210,7 @@ export class DaemonComputeService {
       snapshot.config.rootDir,
       snapshot.graph,
     );
-    if (
-      !this.#isPrewarmSnapshotCurrent(
-        snapshot,
-        configHash,
-        configBuffer,
-        signal,
-      )
-    ) {
-      return;
-    }
+    signal.throwIfAborted();
     const desiredRevision = snapshot.graph.artifactPlan.desiredRevision;
     const producerReceiptIdentity =
       snapshot.graph.producerBuildReceipt?.identity;
@@ -1226,74 +1231,132 @@ export class DaemonComputeService {
       dataVersion: owners.dataVersion,
       payload: owners,
     };
-    this.#publishDerivedGraph(derivedEntry);
-    this.#latestData.set('region-file-owners', ownersEntry);
-    this.#captureDerivedGraphFastPath(
-      snapshot,
-      configHash,
-      derivedEntry,
-      ownersEntry,
-      seedFiles,
+    return {
+      stamps: entry.stamps,
+      publish: () => {
+        this.#setPreparedSnapshotCache(entry);
+        this.#publishDerivedGraph(derivedEntry);
+        this.#latestData.set('region-file-owners', ownersEntry);
+        // This optional accelerator has no authority over the committed graph.
+        try {
+          this.#captureDerivedGraphFastPath(
+            snapshot,
+            configHash,
+            derivedEntry,
+            ownersEntry,
+          );
+        } catch {
+          this.#derivedGraphFastPath.clear();
+        }
+      },
+    };
+  }
+
+  #currentStamps(stamps: Map<string, string>): boolean {
+    return areStampsCurrent(stamps, undefined, (file) =>
+      this.#session.matchesOrdinarySource(file),
     );
   }
 
-  async #runBackgroundPrewarm(
+  async #runBatch(
     binding: PrewarmBinding,
     signal: AbortSignal,
+    attempt: BatchAttempt,
   ): Promise<void> {
-    const isGraphOnlyPrewarm =
-      binding.capabilities.length === 1 &&
-      binding.capabilities[0] === 'graph:check';
-    const fastPath = this.#tryFastPathDerivedGraph(
-      signal,
-      binding.configBuffer,
-    );
-    if (fastPath.kind === 'hit') {
-      if (isGraphOnlyPrewarm) {
-        this.#scheduleDerivedGraphTextWarm();
-        return;
-      }
-      await setImmediate(undefined, { signal });
-    }
-    const snapshot = await this.#computePreparedSnapshot({
-      capabilities: binding.capabilities,
-      config: receiveConfig(binding.configBuffer),
-      force: false,
-      prewarm: true,
-      profile: false,
-      purpose: 'auto',
-      signal,
-    });
-    this.#retainPreflight(snapshot.preflight);
+    this.#workspaceAdmitted = false;
+    const batch = new ProjectBatch(this.#projects, attempt.changes);
+    const watches = this.#session.beginBatch(attempt.changes.overflow);
+    const boundary: {
+      regions?: WorkspaceRegionPathIndex;
+      validation?: CachedHardBoundary;
+    } = {};
+    this.#draftBoundary = boundary;
+    let held: LiminaPreflightManager | undefined;
     try {
-      // Only a foreground build can establish new producer declarations.
-      if (snapshot.graph.purpose !== 'complete') return;
-      await this.#cachePrewarmedSnapshot(
-        snapshot,
-        binding.configBuffer,
-        signal,
-        fastPath.kind === 'miss' && fastPath.seedFiles.length > 0
-          ? fastPath.seedFiles
-          : undefined,
-      );
-      if (binding.capabilities.includes('source:check')) {
-        await setImmediate(undefined, { signal });
-        snapshot.preflight.assertExecutionConfigurationStable();
-        await withRequestSignal(signal, () =>
-          withCheckFileDigests(() =>
-            withRawSourceConfigCache(() =>
-              this.#session.cache.run(
-                () =>
+      const isCommitted = await this.#session.cache.runBatch(() =>
+        batch.run(async () => {
+          const snapshot = await this.#computePreparedSnapshot({
+            capabilities: binding.capabilities,
+            config: receiveConfig(binding.configBuffer),
+            force: false,
+            prewarm: true,
+            profile:
+              this.#command?.phase === 'waiting' &&
+              this.#command.profile === true,
+            purpose: 'auto',
+            signal,
+          });
+          held = snapshot.preflight;
+          this.#retainPreflight(held);
+          signal.throwIfAborted();
+          const { stamps, publish } = await this.#prepareBatchPublication(
+            snapshot,
+            binding.configBuffer,
+            signal,
+          );
+          if (
+            snapshot.graph.purpose === 'complete' &&
+            binding.capabilities.includes('source:check')
+          ) {
+            await withRequestSignal(signal, () =>
+              withCheckFileDigests(() =>
+                withRawSourceConfigCache(() =>
                   this.#facts.prewarm(snapshot, binding.capabilities, signal),
-                'prewarm-facts',
+                ),
               ),
-            ),
-          ),
-        );
+            );
+          }
+          const controller = snapshot.preflight.getAnalysisCache();
+          const next = batch.finish(controller?.cache, snapshot.graph);
+          this.#session.observeLookups(
+            next.projects.values().map((project) => project.paths),
+            nativeCompilerPathPolicy().key,
+          );
+          await setImmediate(undefined, { signal });
+          const replay = new EpochInputReplay();
+          await assertObservedGraphInputsStable(snapshot.graph, replay);
+          await snapshot.proofInputs?.assertStable(undefined, replay);
+          await controller?.validateRemainingInputs(new Set(), replay);
+          await setImmediate(undefined, { signal });
+          snapshot.preflight.assertExecutionConfigurationStable();
+          signal.throwIfAborted();
+          return () => {
+            // No await between the last journal check and the whole-version swap.
+            if (
+              this.#session.discoveryChanged() ||
+              (stamps && !this.#currentStamps(stamps))
+            )
+              throw new AnalysisInputDriftError(this.#root);
+            attempt.commit(batch.summary());
+            this.#projects = next;
+            this.#missedChange = undefined;
+            this.#hardBoundaryCache = boundary.validation;
+            if (boundary.regions) this.#setRegions(boundary.regions);
+            watches.commit();
+            publish?.();
+            if (this.#command?.phase === 'waiting')
+              this.#command.batchTelemetry = snapshot.telemetry;
+          };
+        }),
+      );
+      signal.throwIfAborted();
+      if (!isCommitted) throw new AnalysisInputDriftError(this.#root);
+    } catch (error) {
+      // A missed notification can be detected by the final input replay.
+      // Retry a new gap once. A stable failure must reach the waiting caller.
+      if (
+        !signal.aborted &&
+        error instanceof AnalysisInputDriftError &&
+        this.#missedChange !== error.inputPath
+      ) {
+        this.#missedChange = error.inputPath;
+        this.#session.recordChange(undefined, 'unknown');
       }
-      this.#scheduleDerivedGraphTextWarm();
+      throw error;
     } finally {
-      this.#releasePreflight(snapshot.preflight);
+      this.#draftBoundary = undefined;
+      watches.discard();
+      if (held) this.#releasePreflight(held);
     }
   }
 
@@ -1399,6 +1462,7 @@ export class DaemonComputeService {
                     pathIndex: await preflight.ensureWorkspacePathIndex(),
                     workspaceContext,
                   });
+                  if (options.prewarm) this.#workspaceAdmitted = true;
                   finishPhase?.('workspace');
                   const hasSvelteCheckProjects =
                     await preflight.hasSvelteCheckProjects();
@@ -1592,7 +1656,8 @@ export class DaemonComputeService {
       return response;
     } catch (error) {
       stagedPublication?.staged?.close();
-      this.#releasePreflight(computed.preflight);
+      if (!this.#preflightRefCount(computed.preflight))
+        computed.preflight.dispose();
       throw error;
     }
   }
@@ -1717,12 +1782,13 @@ export class DaemonComputeService {
     return (
       currentStoreRevision === cached.storeRevision &&
       (!options.canPublish ||
+        cached.batch ||
         cached.snapshot.graph.purpose !== 'complete' ||
         cached.snapshot.storePath === undefined ||
         (cached.publishedStoreRevision !== undefined &&
           cached.publishedStoreRevision === currentStoreRevision)) &&
       this.#areChangesCoveredByStamps(cached.changeVersion, cached.stamps) &&
-      areStampsCurrent(cached.stamps) &&
+      this.#currentStamps(cached.stamps) &&
       (await areMaterializationStatesCurrent(cached.snapshot))
     );
   }
@@ -1958,7 +2024,11 @@ export class DaemonComputeService {
   ): Promise<void> {
     signal.throwIfAborted();
     const configHash = this.#boundConfigHash;
-    if (existing) this.#setRegions(existing.pathIndex);
+    const draft = this.#draftBoundary;
+    if (existing) {
+      if (draft) draft.regions = existing.pathIndex;
+      else this.#setRegions(existing.pathIndex);
+    }
     const canCache =
       !this.#session.isDegraded &&
       isQualifiedConfigHash(configHash) &&
@@ -1966,6 +2036,7 @@ export class DaemonComputeService {
     const cached = this.#hardBoundaryCache;
     if (
       canCache &&
+      !draft &&
       cached !== undefined &&
       cached.configHash === configHash &&
       cached.configPath === config.configPath &&
@@ -2052,13 +2123,15 @@ export class DaemonComputeService {
       );
       const validation = validateUserTsconfigGraph(config, userGraph);
       if (canCache) {
-        this.#hardBoundaryCache = {
+        const accepted = {
           changeVersion: this.#session.changes.version,
           configHash,
           configPath: config.configPath,
           ...(!validation.passed && { issues: validation.issues }),
           stamps,
         };
+        if (draft) draft.validation = accepted;
+        else this.#hardBoundaryCache = accepted;
       }
       if (!validation.passed) {
         throw new LiminaStructuredError(
@@ -2220,19 +2293,7 @@ export class DaemonComputeService {
         hasUsedCallerEnvironment = cached.snapshot.usedCallerEnvironment;
         this.#retainPreflight(snapshot.preflight);
         retainedPreflight = snapshot.preflight;
-        if (isProfile) {
-          ownedTelemetry = {
-            decisions: [],
-            metrics: [
-              {
-                key: 'daemon.prepare.reused',
-                scope: ['invocation'],
-                unit: 'calls',
-                value: 1,
-              },
-            ],
-          };
-        }
+        if (isProfile) ownedTelemetry = reuseTelemetry();
       } else if (
         options?.isCacheEnabled !== false &&
         (dataKind === 'derived-reference-graph' ||
@@ -2573,6 +2634,7 @@ export class DaemonComputeService {
     signal.throwIfAborted();
     if (this.#command && !this.isCommandRunning)
       throw new AnalysisInputDriftError(this.#root);
+    if (this.#command?.failure) throw this.#command.failure.error;
     const { checkId, snapshotId } = request;
     const previous = this.#reads.get(projection);
     if (previous?.checkId === checkId) {
@@ -2592,7 +2654,7 @@ export class DaemonComputeService {
     }
 
     this.#derivedGraphFastPath.stopIdleWarm();
-    await this.#prewarm.preempt();
+    if (!this.#command) await this.#prewarm.flush(signal);
     await setImmediate(undefined, { signal });
     if (this.#command && !this.isCommandRunning)
       throw new AnalysisInputDriftError(this.#root);
@@ -2762,17 +2824,94 @@ export class DaemonComputeService {
     command.notify([path.relative(this.#root, file)]);
   }
 
+  async #awaitBinding(
+    request: BindWorkspaceRequest,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const config = this.#boundConfig!;
+    const configBuffer = this.#boundConfigBuffer!;
+    const analysis = request.analysis;
+    if (this.#command?.phase === 'waiting')
+      this.#command.profile = analysis?.profile;
+    if (
+      analysis &&
+      !analysis.force &&
+      config.cache !== false &&
+      isQualifiedConfigHash(this.#boundConfigHash) &&
+      effectiveConfigVersion(config) !== undefined &&
+      analysis.subscriptionCapabilities.length > 0
+    ) {
+      const modules = getBoundConfigModuleSnapshot(config);
+      const clientInputs = new Set([config.configPath]);
+      const files = modules?.files ?? [];
+      const dependencies = modules?.dependencies ?? [];
+      for (const file of files) {
+        clientInputs.add(file.path);
+        if (file.logicalPath) clientInputs.add(file.logicalPath);
+      }
+      for (const file of dependencies) {
+        clientInputs.add(file.path);
+        clientInputs.add(file.resolvedPath);
+      }
+      this.#session.observeWorkspace(this.#root, clientInputs);
+      const state = this.#prewarm.status();
+      if (state.bound && !state.pending && !state.active) {
+        const cached = this.#selectPreparedCacheCandidate('auto');
+        if (cached && !this.#currentStamps(cached.stamps))
+          this.#session.recordChange(undefined, 'unknown');
+      }
+      try {
+        await this.#prewarm.activate(
+          {
+            caller: callerIdentity(this.#root),
+            needsCallerEnvironment:
+              missingCallerEnvironment.getStore() !== undefined,
+            configBuffer,
+            capabilities: analysis.subscriptionCapabilities,
+          },
+          signal,
+        );
+      } catch (error) {
+        if (error instanceof CallerEnvironmentRequired)
+          requireCallerEnvironment();
+        if (
+          signal.aborted ||
+          !request.checkPipeline ||
+          this.#command?.phase !== 'waiting'
+        )
+          throw error;
+        // Deliver the same error to its owning check task so --issues gets
+        // the normal failure record. Never retry the failed preparation.
+        this.#command.failure = { workspace: !this.#workspaceAdmitted, error };
+      }
+    } else if (this.#prewarm.status().active || analysis?.force) {
+      await this.#prewarm.reset(true);
+    }
+    signal.throwIfAborted();
+    const command = this.#command;
+    if (command?.phase !== 'waiting') {
+      return;
+    }
+
+    command.startVersion = this.#session.changes.version;
+    command.phase = 'running';
+  }
+
   // runSerializedCommand owns the permit. Watcher callbacks and beginFinish
   // run synchronously on the same event loop, so exactly one wins the cutoff.
-  admitCommand(notify: ActiveCommand['notify']): void {
+  admitCommand(notify: ActiveCommand['notify'], isWaiting = false): void {
     this.#releaseRuleReads();
     this.#command = {
       startVersion: this.#session.changes.version,
       notify,
       pending: new Map(),
       issued: new Map(),
-      phase: 'running',
+      phase: isWaiting ? 'waiting' : 'running',
     };
+  }
+
+  get isCommandWaiting(): boolean {
+    return this.#command?.phase === 'waiting';
   }
 
   get isCommandRunning(): boolean {
@@ -2819,7 +2958,7 @@ export class DaemonComputeService {
   onWorkspaceInvalidated(file: string | undefined): void {
     if (file !== undefined) this.#observeRegionChange(file);
     this.#derivedGraphFastPath.stopIdleWarm();
-    this.#prewarm.invalidate(file);
+    this.#prewarm.invalidate();
   }
 
   close(): void {
@@ -2832,6 +2971,8 @@ export class DaemonComputeService {
     this.#latestData.clear();
     this.#sourceProjectFactsCache.clear();
     this.#hardBoundaryCache = undefined;
+    this.#projects = undefined;
+    this.#missedChange = undefined;
     this.#boundConfigBuffer = undefined;
     this.#clearSnapshotCaches();
     for (const snapshotId of this.#liveHandles.keys()) {
@@ -2840,8 +2981,11 @@ export class DaemonComputeService {
   }
 
   async validateWorkspace(signal: AbortSignal): Promise<void> {
+    const failure = this.#command?.failure;
+    if (failure?.workspace) throw failure.error;
+    if (failure) return;
     this.#derivedGraphFastPath.stopIdleWarm();
-    await this.#prewarm.preempt();
+    if (!this.#command) await this.#prewarm.flush(signal);
     await setImmediate(undefined, { signal });
     signal.throwIfAborted();
     const config = this.#boundConfig;
@@ -2894,6 +3038,30 @@ export class DaemonComputeService {
     };
   }
 
+  restartBinding(): BindWorkspaceRequest | undefined {
+    const binding = this.#prewarm.binding;
+    const configHash = this.#boundConfigHash;
+    if (
+      !binding ||
+      binding.needsCallerEnvironment ||
+      !isQualifiedConfigHash(configHash) ||
+      !this.#monitor ||
+      !this.#boundConfigBuffer?.equals(binding.configBuffer)
+    )
+      return undefined;
+    return {
+      rootDir: this.#root,
+      configHash,
+      config: binding.configBuffer,
+      restartClosure: this.#monitor.configClosureVersion(),
+      analysis: {
+        force: false,
+        profile: false,
+        subscriptionCapabilities: binding.capabilities,
+      },
+    };
+  }
+
   async bindWorkspace(
     request: BindWorkspaceRequest,
     signal: AbortSignal,
@@ -2902,10 +3070,20 @@ export class DaemonComputeService {
     if (endpoint(request.rootDir).root !== this.#root) {
       throw new Error('Invalid workspace root for daemon bind request.');
     }
+    if (
+      request.restartClosure !== undefined &&
+      this.#boundConfigHash !== undefined
+    )
+      throw new Error('Another client already bound this daemon.');
     this.#releaseRuleReads();
     if (this.#boundConfigHash === request.configHash) {
       this.#monitor?.refreshConfigClosure();
-      return { configHash: request.configHash, reset: false };
+      await this.#awaitBinding(request, signal);
+      return {
+        configHash: request.configHash,
+        reset: false,
+        telemetry: this.#command?.batchTelemetry,
+      };
     }
     const isReset = this.#boundConfigHash !== undefined;
     await this.#prewarm.reset();
@@ -2918,6 +3096,8 @@ export class DaemonComputeService {
     this.#latestData.clear();
     this.#sourceProjectFactsCache.clear();
     this.#hardBoundaryCache = undefined;
+    this.#projects = undefined;
+    this.#missedChange = undefined;
     this.#clearSnapshotCaches();
     this.#regions = undefined;
     this.#lastExport.clear();
@@ -2936,7 +3116,23 @@ export class DaemonComputeService {
       config,
       getBoundConfigModuleSnapshot(config),
     );
-    return { configHash: request.configHash, reset: isReset };
+    if (
+      request.restartClosure !== undefined &&
+      this.#monitor?.configClosureVersion() !== request.restartClosure
+    ) {
+      this.#boundConfigHash = undefined;
+      this.#boundConfigBuffer = undefined;
+      this.#boundConfig = undefined;
+      throw new Error(
+        'Configuration changed while restarting. Run limina check to reload it.',
+      );
+    }
+    await this.#awaitBinding(request, signal);
+    return {
+      configHash: request.configHash,
+      reset: isReset,
+      telemetry: this.#command?.batchTelemetry,
+    };
   }
 
   async readGovernanceData(
@@ -3185,7 +3381,7 @@ export class DaemonComputeService {
     configResets: number;
     derivedGraphFastPath: ReturnType<DerivedGraphFastPath['status']>;
     governance: Record<string, number>;
-    prewarm: ReturnType<IdlePrewarm['status']>;
+    prewarm: ReturnType<BatchScheduler['status']>;
     taskMemoSize: number;
   } {
     return {
@@ -3204,6 +3400,7 @@ export class DaemonComputeService {
     signal: AbortSignal,
   ): Promise<PrepareResponse> {
     this.#derivedGraphFastPath.stopIdleWarm();
+    if (this.#command?.failure) throw this.#command.failure.error;
     const capabilities = request.subscriptionCapabilities;
     if (
       capabilities.length === 0 ||
@@ -3211,7 +3408,8 @@ export class DaemonComputeService {
         !capabilities.includes('dependency-graph'))
     )
       throw new Error('Missing analysis subscription.');
-    const version = await this.#prewarm.begin();
+    if (!this.#command && !request.force) await this.#prewarm.flush(signal);
+    const version = this.#session.changes.version;
     signal.throwIfAborted();
     const configBuffer = Buffer.from(request.config);
     const config = receiveConfig(configBuffer);
@@ -3302,6 +3500,26 @@ export class DaemonComputeService {
         }))
       ) {
         signal.throwIfAborted();
+        if (
+          candidate.batch &&
+          request.canPublish &&
+          candidate.publishedStoreRevision === undefined &&
+          candidate.snapshot.graph.purpose === 'complete'
+        ) {
+          const response = this.#registerSnapshot(candidate.snapshot, request);
+          candidate.publishedStoreRevision =
+            resolveInitialPublishedStoreRevision(
+              this.#liveHandles.get(response.snapshotId)?.stagedPublication,
+              candidate.storeRevision,
+            );
+          return {
+            ...response,
+            telemetry:
+              request.profile && !this.#command?.batchTelemetry
+                ? reuseTelemetry()
+                : undefined,
+          };
+        }
         const snapshotId = this.#registerReusedSnapshot({
           cached: candidate,
           producerRequest: request,
@@ -3330,19 +3548,7 @@ export class DaemonComputeService {
               },
             }),
           snapshotId,
-          ...(request.profile && {
-            telemetry: {
-              decisions: [],
-              metrics: [
-                {
-                  key: 'daemon.prepare.reused',
-                  scope: ['invocation'],
-                  unit: 'calls',
-                  value: 1,
-                },
-              ],
-            },
-          }),
+          ...(request.profile && { telemetry: reuseTelemetry() }),
         };
       }
     }

@@ -38,7 +38,7 @@ export interface ReusableSourceBlock {
   readonly emittedInputs: Iterable<string>;
   readonly emittedFiles: Iterable<string>;
 }
-// One synchronous capture. Read each project before the global ledger.
+// One snapshot per capture. Read each project before the global ledger.
 export interface SnapshotScopes {
   readonly projectScopes: readonly string[];
   readScope(scope: string | null, exclude?: SnapshotLedgerExclude): Records;
@@ -436,6 +436,18 @@ export function captureProjectBlocks<T>(
   source: SnapshotScopes,
   capture: (block: EncodedBlock, rows?: SnapshotRecordGroups) => T,
 ): T[] {
+  const scopes = captureProjectScopes(source, capture);
+  let step = scopes.next();
+  while (!step.done) step = scopes.next();
+  return step.value;
+}
+
+// Each scope consumes its rows synchronously. A resident reader can yield
+// between complete scopes without exposing a partial index.
+export function* captureProjectScopes<T>(
+  source: SnapshotScopes,
+  capture: (block: EncodedBlock, rows?: SnapshotRecordGroups) => T,
+): Generator<string, T[]> {
   const emittedInputs = new Set<string>();
   const emittedFiles = new Set<string>();
   const capturedProjects: T[] = [];
@@ -453,6 +465,7 @@ export function captureProjectBlocks<T>(
           collectProjShardEvidence(proj, source.resolveInput, emittedInputs);
         capturedProjects.push(capture(encodeShard(scope, 'proj', proj), proj));
       }
+      yield scope;
       continue;
     }
     const rows = source.readScope(scope);
@@ -467,6 +480,7 @@ export function captureProjectBlocks<T>(
       capturedProjects.push(capture(encodeShard(scope, 'src', src), src));
     if (proj !== undefined)
       capturedProjects.push(capture(encodeShard(scope, 'proj', proj), proj));
+    yield scope;
   }
   const ledger = filterLedgerRecords(
     source.readScope(null, { inputs: emittedInputs, files: emittedFiles }),

@@ -3,8 +3,8 @@ import {
   CallerEnvironmentRequired,
   missingCallerEnvironment,
 } from '#utils/request-signal';
-import { setImmediate } from 'node:timers/promises';
 import { effectiveConfigVersion } from '../config/analysis-version';
+import type { ProjectBatchSummary } from '../core/analysis-cache/project-batch';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
 import { callerIdentity } from './endpoint';
 import type { IncompatibleTrigger } from './exit';
@@ -34,43 +34,82 @@ export interface PrewarmStatus {
   readonly pending: boolean;
   readonly preemptions: number;
   readonly scheduled: boolean;
+  readonly lastBatch?: BatchSummary;
 }
 
-interface ActivePrewarm {
+export interface BatchSummary extends Partial<ProjectBatchSummary> {
+  readonly status: 'committed' | 'failed' | 'preempted';
+  readonly version: number;
+  readonly finishedAt: number;
+  readonly files: number;
+  readonly overflow: boolean;
+  readonly durationMs: number;
+  readonly preemptions: number;
+}
+
+export interface BatchAttempt {
+  readonly changes: ReturnType<WorkspaceSession['batchChanges']>;
+  commit(summary?: ProjectBatchSummary): void;
+}
+
+interface ActiveBatch {
   readonly controller: AbortController;
-  readonly done: Promise<void>;
+  readonly done: Promise<{ error?: unknown }>;
+  committed: boolean;
   preemptedAt?: number;
+}
+
+interface SchedulerOptions {
+  session: WorkspaceSession;
+  root: string;
+  checkRuntime?: () => IncompatibleTrigger | undefined;
+  onIncompatible?: (trigger: IncompatibleTrigger) => void;
+  run(
+    binding: PrewarmBinding,
+    signal: AbortSignal,
+    attempt: BatchAttempt,
+  ): Promise<void>;
 }
 
 function debounceMs(): number {
   const raw = process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS;
-  const value = Number(raw);
-  return Number.isFinite(value) && value >= 0 ? value : 150;
+  const value = raw?.trim() ? Number(raw) : NaN;
+  return Number.isFinite(value) && value >= 0 ? value : 100;
 }
 
 function isEnabled(): boolean {
   return process.env.LIMINA_DAEMON_PREWARM !== 'false';
 }
 
-// Only a successful foreground preparation can arm the next idle analysis.
-// A failed speculative pass waits for a new edit instead of retrying on idle.
-export class IdlePrewarm {
+// The request owns only its wait. A disconnected client must not cancel
+// another waiter or discard changes that still belong to the workspace.
+async function waitForBatch(active: ActiveBatch, signal: AbortSignal) {
+  signal.throwIfAborted();
+  const cancellation = Promise.withResolvers<never>();
+  const cancel = () => cancellation.reject(signal.reason);
+  signal.addEventListener('abort', cancel, { once: true });
+  try {
+    return await Promise.race([active.done, cancellation.promise]);
+  } finally {
+    signal.removeEventListener('abort', cancel);
+  }
+}
+
+export class BatchScheduler {
+  readonly #options: SchedulerOptions;
   readonly #session: WorkspaceSession;
-  readonly #checkRuntime: (() => IncompatibleTrigger | undefined) | undefined;
-  readonly #onIncompatible:
-    | ((trigger: IncompatibleTrigger) => void)
-    | undefined;
-  readonly #root: string;
-  readonly #run: (
-    binding: PrewarmBinding,
-    signal: AbortSignal,
-  ) => Promise<void>;
-  #binding: PrewarmBinding | undefined;
-  #timer: NodeJS.Timeout | undefined;
-  #active: ActivePrewarm | undefined;
+  #binding?: PrewarmBinding;
+  #active?: ActiveBatch;
+  #timer?: NodeJS.Timeout;
+  #first?: number;
+  #last = 0;
+  #baseline = false;
   #clients = 0;
+  #waiters = 0;
   #stopping = false;
-  #attemptedThrough = 0;
+  #failedThrough?: number;
+  #preemptions = 0;
+  #lastBatch?: BatchSummary;
   readonly #stats = {
     aborts: 0,
     attempts: 0,
@@ -84,91 +123,150 @@ export class IdlePrewarm {
     preemptions: 0,
   };
 
-  constructor(options: {
-    session: WorkspaceSession;
-    root: string;
-    checkRuntime?: () => IncompatibleTrigger | undefined;
-    onIncompatible?: (trigger: IncompatibleTrigger) => void;
-    run: (binding: PrewarmBinding, signal: AbortSignal) => Promise<void>;
-  }) {
+  constructor(options: SchedulerOptions) {
+    this.#options = options;
     this.#session = options.session;
-    this.#root = options.root;
-    this.#checkRuntime = options.checkRuntime;
-    this.#onIncompatible = options.onIncompatible;
-    this.#run = options.run;
-  }
-
-  #cancel(isForeground: boolean): void {
-    clearTimeout(this.#timer);
-    this.#timer = undefined;
-    const active = this.#active;
-    if (!active || active.controller.signal.aborted) return;
-    if (isForeground) {
-      active.preemptedAt = performance.now();
-      this.#stats.preemptions++;
-    }
-    active.controller.abort(new Error('Background prewarm superseded.'));
-    this.#stats.aborts++;
   }
 
   get #pending(): boolean {
     return (
-      this.#binding !== undefined &&
-      this.#session.changes.version > this.#attemptedThrough
+      Boolean(this.#binding) &&
+      (this.#baseline ||
+        this.#session.changes.version > this.#stats.consumedThrough)
     );
   }
 
+  #clearTimer(): void {
+    clearTimeout(this.#timer);
+    this.#timer = undefined;
+  }
+
   #schedule(): void {
-    if (!this.#pending || this.#clients || this.#active || this.#timer) return;
-    this.#timer = setTimeout(() => {
-      this.#timer = undefined;
-      if (this.#binding) this.#start(this.#binding);
-    }, debounceMs()).unref();
+    this.#clearTimer();
+    if (
+      this.#active ||
+      this.#clients ||
+      this.#waiters ||
+      this.#stopping ||
+      !this.#pending ||
+      !isEnabled() ||
+      this.#failedThrough === this.#session.changes.version
+    )
+      return;
+    const now = Date.now();
+    const due = Math.min(this.#last + debounceMs(), (this.#first ?? now) + 500);
+    this.#timer = setTimeout(
+      () => {
+        this.#timer = undefined;
+        if (this.#binding && this.#pending) this.#start(this.#binding);
+      },
+      Math.max(0, due - now),
+    ).unref();
   }
 
-  #discardBinding(): void {
-    this.#binding = undefined;
-    this.#stats.invalidated++;
+  #cancel(hasChanged: boolean): void {
+    const active = this.#active;
+    if (!active || active.committed || active.controller.signal.aborted) return;
+    if (hasChanged) {
+      active.preemptedAt = performance.now();
+      this.#stats.preemptions++;
+      this.#preemptions++;
+    }
+    this.#stats.aborts++;
+    active.controller.abort(new Error('Analysis superseded.'));
   }
 
-  async #start(binding: PrewarmBinding): Promise<void> {
-    const controller = new AbortController();
-    const { signal } = controller;
-    const version = this.#session.changes.version;
-    const generation = this.#session.cache.generation;
-    const completion = Promise.withResolvers<void>();
-    const active: ActivePrewarm = { controller, done: completion.promise };
+  #start(binding: PrewarmBinding): ActiveBatch {
+    this.#clearTimer();
+    this.#first = undefined;
+    const completion = Promise.withResolvers<{ error?: unknown }>();
+    const active: ActiveBatch = {
+      committed: false,
+      controller: new AbortController(),
+      done: completion.promise,
+    };
     this.#active = active;
-    this.#stats.attempts++;
+    completion.resolve(this.#execute(binding, active));
+    return active;
+  }
+
+  async #execute(
+    binding: PrewarmBinding,
+    active: ActiveBatch,
+  ): Promise<{ error?: unknown }> {
+    const { controller } = active;
+    const { signal } = controller;
+    const changes = this.#session.batchChanges(this.#stats.consumedThrough);
+    const { version } = changes;
     const started = performance.now();
     const usage = process.cpuUsage();
+    let summary: ProjectBatchSummary | undefined;
+    let committedAt: number | undefined;
+    this.#stats.attempts++;
     try {
-      await setImmediate(undefined, { signal });
-      const runtimeMismatch = this.#checkRuntime?.();
-      if (runtimeMismatch !== undefined) {
-        this.#discardBinding();
-        this.#onIncompatible?.(runtimeMismatch);
-        return;
-      }
-      const caller = callerIdentity(this.#root);
+      const mismatch = this.#options.checkRuntime?.();
+      const caller = callerIdentity(this.#options.root);
       if (
+        mismatch !== undefined ||
         caller.resolution !== binding.caller.resolution ||
         caller.environment !== binding.caller.environment
       ) {
-        this.#discardBinding();
-        return;
+        this.#binding = undefined;
+        this.#stats.invalidated++;
+        if (mismatch !== undefined) this.#options.onIncompatible?.(mismatch);
+        return {};
       }
       await missingCallerEnvironment.run(
         binding.needsCallerEnvironment ? controller : undefined,
-        () => this.#run(binding, signal),
+        () =>
+          this.#options.run(binding, signal, {
+            changes,
+            commit: (counts) => {
+              signal.throwIfAborted();
+              if (
+                version !== this.#session.changes.version ||
+                this.#binding !== binding
+              )
+                throw new Error('Analysis changed before commit.');
+              const changed = this.#options.checkRuntime?.();
+              const current = callerIdentity(this.#options.root);
+              if (
+                changed !== undefined ||
+                current.environment !== binding.caller.environment ||
+                current.resolution !== binding.caller.resolution
+              ) {
+                this.#binding = undefined;
+                this.#stats.invalidated++;
+                if (changed !== undefined)
+                  this.#options.onIncompatible?.(changed);
+                throw new Error(
+                  'Daemon runtime or configuration changed during analysis.',
+                );
+              }
+              committedAt = Date.now();
+              summary = counts;
+              active.committed = true;
+              this.#baseline = false;
+              this.#failedThrough = undefined;
+              this.#stats.completed++;
+              this.#stats.consumedThrough = version;
+            },
+          }),
       );
-      if (!signal.aborted && generation === this.#session.cache.generation) {
-        this.#stats.completed++;
-        this.#stats.consumedThrough = version;
+      if (!active.committed && !signal.aborted)
+        throw new Error('Analysis finished without committing its batch.');
+      return {};
+    } catch (error) {
+      if (signal.reason instanceof CallerEnvironmentRequired) {
+        this.#binding = undefined;
+        this.#stats.invalidated++;
+        return { error: signal.reason };
       }
-    } catch {
-      if (signal.aborted) return;
+      if (signal.aborted || this.#session.changes.version !== version)
+        return {};
+      this.#failedThrough = version;
       this.#stats.failed++;
+      return { error };
     } finally {
       const cpu = process.cpuUsage(usage);
       this.#stats.cpuMs += (cpu.user + cpu.system) / 1000;
@@ -176,26 +274,76 @@ export class IdlePrewarm {
       this.#stats.lastRunMs = finished - started;
       if (active.preemptedAt !== undefined)
         this.#stats.lastPreemptionMs = finished - active.preemptedAt;
-      if (signal.reason instanceof CallerEnvironmentRequired)
-        this.#discardBinding();
-      if (!signal.aborted) this.#attemptedThrough = version;
+      this.#lastBatch = {
+        ...summary,
+        version,
+        finishedAt: committedAt ?? Date.now(),
+        files: changes.files.length,
+        overflow: changes.overflow,
+        status: active.committed
+          ? 'committed'
+          : signal.aborted
+            ? 'preempted'
+            : 'failed',
+        durationMs: this.#stats.lastRunMs,
+        preemptions: this.#preemptions,
+      };
+      if (active.committed) this.#preemptions = 0;
       this.#active = undefined;
-      completion.resolve();
+      if (
+        active.preemptedAt !== undefined &&
+        this.#pending &&
+        !this.#clients &&
+        !this.#waiters &&
+        !this.#stopping &&
+        isEnabled()
+      )
+        this.#start(binding);
+      else this.#schedule();
+    }
+  }
+
+  async activate(binding: PrewarmBinding, signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    const previous = this.#binding;
+    if (
+      !previous ||
+      !previous.configBuffer.equals(binding.configBuffer) ||
+      previous.needsCallerEnvironment !== binding.needsCallerEnvironment ||
+      binding.capabilities.some(
+        (capability) => !previous.capabilities.includes(capability),
+      )
+    ) {
+      if (previous) {
+        this.#binding = undefined;
+        this.#cancel(false);
+        await this.#active?.done;
+        signal.throwIfAborted();
+      }
+      this.#binding = binding;
+      this.#baseline = true;
+    }
+    await this.flush(signal);
+  }
+
+  async flush(signal: AbortSignal): Promise<void> {
+    signal.throwIfAborted();
+    this.#waiters++;
+    this.#clearTimer();
+    try {
+      while (this.#binding && (this.#active || this.#pending)) {
+        const active = this.#active ?? this.#start(this.#binding);
+        const result = await waitForBatch(active, signal);
+        signal.throwIfAborted();
+        if ('error' in result) throw result.error;
+      }
+    } finally {
+      this.#waiters--;
       this.#schedule();
     }
   }
 
-  async preempt(): Promise<void> {
-    this.#cancel(true);
-    await this.#active?.done;
-  }
-
-  async begin(): Promise<number> {
-    this.#binding = undefined;
-    await this.preempt();
-    return this.#session.changes.version;
-  }
-
+  // A standalone preparation can establish the initial subscription too.
   bind(
     request: Pick<PrepareRequest, 'force'>,
     config: ResolvedLiminaConfig,
@@ -203,23 +351,24 @@ export class IdlePrewarm {
     capabilities: readonly GovernanceCapabilityId[],
     version: number,
   ): void {
-    this.#attemptedThrough = version;
-    this.#stats.consumedThrough = version;
     if (
       this.#stopping ||
-      !isEnabled() ||
       request.force ||
       config.cache === false ||
       effectiveConfigVersion(config) === undefined
     )
       return;
-    const changes = this.#session.changes.since(version);
-    if (changes.overflow) {
-      this.#discardBinding();
+    if (
+      this.#binding?.configBuffer.equals(configBuffer) &&
+      capabilities.every((capability) =>
+        this.#binding!.capabilities.includes(capability),
+      )
+    )
       return;
-    }
+    this.#stats.consumedThrough = version;
+    this.#baseline = false;
     this.#binding = {
-      caller: callerIdentity(this.#root),
+      caller: callerIdentity(this.#options.root),
       needsCallerEnvironment: missingCallerEnvironment.getStore() !== undefined,
       capabilities,
       configBuffer,
@@ -227,36 +376,41 @@ export class IdlePrewarm {
     this.#schedule();
   }
 
-  async reset(): Promise<void> {
-    if (this.#binding !== undefined) {
-      this.#discardBinding();
-    }
-    this.#cancel(true);
+  async reset(shouldKeepChanges = false): Promise<void> {
+    if (this.#binding) this.#stats.invalidated++;
+    this.#binding = undefined;
+    this.#clearTimer();
+    this.#cancel(false);
     await this.#active?.done;
-    this.#attemptedThrough = this.#session.changes.version;
-    this.#stats.consumedThrough = this.#session.changes.version;
+    this.#baseline = false;
+    this.#first = undefined;
+    this.#failedThrough = undefined;
+    if (!shouldKeepChanges)
+      this.#stats.consumedThrough = this.#session.changes.version;
   }
 
   setActiveClients(count: number): void {
     this.#clients = count;
-    if (count) this.#cancel(true);
-    else this.#schedule();
+    this.#schedule();
   }
 
-  invalidate(file: string | undefined): void {
+  invalidate(): void {
     if (!this.#binding) return;
-    this.#cancel(false);
-    if (file === undefined) {
-      this.#discardBinding();
-      return;
-    }
+    this.#last = Date.now();
+    this.#first ??= this.#last;
+    this.#cancel(true);
     this.#schedule();
   }
 
   close(): void {
     this.#stopping = true;
     this.#binding = undefined;
+    this.#clearTimer();
     this.#cancel(false);
+  }
+
+  get binding(): PrewarmBinding | undefined {
+    return this.#binding;
   }
 
   status(): PrewarmStatus {
@@ -267,6 +421,7 @@ export class IdlePrewarm {
       enabled: isEnabled(),
       pending: this.#pending,
       scheduled: this.#timer !== undefined,
+      lastBatch: this.#lastBatch,
     };
   }
 }

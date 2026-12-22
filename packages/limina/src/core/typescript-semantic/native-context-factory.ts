@@ -1,6 +1,7 @@
 import { normalizeAbsolutePath } from '#utils/path';
 import type ts from 'typescript';
 import type { AnalysisMetricsRecorder } from '../../application/analysis/analysis-run';
+import { recordBatchFallback } from '../analysis-cache/batch-observation';
 import { captureBoundedContext } from '../analysis-cache/bounded-context-capture';
 import type { BoundedObservationPlan } from '../analysis-cache/bounded-observation-plan';
 import { EpochInputs } from '../analysis-cache/epoch-inputs';
@@ -12,6 +13,7 @@ import {
   storedContextFacts,
 } from '../analysis-cache/restored-context';
 import { restoreBoundedObservationQueries } from '../analysis-cache/retained-bounded-queries';
+import { nativeCompilerPathPolicy } from './compiler-path-key';
 import type {
   TypeScriptSemanticDependencyContext,
   TypeScriptSemanticProject,
@@ -33,6 +35,7 @@ import {
   type NativeProgramObservationOptions,
 } from './native-observation-adapter';
 import { nativeObservationFailureKind } from './native-observation-failure';
+import { NativeProgramFrontier } from './native-program-frontier';
 import { reserveProgram } from './program-budget';
 import type { CaptureNativeRuntimeModuleQuery } from './runtime-module-queries';
 
@@ -75,15 +78,18 @@ export function createNativeDependencyContext(
     if (plan !== undefined) {
       const partial = observeChangedImporters(input, cache, reads, plan);
       if (partial !== undefined) {
-        options?.captureRuntimeModuleQuery?.(
-          partial.adapter.createRuntimeModuleQuery(),
-          // An unchanged root can also be loaded transitively by the partial Program.
-          (file) =>
-            !partial.restoredFiles.has(normalizeAbsolutePath(file)) &&
-            partial.adapter.program.getSourceFile(file) !== undefined,
-        );
+        const { adapter } = partial;
+        if (adapter)
+          options?.captureRuntimeModuleQuery?.(
+            adapter.createRuntimeModuleQuery(),
+            // An unchanged root can also be loaded transitively by the partial Program.
+            (file) =>
+              !partial.restoredFiles.has(normalizeAbsolutePath(file)) &&
+              adapter.program.getSourceFile(file) !== undefined,
+          );
         return partial.context;
       }
+      recordBatchFallback();
       cache.fallback('partial-inventory-unqualified');
       input.queries.ids.clear();
     }
@@ -216,18 +222,38 @@ function observeChangedImporters(
   baseReads: EpochInputs,
   plan: BoundedObservationPlan,
 ):
-  | (ReturnType<typeof observeProgram> & { restoredFiles: ReadonlySet<string> })
+  | {
+      adapter?: NativeObservationAdapter;
+      context: NativeDependencyContext;
+      restoredFiles: ReadonlySet<string>;
+    }
   | undefined {
   const reads = new EpochInputs(cache.inputs);
   reads.append(baseReads);
   const result = reads.run(() => {
-    const { adapter, context } = observeProgram(
-      { ...input, observationRootNames: plan.observationRoots },
-      cache,
-    );
+    const observed =
+      plan.observationRoots.length > 0
+        ? observeProgram(
+            { ...input, observationRootNames: plan.observationRoots },
+            cache,
+          )
+        : undefined;
+    const { project } = input;
     const composed = composeNativeContext({
-      adapter,
-      observed: context,
+      adapter: observed?.adapter ?? {
+        options: input,
+        references: new Map(),
+        frontier: new NativeProgramFrontier(
+          project.coverageConfigPath ??
+            project.sourceConfigPath ??
+            project.configPath,
+          project.fileNames,
+          input.coverage,
+          project.declarationContextValidation,
+          nativeCompilerPathPolicy().key,
+        ),
+      },
+      observed: observed?.context,
       previous: storedContextFacts(
         input.context.id,
         plan.record,
@@ -237,7 +263,7 @@ function observeChangedImporters(
       readPreviousSyntax: (file) =>
         cache.previousFileSyntax(input.project, file),
     });
-    return composed && { ...composed, adapter };
+    return composed && { ...composed, adapter: observed?.adapter };
   });
   if (result === undefined) return undefined;
   reads.append(plan.priorDiscovery);

@@ -68,17 +68,20 @@ export function observeNativeReferenceMapping(
   };
 }
 
+export function noNativeReferences(): NativeReferenceObservation {
+  return {
+    state: 'observed',
+    javascriptReference: false,
+    canProveMissingReference: true,
+  };
+}
+
 export function observeNativeReference(
   program: ts.Program,
   target: string,
   compiler: typeof ts,
 ): NativeReferenceObservation {
-  if (!hasReferences(program))
-    return {
-      state: 'observed',
-      javascriptReference: false,
-      canProveMissingReference: true,
-    };
+  if (!hasReferences(program)) return noNativeReferences();
   const raw = readCompilerReference(program, target, compiler);
   return raw === null
     ? { state: 'unavailable', reason: 'reference-map-unavailable' }

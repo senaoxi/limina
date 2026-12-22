@@ -18,6 +18,12 @@ import { readMissingChildVersion } from './negative-probe';
 import type { VueInputTrace } from './vue-inputs';
 
 const scopes = new WeakMap<VueProjectSemanticIdentity, EpochInputs>();
+const pathOnlyKinds = new Set<AnalysisInput['kind']>([
+  'binding',
+  'directory-identity',
+  'realpath',
+  'file',
+]);
 const observedMethods = new Set([
   'readFile',
   'fileExists',
@@ -27,7 +33,7 @@ const observedMethods = new Set([
   'readDirectory',
 ]);
 function currentScope(identity: VueProjectSemanticIdentity): EpochInputs {
-  const inputs = scopes.get(identity) ?? new EpochInputs();
+  const inputs = scopes.get(identity)?.forCurrentBatch() ?? new EpochInputs();
   scopes.set(identity, inputs);
   return inputs;
 }
@@ -76,7 +82,7 @@ export function retainVueExecutionInputs(
   source: VueProjectSemanticIdentity,
   reused: VueProjectSemanticIdentity,
 ): void {
-  scopes.set(reused, vueExecutionInputs(source));
+  scopes.set(reused, vueExecutionInputs(source).forCurrentBatch());
 }
 
 export function appendVueExecutionInputs(
@@ -86,8 +92,8 @@ export function appendVueExecutionInputs(
   const observed = scopes.get(source);
   if (observed === undefined) return;
   const existing = scopes.get(reused);
-  if (existing === undefined) scopes.set(reused, observed);
-  else if (existing !== observed) existing.append(observed);
+  if (existing === undefined) scopes.set(reused, observed.forCurrentBatch());
+  else if (existing !== observed) currentScope(reused).append(observed);
 }
 
 /** Purposes keep separate semantic identities but execution must watch all
@@ -200,6 +206,7 @@ export function bindVueExecutionInputs(
         {
           path: input.path,
           key: dependency.inputId,
+          ...(pathOnlyKinds.has(input.kind) && { pathOnly: true }),
           ...dependencyRead(input, inputs),
         },
         replay,

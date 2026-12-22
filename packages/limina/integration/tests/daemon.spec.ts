@@ -108,6 +108,115 @@ function fixture() {
   return { root, file, run, status };
 }
 
+it.each([
+  ['false', '', 'LIMINA_DAEMON=false'],
+  ['auto', '', 'CI or CODEX_CI'],
+  ['true', '--require=node:path', 'preloads'],
+])(
+  'explains disabled automatic startup for LIMINA_DAEMON=%s and NODE_OPTIONS=%s',
+  async (preference, options, reason) => {
+    const { root } = fixture();
+    const result = await runLimina({
+      args: ['daemon', 'status', '--json'],
+      cwd: root,
+      env: { ...environment, LIMINA_DAEMON: preference, NODE_OPTIONS: options },
+      fixtureName: 'daemon',
+    });
+    expect(result.code, result.stderr).toBe(0);
+    const state = JSON.parse(result.stdout);
+    expect(state.running).toBe(false);
+    expect(state.guidance).toContain(reason);
+    expect(state.guidance).toContain('limina check');
+    expect(readOwner(endpoint(root))).toBeUndefined();
+  },
+);
+
+it('starts from a real client, hands off a valid binding on restart and leaves stopped workspaces alone', async () => {
+  const { root, file, run, status } = fixture();
+  for (const action of ['status', 'stop', 'restart']) {
+    expect(JSON.parse(await run('daemon', action, '--json'))).toMatchObject({
+      running: false,
+      guidance: expect.stringContaining('limina check'),
+    });
+    expect(readOwner(endpoint(root))).toBeUndefined();
+  }
+  await execute(root, ['daemon', 'start'], 1);
+  expect((await status()).running).toBe(false);
+  await run('graph', 'check');
+  const first = await status();
+  expect(first.lastBatch).toMatchObject({ status: 'committed', full: 1 });
+  const restarted = JSON.parse(await run('daemon', 'restart', '--json'));
+  expect(restarted.pid).not.toBe(first.pid);
+  expect(restarted.lastBatch).toMatchObject({ status: 'committed', full: 1 });
+  expect(readFileSync(file('calls'), 'utf8')).toBe('graph\n');
+  writeFileSync(file('limina.config.mjs'), 'export default {};');
+  const rejected = await runLimina({
+    args: ['daemon', 'restart', '--json'],
+    cwd: root,
+    env: environment,
+    fixtureName: 'daemon',
+  });
+  expect(rejected.code).toBe(1);
+  expect(JSON.parse(rejected.stderr)).toMatchObject({
+    code: 'reload-required',
+  });
+  expect((await status()).pid).toBe(restarted.pid);
+});
+
+it('reports failed batches once and retries every uncommitted change after a config-only repair', async () => {
+  const { root, file, status } = fixture();
+  const config = file('tsconfig.json');
+  const valid = readFileSync(config);
+  const run = async (expected: number) => {
+    const result = await runLimina({
+      cwd: root,
+      args: ['graph', 'check'],
+      env: { ...environment, LIMINA_DAEMON_PREWARM: 'false' },
+      fixtureName: 'daemon-failed-batch',
+    });
+    expect(result.code, result.stderr + result.stdout).toBe(expected);
+    if (expected)
+      expect((result.stderr + result.stdout).match(/TS1005/gu)).toHaveLength(1);
+    return status();
+  };
+  writeFileSync(config, '{ broken');
+  const initial = await run(1);
+  expect(initial.prewarm).toMatchObject({
+    attempts: 1,
+    failed: 1,
+    completed: 0,
+    pending: true,
+  });
+  writeFileSync(config, valid);
+  const first = await run(0);
+  expect(first.prewarm).toMatchObject({
+    completed: 1,
+    failed: 1,
+    enabled: false,
+  });
+  writeFileSync(file('src', 'index.ts'), 'export const value = 24;');
+  writeFileSync(config, '{ broken');
+  const failed = await run(1);
+  expect(failed.prewarm).toMatchObject({
+    completed: 1,
+    attempts: 3,
+    pending: true,
+    scheduled: false,
+    consumedThrough: first.prewarm.consumedThrough,
+    failed: 2,
+  });
+  expect(failed.lastBatch).toMatchObject({ status: 'failed', files: 2 });
+  writeFileSync(config, valid);
+  const repaired = await run(0);
+  expect(repaired.pid).toBe(initial.pid);
+  expect(repaired.lastBatch).toMatchObject({ status: 'committed', files: 2 });
+  expect(repaired.prewarm).toMatchObject({
+    completed: 2,
+    pending: false,
+    consumedThrough: repaired.journal.version,
+  });
+});
+
 it('prepares only the named build pipeline and publishes its own checker failures', async () => {
   const { root, file, run, status } = fixture();
   writeFileSync(
@@ -207,7 +316,7 @@ it('checks every revision in one server, with fresh config and independent issue
   await run('check');
   const first = await status();
   expect(first).toMatchObject({ running: true, requests: 1 });
-  expect(first.prewarm).toMatchObject({ enabled: true, completed: 0 });
+  expect(first.prewarm).toMatchObject({ enabled: true, completed: 1 });
   await run('check', '--profile');
   const profile = await readAnalysisProfile(file('.limina', 'profiles'));
   expect(profileMetric(profile, 'daemon.prepare.reused')).toBe(1);
@@ -349,9 +458,10 @@ it('reuses a read-only edit while keeping the physical baseline for the next wri
     expect(readFileSync(index)).toEqual(before);
     await run('check', '--profile-output', report('write-profile'));
     const writer = await readAnalysisProfile(report('write-profile'));
-    expect(profileMetric(writer, 'snapshot.session-candidate')).toBeGreaterThan(
-      0,
-    );
+    // The writer can stage the committed in-memory snapshot directly without
+    // reopening the resident candidate or repeating the graph preparation.
+    expect(profileMetric(writer, 'daemon.prepare.reused')).toBe(1);
+    expect(profileMetric(writer, 'snapshot.session-candidate')).toBe(0);
     expect(readFileSync(index).equals(before)).toBe(false);
     await run('check', '--profile-output', report('after-profile'));
     const after = await readAnalysisProfile(report('after-profile'));
@@ -743,6 +853,7 @@ it('prewarms after edits without writing outputs and reuses the prepared snapsho
     JSON.parse(await runPrewarm('daemon', 'status', '--json'));
 
   await runPrewarm('check');
+  const baseline = await getStatus();
   const manifestPath = file('.limina', 'manifest.json');
   const manifestBefore = readFileSync(manifestPath, 'utf8');
   const mtimeBefore = statSync(manifestPath).mtimeMs;
@@ -751,7 +862,10 @@ it('prewarms after edits without writing outputs and reuses the prepared snapsho
 
   let current = await getStatus();
   for (let attempt = 0; attempt < 50; attempt += 1) {
-    if (current.prewarm?.completed >= 1 && !current.prewarm.active) {
+    if (
+      current.prewarm?.completed > baseline.prewarm.completed &&
+      !current.prewarm.active
+    ) {
       break;
     }
     await new Promise((resolve) => setTimeout(resolve, 100));
@@ -760,7 +874,7 @@ it('prewarms after edits without writing outputs and reuses the prepared snapsho
   expect(current.prewarm).toMatchObject({
     enabled: true,
   });
-  expect(current.prewarm.completed).toBeGreaterThanOrEqual(1);
+  expect(current.prewarm.completed).toBeGreaterThan(baseline.prewarm.completed);
   expect(current.activeHandles).toBe(0);
   // Background prewarm must never mutate workspace outputs or re-evaluate user config JS.
   expect(readFileSync(manifestPath, 'utf8')).toBe(manifestBefore);
@@ -1085,6 +1199,7 @@ it('keeps fact reads local across import edits and rechecks policy when a depend
     "export { value_pkg_b } from '@verdict/pkg-b';\n",
   );
   const provider = file('packages', 'pkg-b', 'src', 'index.ts');
+  let precomputed = 0;
   const check = async (step: string, expected: number) => {
     const output = file('.limina', 'profiles', step);
     const result = await runLimina({
@@ -1099,10 +1214,21 @@ it('keeps fact reads local across import edits and rechecks policy when a depend
       profileMetric(profile, 'governance.source.facts.visited'),
       step,
     ).toBe(3);
+    const status = JSON.parse(
+      await execute(root, ['daemon', 'status', '--json']),
+    );
+    // Even with the idle timer disabled the foreground batch computes only
+    // the dirty rows. Governance must adopt these without collecting again.
+    expect(status.governance.precomputed - precomputed, step).toBe(expected);
+    precomputed = status.governance.precomputed;
     expect(
       profileMetric(profile, 'governance.source.facts.collected'),
       step,
-    ).toBe(expected);
+    ).toBe(0);
+    expect(
+      profileMetric(profile, 'governance.source.facts.adopted'),
+      step,
+    ).toBeGreaterThanOrEqual(expected);
     // graph:check consumes the slim derived topology graph instead of openFacts('graph'),
     // so only structural edge changes (initial / reference) re-evaluate projects.
     expect(profileMetric(profile, 'governance.graph.facts.visited'), step).toBe(
@@ -1140,6 +1266,17 @@ it('keeps fact reads local across import edits and rechecks policy when a depend
     { code: 'LIMINA_GRAPH_WORKSPACE_DEPENDENCY_UNDECLARED' },
     { code: 'LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED' },
   ]);
+  const cold = await runLimina({
+    cwd: root,
+    args: ['check', '--force'],
+    env: { ...environment, LIMINA_DAEMON: 'false' },
+    fixtureName: 'daemon-undeclared-cold',
+  });
+  expect(cold.code, cold.stderr + cold.stdout).toBe(1);
+  const coldSnapshot = JSON.parse(
+    readFileSync(file('.limina', 'check', 'last-run.json'), 'utf8'),
+  );
+  expect(snapshot.issues).toEqual(coldSnapshot.issues);
   const profile = await readAnalysisProfile(output);
   expect(profileMetric(profile, 'governance.source.import-policy.hit')).toBe(0);
   expect(profileMetric(profile, 'governance.source.dirty-projects')).toBe(3);

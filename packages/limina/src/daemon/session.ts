@@ -1,3 +1,4 @@
+import { digestFile } from '#utils/file-digest';
 import {
   isInsideNodeModules,
   isPathInsideDirectory,
@@ -15,7 +16,71 @@ import {
 import path from 'pathe';
 import { ChangeJournal, type WorkspaceChangeKind } from './change-journal';
 
+import {
+  areFileMetadataStampsEqual,
+  type FileMetadataStamp,
+  readFileMetadataStamp,
+} from './endpoint';
+
 type Invalidate = (file: string | undefined) => void;
+
+interface SourceIdentity {
+  readonly binding: string;
+  readonly hash: string;
+}
+
+function ordinaryIdentity(file: string): SourceIdentity | undefined {
+  if (
+    !/\.(?:tsx?|mts|cts|vue|astro|svelte)$/u.test(file) ||
+    /\.d\.(?:ts|mts|cts)$/u.test(file)
+  )
+    return undefined;
+  try {
+    const before = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!before?.isFile() || before.nlink !== 1n || !before.ino)
+      return undefined;
+    const { hash } = digestFile(file);
+    const after = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (
+      !after ||
+      after.dev !== before.dev ||
+      after.ino !== before.ino ||
+      after.mtimeNs !== before.mtimeNs ||
+      after.ctimeNs !== before.ctimeNs
+    )
+      return undefined;
+    return {
+      binding: [
+        before.dev,
+        before.ino,
+        before.birthtimeNs,
+        before.mode,
+        before.uid,
+        before.gid,
+      ].join('/'),
+      hash,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+class Subscriptions {
+  readonly shouldRefresh: boolean;
+  readonly newHints = new Set<string>();
+  lostCoverage = false;
+  isLookup?: (file: string) => boolean;
+  readonly observed = new Set<string>();
+  readonly sources = new Set<string>();
+  identities = new Map<string, SourceIdentity>();
+  readonly extendedDependents = new Map<string, Set<string>>();
+  readonly dependentBases = new Map<string, Set<string>>();
+  readonly required = new Set<string>();
+  sourceDirectories = new Set<string>();
+  constructor(shouldRefresh = false) {
+    this.shouldRefresh = shouldRefresh;
+  }
+}
 
 interface DirectoryWatch {
   readonly watcher: FSWatcher;
@@ -24,12 +89,10 @@ interface DirectoryWatch {
 }
 
 const optionalLimit = 512;
-const ignoredDirectories = new Set([
-  '.git',
-  '.limina',
-  '.tsbuild',
-  'node_modules',
-]);
+const ignoredChanges = new Set(['.git', '.limina', '.tsbuild']);
+// Avoid recursive watches in installed dependencies while retaining explicit
+// notifications about external evidence in the change journal.
+const ignoredDirectories = new Set([...ignoredChanges, 'node_modules']);
 const extensions = new Set([
   '.astro',
   '.cjs',
@@ -53,14 +116,17 @@ const extensions = new Set([
 export class WorkspaceSession {
   readonly #directories = new Map<string, DirectoryWatch>();
   readonly #onInvalidate?: Invalidate;
-  readonly #observed = new Set<string>();
-  readonly #sources = new Set<string>();
-  readonly #extendedDependents = new Map<string, Set<string>>();
-  readonly #dependentBases = new Map<string, Set<string>>();
-  #sourceDirectories = new Set<string>();
+  #current = new Subscriptions();
+  #draft?: Subscriptions;
+  #root?: string;
+  #clientInputs = new Set<string>();
+  readonly #latest = new Map<string, SourceIdentity | undefined>();
+  #lastStructuralChange = 0;
   #closed = false;
   #degraded = false;
   #limited = false;
+  #incomplete = false;
+  readonly #unwatched = new Map<string, FileMetadataStamp>();
   // An FSWatcher outlives its subscribing request. Create it in the session's
   // async context so it cannot pin a client's config, socket or analysis scopes.
   readonly #inSession = AsyncLocalStorage.snapshot();
@@ -74,8 +140,13 @@ export class WorkspaceSession {
     );
   }
 
+  get #writing(): Subscriptions {
+    return this.#draft ?? this.#current;
+  }
+
   #watch(directory: string, isRequired = false, origin?: string): void {
-    if (this.#closed) return;
+    if (this.#closed || isInsideNodeModules(directory)) return;
+    if (isRequired) this.#writing.required.add(directory);
     const current = this.#directories.get(directory);
     if (current) {
       current.isRequired ||= isRequired;
@@ -108,10 +179,13 @@ export class WorkspaceSession {
       watcher.once('error', () => {
         if (this.#directories.get(directory)?.watcher !== watcher) return;
         this.#unwatch(directory);
+        if (this.#draft) this.#draft.lostCoverage = true;
         this.#degraded = true;
         this.recordChange(undefined, 'unknown');
       });
       this.#directories.set(directory, { watcher, isRequired, origin });
+      if (!isRequired && !origin) this.#draft?.newHints.add(directory);
+      this.#unwatched.delete(directory);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       // A missing lookup candidate has no directory to watch yet. Track its
@@ -121,6 +195,7 @@ export class WorkspaceSession {
         if (parent !== directory) this.#watch(parent, isRequired);
         return;
       }
+      if (this.#draft) this.#draft.lostCoverage = true;
       if (!this.#degraded) {
         // Observation can be installed while a new cache row is being linked.
         // Mark the gap without re-entering the cache during insertion.
@@ -159,22 +234,27 @@ export class WorkspaceSession {
       this.recordChange(file, entry ? 'created' : 'deleted');
       return;
     }
-    this.recordChange(file, 'unknown');
+    this.recordChange(
+      file,
+      entry === undefined || entry.isDirectory() ? 'directory' : 'unknown',
+    );
     if (!entry?.isDirectory()) return;
     for (const directory of restore) this.#watch(directory, true);
-    const origin = this.#sourceDirectories.has(parent)
-      ? parent
-      : this.#directories.get(parent)?.origin;
+    const origin =
+      this.#current.sourceDirectories.has(parent) ||
+      this.#draft?.sourceDirectories.has(parent)
+        ? parent
+        : this.#directories.get(parent)?.origin;
     if (origin && !ignoredDirectories.has(path.basename(file))) {
       this.#discover(file, origin);
     }
   }
 
-  #discover(directory: string, origin: string): void {
+  #discover(directory: string, origin: string, shouldNotify = true): void {
     // A directory rename already marked the journal incomplete. Bound both
     // new handles and synchronous work, even for a single huge directory.
     const pending = [directory];
-    let remaining = optionalLimit;
+    let remaining = shouldNotify ? optionalLimit : optionalLimit * 64;
     while (pending.length > 0) {
       const current = pending.pop()!;
       try {
@@ -185,7 +265,8 @@ export class WorkspaceSession {
         )
           continue;
         this.#watch(current, false, origin);
-        if (!this.#directories.has(current)) return;
+        if (!this.#directories.has(current))
+          this.#unwatched.set(current, readFileMetadataStamp(current, false));
         const after = lstatSync(current, { throwIfNoEntry: false });
         if (
           !after?.isDirectory() ||
@@ -204,6 +285,7 @@ export class WorkspaceSession {
           ) {
             if (remaining === 0) {
               this.#limited = true;
+              this.#incomplete = true;
               return;
             }
             remaining--;
@@ -211,28 +293,42 @@ export class WorkspaceSession {
             const child = path.join(current, entry.name);
             if (entry.isDirectory() && !ignoredDirectories.has(entry.name))
               pending.push(child);
-            else if (entry.isFile()) this.recordChange(child, 'created');
+            else if (shouldNotify && entry.isFile())
+              this.recordChange(child, 'created');
           }
         } finally {
           entries.closeSync();
         }
       } catch {
         this.#unwatch(current);
-        this.#degraded = true;
-        this.recordChange(undefined, 'unknown');
+        if (this.#draft) this.#draft.lostCoverage = true;
+        if (!this.#degraded) {
+          this.#degraded = true;
+          this.recordChange(undefined, 'unknown');
+        }
         return;
       }
     }
   }
 
   #isRelevant(file: string, kind: WorkspaceChangeKind): boolean {
-    if (this.#observed.has(file) || this.#sources.has(file)) return true;
+    if (
+      this.#current.observed.has(file) ||
+      this.#current.sources.has(file) ||
+      this.#draft?.observed.has(file) ||
+      this.#draft?.sources.has(file)
+    )
+      return true;
     const segments = new Set(file.split('/'));
-    if (segments.has('.git') || segments.has('.limina')) return false;
+    if (
+      !ignoredChanges.isDisjointFrom(segments) ||
+      path.basename(file) === 'node_modules'
+    )
+      return false;
     // A rename can refer to a directory. Do not mistake a profile directory
     // under an optional ancestor for a JSON file or Knip's scratch directory
     // for a new source root. Explicitly observed inputs won above.
-    if (kind === 'unknown') {
+    if (kind === 'unknown' || kind === 'directory') {
       const parent = this.#directories.get(path.dirname(file));
       return (
         (parent?.isRequired || parent?.origin !== undefined) &&
@@ -242,44 +338,187 @@ export class WorkspaceSession {
     return (
       (kind === 'deleted' &&
         this.#directories.get(file)?.isRequired === true) ||
-      extensions.has(path.extname(file).toLowerCase())
+      extensions.has(path.extname(file).toLowerCase()) ||
+      Boolean(this.#current.isLookup?.(file)) ||
+      Boolean(this.#draft?.isLookup?.(file))
     );
   }
 
+  // Install hints before the first discovery, including empty directories.
+  // Existing entries belong to the baseline. Only a later rename emits them.
+  observeWorkspace(root: string, clientInputs: Iterable<string> = []): void {
+    this.#clientInputs = new Set(clientInputs);
+    if (this.#closed) return;
+    if (this.#root === root) {
+      if (this.#incomplete || this.#degraded || this.discoveryChanged()) {
+        this.recordChange(undefined, 'unknown');
+      }
+      return;
+    }
+    this.#root = root;
+    this.#watch(root, true, root);
+    this.#discover(root, root, false);
+  }
+
+  // A missing optional handle must not make a previously empty directory
+  // invisible. Recheck just those directories at admission and publication.
+  discoveryChanged(): boolean {
+    for (const [directory, stamp] of this.#unwatched) {
+      if (
+        !areFileMetadataStampsEqual(
+          stamp,
+          readFileMetadataStamp(directory, false),
+        )
+      )
+        return true;
+    }
+    return false;
+  }
+
+  observeLookups(
+    paths: Iterable<ReadonlySet<string>>,
+    key: (file: string) => string,
+  ): void {
+    const sets = Array.from(paths);
+    this.#writing.isLookup = (file) => {
+      const candidate = key(file);
+      return sets.some((set) => set.has(candidate));
+    };
+  }
+
+  beginBatch(shouldRefresh = false): { commit(): void; discard(): void } {
+    if (this.#draft) throw new Error('Concurrent workspace analysis.');
+    const draft = new Subscriptions(shouldRefresh);
+    this.#draft = draft;
+    if (
+      shouldRefresh &&
+      this.#root &&
+      (this.#incomplete || this.#unwatched.size > 0 || this.#degraded)
+    ) {
+      this.#unwatched.clear();
+      this.#incomplete = false;
+      this.#watch(this.#root, true, this.#root);
+      this.#discover(this.#root, this.#root, false);
+    }
+    const finish = (shouldCommit: boolean) => {
+      if (this.#draft !== draft) return;
+      this.#draft = undefined;
+      if (shouldCommit) {
+        this.#current = draft;
+        this.#latest.clear();
+        // Do not re-emit the same gap while a watch keeps failing. Only a
+        // committed scan with working handles can restore full coverage.
+        if (shouldRefresh && this.#root && !draft.lostCoverage)
+          this.#degraded = false;
+      }
+      const { required, sourceDirectories } = this.#current;
+      for (const [directory, item] of this.#directories) {
+        if (!item.isRequired && !item.origin) {
+          if (!shouldCommit && draft.newHints.has(directory))
+            this.#unwatch(directory);
+          continue;
+        }
+        item.isRequired = required.has(directory) || directory === this.#root;
+        if (
+          item.origin &&
+          item.origin !== this.#root &&
+          !sourceDirectories.has(item.origin)
+        )
+          item.origin = undefined;
+        if (!item.isRequired && !item.origin) this.#unwatch(directory);
+      }
+      draft.newHints.clear();
+    };
+    return { commit: () => finish(true), discard: () => finish(false) };
+  }
+
+  batchChanges(
+    version: number,
+  ): ReturnType<ChangeJournal['batchSince']> & { contentOnly: boolean } {
+    const changes = this.changes.batchSince(version);
+    return {
+      ...changes,
+      contentOnly:
+        !changes.overflow &&
+        version >= this.#lastStructuralChange &&
+        changes.files.every(
+          (file) =>
+            this.#current.identities.has(file) && this.#latest.has(file),
+        ),
+    };
+  }
+
   recordChange(
-    file: string | undefined,
+    input: string | undefined,
     kind: WorkspaceChangeKind = 'updated',
   ): void {
     if (this.#closed) return;
+    const file = input === undefined ? undefined : normalizeAbsolutePath(input);
     if (file === undefined) {
       this.cache.clear();
       this.changes.record(undefined, 'unknown');
     } else {
-      const normalized = normalizeAbsolutePath(file);
+      if (
+        this.#clientInputs.has(file) &&
+        !this.#current.sources.has(file) &&
+        !this.#current.observed.has(file) &&
+        !this.#draft?.observed.has(file)
+      )
+        return;
       const isRelevant = this.#isRelevant(file, kind);
+      const known = this.#current.identities.get(file);
+      let isContentOnly = false;
+      if (
+        known &&
+        kind !== 'unknown' &&
+        kind !== 'directory' &&
+        !this.#writing.observed.has(file)
+      ) {
+        const prior = this.#latest.has(file) ? this.#latest.get(file) : known;
+        const next = kind === 'deleted' ? undefined : ordinaryIdentity(file);
+        if (next && next.binding === prior?.binding && next.hash === prior.hash)
+          return;
+        isContentOnly =
+          next !== undefined &&
+          next.binding === known.binding &&
+          prior?.binding === known.binding &&
+          kind !== 'deleted';
+        this.#latest.set(file, next);
+      }
       this.cache.invalidate(file, isRelevant);
       if (!isRelevant) return;
       this.changes.record(
         file,
         kind,
-        this.#observed.has(file) || this.#sources.has(file),
+        this.#current.observed.has(file) || this.#current.sources.has(file),
       );
-      const dependents = this.#extendedDependents.get(normalized);
-      if (dependents !== undefined) {
-        for (const dependent of dependents) {
-          this.cache.invalidate(dependent, true);
-          this.changes.record(dependent, 'updated', true);
-        }
+      if (!isContentOnly) this.#lastStructuralChange = this.changes.version;
+      const dependents = new Set(this.#current.extendedDependents.get(file));
+      const added = this.#draft?.extendedDependents.get(file) ?? [];
+      for (const dependent of added) dependents.add(dependent);
+      for (const dependent of dependents) {
+        this.cache.invalidate(dependent, true);
+        this.changes.record(dependent, 'updated', true);
       }
     }
     this.#onInvalidate?.(file);
   }
 
+  matchesOrdinarySource(file: string): boolean {
+    const expected = this.#writing.identities.get(file);
+    if (!expected) return false;
+    const current = ordinaryIdentity(file);
+    return (
+      current?.binding === expected.binding && current.hash === expected.hash
+    );
+  }
+
   observePaths(files: Iterable<string>): void {
     if (this.#closed) return;
     for (const file of files) {
-      this.#sources.delete(file);
-      this.#observed.add(file);
+      this.#writing.sources.delete(file);
+      this.#writing.identities.delete(file);
+      this.#writing.observed.add(file);
       this.#watch(path.dirname(file), true);
     }
   }
@@ -298,27 +537,27 @@ export class WorkspaceSession {
   ): void {
     if (this.#closed) return;
     const dependent = normalizeAbsolutePath(dependentConfig);
-    const previousBases = this.#dependentBases.get(dependent);
+    const previousBases = this.#writing.dependentBases.get(dependent);
     if (previousBases !== undefined) {
       for (const base of previousBases) {
-        const dependents = this.#extendedDependents.get(base);
+        const dependents = this.#writing.extendedDependents.get(base);
         dependents?.delete(dependent);
         if (dependents !== undefined && dependents.size === 0) {
-          this.#extendedDependents.delete(base);
+          this.#writing.extendedDependents.delete(base);
         }
       }
-      this.#dependentBases.delete(dependent);
+      this.#writing.dependentBases.delete(dependent);
     }
     const nextBases = new Set<string>();
     const link = (basePath: string) => {
       if (basePath === dependent) return;
       nextBases.add(basePath);
       const dependents =
-        this.#extendedDependents.get(basePath) ?? new Set<string>();
+        this.#writing.extendedDependents.get(basePath) ?? new Set<string>();
       dependents.add(dependent);
-      this.#extendedDependents.set(basePath, dependents);
-      this.#sources.delete(basePath);
-      this.#observed.add(basePath);
+      this.#writing.extendedDependents.set(basePath, dependents);
+      this.#writing.sources.delete(basePath);
+      this.#writing.observed.add(basePath);
       this.#watch(path.dirname(basePath), true);
     };
     for (const rawFile of extendedFiles) {
@@ -348,14 +587,15 @@ export class WorkspaceSession {
       link(missing);
     }
     if (nextBases.size > 0) {
-      this.#dependentBases.set(dependent, nextBases);
+      this.#writing.dependentBases.set(dependent, nextBases);
     }
   }
 
   getExtendedDependents(baseConfig: string): readonly string[] {
     return [
-      ...(this.#extendedDependents.get(normalizeAbsolutePath(baseConfig)) ??
-        []),
+      ...(this.#current.extendedDependents.get(
+        normalizeAbsolutePath(baseConfig),
+      ) ?? []),
     ];
   }
 
@@ -372,11 +612,13 @@ export class WorkspaceSession {
     if (this.#closed) return;
     for (const { watcher } of this.#directories.values()) watcher.close();
     this.#directories.clear();
-    this.#observed.clear();
-    this.#sources.clear();
-    this.#sourceDirectories.clear();
-    this.#extendedDependents.clear();
-    this.#dependentBases.clear();
+    this.#draft = undefined;
+    this.#current = new Subscriptions();
+    this.#root = undefined;
+    this.#clientInputs.clear();
+    this.#unwatched.clear();
+    this.#incomplete = false;
+    this.#latest.clear();
     this.#degraded = false;
     this.#limited = false;
     this.cache.clear();
@@ -387,10 +629,22 @@ export class WorkspaceSession {
     if (this.#closed) return;
     // Only the current graph's workspace parents can authorize discovery.
     // Config dependencies outside this scope keep their own explicit watches.
-    this.#sources.clear();
+    const priorIdentities = this.#writing.identities;
+    this.#writing.sources.clear();
+    this.#writing.identities = new Map();
     const directories = new Set<string>();
     for (const file of files) {
-      if (!this.#observed.has(file)) this.#sources.add(file);
+      if (!this.#writing.observed.has(file)) {
+        this.#writing.sources.add(file);
+        const identity = this.#writing.shouldRefresh
+          ? ordinaryIdentity(file)
+          : this.#latest.has(file)
+            ? this.#latest.get(file)
+            : ((this.#draft ? this.#current.identities : priorIdentities).get(
+                file,
+              ) ?? ordinaryIdentity(file));
+        if (identity) this.#writing.identities.set(file, identity);
+      }
       const directory = path.dirname(file);
       this.#watch(directory, true);
       if (
@@ -403,8 +657,10 @@ export class WorkspaceSession {
         directories.add(directory);
       }
     }
-    const vacated = this.#sourceDirectories.difference(directories);
-    this.#sourceDirectories = directories;
+    const vacated = this.#writing.sourceDirectories.difference(directories);
+    this.#writing.sourceDirectories = directories;
+    if (this.#draft) return;
+    this.#latest.clear();
     for (const [directory, item] of this.#directories) {
       // A move can lose the old name's event. Only a shrinking graph needs
       // to revisit vacated parents and optional descendants on disk.
@@ -427,7 +683,12 @@ export class WorkspaceSession {
           continue;
         }
       }
-      if (!item.origin || directories.has(item.origin)) continue;
+      if (
+        !item.origin ||
+        directories.has(item.origin) ||
+        item.origin === this.#root
+      )
+        continue;
       if (item.isRequired) item.origin = undefined;
       else this.#unwatch(directory);
     }
@@ -441,11 +702,13 @@ export class WorkspaceSession {
     this.#closed = true;
     for (const { watcher } of this.#directories.values()) watcher.close();
     this.#directories.clear();
-    this.#observed.clear();
-    this.#sources.clear();
-    this.#sourceDirectories.clear();
-    this.#extendedDependents.clear();
-    this.#dependentBases.clear();
+    this.#draft = undefined;
+    this.#current = new Subscriptions();
+    this.#root = undefined;
+    this.#clientInputs.clear();
+    this.#unwatched.clear();
+    this.#incomplete = false;
+    this.#latest.clear();
     this.cache.clear();
   }
   status(): Record<string, unknown> {
@@ -456,7 +719,7 @@ export class WorkspaceSession {
         directories: this.#directories.size,
         degraded: this.#degraded,
         limited: this.#limited,
-        observedFiles: this.#observed.size + this.#sources.size,
+        observedFiles: this.#current.observed.size + this.#current.sources.size,
       },
     };
   }

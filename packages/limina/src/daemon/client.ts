@@ -3,14 +3,17 @@ import { spawn } from 'node:child_process';
 import { createConnection } from 'node:net';
 import path from 'pathe';
 import { currentProfile } from '../application/analysis/observability';
+import { daemonDisabledReason } from '../cli/daemon-policy';
 import { executeGovernance } from '../cli/governance';
 import type { CommandResult, GovernanceCommand } from '../cli/invocation';
 import { publishVerdict } from '../governance/verdict-store';
+import { planPipelineSubscriptions } from '../pipeline/steps';
 import {
   ConfigObservation,
   prepareDaemonConfigTransfer,
 } from '../preflight/config-observation';
 import {
+  DaemonComputeDisconnectedError,
   DaemonGovernanceAbortedError,
   type DaemonSessionContext,
   withDaemonSession,
@@ -38,7 +41,12 @@ import {
   readOwner,
 } from './endpoint';
 import { lastExit } from './exit';
-import { type Control, messages, send } from './protocol';
+import {
+  type BindWorkspaceRequest,
+  type Control,
+  messages,
+  send,
+} from './protocol';
 
 function start(
   location: Endpoint,
@@ -117,9 +125,14 @@ async function connect(
   try {
     const input = messages(socket);
     send(socket, {
-      runtime: operation === 'compute' ? clientRuntimeHello() : undefined,
+      runtime:
+        operation === 'compute' || operation === 'restart'
+          ? clientRuntimeHello()
+          : undefined,
       caller:
-        operation === 'compute' ? callerIdentity(location.root) : undefined,
+        operation === 'compute' || operation === 'restart'
+          ? callerIdentity(location.root)
+          : undefined,
       canShareCwd,
       kind: 'hello',
       operation,
@@ -128,12 +141,22 @@ async function connect(
     });
     const response = (await input.next()).value;
     if (!response) throw new EndpointFailure('handshake', 'disconnected');
-    if (response.kind === 'busy' || response.kind === 'caller-environment')
-      throw new EndpointFailure('handshake', response.kind);
+    switch (response.kind) {
+      case 'busy':
+      case 'caller-environment':
+      case 'reload-required': {
+        throw new EndpointFailure('handshake', response.kind);
+      }
+    }
     if (
       operation === 'compute'
         ? response.kind !== 'ready' && response.kind !== 'incompatible'
-        : response.kind !== (operation === 'stop' ? 'stopped' : 'status')
+        : response.kind !==
+          (operation === 'stop'
+            ? 'stopped'
+            : operation === 'restart'
+              ? 'restart-binding'
+              : 'status')
     )
       throw new EndpointFailure('handshake', 'incompatible');
     return { input, response, socket };
@@ -162,28 +185,61 @@ async function ready(location: Endpoint, canShareCwd = false) {
   throw new EndpointFailure('handshake', 'incompatible');
 }
 
+async function restart(
+  location: Endpoint,
+  request: BindWorkspaceRequest,
+): Promise<void> {
+  // Only the live owner can issue a handoff. Start through the normal client
+  // and endpoint lease, then qualify the transferred data in the new process.
+  const connection = await ready(location);
+  const client = new DaemonComputeClient(
+    connection.socket,
+    connection.input,
+    new AbortController().signal,
+  );
+  try {
+    await client.acquire();
+    await client.bindWorkspace(request);
+    await client.endCommand(false);
+  } finally {
+    client.close();
+  }
+}
+
 export async function manage(
   root: string,
   action: string,
   isJson: boolean,
 ): Promise<void> {
-  if (action !== 'start' && action !== 'status' && action !== 'stop')
-    throw new Error('Expected daemon start, status or stop.');
+  const guidance = [
+    daemonDisabledReason(),
+    'Run an eligible command such as limina check to start the daemon automatically.',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  if (action !== 'restart' && action !== 'status' && action !== 'stop')
+    throw new Error(`Expected daemon status, stop or restart. ${guidance}`);
   let location: Endpoint;
   let response;
   try {
-    location = endpoint(root, action === 'start');
-    if (action === 'start') {
-      const connection = await ready(location);
-      connection.socket.destroy();
-    }
+    location = endpoint(root, false);
     const connection = await connect(
       location,
-      action === 'stop' ? 'stop' : 'status',
+      action,
       Date.now() + handshakeTimeoutMs,
     );
     connection?.socket.destroy();
     response = connection?.response;
+    if (response?.kind === 'restart-binding') {
+      await restart(location, response.request);
+      const current = await connect(
+        location,
+        'status',
+        Date.now() + handshakeTimeoutMs,
+      );
+      current?.socket.destroy();
+      response = current?.response;
+    }
   } catch (error) {
     const failure = endpointFailure('connect', error);
     if (!isJson) throw failure;
@@ -194,16 +250,22 @@ export async function manage(
   const status =
     response?.kind === 'status'
       ? response.status
-      : { lastExit: lastExit(location), root: location.root, running: false };
+      : {
+          lastExit: lastExit(location),
+          root: location.root,
+          running: false,
+          ...(response?.kind !== 'stopped' && { guidance }),
+        };
   if (isJson) process.stdout.write(`${JSON.stringify(status)}\n`);
-  else {
+  else if (status.running)
     process.stdout.write(
-      status.running
-        ? `Limina daemon running\n${JSON.stringify(status, null, 2)}\n`
-        : action === 'status' && status.lastExit
-          ? `Limina daemon stopped\n${JSON.stringify(status.lastExit, null, 2)}\n`
-          : 'Limina daemon stopped\n',
+      `Limina daemon running\n${JSON.stringify(status, null, 2)}\n`,
     );
+  else {
+    process.stdout.write('Limina daemon stopped\n');
+    if (action === 'status' && status.lastExit)
+      process.stdout.write(`${JSON.stringify(status.lastExit, null, 2)}\n`);
+    if (status.guidance) process.stdout.write(`${guidance}\n`);
   }
 }
 
@@ -279,6 +341,12 @@ export async function dispatch(options: {
     const queuedAt = performance.now();
     try {
       await client.acquire();
+      profile?.metric(
+        'daemon.queue',
+        ['invocation'],
+        'us',
+        Math.round((performance.now() - queuedAt) * 1000),
+      );
       isAdmitted = true;
       try {
         observation.assertStable();
@@ -288,24 +356,37 @@ export async function dispatch(options: {
           'configuration-changed',
         );
       }
-      await client.bindWorkspace({
+      const capabilities =
+        command.name === 'check'
+          ? planPipelineSubscriptions(config, command.pipeline)
+          : undefined;
+      const requiresGraph =
+        capabilities?.requiresSemanticFacts ??
+        !(command.name === 'graph' && command.action === 'export');
+      const bound = await client.bindWorkspace({
+        checkPipeline: command.name === 'check',
+        analysis: requiresGraph
+          ? {
+              force: session.force,
+              profile: session.profile,
+              subscriptionCapabilities:
+                capabilities?.capabilities ??
+                commandCapabilitiesForPrepare(command),
+            }
+          : undefined,
         config: data,
         configHash: transfer.configHash,
         regions: config.regions,
         rootDir: config.rootDir,
       });
+      replayDaemonProfileTelemetry(profile, bound.telemetry);
     } catch (error) {
       client.governanceSignal.throwIfAborted();
-      if (error instanceof DaemonGovernanceAbortedError) throw error;
+      if (isAdmitted && !(error instanceof DaemonComputeDisconnectedError))
+        throw error;
       client.close();
       return local(endpointFailure('queue', error));
     }
-    profile?.metric(
-      'daemon.queue',
-      ['invocation'],
-      'us',
-      Math.round((performance.now() - queuedAt) * 1000),
-    );
     const result = await withDaemonSession(session, () =>
       executeGovernance(command, config, client.governanceSignal, structured),
     );

@@ -3,6 +3,7 @@ import {
   type ResolvedToolchainObservation,
   subscribeToolchainResolved,
 } from '#utils/toolchain-observation';
+import { createHash } from 'node:crypto';
 import { lstatSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -247,6 +248,14 @@ export class DaemonRuntimeMonitor {
         addConfigPath(this.#configEntries, resolution.requestBinding.path);
       }
     }
+  }
+
+  configClosureVersion(): string {
+    const entries = JSON.stringify(
+      this.#configEntries.values().toArray(),
+      (_key, value) => (typeof value === 'bigint' ? String(value) : value),
+    );
+    return createHash('sha256').update(entries).digest('hex');
   }
 
   refreshConfigClosure(): void {

@@ -40,7 +40,7 @@ export function createLiminaCli(): ReturnType<typeof cac> {
     .command('mcp', 'Serve workspace governance tools over MCP stdio')
     .action(async (flags) => (await import('../mcp/server')).serveMcp(flags));
   cli
-    .command('daemon <action>', 'Start, inspect or stop the workspace daemon')
+    .command('daemon <action>', 'Inspect, stop or restart the workspace daemon')
     .option('--json', 'Print machine-readable daemon status')
     .action(async (action, flags) =>
       (await import('../daemon/commands')).runDaemonAction(action, flags),

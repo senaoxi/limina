@@ -144,6 +144,8 @@
 
 **跨请求有效性**。只有已脱离请求的证据可以跨请求保留。下次使用前要重新核对配置、订阅、项目边界和物理输入。每份[事实清单](../../../packages/limina/src/daemon/fact-manifest.ts)只属于一个连接、活跃快照和治理域。项目签名可以缩小采集和传输范围。客户端核对磁盘裁决并决定是否启动工具。只有全部依赖版本与已发布的成功记录一致，且统计摘要足以还原结果时，Daemon 才能跳过该治理点对指定目标的检查。[发布校验](./lifecycle.md#工作区-daemon)阻止旧写入方覆盖较新的裁决。
 
+**批次原子提交**。[Daemon 解析](./lifecycle.md#工作区-daemon)仅在整批项目结果和订阅均通过复核后推进已提交的事件版本。准备期间有新编辑时整批放弃候选结果，失败时保留全部未提交变更。命令执行后沿用原有的中止与发布规则。内存提交不授予磁盘发布权限，也不能证明 Checker 检查通过。
+
 **持久化分析有效性**：native importer 复用绑定事实版本、query coverage 和共享环境证据。完整 clean DTO 还在创建 Program 前校验当前 roots／admission、importer scope／mode 输入、lock 信任、本地 typeRoots 、namespace 级有效 `configVersion` 门及完整的逐文件 `configModules` 门；独立 CLI 进程之间，已知配置模块、原始解析边、绑定和已观测 loader 输出摘要必须匹配，mtime 相等信任旧 hash，mtime 不同按单文件 hash fallback。实际模块和显式声明文件共用同一证据门。未执行的动态导入不使配置失去资格；真实 incomplete 证据总触发冷分析，包括原因移除后的首次 complete 调用。严格调用内漂移仍终止执行，不重放命令。Preflight 访问策略可以关闭持久化恢复及发布，但不能关闭调用内有效性保护；调用者的读写／只读权限和 force 均不能覆盖公开配置的禁用策略。冷／dirty 分析建立当前有资格的支撑闭包；失效的 Native context 创建新的物理 Bounded Program。其他事实仍有效且取得资格时可缩小观察入口，完整有效的 context 可直接恢复。每次准备依据本轮输入事实、Checker 选择和经过校验的暂存引用建立图及产物权限。仅分析 epoch 的重试不能重放已完成命令。见[持久化缓存生命周期](./lifecycle.md#原生持久化分析缓存)及其回归证据。
 
 **恢复与执行重放守卫**：[Vue 完整图测试](../../../packages/limina/src/__tests__/vue-analysis-cache.spec.ts)保留合法跨项目引用并拒绝一致伪造；[输入重放测试](../../../packages/limina/src/__tests__/execution-input-replay.spec.ts)只允许未变只读阶段内复用观察及同轮祖先绑定，保留真实副作用边界的新一轮内容／绑定漂移检查与每个作用域独立的输出例外。边界由[执行准入生命周期](./lifecycle.md#受管-checker-的执行准入)定义。

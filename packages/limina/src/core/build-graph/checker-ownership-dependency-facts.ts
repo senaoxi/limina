@@ -6,6 +6,7 @@ import { workflowMode } from '#utils/workflow-mode';
 import { setImmediate } from 'node:timers/promises';
 import { currentProfile } from '../../application/analysis/observability';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
+import { activeProjectBatch } from '../analysis-cache/batch-observation';
 import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import { EpochInputReplay } from '../analysis-cache/epoch-inputs';
 import { canProject } from '../analysis-cache/resident-projection';
@@ -190,6 +191,8 @@ async function collectAllProjectFacts(
       ? undefined
       : (caches.analysisCache?.configReads.replay() ?? new EpochInputReplay());
   const shouldProject = canProject(caches.analysisCache);
+  const batch = activeProjectBatch();
+  batch?.plan(options.discovery, caches.analysisCache);
   const schedule = projectSchedule(options, configs, Boolean(handoff));
   const pending = new Map<string, () => ProjectFacts>();
   const ready = new Map<string, ProjectFacts>();
@@ -216,7 +219,8 @@ async function collectAllProjectFacts(
       const current =
         state.semanticAuthority.kind === 'locked' &&
         state.semanticAuthorityUnavailable === undefined &&
-        (verifiedHandoff || !schedule.dirty.has(configPath))
+        (verifiedHandoff ||
+          (!schedule.dirty.has(configPath) && !batch?.requiresWork(configPath)))
           ? selectLockedProject(projectOptions(input), verifiedHandoff)
           : undefined;
       if (current) {
@@ -249,6 +253,12 @@ async function collectAllProjectFacts(
         }),
       );
     }
+    if (!(batch && ready.has(configPath))) {
+      continue;
+    }
+
+    await setImmediate();
+    requestSignal()?.throwIfAborted();
   }
   const observer = currentProfile();
   observer?.metric(
@@ -262,7 +272,12 @@ async function collectAllProjectFacts(
     const run = pending.get(configPath);
     if (!run) continue;
     ready.set(configPath, run());
+    batch?.collected(configPath);
     if (workflowMode() !== 'active') continue;
+    await setImmediate();
+    requestSignal()?.throwIfAborted();
+  }
+  if (batch && configs.length === 0) {
     await setImmediate();
     requestSignal()?.throwIfAborted();
   }
