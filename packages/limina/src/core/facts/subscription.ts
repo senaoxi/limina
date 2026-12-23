@@ -28,15 +28,11 @@ export type GovernanceRuleId =
   | GraphRuleId
   | 'source:routes'
   | 'source:tsconfig-scope'
-  | 'source:tsconfig-overlap'
   | 'source:import-policy'
   | 'source:project-ownership'
   | 'source:import-authority'
   | 'source:knip'
-  | 'proof:expected-source-files'
-  | 'proof:project-routes'
-  | 'proof:checker-targets'
-  | 'proof:allowlist'
+  | 'proof:ancestor-entry'
   | 'proof:source-coverage'
   | 'dependency-graph:export'
   | 'package:boundary'
@@ -192,8 +188,8 @@ export const BUILTIN_CAPABILITY_SUBSCRIPTIONS: Readonly<
   },
   'proof:check': {
     capability: 'proof:check',
-    products: ['workspace', 'config', 'membership', 'ownership', 'graph'],
-    requiresSemanticFacts: true,
+    products: ['workspace', 'config', 'membership'],
+    requiresSemanticFacts: false,
   },
   'checker:build': {
     capability: 'checker:build',
@@ -272,12 +268,6 @@ export const BUILTIN_RULE_SUBSCRIPTIONS: Readonly<
     requiresSemanticFacts: true,
     rule: 'source:tsconfig-scope',
   },
-  'source:tsconfig-overlap': {
-    capability: 'source:check',
-    products: ['workspace', 'config', 'membership', 'ownership'],
-    requiresSemanticFacts: true,
-    rule: 'source:tsconfig-overlap',
-  },
   'source:import-policy': {
     capability: 'source:check',
     products: ['workspace', 'config', 'ownership'],
@@ -312,34 +302,16 @@ export const BUILTIN_RULE_SUBSCRIPTIONS: Readonly<
     requiresSemanticFacts: true,
     rule: 'source:knip',
   },
-  'proof:expected-source-files': {
+  'proof:ancestor-entry': {
     capability: 'proof:check',
-    products: ['workspace'],
+    products: ['workspace', 'config', 'membership'],
     requiresSemanticFacts: false,
-    rule: 'proof:expected-source-files',
-  },
-  'proof:project-routes': {
-    capability: 'proof:check',
-    products: ['workspace', 'config', 'ownership', 'graph'],
-    requiresSemanticFacts: true,
-    rule: 'proof:project-routes',
-  },
-  'proof:checker-targets': {
-    capability: 'proof:check',
-    products: ['workspace', 'config', 'membership', 'ownership', 'graph'],
-    requiresSemanticFacts: true,
-    rule: 'proof:checker-targets',
-  },
-  'proof:allowlist': {
-    capability: 'proof:check',
-    products: ['config'],
-    requiresSemanticFacts: false,
-    rule: 'proof:allowlist',
+    rule: 'proof:ancestor-entry',
   },
   'proof:source-coverage': {
     capability: 'proof:check',
-    products: ['workspace', 'config', 'membership', 'ownership', 'graph'],
-    requiresSemanticFacts: true,
+    products: ['workspace', 'config', 'membership'],
+    requiresSemanticFacts: false,
     rule: 'proof:source-coverage',
   },
   'dependency-graph:export': {

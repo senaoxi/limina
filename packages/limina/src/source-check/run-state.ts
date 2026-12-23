@@ -1,6 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { AnalysisProviderSet } from '#core';
-import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
+import type { SourceCheckGraph } from '#core/build-graph/runner';
 import type { PackageOwner, WorkspacePackage } from '#core/workspace/actions';
 import {
   collectSourceProjectFacts,
@@ -63,9 +63,10 @@ export interface SourceIncrementalState {
   readonly evidence: SourcePlanEvidence;
   readonly nextCache: {
     importAuthority: Record<string, SourceImportVerdictEntry>;
-    knip?: SourceKnipVerdictEntry;
+    knip?: Record<string, SourceKnipVerdictEntry>;
+    knipPlans?: SourceVerdictCacheData['knipPlans'];
     ownership: Record<string, ProjectVerdictEntry<SourceFinding>>;
-    tsconfigGovernance?: ProjectVerdictEntry<SourceFinding>;
+    tsconfigGovernance: Record<string, ProjectVerdictEntry<SourceFinding>>;
   };
   readonly previousCache: SourceVerdictCacheData | undefined;
   readonly scope: VerdictCacheScope;
@@ -77,7 +78,7 @@ export interface SourceCheckState {
   readonly config: ResolvedLiminaConfig;
   readonly core: AnalysisProviderSet;
   readonly findings: SourceFinding[];
-  readonly generatedGraph: GeneratedTsconfigGraphResult;
+  readonly generatedGraph: SourceCheckGraph;
   readonly graphRoute: Awaited<
     ReturnType<LiminaPreflightManager['ensureSourceGraphProjectExtensions']>
   >;
@@ -114,7 +115,8 @@ export async function createSourceCheckState(
   const preflight = resolvePreflight(config, options, 'source:check');
   const readView = capture?.(preflight);
   const reads = readView?.queries ?? preflight;
-  const generatedGraph = await reads.ensureGeneratedGraph();
+  const generatedGraph = await (readView?.queries?.ensureSourceGraph() ??
+    preflight.ensureGeneratedGraph());
   readView?.assertCurrent();
   const graphRoute = await reads.ensureSourceGraphProjectExtensions();
   const core = reads.providers;
@@ -176,6 +178,7 @@ export async function createSourceCheckState(
         generatedGraph,
         entries: sourceProjectEntries,
         workspaceContext,
+        workspaceLookup,
         workspacePackages: packages,
         packageOwners,
         workspaceDependencyDeclarations,
@@ -237,7 +240,8 @@ export async function createSourceCheckState(
     );
   };
   readView?.assertCurrent();
-  readView?.observe('generatedGraph', generatedGraph);
+  if (generatedGraph.purpose === 'complete')
+    readView?.observe('generatedGraph', generatedGraph);
   readView?.observe('sourceGraphProjectExtensions', graphRoute);
   readView?.observeProviders(core);
   readView?.observe('workspaceLookup', workspaceLookup);
@@ -259,9 +263,9 @@ export async function createSourceCheckState(
       evidence,
       nextCache: {
         importAuthority: {},
-        knip: previousCache?.knip,
+        knip: undefined,
         ownership: {},
-        tsconfigGovernance: previousCache?.tsconfigGovernance,
+        tsconfigGovernance: {},
       },
       previousCache,
       scope: verdictScope,
@@ -287,30 +291,35 @@ export async function persistSourceVerdicts(
   state: SourceCheckState,
 ): Promise<void> {
   const { previousCache, nextCache, scope } = state.incremental;
-  if (
-    !scope.enabled ||
-    state.incremental.evidence.mode === 'reuse' ||
-    state.findings.length > 0 ||
-    state.sourceIssues.length > 0
-  )
-    return;
+  if (!scope.enabled) return;
+  const next =
+    previousCache && state.incremental.evidence.mode === 'reuse'
+      ? {
+          ...previousCache,
+          tsconfigGovernance: nextCache.tsconfigGovernance,
+          knip: nextCache.knip,
+          knipPlans: nextCache.knipPlans,
+        }
+      : nextCache;
   if (
     previousCache &&
-    previousCache.tsconfigGovernance === nextCache.tsconfigGovernance &&
-    previousCache.knip === nextCache.knip &&
-    (['ownership', 'importAuthority'] as const).every(
-      (key) =>
-        Object.keys(previousCache[key]).length ===
-          Object.keys(nextCache[key]).length &&
-        Object.entries(nextCache[key]).every(
-          ([name, row]) => previousCache[key][name] === row,
-        ),
+    previousCache.knip === next.knip &&
+    (['tsconfigGovernance', 'ownership', 'importAuthority'] as const).every(
+      (key) => {
+        const previous = previousCache[key] ?? {};
+        const table = next[key] ?? {};
+        return (
+          Object.keys(previous).length === Object.keys(table).length &&
+          Object.entries(table).every(([name, row]) => previous[name] === row)
+        );
+      },
     )
   )
     return;
+  // Failed rows are absent. Other packages and rules can publish independently.
   await writeVerdictCache<SourceVerdictCacheData>(
     state.incremental.scope,
     'source',
-    state.incremental.nextCache,
+    next,
   );
 }

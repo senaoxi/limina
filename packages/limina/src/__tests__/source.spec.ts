@@ -2,7 +2,6 @@ import type {
   GraphConfig,
   RegionScopeConfig,
   ResolvedLiminaConfig,
-  SourceBoundaryConfig,
   SourceCheckConfig,
   SourceKnipWorkspaceConfig,
 } from '#config/runner';
@@ -58,7 +57,6 @@ type SourceFixtureOptions =
       graph?: GraphConfig;
       regionScope?: RegionScopeConfig;
       source?: SourceCheckConfig;
-      sourceBoundary?: SourceBoundaryConfig;
     };
 
 interface SourceFixture {
@@ -87,8 +85,7 @@ async function createFixture(
   const hasOptionsShape =
     Object.hasOwn(options, 'graph') ||
     Object.hasOwn(options, 'regionScope') ||
-    Object.hasOwn(options, 'source') ||
-    Object.hasOwn(options, 'sourceBoundary');
+    Object.hasOwn(options, 'source');
   const graph = hasOptionsShape
     ? (options as { graph?: GraphConfig }).graph
     : Object.hasOwn(options, 'rules')
@@ -100,10 +97,6 @@ async function createFixture(
   const regionScope = hasOptionsShape
     ? (options as { regionScope?: RegionScopeConfig }).regionScope
     : undefined;
-  const sourceBoundary = hasOptionsShape
-    ? (options as { sourceBoundary?: SourceBoundaryConfig }).sourceBoundary
-    : undefined;
-
   return {
     cleanup: () => rm(rootDirectory, { force: true, recursive: true }),
     config: withFixtureGovernanceRoot({
@@ -115,7 +108,6 @@ async function createFixture(
             include: ['tsconfig.json', '**/tsconfig.json'],
           },
         },
-        source: sourceBoundary,
         scope: regionScope,
       },
       ...(graph !== undefined && { graph }),
@@ -940,6 +932,35 @@ describe('runSourceCheck package authority', () => {
     },
   );
 
+  it('requires own dependency declarations for specifiers that name object properties', async () => {
+    await withFixture(
+      createPackageFixture({
+        manifest: { dependencies: { constructor: '1.0.0' } },
+        source:
+          "import 'constructor';\nimport 'toString';\nimport '__proto__';\n",
+      }),
+      async (fixture) => {
+        const sourceIssues: SourceCheckIssue[] = [];
+        await expect(
+          isRunSourceCheck(fixture.config, {
+            ...DEFERRED_REPORT,
+            sourceIssues,
+          }),
+        ).resolves.toBe(false);
+        expect(sourceIssues).toHaveLength(2);
+        for (const name of ['toString', '__proto__']) {
+          expect(sourceIssues).toContainEqual(
+            expect.objectContaining({
+              code: 'LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED',
+              facts: expect.objectContaining({ specifier: name }),
+            }),
+          );
+        }
+      },
+      { source: { knip: false, runtimeModules: [] } },
+    );
+  });
+
   it('reports base source authorization violations with knip disabled', async () => {
     const resolveKnipCliPath = vi.fn(() => {
       throw new Error('Knip must stay disabled');
@@ -1605,42 +1626,6 @@ describe('runSourceCheck package authority', () => {
         regionScope: { extendNestedPackageScopes: true },
         source: { knip: false },
       },
-    },
-    {
-      contains: [
-        'Source module belongs to multiple tsconfig governance units',
-        'app/src/index.ts',
-      ],
-      files: () => ({
-        ...createCheckedPackageFiles(),
-        'app/tsconfig.json': solutionConfig([
-          './tsconfig.lib.json',
-          './tsconfig.test.json',
-        ]),
-        'app/tsconfig.test.json': typecheckConfig(['src/index.ts']),
-      }),
-      name: 'rejects modules whose nearest bare tsconfig reaches multiple owners',
-    },
-    {
-      contains: [
-        'Tsconfig search cannot determine module owner  1 issue',
-        'app/src/index.ts',
-      ],
-      files: () => ({
-        ...createCheckedPackageFiles(),
-        'app/tsconfig.json': solutionConfig(['./tsconfig.build.json']),
-        'app/tsconfig.build.json': solutionConfig(['./tsconfig.lib.json']),
-        'external/tsconfig.json': solutionConfig(['../app/tsconfig.lib.json']),
-      }),
-      name: 'does not traverse reserved tsconfig references for nearest owner resolution',
-      notContains: ['    - app/tsconfig.lib.json'],
-      scopeOverride: (config) => ({
-        ...config,
-        regions: {
-          ...config.regions,
-          checkers: { auto: { exclude: ['app/tsconfig.json'] } },
-        },
-      }),
     },
     {
       contains: [
@@ -2570,7 +2555,7 @@ describe('runSourceCheck package authority', () => {
       name: 'allows nearest bare tsconfig files to resolve solution typecheck owners',
     },
     {
-      expected: false,
+      expected: true,
       files: () => ({
         ...createCheckedPackageFiles(),
         'app/tools/build.ts': "export const tool = 'checked';\n",
@@ -2578,7 +2563,7 @@ describe('runSourceCheck package authority', () => {
         'app/tsconfig.tools.json': typecheckConfig(['tools/**/*.ts']),
         'tsconfig.json': solutionConfig(['./app/tsconfig.tools.json']),
       }),
-      name: 'does not continue tsconfig ownership above the activated package-island root',
+      name: 'accepts a direct owner reached through another entry in the region',
       options: { source: { knip: false } },
     },
     {
@@ -2667,13 +2652,13 @@ describe('runSourceCheck package authority', () => {
       options: { source: { knip: true } },
     },
     {
-      expected: true,
+      expected: false,
       files: () =>
         createRootWorkspaceDependencyFiles({
           rootSource:
             "import type { InternalValue } from '@example/internal/subpath';\nexport type Value = InternalValue;\n",
         }),
-      name: 'counts workspace dependency subpath imports as root package usage',
+      name: 'rejects a workspace subpath that the provider does not export',
     },
     {
       expected: true,
@@ -3312,7 +3297,7 @@ describe('runSourceCheck package authority', () => {
     },
   );
 
-  it('reports unreachable owners and follows updated references on the next check', async () => {
+  it('accepts a non-ancestor entry even with a closer unrelated solution', async () => {
     await withSourceErrorSpy(
       {
         ...createCheckedPackageFiles(),
@@ -3333,37 +3318,10 @@ describe('runSourceCheck package authority', () => {
             issues: checkIssues,
             sourceIssues,
           }),
-        ).resolves.toBe(false);
-        const errors = getErrors();
-
-        expect(errors).toContain(
-          'Tsconfig search cannot determine module owner  1 issue',
-        );
-        expect(errors).toContain('resolver tsconfig: app/tsconfig.json');
-        expect(errors).toContain('app/tools/build.ts');
-        expect(
-          sourceIssues.some(
-            (issue) =>
-              'filePath' in issue &&
-              issue.filePath?.endsWith('app/tools/build.ts'),
-          ),
-        ).toBe(true);
-
-        const checkIssue = checkIssues.find(
-          (issue) =>
-            issue.title === 'Tsconfig search cannot determine module owner',
-        );
-        expect(checkIssue?.evidence).toEqual([
-          expect.objectContaining({
-            label: 'diagnostic',
-            lines: expect.arrayContaining([
-              'Tsconfig search cannot determine module owner:',
-              '  file: app/tools/build.ts',
-              '  resolver tsconfig: app/tsconfig.json',
-            ]),
-          }),
-        ]);
-        expect(checkIssue?.detailLines).toBeUndefined();
+        ).resolves.toBe(true);
+        expect(getErrors()).toBe('');
+        expect(sourceIssues).toEqual([]);
+        expect(checkIssues).toEqual([]);
 
         await writeText(
           fixture.path('app/tsconfig.json'),
@@ -3581,7 +3539,7 @@ describe('runSourceCheck package authority', () => {
     );
   });
 
-  it('falls back to Knip default tsconfig when package build scripts do not declare a Knip tsconfig source', async () => {
+  it('provides a package solution even without a package build script', async () => {
     await withFixture(
       {
         'app/package.json': stringifyConfig({
@@ -3605,7 +3563,7 @@ describe('runSourceCheck package authority', () => {
 
         expect(invocations).toHaveLength(1);
         expect(invocations[0]).toMatchObject({ workspaceNames: ['app'] });
-        expect(invocations[0]?.tsConfigFile).toBeUndefined();
+        expect(invocations[0]?.tsConfigFile).toMatch(/tsconfig\.knip\.json$/u);
       },
       { source: { knip: true } },
     );
@@ -3643,7 +3601,7 @@ describe('runSourceCheck package authority', () => {
     );
   });
 
-  it('mixes generated Knip tsconfig groups with default Knip tsconfig fallback groups', async () => {
+  it('isolates packages regardless of whether they have a raw build script', async () => {
     const createSimpleMember = (name: string) => ({
       [`packages/${name}/package.json`]: stringifyConfig({
         exports: { '.': './src/index.ts' },
@@ -3698,22 +3656,16 @@ describe('runSourceCheck package authority', () => {
           }),
         ).resolves.toBe(true);
 
-        const generatedInvocation = invocations.find(
-          (invocation) => invocation.tsConfigFile,
+        expect(invocations).toHaveLength(3);
+        expect(invocations.map((row) => row.workspaceNames)).toEqual(
+          expect.arrayContaining([
+            ['packages/app'],
+            ['packages/cli'],
+            ['packages/tool'],
+          ]),
         );
-        const defaultInvocation = invocations.find(
-          (invocation) => !invocation.tsConfigFile,
-        );
-
-        expect(invocations).toHaveLength(2);
-        expect(generatedInvocation?.workspaceNames).toEqual(['packages/app']);
-        expect(generatedInvocation?.tsConfigFile).toBe('tsconfig.dts.json');
-        expect(defaultInvocation?.tsConfigFile).toBeUndefined();
-        expect(
-          [...(defaultInvocation?.workspaceNames ?? [])].sort(
-            (left, right) => Number(left > right) - Number(left < right),
-          ),
-        ).toEqual(['packages/cli', 'packages/tool']);
+        for (const invocation of invocations)
+          expect(invocation.tsConfigFile).toMatch(/tsconfig\.knip\.json$/u);
       },
       { source: { knip: true } },
     );

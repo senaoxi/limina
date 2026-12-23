@@ -7,9 +7,9 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { nativeAnalysisContexts } from '../core/build-graph/native-analysis-payload';
+import { collectProofInputs } from '../governance/proof-inputs';
 import { runPipeline } from '../pipeline/runner';
 import { LiminaPreflightManager } from '../preflight';
-import { collectCoverage } from '../proof/coverage-collection';
 import { createSourceCheckState } from '../source-check/run-state';
 import {
   createTemporaryDirectory,
@@ -435,7 +435,6 @@ describe('AnalysisProviderSet', () => {
             include: ['packages/a/tsconfig.json'],
           },
         },
-        source: { include: [`**/*.${family}`] },
       };
       await writeText(
         sourceConfigPath,
@@ -475,14 +474,11 @@ describe('AnalysisProviderSet', () => {
         const sourceState = await createSourceCheckState(fixture.config, {
           preflight,
         });
-        const coverage = collectCoverage({
-          checkerTargets: [],
-          config: fixture.config,
-          generatedGraph: graph,
-          graphRoutes: [],
-          sourceFiles: new Set([sourceFilePath]),
-          virtualFiles: graph.generatedFiles,
-        });
+        const { coverage } = await collectProofInputs(
+          fixture.config,
+          preflight,
+          graph,
+        );
         const domain =
           await fixture.core.packages.getPackageDomain('@fixture/a');
 
@@ -494,13 +490,10 @@ describe('AnalysisProviderSet', () => {
             (entry) => entry.project.configPath === projectedConfigPath,
           )?.fileNames,
         ).toEqual([sourceFilePath]);
-        expect(coverage.get(sourceFilePath)).toMatchObject([
-          {
-            checkerName,
-            projectPath: sourceConfigPath,
-            type: 'graph',
-          },
-        ]);
+        expect(coverage.files).toBeGreaterThan(0);
+        expect(coverage.gaps.map((gap) => gap.file)).not.toContain(
+          sourceFilePath,
+        );
         expect(domain.sourceConfigPaths).toContain(sourceConfigPath);
         expect(domain.sourceModulePaths).toContain(sourceFilePath);
       } finally {

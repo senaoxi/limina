@@ -516,7 +516,7 @@ it.each(['disabled', 'force', 'cache:false'])(
   },
 );
 
-it('does not watch limina config closure or cache.dependencies and resets prewarm on configHash change', async () => {
+it('observes membership directories and resets prewarm on configHash change', async () => {
   process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '60000';
   const fixture = await createServiceFixture({ dependencies: true });
   const {
@@ -533,7 +533,8 @@ it('does not watch limina config closure or cache.dependencies and resets prewar
     new AbortController().signal,
   );
   await prepareGraph(fixture);
-  expect(session.watchedDirectories()).not.toContain(file('helpers'));
+  // An uncovered TypeScript file can appear in any eligible folder.
+  expect(session.watchedDirectories()).toContain(file('helpers'));
 
   writeFileSync(file('helpers', 'extra.txt'), 'B\n');
   const next = await captureTransfer();
@@ -1050,7 +1051,7 @@ it('revalidates a selected scope and keeps plan failures local to their bindings
         force: false,
         profile: false,
         purpose: 'complete',
-        subscriptionCapabilities: ['graph:check', 'proof:check'],
+        subscriptionCapabilities: ['graph:check', 'source:check'],
       },
       signal,
     );
@@ -1103,26 +1104,26 @@ it('revalidates a selected scope and keeps plan failures local to their bindings
     { ...context, domain: 'graph' },
     signal,
   );
-  const proof = await service.openFacts(
-    { ...context, domain: 'proof' },
+  const sourceFacts = await service.openFacts(
+    { ...context, domain: 'source' },
     signal,
   );
-  for (const facts of [graph, proof]) {
+  for (const facts of [graph, sourceFacts]) {
     expect(facts).not.toHaveProperty('mode');
     expect(facts).not.toHaveProperty('verdict');
     expect(facts).not.toHaveProperty('proof');
     expect(facts).not.toHaveProperty('revision');
   }
   const request = { mode: 'governance' as const, snapshotId, facts: graph };
-  const proofRequest = { ...request, facts: proof };
+  const sourceRequest = { ...request, facts: sourceFacts };
   await expect(
     service.validateInputs(request, [
-      { ...request, facts: { ...proof, factId: 'expired' } },
-      proofRequest,
+      { ...request, facts: { ...sourceFacts, factId: 'expired' } },
+      sourceRequest,
     ]),
   ).resolves.toMatchObject([{ ok: true }, { ok: false }, { ok: true }]);
   await expect(
-    service.validateInputs({ ...request, except: [source] }, [proofRequest]),
+    service.validateInputs({ ...request, except: [source] }, [sourceRequest]),
   ).rejects.toThrow('Only strict');
   const other = await prepare();
   for (const peer of [
@@ -1157,7 +1158,7 @@ it('revalidates a selected scope and keeps plan failures local to their bindings
     { ok: false, driftPath: source },
   ]);
   await expect(
-    service.validateInputs(request, [proofRequest]),
+    service.validateInputs(request, [sourceRequest]),
   ).resolves.toMatchObject([
     { ok: false, driftPath: source },
     { ok: false, driftPath: source },
@@ -1348,7 +1349,7 @@ it('caches prewarmed complete snapshots and derived graphs without skipping publ
     signal,
   );
   expect(proof.kind).toBe('execute');
-  expect(sumMetric(proof.telemetry?.metrics, 'daemon.prepare.reused')).toBe(1);
+  expect(sumMetric(proof.telemetry?.metrics, 'daemon.prepare.reused')).toBe(0);
 
   const readOnlyWarm = await service.prepare(
     {

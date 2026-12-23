@@ -39,6 +39,12 @@ export const graphIssueRules: readonly LiminaCheckIssueRuleDefinition[] = [
     task: 'graph:materialize',
   }),
   defineIssueRule({
+    code: C.graphDuplicateSourceOwner,
+    description:
+      'Multiple source configs directly own the same implementation file.',
+    task: 'graph:prepare',
+  }),
+  defineIssueRule({
     code: C.graphSourcePackageScopeMismatch,
     description:
       'A source config directly governs a root outside its nearest active package scope.',

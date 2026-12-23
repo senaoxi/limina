@@ -19,13 +19,17 @@ import {
   type PackageBuildScriptDiagnostic,
 } from '../packages/build-scripts';
 import { getPackageOwnerIdentity } from '../workspace/owner-identity';
-import type { ValidatedWorkspaceContext } from '../workspace/validated-context';
+import {
+  type ValidatedWorkspaceContext,
+  WorkspaceRegionPathIndex,
+} from '../workspace/validated-context';
 import {
   createGeneratedKnipContent,
   getGeneratedKnipConfigPath,
   toManifestRelativeDiagnostic,
   toManifestRelativePackageConfig,
 } from './generated-knip-paths';
+import type { GovernedSourceUnit } from './types';
 
 export type GeneratedKnipPackageBuildMode = 'managed' | 'raw';
 
@@ -69,6 +73,7 @@ export interface PreparedGeneratedKnipPackageConfigs {
 }
 
 interface KnipPreparationInput {
+  governedSources: Iterable<readonly GovernedSourceUnit[]>;
   checkers: ResolvedCheckerConfig[];
   configToOutputBuildByChecker: Map<string, Map<string, GeneratedBuildModule>>;
   config: ResolvedLiminaInputs;
@@ -130,11 +135,12 @@ function preparePackageConfig(
   input: KnipPreparationInput,
   workspacePackage: WorkspacePackage,
   buildScripts: readonly PackageBuildScript[],
+  sourceConfigs: ReadonlySet<string> | undefined,
   diagnostics: GeneratedKnipPackageDiagnostic[],
 ): PreparedGeneratedKnipPackageConfig | undefined {
   const { rootDir } = input.config;
   const { directory: packageDirectory } = workspacePackage;
-  const references = new Set<string>();
+  const references = new Set(sourceConfigs);
   const scripts: GeneratedKnipPackageBuildScript[] = [];
   for (const script of buildScripts) {
     const paths = scriptReferences(script, input);
@@ -195,17 +201,29 @@ export function prepareGeneratedKnipPackageConfigs(
     ),
   );
   const configs: PreparedGeneratedKnipPackageConfig[] = [];
+  const sources = new Map<string, Set<string>>();
+  const index = new WorkspaceRegionPathIndex(workspaceContext);
+  for (const units of input.governedSources) {
+    for (const unit of units) {
+      const target = index.classifyPath(unit.configPath).package;
+      if (!target) continue;
+      const owner = getPackageOwnerIdentity(workspaceContext, target.directory);
+      const files = sources.get(owner) ?? new Set<string>();
+      files.add(unit.configPath);
+      sources.set(owner, files);
+    }
+  }
   for (const workspacePackage of workspacePackages) {
     const owner = getPackageOwnerIdentity(
       workspaceContext,
       workspacePackage.directory,
     );
     const scripts = scriptsByOwner.get(owner);
-    if (scripts === undefined) continue;
     const prepared = preparePackageConfig(
       input,
       workspacePackage,
-      scripts,
+      scripts ?? [],
+      sources.get(owner),
       diagnostics,
     );
     if (prepared !== undefined) configs.push(prepared);

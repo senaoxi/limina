@@ -4,12 +4,12 @@
 
 如果所有工作区成员都应该参加，一般可以省略 `regions.scope`。要排除某些内容时，先确定你希望保留什么。
 
-| 目的                                           | 使用哪个设置                                                          |
-| ---------------------------------------------- | --------------------------------------------------------------------- |
-| 一个工作区包由另一套流程负责                   | 用 `regions.scope.exclude` 的 `workspace-package` 规则排除该包。      |
-| 外层包不应进入有自己清单的子目录               | 默认会在嵌套清单处停下。需要明确排除时用 `package-scope`。            |
-| 隔离一份有问题的 TypeScript 配置，保留包和源码 | 用 `tsconfig` 规则指定确切文件，并处理其他配置中指向它的引用。        |
-| 只调整要检查的文件或自动发现的入口             | 分别看[源码边界](./source-boundary.md)和[检查器配置](./checkers.md)。 |
+| 目的                                           | 使用哪个设置                                                            |
+| ---------------------------------------------- | ----------------------------------------------------------------------- |
+| 一个工作区包由另一套流程负责                   | 用 `regions.scope.exclude` 的 `workspace-package` 规则排除该包。        |
+| 外层包不应进入有自己清单的子目录               | 默认会在嵌套清单处停下。需要明确排除时用 `package-scope`。              |
+| 隔离一份有问题的 TypeScript 配置，保留包和源码 | 用 `tsconfig` 规则指定确切文件，并处理其他配置中指向它的引用。          |
+| 查看覆盖要求或调整入口发现                     | 见[必须覆盖的文件](./source-boundary.md)和[检查器配置](./checkers.md)。 |
 
 例如，当前工作区包含 `packages/playground`，但这个包由另一套检查流程负责，可以按包目录排除它：
 
@@ -108,7 +108,7 @@ export default defineConfig({
 
 假设你排除了 `playground`，但 `app` 仍导入其中的实现。Limina 会指出越界访问的位置，并在有记录时显示排除原因。项目引用也受这条边界约束。给检查器加 `exclude` 只改变从哪里开始找配置，已经选中的入口仍然可以通过引用找到其他配置。
 
-如果只想减少需要覆盖的文件，保留包本身，改用 [`regions.source.exclude`](./source-boundary.md)。遇到嵌套工作区时，外层包自动停止查找，无需为这个工作区根额外写排除规则。外层工作区单独选中的子包仍会从自己的目录开始检查。
+要保留包并放行覆盖缺口，请使用 [`proof.allowlist`](./proof-allowlist.md)。遇到嵌套工作区时，外层包自动停止查找。外层工作区单独选中的子包仍会从自己的目录开始检查。
 
 ## 为什么没有发现某个包或子目录？
 
@@ -188,7 +188,7 @@ packages/app/vendor/pkg/              不属于当前区域
 
 例如，`packages/app/tsconfig.json` 中的 `liminaOptions.outputs.outDir: "dist"` 和工作区根配置中的 `package.entries[].outDir: "packages/app/dist"` 可以指向同一个目录。填写路径前，先看是从哪里开始算的。
 
-- 源码选择器和所有 `regions.scope` 选择器都相对于 `config.rootDir`，可以包含 `../`；
+- Proof 例外和 `regions.scope` 选择器都相对于 `config.rootDir`，可以包含 `../`；
 - `package.entries[].outDir` 相对于 `config.rootDir`，可以指向外部激活包的输出；
 - `liminaOptions.outputs.outDir` 相对于声明它的源码 `tsconfig`；
 - 问题记录中的路径相对于 `config.rootDir`，必要时保留 `../`；

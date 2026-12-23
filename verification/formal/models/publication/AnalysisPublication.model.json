@@ -28,7 +28,9 @@
     "packages/limina/integration/formal/governance.mjs": "loseAnalysisReply(",
     "verification/formal/run-implementation.mjs": "spawnSync",
     "packages/limina/src/daemon/snapshot-facts.ts": "async complete(",
-    "packages/limina/src/daemon/protocol.ts": "kind: 'commit-publication'"
+    "packages/limina/src/daemon/protocol.ts": "kind: 'commit-publication'",
+    "packages/limina/src/preflight/source-query-history.ts": "class SourceQueryProjection",
+    "packages/limina/src/cli/standalone.ts": "publishSourceQueries()"
   },
   "stateVariables": {
     "phase,commands,retries": "Command settled once; only analysis retries.",
@@ -120,9 +122,9 @@
   "counterexamples": "Physical index bytes can change without changing their semantic content. A writer retired during the final await must not publish even when the input and index both match. A competitor between CommitIndex and ConfirmRevision defeats an unchecked receipt. Losing a receipt cannot trigger another command. Ignoring the final CAS permits a replacement during awaited validation to be overwritten.",
   "empiricalVerification": "Run analysis-cache-lifecycle.spec.ts for bounded retry, physical baseline and final validation. The final-ownership case retires the writer during the second observation and compares the previous index bytes after rejection. Use evidence/governance/replay.mjs for stale, cancelled and overtaken verdict writes and a dropped analysis-cache reply after the service accepts the published index. Check the one-shot receipt, exact disk bytes and absence of a second request. Re-encode the index at the same generation and require refusal to retain it.",
   "driftReview": {
-    "baseline": "14769d0a1776b513ea1936c304707540c2353a18",
-    "committedSourceHash": "a4924f581940c0cc2361ef7da4b71172960db3397e0bf02bc938f4ff4e22b086",
-    "sourceHash": "27641f2113cce35165bba2a51366781d03a88b9f7904290310734b73556468a9",
+    "baseline": "19310f0834087e014e67e5bf6c20e1ac8f252b99",
+    "committedSourceHash": "27641f2113cce35165bba2a51366781d03a88b9f7904290310734b73556468a9",
+    "sourceHash": "304d0b367629110d8d942aa1f8797835b98252288aed32df2e70f5ad6c9501d0",
     "modelHash": "a00f2faefb4fa6b27e9e7436f9780a092b977cb673cbe2ca24e525ed6f760c7d"
   }
 }

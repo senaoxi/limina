@@ -105,7 +105,7 @@ it('shares Source policy across config transfer while separating aliases and per
     pathAliases: aliases,
     solutionConfigPaths: [],
     sourceConfigPaths: aliases.keys().toArray(),
-    workspaceDigest: 'workspace',
+    scopeVersion: 'workspace',
   };
   const first = computeSourceImportPolicyDigests(options);
   const transferred = receiveConfig(transferConfig(config)!);
@@ -193,36 +193,34 @@ it('persists graph, source, and proof verdicts in isolated domain files and inva
     importAuthority: {
       [file('tsconfig.json')]: {
         checks: 2,
-        files: { main: { checks: 2, digest: 'f' } },
+        files: {
+          main: {
+            checks: 2,
+            records: { a: { region: 'r' }, b: { region: 'c' } },
+          },
+        },
         factsDigest: 's-facts',
         digest: 's-1',
         findings: [],
       },
     },
     ownership: {},
-    tsconfigGovernance: { checks: 1, digest: 'ts-1', findings: [] },
-  };
-  const proofData: ProofVerdictCacheData = {
-    checkerCoverageCount: 1,
-    checks: 5,
-    digest: 'p-1',
-    dtsConfigCount: 0,
-    entryProjectCount: 1,
-    expectedSourceFileCount: 1,
-    findings: [],
-    graphCoverageCount: 1,
-    phaseChecks: {
-      'project routes and configs': 2,
-      'checker coverage targets': 1,
-      'proof allowlist': 1,
-      'source coverage': 1,
+    tsconfigGovernance: {
+      [file('tsconfig.json')]: { checks: 1, digest: 'ts-1', findings: [] },
     },
   };
+  const proofData: ProofVerdictCacheData = {
+    coverage: { digest: 'p-1', policy: 'policy', allowed: [] },
+    ancestors: { [file('tsconfig.json')]: 'a-1' },
+  };
 
-  await writeVerdictCache(scope, 'proof', { ...proofData, checks: 6 });
   await writeVerdictCache(scope, 'proof', {
     ...proofData,
-    expectedSourceFileCount: 2,
+    ancestors: { key: 1 },
+  });
+  await writeVerdictCache(scope, 'proof', {
+    ...proofData,
+    coverage: { allowed: [true] },
   });
   expect(readVerdictCache({ ...scope }, 'proof')).toBeUndefined();
   await Promise.all([
@@ -257,7 +255,7 @@ it('persists graph, source, and proof verdicts in isolated domain files and inva
     sourceData,
   );
 
-  // Changing effective configuration invalidates cached verdicts across all domains.
+  // Proof and Source qualify each record against the effective rule inputs.
   const updatedConfig = await loadConfig({
     command: 'check',
     cwd: root,
@@ -266,10 +264,10 @@ it('persists graph, source, and proof verdicts in isolated domain files and inva
   const updatedScope = { config: updatedConfig, enabled: true, namespace };
   expect(
     readVerdictCache<SourceVerdictCacheData>(updatedScope, 'source'),
-  ).toBeUndefined();
+  ).toEqual(sourceData);
   expect(
     readVerdictCache<ProofVerdictCacheData>(updatedScope, 'proof'),
-  ).toBeUndefined();
+  ).toEqual(proofData);
 });
 
 it('hashes file content lists deterministically with precomputed digest reuse and disk fallback', () => {
@@ -318,23 +316,13 @@ it.each(['graph', 'source', 'proof'] as const)(
           main: {
             ...row,
             factsDigest: 's',
-            files: { f: { checks: 1, digest: 'f' } },
+            files: { f: { checks: 1, records: { ident: { region: 'r' } } } },
           },
         },
       },
       proof: {
-        ...row,
-        checkerCoverageCount: 1,
-        dtsConfigCount: 0,
-        entryProjectCount: 1,
-        expectedSourceFileCount: 1,
-        graphCoverageCount: 1,
-        phaseChecks: {
-          'project routes and configs': 0,
-          'checker coverage targets': 0,
-          'proof allowlist': 0,
-          'source coverage': 1,
-        },
+        ancestors: { main: 'input-digest' },
+        coverage: { policy: 'p', digest: 'd', allowed: [] },
       },
     }[domain];
     await writeVerdictCache(scope, domain, data);
@@ -348,6 +336,12 @@ it.each(['graph', 'source', 'proof'] as const)(
     expect(readVerdictCache(scope, domain)).toBeUndefined();
 
     const envelope = deserialize(valid.subarray(32));
+    const stale = serialize({ ...envelope, schema: envelope.schema - 1 });
+    writeFileSync(
+      cache,
+      Buffer.concat([createHash('sha256').update(stale).digest(), stale]),
+    );
+    expect(readVerdictCache({ ...scope }, domain)).toBeUndefined();
     envelope.data = {
       graph: {
         projects: {
@@ -358,7 +352,7 @@ it.each(['graph', 'source', 'proof'] as const)(
         ownership: {},
         importAuthority: { main: { ...row, factsDigest: 's', files: {} } },
       },
-      proof: { ...data, graphCoverageCount: undefined },
+      proof: { ...data, ancestors: { key: null } },
     }[domain];
     const payload = serialize(envelope);
     writeFileSync(

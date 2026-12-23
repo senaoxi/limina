@@ -222,7 +222,6 @@ async function withPassingCheckFixture<T>(
       checkers: {
         tsc: { include: ['tsconfig.json', '**/tsconfig.json'] },
       },
-      source: { include: ['packages/app/src/**/*.ts'] },
     };
     config.source = { knip: false };
     config.pipelines = {
@@ -1216,7 +1215,7 @@ describe('fixed default tasks', () => {
         if (enabledDomains.includes('source')) config.source = { knip: false };
         if (enabledDomains.includes('proof')) config.proof = { allowlist: [] };
         if (hasScope) {
-          config.regions = { source: { include: ['src/**/*.ts'] } };
+          config.regions = { scope: { extendNestedPackageScopes: true } };
         }
         const plan = createDefaultExecutionPlan(config);
         const tasks = plan.tasks.filter((task) => task.kind === 'task');

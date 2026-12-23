@@ -1,0 +1,8 @@
+{
+  "name": "@fixture/source-subpath-app",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@fixture/source-subpath-internal": "workspace:*"
+  }
+}

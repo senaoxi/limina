@@ -46,6 +46,7 @@ async function prepareSourcePlan(preflight: LiminaPreflightManager) {
     generatedGraph,
     entries,
     verified,
+    workspaceLookup: await preflight.ensureWorkspaceLookupIndex(),
     workspaceContext: await preflight.ensureWorkspaceValidated(),
     workspacePackages: await preflight.ensureWorkspacePackages(),
     packageOwners: await preflight.ensurePackageOwners(),
@@ -134,7 +135,7 @@ it('reuses a producer read for Knip only while the same check and physical input
         });
         await writeFile(file, 'export const value = 2;');
         await utimes(file, 1, 1);
-        expect(qualify().knip).not.toBe(evidence.knip);
+        expect(qualify().knip).not.toEqual(evidence.knip);
         await expect(inputs.assertStable()).rejects.toMatchObject({
           inputPath: file,
         });
@@ -201,7 +202,7 @@ it.each([true, false])(
           inputPath: file,
         });
         const createdPlan = await prepareSourcePlan(fixture.preflight);
-        expect(createdPlan.evidence.knip).not.toBe(plan.evidence.knip);
+        expect(createdPlan.evidence.knip).not.toEqual(plan.evidence.knip);
         await writeFile(file, '{"ignoreDependencies":[]}\n');
         await expect(createdPlan.assertStable()).rejects.toMatchObject({
           inputPath: file,
@@ -209,8 +210,10 @@ it.each([true, false])(
         await rm(file, { force: true });
         await mkdir(file);
         const directoryPlan = await prepareSourcePlan(fixture.preflight);
-        expect(directoryPlan.evidence.knip).not.toBe(createdPlan.evidence.knip);
-        expect(directoryPlan.evidence.knip).not.toBe(plan.evidence.knip);
+        expect(directoryPlan.evidence.knip).not.toEqual(
+          createdPlan.evidence.knip,
+        );
+        expect(directoryPlan.evidence.knip).not.toEqual(plan.evidence.knip);
       } else {
         await expect(plan.assertStable()).resolves.toBeUndefined();
       }

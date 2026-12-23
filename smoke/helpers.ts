@@ -509,10 +509,6 @@ export default defineConfig({
         include: ['app/tsconfig.json'],
       },
     },
-    source: {
-      include: [${options.astroSemanticFixture ? "'**/*.ts', '**/*.astro'" : "'**/*.ts'"}],
-      exclude: ['node_modules', '.limina', '.tsbuild', 'dist'],
-    },
   },
   package: {
     entries: [

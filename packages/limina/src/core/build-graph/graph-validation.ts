@@ -16,7 +16,7 @@ import {
 } from './candidate-build-plan';
 import { compareDependencyEdges } from './dependency-edge-order';
 import { archiveAnalysisDiagnostics } from './diagnostic-budget';
-import { readOutputOptions } from './generated/config-readers';
+import { readOutputDeclaration } from './generated/config-readers';
 import {
   addDuplicateCheckerOwnershipProblems,
   addOverlappingCheckerEntryProblems,
@@ -196,7 +196,7 @@ function addFrameworkOutputProblems(options: {
   options.problems.push(
     ...options.governedSources.flatMap((unit) => {
       if (unit.frameworkCapabilities.length === 0) return [];
-      const output = readOutputOptions(options.config, unit.configPath);
+      const output = readOutputDeclaration(options.config, unit.configPath);
       return output.outputs === null
         ? []
         : [formatFrameworkOutputProblem({ config: options.config, unit })];

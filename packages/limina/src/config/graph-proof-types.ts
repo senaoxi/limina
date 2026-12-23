@@ -24,11 +24,21 @@ export interface GraphConfig {
   rules: GraphRule[];
 }
 
-export interface ProofAllowlistEntry {
-  file: string;
-  reason: string;
+export type ProofAllowlistEntry = { reason: string } & (
+  | { file: string; glob?: never }
+  | { glob: string; file?: never }
+);
+
+interface ProofOptions {
+  /**
+  Apply only to files missing Checker coverage.
+  */
+  allowlist?: ProofAllowlistEntry[];
+  /**
+  One associated entry must be an ancestor of every direct member, including JS.
+  */
+  requireAncestorEntry?: boolean;
 }
 
-export interface ProofConfig {
-  allowlist: ProofAllowlistEntry[];
-}
+export type ProofConfig = ProofOptions &
+  ({ allowlist: ProofAllowlistEntry[] } | { requireAncestorEntry: boolean });

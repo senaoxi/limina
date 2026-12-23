@@ -40,10 +40,6 @@ export function coverageRule(id: string): RequestGovernanceTask {
     requestId: id,
     taskId: 'proof:check',
     subtaskId: 'proof:source-coverage',
-    dependencies: [
-      'proof-coverage',
-      'proof-allowlist',
-      'proof-allowlist-paths',
-    ],
+    dependencies: ['proof-coverage'],
   };
 }

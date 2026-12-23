@@ -1,6 +1,7 @@
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'node:path';
 import ts from 'typescript';
+import { currentProfile } from '../../application/analysis/observability';
 import type {
   BoundedResolutionQueries,
   CallbackRequest,
@@ -117,6 +118,14 @@ function resolveNativeModule(
   host: ts.ModuleResolutionHost,
   cache?: ts.ModuleResolutionCache,
 ) {
+  // Count resolver executions, excluding compiler callbacks answered from
+  // validated query receipts, library imports and type directives.
+  currentProfile()?.metric(
+    'native.module-resolution.calls',
+    ['invocation'],
+    'calls',
+    1,
+  );
   return resolveModuleWithOrigin(
     compiler,
     request.name,

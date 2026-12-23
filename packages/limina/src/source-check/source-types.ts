@@ -8,13 +8,6 @@ import type { SourceFinding } from './findings';
 
 export type { SourceProjectEntry } from '../core/facts/source-entries';
 
-export interface TsconfigOwnershipResolution {
-  matchedOwnerConfigPaths: string[];
-  searchedTsconfigPaths: string[];
-  status: 'matched' | 'missing' | 'multiple' | 'unmatched';
-  tsconfigPath: string | null;
-}
-
 export interface CompiledImportAuthorityAllowRule {
   appliesToAllGovernedOwnerSources: boolean;
   grantIndex: number;

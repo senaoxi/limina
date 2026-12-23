@@ -55,8 +55,8 @@ import { assertProducerBuildReceipt } from './producer-receipt';
 import { validateStagedReferences } from './reference-validation';
 import { sourceCompletenessSeal } from './source-completeness-seal';
 import type {
+  AnalyzedTsconfigGraph,
   DependencyAnalysisResult,
-  PreparedTsconfigGraph,
   PrepareGeneratedTsconfigGraphOptions,
   SourceProject,
 } from './types';
@@ -67,6 +67,7 @@ import {
 import { writeGeneratedGraphConfigs } from './write-generated-graph';
 
 export async function finishPreparedGraph(input: {
+  sourceOnly: boolean;
   isAnalysisOnly: boolean;
   checkers: Parameters<typeof prepareGeneratedKnip>[0]['checkers'];
   config: ResolvedLiminaInputs;
@@ -74,7 +75,7 @@ export async function finishPreparedGraph(input: {
   workspaceContext: ValidatedWorkspaceContext;
   options: PrepareGeneratedTsconfigGraphOptions;
   projectDependencyCaches: ProjectDependencyCaches;
-}): Promise<PreparedTsconfigGraph | DependencyAnalysisResult> {
+}): Promise<AnalyzedTsconfigGraph | DependencyAnalysisResult> {
   const {
     config,
     checkers,
@@ -83,7 +84,7 @@ export async function finishPreparedGraph(input: {
     workspaceContext,
     projectDependencyCaches,
   } = input;
-  if (input.isAnalysisOnly) {
+  if (input.isAnalysisOnly || input.sourceOnly) {
     if (
       workflowMode() === 'active' &&
       state.dependencyAnalysis.complete &&
@@ -96,7 +97,7 @@ export async function finishPreparedGraph(input: {
       state.dependencyAnalysis,
       projectDependencyCaches,
     );
-    return state.dependencyAnalysis;
+    if (input.isAnalysisOnly) return state.dependencyAnalysis;
   }
   if (releaseReferenceInferenceMemos(projectDependencyCaches, state) > 0)
     await setImmediate();
@@ -115,6 +116,32 @@ export async function finishPreparedGraph(input: {
     state,
   });
   validateStagedReferences(state);
+  const finalize = () =>
+    finalizeGeneratedGraph({
+      artifactNamespace: options.artifactNamespace,
+      checkers,
+      config,
+      generatedKnip,
+      state,
+    });
+  if (input.sourceOnly) {
+    // Reference validation belongs to Source as well. Output/declaration
+    // validation and the candidate seal belong to a later complete request.
+    const analysis = state.dependencyAnalysis;
+    if (analysis.referenceValidation?.state !== 'admitted') {
+      finishAnalysisOutcome(
+        analysis,
+        projectDependencyCaches,
+        analysis.outcome!.governance,
+      );
+      assertGeneratedGraphAdmission({ config, state });
+    }
+    const view = await finalize();
+    view.dependencyAnalysis = analysis;
+    view.sourceConfigCoverage = projectDependencyCaches.sourceConfigCoverage;
+    assertGeneratedReferenceBinding(view, config);
+    return { ...view, purpose: 'source' };
+  }
   const moduleProjectionCache = createModuleProjectionCache(
     projectDependencyCaches.analysisCache,
     state.writeContext.files,
@@ -166,14 +193,7 @@ export async function finishPreparedGraph(input: {
   const result = await observeAsyncWork(
     observer,
     'graph.finalize.artifacts',
-    () =>
-      finalizeGeneratedGraph({
-        artifactNamespace: options.artifactNamespace,
-        checkers,
-        config,
-        generatedKnip,
-        state,
-      }),
+    finalize,
   );
   result.dependencyAnalysis = state.dependencyAnalysis;
   result.sourceConfigCoverage = projectDependencyCaches.sourceConfigCoverage;
@@ -254,6 +274,7 @@ function prepareGeneratedKnip(options: {
   return prepareGeneratedKnipPackageConfigs({
     checkers: options.checkers,
     config: options.config,
+    governedSources: options.state.governedSourcesByChecker.values(),
     configToOutputBuildByChecker: options.state.configToOutputBuildByChecker,
     workspacePackages: options.workspaceContext.packages,
     workspaceContext: options.workspaceContext,

@@ -194,15 +194,15 @@ describe('check reporting', () => {
       command: 'limina proof check',
       issues: [
         {
-          code: 'LIMINA_PROOF_CHECKER_COVERAGE_INVALID',
+          code: 'LIMINA_PROOF_ANCESTOR_ENTRY_MISSING',
           detailLines: [
-            'Checker entry is not reachable:',
-            '  config: packages/app/tsconfig.json',
-            '  reason: checker.include must reach source configs.',
+            'Source Config has no common ancestor entry:',
+            '  config: packages/app/tsconfig.lib.json',
+            '  reason: an associated entry must contain every direct member.',
           ],
-          reason: 'Checker graph coverage is invalid.',
+          reason: 'No associated tsconfig.json contains all direct members.',
           task: 'proof:check',
-          title: 'Checker coverage issue',
+          title: 'Source Config has no common ancestor entry',
         },
       ],
       title: 'Proof check summary',
@@ -212,9 +212,11 @@ describe('check reporting', () => {
 
     expect(plainReport).toContain('│ Found 1 check issue.');
     expect(plainReport).toContain('│ details:');
-    expect(plainReport).toContain('Checker entry is not reachable:');
     expect(plainReport).toContain(
-      'reason: checker.include must reach source configs.',
+      'Source Config has no common ancestor entry:',
+    );
+    expect(plainReport).toContain(
+      'reason: an associated entry must contain every direct member.',
     );
     expect(plainReport).not.toContain('Show all details');
   });

@@ -5,8 +5,5 @@ export default {
         include: ['tsconfig.json'],
       },
     },
-    source: {
-      include: ['src/**/*.{ts,vue}'],
-    },
   },
 };

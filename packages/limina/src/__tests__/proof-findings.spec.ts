@@ -42,107 +42,21 @@ function commonFindingFields(title: string) {
   };
 }
 
-const graphCoverage = {
-  checkerEntryPath: '/repo/.limina/tsconfig.typescript.build.json',
-  checkerName: 'tsc',
-  checkerPreset: 'tsc',
-  label: 'packages/app/tsconfig.lib.dts.json',
-  projectPath: '/repo/packages/app/tsconfig.lib.dts.json',
-  type: 'graph' as const,
-};
-
 type ProofFindingMatrix = {
   readonly [Code in ProofSemanticIssueCode]: ProofFindingForCode<Code>;
 };
 
 const findingByCode = {
-  [LIMINA_CHECK_ISSUE_CODES.proofAllowlistInvalid]: createProofFinding({
-    ...commonFindingFields('Invalid proof allowlist config'),
-    code: LIMINA_CHECK_ISSUE_CODES.proofAllowlistInvalid,
+  [LIMINA_CHECK_ISSUE_CODES.proofAncestorEntryMissing]: createProofFinding({
+    ...commonFindingFields('Source Config has no common ancestor entry'),
+    code: LIMINA_CHECK_ISSUE_CODES.proofAncestorEntryMissing,
     facts: {
-      configuredPath: '/absolute/source.ts',
-      field: 'proof.allowlist[0].file',
-      kind: 'config-entry',
-      repositoryRoot: '/repo',
-      ruleIndex: 0,
-      value: '/absolute/source.ts',
-      violation: 'absolute-path',
-    },
-    scope: 'proof.allowlist[0].file',
-  }),
-  [LIMINA_CHECK_ISSUE_CODES.proofCheckerCoverageInvalid]: createProofFinding({
-    ...commonFindingFields('Checker entry references a missing tsconfig'),
-    checkerName: 'tsc',
-    code: LIMINA_CHECK_ISSUE_CODES.proofCheckerCoverageInvalid,
-    facts: {
-      checkerName: 'tsc',
-      configPath: '/repo/.limina/tsconfig.typescript.build.json',
-      kind: 'checker-entry',
-      violation: 'missing-config',
-    },
-  }),
-  [LIMINA_CHECK_ISSUE_CODES.proofDefaultTsconfigInvalid]: createProofFinding({
-    ...commonFindingFields(
-      'Directory with multiple typecheck environments must use tsconfig.json as an aggregator',
-    ),
-    code: LIMINA_CHECK_ISSUE_CODES.proofDefaultTsconfigInvalid,
-    facts: {
-      defaultConfigPath: '/repo/packages/app/tsconfig.json',
-      directoryPath: '/repo/packages/app',
-      environmentConfigPaths: [
-        '/repo/packages/app/tsconfig.browser.json',
-        '/repo/packages/app/tsconfig.node.json',
-      ],
-      kind: 'environment-layout',
-      violation: 'multiple-environments-not-aggregated',
-    },
-  }),
-  [LIMINA_CHECK_ISSUE_CODES.proofDuplicateGraphCoverage]: createProofFinding({
-    ...commonFindingFields('Duplicate checker graph coverage'),
-    code: LIMINA_CHECK_ISSUE_CODES.proofDuplicateGraphCoverage,
-    facts: {
-      checkerNames: ['typescript'],
-      checkerPreset: 'tsc',
-      declarationProjectPaths: [
-        '/repo/packages/app/tsconfig.lib.dts.json',
-        '/repo/packages/app/tsconfig.test.dts.json',
-      ],
-      graphEntryPaths: ['/repo/.limina/tsconfig.typescript.build.json'],
-      kind: 'multiple-declaration-projects',
-      sourcePath: '/repo/packages/app/src/index.ts',
-    },
-  }),
-  [LIMINA_CHECK_ISSUE_CODES.proofDuplicateSourceOwner]: createProofFinding({
-    ...commonFindingFields('Source file belongs to multiple typecheck configs'),
-    code: LIMINA_CHECK_ISSUE_CODES.proofDuplicateSourceOwner,
-    facts: {
-      checkerNames: ['typescript'],
-      kind: 'multiple-typecheck-owners',
-      ownerProjectPaths: [
-        '/repo/packages/app/tsconfig.lib.json',
-        '/repo/packages/app/tsconfig.test.json',
-      ],
-      sourcePath: '/repo/packages/app/src/index.ts',
-    },
-  }),
-  [LIMINA_CHECK_ISSUE_CODES.proofSourceBoundaryMismatch]: createProofFinding({
-    ...commonFindingFields(
-      'Typecheck proof source boundary does not match tsconfig coverage',
-    ),
-    code: LIMINA_CHECK_ISSUE_CODES.proofSourceBoundaryMismatch,
-    facts: {
-      configuredSourceExcludes: [],
-      configuredSourceIncludes: ['packages/app/src/**/*.ts'],
-      kind: 'coverage-outside-source-boundary',
-      repositoryRoot: '/repo',
-      sources: [
-        {
-          coverage: [graphCoverage],
-          packageManifestPath: '/repo/packages/app/package.json',
-          packageName: '@example/app',
-          packageRoot: '/repo/packages/app',
-          sourcePath: '/repo/packages/app/tools/config.ts',
-        },
+      configPath: '/repo/packages/app/tsconfig.lib.json',
+      commonDirectory: '/repo/packages',
+      entries: ['/repo/packages/app/tsconfig.json'],
+      witnesses: [
+        '/repo/packages/app/src/index.ts',
+        '/repo/packages/tools/x.js',
       ],
     },
   }),
@@ -150,11 +64,6 @@ const findingByCode = {
     ...commonFindingFields('Source file is not covered by typecheck proof'),
     code: LIMINA_CHECK_ISSUE_CODES.proofUncoveredSourceFile,
     facts: {
-      candidateCheckerNames: ['typescript'],
-      candidateProjectPaths: ['/repo/packages/app/tsconfig.lib.dts.json'],
-      configuredSourceExcludes: [],
-      configuredSourceIncludes: ['...'],
-      coverage: [],
       kind: 'no-checker-or-allowlist-coverage',
       sourcePath: '/repo/packages/app/src/index.ts',
     },
@@ -176,6 +85,7 @@ describe('typed Proof findings', () => {
     const registryCodes = listLiminaCheckIssueCodes()
       .filter(
         (code) =>
+          getLiminaCheckIssueRuleMetadata(code).status === 'active' &&
           getLiminaCheckIssueRuleMetadata(code).task === 'proof:check' &&
           code !== LIMINA_CHECK_ISSUE_CODES.proofCheckFailed,
       )
@@ -222,63 +132,9 @@ describe('typed Proof findings', () => {
     },
   );
 
-  it('keeps source, project, checker, owner, coverage, and allowlist facts typed', () => {
-    expect(
-      findingByCode[LIMINA_CHECK_ISSUE_CODES.proofAllowlistInvalid].facts,
-    ).toMatchObject({
-      configuredPath: '/absolute/source.ts',
-      repositoryRoot: '/repo',
-      ruleIndex: 0,
-      violation: 'absolute-path',
-    });
-    expect(
-      findingByCode[LIMINA_CHECK_ISSUE_CODES.proofDuplicateSourceOwner].facts,
-    ).toMatchObject({
-      checkerNames: ['typescript'],
-      ownerProjectPaths: [
-        '/repo/packages/app/tsconfig.lib.json',
-        '/repo/packages/app/tsconfig.test.json',
-      ],
-      sourcePath: '/repo/packages/app/src/index.ts',
-    });
-    expect(
-      findingByCode[LIMINA_CHECK_ISSUE_CODES.proofSourceBoundaryMismatch].facts
-        .sources[0],
-    ).toEqual({
-      coverage: [graphCoverage],
-      packageManifestPath: '/repo/packages/app/package.json',
-      packageName: '@example/app',
-      packageRoot: '/repo/packages/app',
-      sourcePath: '/repo/packages/app/tools/config.ts',
-    });
-  });
-
-  it.each([
-    'uncovered duplicate owner default tsconfig allowlist checker',
-    'Graph Source Workspace wording that names unrelated domains',
-  ])('keeps producer-selected code with misleading title %s', (title) => {
-    const finding =
-      findingByCode[LIMINA_CHECK_ISSUE_CODES.proofDuplicateGraphCoverage];
-    const issue = createProofCheckIssueFromFinding({
-      finding: {
-        ...finding,
-        presentation: {
-          ...finding.presentation,
-          title,
-        },
-      },
-      rootDir: '/repo',
-    });
-
-    expect(issue.code).toBe(
-      LIMINA_CHECK_ISSUE_CODES.proofDuplicateGraphCoverage,
-    );
-    expect(issue.task).toBe('proof:check');
-  });
-
   it('keeps structured locations when formatter field labels change', () => {
     const finding =
-      findingByCode[LIMINA_CHECK_ISSUE_CODES.proofDuplicateSourceOwner];
+      findingByCode[LIMINA_CHECK_ISSUE_CODES.proofAncestorEntryMissing];
     const changedFinding = {
       ...finding,
       locations: [
@@ -301,7 +157,7 @@ describe('typed Proof findings', () => {
         ],
       },
     } satisfies ProofFindingForCode<
-      typeof LIMINA_CHECK_ISSUE_CODES.proofDuplicateSourceOwner
+      typeof LIMINA_CHECK_ISSUE_CODES.proofAncestorEntryMissing
     >;
     const issue = createProofCheckIssueFromFinding({
       finding: changedFinding,
@@ -309,7 +165,7 @@ describe('typed Proof findings', () => {
     });
 
     expect(issue).toMatchObject({
-      code: LIMINA_CHECK_ISSUE_CODES.proofDuplicateSourceOwner,
+      code: LIMINA_CHECK_ISSUE_CODES.proofAncestorEntryMissing,
       filePath: 'packages/app/src/index.ts',
       packageManifestPath: 'packages/app/package.json',
       packageName: '@example/app',
@@ -328,14 +184,7 @@ describe('typed Proof findings', () => {
         label: 'owner project',
       },
     ]);
-    expect(changedFinding.facts).toMatchObject({
-      checkerNames: ['typescript'],
-      ownerProjectPaths: [
-        '/repo/packages/app/tsconfig.lib.json',
-        '/repo/packages/app/tsconfig.test.json',
-      ],
-      sourcePath: '/repo/packages/app/src/index.ts',
-    });
+    expect(changedFinding.facts).toEqual(finding.facts);
   });
 
   it('keeps a finding hint when its title and detail labels change', () => {
@@ -420,7 +269,7 @@ describe('typed Proof findings', () => {
 
   it('still rejects a runtime code/task mismatch through the canonical writer', () => {
     const finding =
-      findingByCode[LIMINA_CHECK_ISSUE_CODES.proofCheckerCoverageInvalid];
+      findingByCode[LIMINA_CHECK_ISSUE_CODES.proofAncestorEntryMissing];
 
     expect(() =>
       createProofCheckIssueFromFinding({
@@ -431,7 +280,7 @@ describe('typed Proof findings', () => {
         rootDir: '/repo',
       }),
     ).toThrow(
-      'Issue code LIMINA_PROOF_CHECKER_COVERAGE_INVALID belongs to proof:check, not graph:check.',
+      'Issue code LIMINA_PROOF_ANCESTOR_ENTRY_MISSING belongs to proof:check, not graph:check.',
     );
   });
 

@@ -11,7 +11,7 @@ import { lockedOwnershipFacts } from './checker-ownership-pages';
 import type { TypeConfigOwnershipState } from './checker-ownership-types';
 import {
   readImplicitReferences,
-  readOutputOptions,
+  readOutputDeclaration,
 } from './generated/config-readers';
 
 interface PromotionConstraints {
@@ -101,7 +101,7 @@ function configuredReferenceProblems(options: PromotionConstraints): string[] {
         problems.push(
           `Promoted framework checker cannot retain liminaOptions.implicitRefs: ${toRelativePath(config.rootDir, from)} -> ${reference.path}.`,
         );
-      const output = readOutputOptions(config, from);
+      const output = readOutputDeclaration(config, from);
       problems.push(...output.problems);
       if (output.outputs !== null)
         problems.push(

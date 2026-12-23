@@ -306,7 +306,16 @@ export class BatchScheduler {
   async activate(binding: PrewarmBinding, signal: AbortSignal): Promise<void> {
     signal.throwIfAborted();
     const previous = this.#binding;
+    const narrowsToSource =
+      binding.capabilities.length === 1 &&
+      binding.capabilities[0] === 'source:check' &&
+      previous &&
+      previous.configBuffer.equals(binding.configBuffer) &&
+      previous.needsCallerEnvironment === binding.needsCallerEnvironment &&
+      previous.capabilities.length > 1 &&
+      previous.capabilities.includes('source:check');
     if (
+      narrowsToSource ||
       !previous ||
       !previous.configBuffer.equals(binding.configBuffer) ||
       previous.needsCallerEnvironment !== binding.needsCallerEnvironment ||
@@ -321,7 +330,9 @@ export class BatchScheduler {
         signal.throwIfAborted();
       }
       this.#binding = binding;
-      this.#baseline = true;
+      // A current complete batch already contains Source. Restrict future
+      // work, including a pending edit, to the incoming subscription.
+      if (!narrowsToSource) this.#baseline = true;
     }
     await this.flush(signal);
   }

@@ -1,10 +1,12 @@
 import type { CheckerProjectParseContext } from '#checkers';
 import type { AnalysisProviderSet } from '#core';
 import { uniqueCodeUnitSortedStrings as uniqueSortedStrings } from '#utils/collections';
+import { cloneCompilerOptions } from '#utils/compiler-options';
 import { existsSync } from 'node:fs';
+import { peekGovernedSourceConfig } from '../build-graph/governed-sources';
 import type {
-  GeneratedTsconfigGraphResult,
   GovernedSourceUnit,
+  SourceCheckGraph,
 } from '../build-graph/types';
 import { filterProjectInfoToActivatedRegion } from '../import-graph/project-lookup';
 import type { ProjectInfo } from '../import-graph/project-types';
@@ -13,8 +15,10 @@ import { joinTaskReads } from '../promise';
 import type { WorkspaceLookupIndex } from '../workspace/lookup';
 
 export interface SourceProjectEntry {
+  sourceConfigPath?: string;
   checkerNames: string[];
   companionFileNames: string[];
+  governingProject?: ProjectInfo;
   fileNames: string[];
   project: ProjectInfo;
 }
@@ -41,7 +45,7 @@ function addCheckerMappings(options: {
 }
 
 function addGovernedCheckerMappings(options: {
-  generatedGraph: GeneratedTsconfigGraphResult;
+  generatedGraph: SourceCheckGraph;
   namesByPath: Map<string, string[]>;
 }): void {
   for (const [checkerName, governedSources] of options.generatedGraph
@@ -81,7 +85,7 @@ function addGovernedProjectionMapping(options: {
 }
 
 function createGeneratedProjectCheckerNamesByPath(
-  generatedGraph: GeneratedTsconfigGraphResult,
+  generatedGraph: SourceCheckGraph,
 ): Map<string, string[]> {
   const namesByPath = new Map<string, string[]>();
   addGovernedCheckerMappings({ generatedGraph, namesByPath });
@@ -95,7 +99,7 @@ function createGeneratedProjectCheckerNamesByPath(
 
 async function getCompanionFileNames(options: {
   hydrated?: boolean;
-  generatedGraph: GeneratedTsconfigGraphResult;
+  generatedGraph: SourceCheckGraph;
   project: ProjectInfo;
   providers: AnalysisProviderSet;
 }): Promise<string[]> {
@@ -105,6 +109,7 @@ async function getCompanionFileNames(options: {
     companionPath,
     options.project,
     options.hydrated ||
+      options.generatedGraph.purpose === 'source' ||
       options.generatedGraph.dependencyAnalysis?.referenceValidation?.state ===
         'denied'
       ? options.generatedGraph
@@ -113,9 +118,66 @@ async function getCompanionFileNames(options: {
   return companion.fileNames;
 }
 
+// Source consumes the current Checker's source options and direct members.
+// The generated project path remains the routing key. It is not a second
+// compiler authority for imports, resource lookup or Knip aliases.
+function frozenSourceEntry(
+  unit: GovernedSourceUnit,
+  projectPath: string,
+  checkerNames: string[],
+  workspaceLookup: WorkspaceLookupIndex,
+  generation: number,
+): SourceProjectEntry | undefined {
+  const parsed = peekGovernedSourceConfig(unit);
+  if (
+    !parsed?.direct ||
+    parsed.direct.analysisGeneration !== generation ||
+    unit.executionConfig !== undefined
+  )
+    return undefined;
+  const { configPath, context, ownedFileNames } = unit;
+  const fileNames = ownedFileNames.filter((file) =>
+    workspaceLookup.isInsideActivatedRegion(file),
+  );
+  const governingProject: ProjectInfo = {
+    configPath,
+    resolverConfigPath: configPath,
+    analysisGeneration: generation,
+    configClosure: [...parsed.configClosure],
+    options: cloneCompilerOptions(parsed.options),
+    references: new Set(
+      parsed.direct.references.map((reference) => reference.path),
+    ),
+    resolverProjectReferences: parsed.direct.references,
+    checkerPresets: [...context.checkerPresets],
+    extensions: [...context.extensions],
+    vueSemanticIdentity: context.vueSemanticIdentity,
+    astroSemanticProject: unit.astroSemanticProject,
+    svelteSemanticProject: unit.svelteSemanticProject,
+    semanticAuthority: { ...unit.semanticAuthority },
+    ownedFileNames: fileNames,
+    fileNames,
+  };
+  return {
+    checkerNames,
+    sourceConfigPath: configPath,
+    companionFileNames: ownedFileNames,
+    fileNames,
+    governingProject,
+    project:
+      projectPath === configPath
+        ? governingProject
+        : {
+            ...governingProject,
+            configPath: projectPath,
+            references: new Set(unit.declarationReferences),
+          },
+  };
+}
+
 async function createSourceProjectEntry(options: {
   hydrated?: boolean;
-  generatedGraph: GeneratedTsconfigGraphResult;
+  generatedGraph: SourceCheckGraph;
   checkerNames: readonly string[];
   context?: CheckerProjectParseContext;
   projectPath: string;
@@ -123,16 +185,32 @@ async function createSourceProjectEntry(options: {
   unit?: GovernedSourceUnit;
   workspaceLookup: WorkspaceLookupIndex;
 }): Promise<SourceProjectEntry> {
+  const checkerNames = [...options.checkerNames];
+  if (
+    options.unit &&
+    !options.hydrated &&
+    options.generatedGraph.dependencyAnalysis?.referenceValidation?.state ===
+      'admitted'
+  ) {
+    const source = frozenSourceEntry(
+      options.unit,
+      options.projectPath,
+      checkerNames,
+      options.workspaceLookup,
+      options.providers.projectConfigs.generation,
+    );
+    if (source) return source;
+  }
   const parsed = await options.providers.tsconfig.getProject(
     options.projectPath,
     options.unit?.context ?? options.context,
     options.hydrated ||
+      options.generatedGraph.purpose === 'source' ||
       options.generatedGraph.dependencyAnalysis?.referenceValidation?.state ===
         'denied'
       ? options.generatedGraph
       : undefined,
   );
-  const checkerNames = [...options.checkerNames];
   if (options.unit !== undefined) {
     const { context, ownedFileNames } = options.unit;
     const fileNames = ownedFileNames.filter((fileName) =>
@@ -141,6 +219,7 @@ async function createSourceProjectEntry(options: {
     return {
       checkerNames,
       companionFileNames: ownedFileNames,
+      sourceConfigPath: options.unit.configPath,
       fileNames,
       project: {
         ...parsed,
@@ -175,7 +254,7 @@ async function createSourceProjectEntry(options: {
 
 export async function createSourceProjectEntries(options: {
   hydrated?: boolean;
-  generatedGraph: GeneratedTsconfigGraphResult;
+  generatedGraph: SourceCheckGraph;
   projectContextsByPath: ReadonlyMap<string, CheckerProjectParseContext>;
   projectPaths: string[];
   providers: AnalysisProviderSet;

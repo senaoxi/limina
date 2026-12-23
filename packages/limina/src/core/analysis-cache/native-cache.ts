@@ -45,10 +45,7 @@ import { AnalysisInputs } from './inputs';
 import { AnalysisInvalidation } from './invalidation';
 import { InvocationConfigReads } from './invocation-config-reads';
 import { DirectoryChildrenReplay } from './negative-probe';
-import {
-  capturePackageScopes,
-  invalidatedPackageConfigs,
-} from './package-scopes';
+import { capturePackageScopes } from './package-scopes';
 import { materializePagedAnalysisSnapshot } from './paged-analysis-records';
 import {
   activeCacheDecision,
@@ -74,6 +71,7 @@ import {
 } from './snapshot-records';
 import { hasStoredNativeBindings } from './snapshot-schema';
 import { SourceConfigProjectionCache } from './source-config-projection';
+import { replaySourceQueries } from './source-query-history';
 import type { StoredSourceScopeSummary } from './stored-scope-summary';
 import { VueAnalysisRecords } from './vue-records';
 import { observePreviousVueBytes } from './vue-toolchain-inputs';
@@ -92,6 +90,7 @@ function measuredSnapshot(cache: NativeAnalysisCache): AnalysisSnapshot {
 export class NativeAnalysisCache {
   readonly #fileSyntax = new Map<string, FileDependencyFacts>();
   readonly #invalidatedSources = new Set<string>();
+  readonly #hasSourceHistory: boolean;
   readonly #rebuiltSyntax = new Map<string, Map<string, FileDependencyFacts>>();
   readonly #syntaxWitnesses = new Map<string, Map<string, string>>();
   readonly #syntaxProofs = new Map<string, string>();
@@ -144,8 +143,15 @@ export class NativeAnalysisCache {
       config.startup?.snapshot === this.previous ? config.startup : undefined;
     this.#records = new ScopedAnalysisRecords(this.previous);
     this.previousOrigin = config.previousOrigin ?? 'unknown';
+    const queries = this.allowResidentReuse ? config.sourceQueries : undefined;
+    this.#hasSourceHistory = queries !== undefined;
     this.sourceConfigProjections = new SourceConfigProjectionCache({
-      previous: this.previous,
+      previous: this.previous
+        ? {
+            packageScopes: this.previous.header.packageScopes,
+            sourceConfigs: this.previous.sourceConfigs,
+          }
+        : (queries?.discovery ?? config.discoveryHistory),
       previousOrigin: this.previousOrigin,
       packageScopes: () => this.packageScopes,
       invalidate: (file) => this.invalidateSourceConfig(file),
@@ -192,6 +198,8 @@ export class NativeAnalysisCache {
           startup?.importerVersions,
         ),
     );
+    const replayModule =
+      queries && replaySourceQueries(this, queries, this.#invalidatedSources);
     this.#resolutions = new ResolutionQueries({
       records: this.#records.borrowed.queries,
       write: (id, value, isBorrowed) =>
@@ -199,6 +207,7 @@ export class NativeAnalysisCache {
       inputs: this.inputs,
       metrics: this.metrics,
       previous: state.queries,
+      replayModule,
       previousReceipt: (id, key) =>
         readAnalysisRecord(state.contexts, id)?.native?.queryReceipts?.[key],
       dirty: this.invalidation.resolutionDirty,
@@ -209,6 +218,7 @@ export class NativeAnalysisCache {
       inputs: this.inputs,
       metrics: this.#runtimeMetrics,
       previous: state.runtimeQueries,
+      replayModule,
       dirty: this.invalidation.runtimeResolutionDirty,
       origin: this.previousOrigin,
     });
@@ -342,12 +352,7 @@ export class NativeAnalysisCache {
       sources,
       solutions,
     );
-    const previous = this.previous?.header.packageScopes;
-    if (previous !== undefined)
-      for (const config of invalidatedPackageConfigs(previous, current)) {
-        this.sourceConfigProjections.revoke(config);
-        this.invalidateSourceConfig(config);
-      }
+    this.sourceConfigProjections.observeScopes(current);
     this.packageScopes = current;
   }
 
@@ -359,7 +364,7 @@ export class NativeAnalysisCache {
       configPath,
       authority,
     );
-    if (!isReusable && this.previous !== undefined)
+    if (!isReusable && (this.previous !== undefined || this.#hasSourceHistory))
       this.invalidateSourceConfig(configPath);
   }
 
@@ -546,8 +551,18 @@ export class NativeAnalysisCache {
 
   retainSyntax(facts: FileDependencyFacts, fingerprint: string): void {
     if (this.#syntaxFingerprint(facts) !== fingerprint) return;
-    this.files[facts.filePath] = facts;
-    this.#syntaxProofs.set(facts.filePath, fingerprint);
+    // Rebuilding one project can recapture a shared declaration. Preserve
+    // the stored row for untouched source blocks when both syntax witnesses
+    // match. The codec omits optional fields whose value is undefined.
+    const file = facts.filePath;
+    const current = this.files[file];
+    const shouldRetain =
+      current === facts ||
+      (current !== undefined &&
+        isAnalysisRecord(this.previous?.files, file, current) &&
+        this.#syntaxFingerprint(current) === fingerprint);
+    if (!shouldRetain) this.files[file] = facts;
+    this.#syntaxProofs.set(file, fingerprint);
   }
   readFileDependencyFacts(file: string): FileDependencyFacts | undefined {
     const facts = this.files[file];

@@ -2028,6 +2028,7 @@ describe('limina CLI', () => {
           }),
           'app/extra.d.ts': 'export {};\n',
           'app/src/index.ts': 'export const value = 1;\n',
+          'app/scripts/missing.ts': 'export {};\n',
           'app/src/theme/dead.ts': 'export const deadValue = 1;\n',
           'app/tsconfig.json': libraryTsconfig({
             extra: { liminaOptions: { outputs: {} } },
@@ -2153,7 +2154,7 @@ describe('limina CLI', () => {
           expect(plainResult).toContain(expectedText);
         }
         expect(unwrapReport(plainResult)).toContain(
-          'check --issues --task proof:check --rule LIMINA_PROOF_DEFAULT_TSCONFIG_INVALID',
+          'check --issues --task proof:check --rule LIMINA_PROOF_UNCOVERED_SOURCE_FILE',
         );
 
         const plainDetailsResult = stripAnsi(detailsResult);
@@ -2178,7 +2179,7 @@ describe('limina CLI', () => {
               tool: 'knip',
             }),
             expect.objectContaining({
-              code: 'LIMINA_PROOF_DEFAULT_TSCONFIG_INVALID',
+              code: 'LIMINA_PROOF_UNCOVERED_SOURCE_FILE',
               task: 'proof:check',
             }),
           ]),
@@ -2192,7 +2193,7 @@ describe('limina CLI', () => {
           ]),
         );
         expect(jsonPayload.topBlockers[0]).toMatchObject({
-          code: 'LIMINA_PROOF_DEFAULT_TSCONFIG_INVALID',
+          code: 'LIMINA_PROOF_UNCOVERED_SOURCE_FILE',
           task: 'proof:check',
         });
 
@@ -3039,9 +3040,7 @@ registerHooks({
       expect(stdout).toContain(
         'pnpm dlx skills add senaoxi/limina --skill limina',
       );
-      expect(stdout).toContain(
-        'limina.config.mts enters default regions.source',
-      );
+      expect(stdout).toContain('limina.config.mts requires Checker coverage');
       expect(stdout).toContain('pnpm exec limina check');
       expect(stdout).toContain(
         'after pnpm install, if existing source tsconfigs declare project references, preview first with pnpm dlx limina-migrate@',

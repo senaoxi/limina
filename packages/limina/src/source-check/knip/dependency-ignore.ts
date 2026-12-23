@@ -1,7 +1,9 @@
+import type { ResolvedLiminaConfig } from '#config/runner';
 import {
   isNamedWorkspacePackage,
   type WorkspacePackage,
 } from '#core/workspace/actions';
+import { toRelativePath } from '#utils/path';
 import path from 'pathe';
 import {
   createWorkspaceDependencyKey,
@@ -9,6 +11,7 @@ import {
 } from '../../core/packages/authority';
 import type { PackageOwnerIdentity } from '../../core/workspace/owner-identity';
 import type { SourceFinding } from '../findings';
+import { compileImportAuthorityAllowRules } from '../import-authority-grants';
 import type { SourceKnipWorkspaceConfigRecord } from './routing';
 import {
   addKnipConfigFinding,
@@ -94,4 +97,39 @@ export function collectUnusedDependencyIgnore(options: {
     }
   }
   return ignoredKeys;
+}
+
+// An active grant exempts only the declaration on the workspace root.
+// Removing the final call site does not revoke the grant.
+export function rootDependencyExemptions(
+  config: ResolvedLiminaConfig,
+  packages: readonly WorkspacePackage[],
+  declarations: readonly WorkspaceDependencyDeclaration[],
+): Set<string> {
+  const result = new Set<string>();
+  if (!config.source?.importAuthority?.allow) return result;
+  const root = config.governanceRoot.rootDir;
+  const owners = new Set(
+    packages
+      .filter((package_) => package_.directory !== root)
+      .map(
+        (package_) =>
+          package_.name ?? toRelativePath(config.rootDir, package_.directory),
+      ),
+  );
+  const grants = compileImportAuthorityAllowRules(config).rules.filter((rule) =>
+    owners.has(rule.ownerIdentity),
+  );
+  for (const { importer, importerIdentity, dependencyName } of declarations) {
+    if (importer.directory !== root) continue;
+    if (
+      grants.some((rule) =>
+        rule.packageMatchers.some((match) => match(dependencyName)),
+      )
+    )
+      result.add(
+        createWorkspaceDependencyKey(importerIdentity, dependencyName),
+      );
+  }
+  return result;
 }

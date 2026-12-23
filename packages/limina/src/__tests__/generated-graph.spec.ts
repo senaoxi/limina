@@ -778,7 +778,8 @@ describe('prepareGeneratedTsconfigGraph', () => {
         }),
         'packages/shared/src/value.ts': 'export const value = 1;',
         'packages/shared/tsconfig.one.json': tsConfig(['src/**/*']),
-        'packages/shared/tsconfig.two.json': tsConfig(['src/**/*']),
+        'packages/shared/tsconfig.two.json': tsConfig(['extra/**/*']),
+        'packages/shared/extra/other.ts': 'export const other = 2;',
       },
       async (fixture) => {
         await linkWorkspacePackage(

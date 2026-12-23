@@ -65,6 +65,13 @@ function isDescriptorInsideRoots(
   return false;
 }
 
+export function createOutputMatcher(
+  outputs: readonly string[],
+): (file: string) => boolean {
+  const roots = indexRoots(outputs);
+  return (file) => roots.size > 0 && isDescriptorInsideRoots(roots, file);
+}
+
 export function outsideOutputs(
   descriptors: readonly WorkspaceDescriptorCandidate[],
   outputs: ReadonlySet<string>,

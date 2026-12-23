@@ -16,6 +16,10 @@ import {
   createGeneratedGraphPathAliases,
   sourceConfigPaths,
 } from '../governance/source-inputs';
+import {
+  createSourcePackageReads,
+  sourceFactsVersion,
+} from '../governance/source-package-reads';
 import type { SourceImportVerdictEntry } from '../governance/verdict-cache';
 import { assertGovernanceInputsStable } from '../preflight/daemon-bridge';
 import type { CaptureTaskReadView } from '../preflight/task-read-view';
@@ -26,7 +30,9 @@ import {
   compileImportAuthorityAllowRules,
   getSourceOwnerIdentity,
 } from './import-authority-grants';
+import { importIdentity } from './import-evidence';
 import { resolveKnipCliPath } from './knip';
+import { addProjectOwnerProblems } from './project-owner-findings';
 import { isFinishSourceCheck } from './result-reporting';
 import { normalizeSourceRules } from './rule-normalization';
 import {
@@ -37,10 +43,9 @@ import {
 import type { RunSourceCheckImplOptions } from './runner-types';
 import { compileRuntimeModuleRules } from './runtime-modules';
 import {
-  addSourceImportProblem,
+  hasEvaluatedImport,
   type SourceImportOptions,
 } from './source-import-validation';
-import { addSourceProjectOwnerProblems } from './source-projects';
 import { addTsconfigGovernanceProblems } from './tsconfig-governance';
 
 type SourceRoutePhaseInput = Readonly<
@@ -75,117 +80,51 @@ async function runSourceRoutePhase(
   state.checkItems.record('source graph routes', { unit: 'projects' });
 }
 
-type TsconfigGovernancePhaseInput = Readonly<
-  Pick<
-    SourceCheckState,
-    | 'checkItems'
-    | 'checks'
-    | 'config'
-    | 'core'
-    | 'findings'
-    | 'generatedGraph'
-    | 'incremental'
-    | 'readView'
-    | 'workspaceLookup'
-  >
->;
-
-async function runTsconfigGovernancePhase(
-  state: TsconfigGovernancePhaseInput,
-): Promise<void> {
+function runTsconfigGovernancePhase(state: SourceCheckState): void {
   state.checkItems.start('tsconfig governance');
-  const digest = state.incremental.evidence.tsconfig;
-  const cached = state.incremental.previousCache?.tsconfigGovernance;
-  if (cached !== undefined && cached.digest === digest) {
-    state.findings.push(...cached.findings);
-    state.checks.add(cached.checks);
-    state.incremental.nextCache.tsconfigGovernance = cached;
+  const checked = addTsconfigGovernanceProblems({
+    checks: state.checks,
+    config: state.config,
+    configPaths: sourceConfigPaths(state.generatedGraph),
+    findings: state.findings,
+    generatedGraph: state.generatedGraph,
+    previous: state.incremental.previousCache?.tsconfigGovernance,
+    next: state.incremental.nextCache.tsconfigGovernance,
+    workspaceLookup: state.workspaceLookup,
+  });
+  if (checked === 0)
     currentProfile()?.metric(
       'governance.source.tsconfig-hit',
       ['invocation'],
       'calls',
       1,
     );
-    state.checkItems.record('tsconfig governance', { unit: 'checks' });
-    return;
-  }
-  const startFinding = state.findings.length;
-  const startChecks = state.checks.value;
-  await addTsconfigGovernanceProblems({
-    checks: state.checks,
-    config: state.config,
-    configPaths: sourceConfigPaths(state.generatedGraph),
-    findings: state.findings,
-    generatedGraph: state.generatedGraph,
-    projectConfigCache:
-      state.readView?.queries === undefined
-        ? state.core.projectConfigs
-        : state.readView.projectConfigs,
-    workspaceLookup: state.workspaceLookup,
-  });
-  state.incremental.nextCache.tsconfigGovernance = {
-    checks: state.checks.value - startChecks,
-    digest,
-    findings: state.findings.slice(startFinding),
-  };
   state.checkItems.record('tsconfig governance', { unit: 'checks' });
 }
 
-type SourceProjectOwnershipPhaseInput = Readonly<
-  Pick<
-    SourceCheckState,
-    | 'checkItems'
-    | 'checks'
-    | 'config'
-    | 'findings'
-    | 'incremental'
-    | 'sourceProjectEntries'
-    | 'workspaceLookup'
-  >
->;
-
-function runSourceProjectOwnershipPhase(
-  state: SourceProjectOwnershipPhaseInput,
-): void {
+function runSourceProjectOwnershipPhase(state: SourceCheckState): void {
   state.checkItems.start('source project ownership');
-  const dirtyEntries: typeof state.sourceProjectEntries = [];
-  const { evidence } = state.incremental;
+  const { evidence, previousCache, nextCache } = state.incremental;
   if (evidence.mode === 'reuse') {
     state.checks.add(evidence.ownershipChecks);
-    state.checkItems.record('source project ownership', { unit: 'checks' });
-    return;
-  }
-  const digests = evidence.ownership;
-  for (const entry of state.sourceProjectEntries) {
-    const configPath = entry.project.configPath;
-    const digest = digests.get(configPath);
-    if (!digest)
-      throw new Error(`Missing source ownership evidence for ${configPath}.`);
-    const cached = state.incremental.previousCache?.ownership[configPath];
-    if (cached !== undefined && cached.digest === digest) {
-      state.findings.push(...cached.findings);
-      state.checks.add(cached.checks);
-      state.incremental.nextCache.ownership[configPath] = cached;
-    } else {
-      dirtyEntries.push(entry);
+  } else {
+    for (const [path, { digest, owners }] of evidence.ownership) {
+      const cached = previousCache?.ownership[path];
+      if (cached?.digest === digest) {
+        state.checks.add(cached.checks);
+        nextCache.ownership[path] = cached;
+        continue;
+      }
+      const before = state.checks.value;
+      const start = state.findings.length;
+      addProjectOwnerProblems({ ...state, owners });
+      if (start === state.findings.length)
+        nextCache.ownership[path] = {
+          checks: state.checks.value - before,
+          digest,
+          findings: [],
+        };
     }
-  }
-  for (const entry of dirtyEntries) {
-    const startFinding = state.findings.length;
-    const startChecks = state.checks.value;
-    addSourceProjectOwnerProblems({
-      checks: state.checks,
-      config: state.config,
-      findings: state.findings,
-      sourceProjectEntries: [entry],
-      workspaceLookup: state.workspaceLookup,
-    });
-    const configPath = entry.project.configPath;
-    state.incremental.nextCache.ownership[configPath] = {
-      checks: state.checks.value - startChecks,
-      digest: digests.get(configPath) ?? '',
-      findings: state.findings.slice(startFinding),
-    };
   }
   state.checkItems.record('source project ownership', { unit: 'checks' });
 }
@@ -236,7 +175,7 @@ export function evaluateSourceProjectImports(options: {
   const startFinding = base.findings.length;
   if (!digest || !factsDigest) {
     for (const collected of imports) {
-      addSourceImportProblem({ base, checkerName, collected, project });
+      hasEvaluatedImport({ base, checkerName, collected, project });
     }
     return {
       dirtyFiles: new Set(imports.map((input) => input.importRecord.filePath))
@@ -247,43 +186,41 @@ export function evaluateSourceProjectImports(options: {
   }
   const startChecks = base.checks.value;
   const files: SourceImportVerdictEntry['files'] = {};
-  // Preserve the original occurrence order across files when reporting errors.
-  const byFile = Map.groupBy(imports, (input) => input.importRecord.filePath);
   const dirty = new Set<string>();
-  let hitFiles = 0;
-  let dirtyFiles = 0;
-  for (const [file, fileImports] of byFile) {
-    const fileDigest = sourceImportDigest(fileImports);
-    const earlier = cached?.files[file];
-    if (earlier && earlier.digest === fileDigest) {
-      hitFiles++;
-      base.checks.add(earlier.checks);
-      files[file] = earlier;
-    } else {
-      dirtyFiles++;
-      dirty.add(file);
-      files[file] = { digest: fileDigest, checks: 0 };
-    }
-  }
   for (const input of imports) {
-    const file = input.importRecord.filePath;
-    if (!dirty.has(file)) continue;
+    const record = input.importRecord;
+    const file = record.filePath;
+    const row = files[file] ?? { checks: 0, records: {} };
+    files[file] = row;
+    const identity = importIdentity(record);
     const before = base.checks.value;
-    addSourceImportProblem({ base, checkerName, collected: input, project });
-    const row = files[file];
-    if (row) row.checks += base.checks.value - before;
+    const next: Record<string, string> = {};
+    const isChanged = hasEvaluatedImport({
+      base,
+      checkerName,
+      collected: input,
+      project,
+      next,
+      previous: cached?.files[file]?.records[identity],
+    });
+    if (isChanged || cached?.files[file]?.records[identity] === undefined)
+      dirty.add(file);
+    row.records[identity] = next;
+    row.checks += base.checks.value - before;
   }
+  const dirtyFiles = dirty.size;
+  const hitFiles = Object.keys(files).length - dirtyFiles;
   const isPassed = startFinding === base.findings.length;
   return {
-    ...(isPassed && {
-      cacheEntry: {
-        checks: base.checks.value - startChecks,
-        digest,
-        factsDigest,
-        files,
-        findings: [],
-      },
-    }),
+    cacheEntry: isPassed
+      ? {
+          checks: base.checks.value - startChecks,
+          digest,
+          factsDigest,
+          files,
+          findings: [],
+        }
+      : { partial: true, files },
     dirtyFiles,
     hitFiles,
     passed: isPassed,
@@ -377,6 +314,11 @@ async function runSourceImportAuthorityPhase(
     rootPackage: state.rootPackage,
     workspaceLookup: state.workspaceLookup,
   };
+  const packageVersion = createSourcePackageReads({
+    root: state.config.rootDir,
+    packages: state.packages,
+    lookup: state.workspaceLookup,
+  });
   let hitCount = 0;
   let hitFiles = 0;
   let dirtyFiles = 0;
@@ -387,24 +329,37 @@ async function runSourceImportAuthorityPhase(
     if (!digest && scope.enabled)
       throw new Error(`Missing source authority evidence for ${configPath}.`);
     const previous = previousCache?.importAuthority[configPath];
-    const cached = previous?.digest === digest ? previous : undefined;
+    const complete = previous?.partial ? undefined : previous;
+    const cached = complete?.digest === digest ? complete : undefined;
     if ('imports' in batch && 'projectPath' in batch) transferred++;
-    const factsDigest =
+    const imports =
       'matchedDigest' in batch
         ? batch.matchedDigest
         : (batch.digest ?? (digest && sourceImportDigest(batch.imports)));
+    const workspace = evidence.workspaceVersion;
+    const observed = imports ? { workspace, imports } : undefined;
+    // Unchanged snapshots need no manifest replay. A workspace change only
+    // invalidates policies whose observed package keys changed.
+    const factsDigest = imports
+      ? complete?.observed?.workspace === workspace &&
+        complete.observed.imports === imports
+        ? complete.factsDigest
+        : 'imports' in batch
+          ? sourceFactsVersion(imports, packageVersion(batch.imports))
+          : undefined
+      : undefined;
     if (cached && cached.factsDigest === factsDigest) {
       hitCount++;
       hitFiles += Object.keys(cached.files).length;
       state.checks.add(cached.checks);
-      nextCache.importAuthority[configPath] = cached;
+      nextCache.importAuthority[configPath] = { ...cached, observed };
       return;
     }
     if (!('imports' in batch))
       throw new Error('Unqualified daemon source verdict.');
     const evaluated = evaluateSourceProjectImports({
       base,
-      cached,
+      cached: previous,
       checkerNames: entry.checkerNames,
       configPath,
       digest,
@@ -415,7 +370,9 @@ async function runSourceImportAuthorityPhase(
     hitFiles += evaluated.hitFiles;
     dirtyFiles += evaluated.dirtyFiles;
     if (evaluated.cacheEntry !== undefined) {
-      nextCache.importAuthority[configPath] = evaluated.cacheEntry;
+      nextCache.importAuthority[configPath] = evaluated.cacheEntry.partial
+        ? evaluated.cacheEntry
+        : { ...evaluated.cacheEntry, observed };
     }
   });
   recordSourceWork(
@@ -518,9 +475,8 @@ export async function prepareSourceCheck(
       graphRoute: state.graphRoute,
       projectPaths: state.projectPaths,
     });
-    await (state.readView === undefined
-      ? runTsconfigGovernancePhase(state)
-      : state.readView.runWithInputs(() => runTsconfigGovernancePhase(state)));
+    if (state.readView === undefined) runTsconfigGovernancePhase(state);
+    else state.readView.runWithInputs(() => runTsconfigGovernancePhase(state));
   } catch (error) {
     return state.checkItems.failActive(error);
   }
@@ -531,15 +487,7 @@ export async function isFinishSourceCheckAnalysis(
   state: SourceCheckState,
 ): Promise<boolean> {
   try {
-    runSourceProjectOwnershipPhase({
-      checkItems: state.checkItems,
-      checks: state.checks,
-      config: state.config,
-      findings: state.findings,
-      incremental: state.incremental,
-      sourceProjectEntries: state.sourceProjectEntries,
-      workspaceLookup: state.workspaceLookup,
-    });
+    runSourceProjectOwnershipPhase(state);
     await runSourceImportAuthorityPhase({
       checkItems: state.checkItems,
       checks: state.checks,

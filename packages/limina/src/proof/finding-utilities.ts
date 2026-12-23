@@ -1,7 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import { resolveReferencePath } from '#core/tsconfig/actions';
 import { shouldUseColor } from '#utils/reporting';
-import { isPlainRecord } from '#utils/values';
 import type { CheckIssueReportOptions } from '../check-reporting/human';
 import { formatCheckIssueHumanReport } from '../check-reporting/human';
 import type {
@@ -10,7 +8,6 @@ import type {
   LiminaCheckIssueLocation,
   LiminaCheckIssueSeverity,
 } from '../check-reporting/snapshot';
-import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import {
   createProofCheckIssuesFromFindings,
   createProofFinding,
@@ -20,35 +17,6 @@ import {
   type ProofSemanticIssueCode,
 } from './findings';
 import type { ProofPackageIdentity } from './runner-types';
-
-export interface ConfigReferenceEntry {
-  configuredPath: string;
-  index: number;
-  resolvedPath: string;
-}
-
-export function collectReferenceEntries(
-  configPath: string,
-  references: unknown,
-): ConfigReferenceEntry[] {
-  if (!Array.isArray(references)) {
-    return [];
-  }
-
-  return references.flatMap((reference, index) => {
-    if (!isPlainRecord(reference) || typeof reference.path !== 'string') {
-      return [];
-    }
-
-    return [
-      {
-        configuredPath: reference.path,
-        index,
-        resolvedPath: resolveReferencePath(configPath, reference.path),
-      },
-    ];
-  });
-}
 
 export function collectProofReportIssues(options: {
   config: ResolvedLiminaConfig;
@@ -85,26 +53,6 @@ export function formatProofFindingReport(options: {
     title: 'Proof check summary',
     verbose: options.report?.verbose,
   });
-}
-
-export function getProofPackageIdentity(
-  workspaceLookup: WorkspaceLookupIndex,
-  filePath: string | undefined,
-): ProofPackageIdentity {
-  if (!filePath) {
-    return {};
-  }
-
-  const owner = workspaceLookup.findOwnerForFile(filePath);
-
-  if (!owner) {
-    return {};
-  }
-
-  return {
-    packageManifestPath: owner.packageJsonPath,
-    packageName: owner.name,
-  };
 }
 
 function resolveDiagnosticEvidence(

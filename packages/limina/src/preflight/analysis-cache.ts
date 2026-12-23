@@ -28,6 +28,10 @@ import {
 import { AnalysisToolObservation } from './analysis-cache-tools';
 import { ConfigObservation } from './config-observation';
 import { injectedAnalysisMetrics } from './profile-metrics';
+import {
+  SourceQueryProjection,
+  type SourceQuerySeed,
+} from './source-query-history';
 
 // A managed write can justify discarding a stale publication only after
 // checking every other input and the exact post-write receipts. It never
@@ -49,10 +53,12 @@ export async function validateManagedOutputDrift(
   for (const receipt of receipts.values()) await receipt.assertStable();
 }
 
-type CachePublication = 'direct' | 'read-only' | 'detached';
+type CachePublication = 'direct' | 'read-only' | 'batch' | 'detached';
 
 export class AnalysisCacheController {
   readonly #store: AnalysisCacheStore;
+  readonly #buildSeed?: AnalysisCacheStore;
+  readonly #sourceQueries?: SourceQueryProjection;
   readonly #tools: AnalysisToolObservation;
   readonly #configuration: ConfigObservation;
   readonly #configPath: string;
@@ -77,6 +83,7 @@ export class AnalysisCacheController {
       metrics?: AnalysisMetricsRecorder;
       publication?: CachePublication;
       force?: boolean;
+      sourceQueries?: SourceQuerySeed;
     } = {},
   ) {
     const metrics = injectedAnalysisMetrics(options.metrics);
@@ -101,7 +108,18 @@ export class AnalysisCacheController {
     this.#configPath = config.configPath;
     this.#metrics = metrics;
     this.#configVersion = effectiveConfigVersion(config);
-    this.#store = new AnalysisCacheStore({
+    if (
+      options.sourceQueries &&
+      !this.#force &&
+      this.#configVersion !== undefined &&
+      !options.blockReadFilter
+    )
+      this.#sourceQueries = new SourceQueryProjection(
+        config,
+        namespace,
+        options.sourceQueries,
+      );
+    const storeOptions = {
       blockReadFilter: options.blockReadFilter,
       namespace,
       governanceRoot: config.rootDir,
@@ -110,7 +128,20 @@ export class AnalysisCacheController {
       configVersion: this.#configVersion,
       metrics: options.metrics,
       configuration: this.#configuration,
-    });
+    };
+    // A Source view may borrow validated compiler facts from a build. Its
+    // publication must never replace the build index or collect its blocks.
+    if (
+      options.sourceQueries === 'standalone' &&
+      this.#sourceQueries &&
+      this.#publication === 'read-only'
+    ) {
+      this.#buildSeed = new AnalysisCacheStore(storeOptions);
+      this.#store = new AnalysisCacheStore({
+        ...storeOptions,
+        sourceOnly: true,
+      });
+    } else this.#store = new AnalysisCacheStore(storeOptions);
     this.cache = observeWork(currentProfile(), 'preflight.open-cache', () =>
       this.#openCache(),
     );
@@ -127,6 +158,7 @@ export class AnalysisCacheController {
       startup = value;
     };
     // A refresh after analysis must preserve the original writer's physical baseline.
+    let reader = this.#store;
     let candidate: ReturnType<AnalysisCacheStore['read']>;
     if (previous !== undefined && this.#analyzed) {
       candidate = this.#store.refresh(previous, reason, captureStartup);
@@ -138,10 +170,11 @@ export class AnalysisCacheController {
     ) {
       candidate = previous.previous;
     } else {
-      candidate = this.#store.read({
-        restore: !this.#force,
-        captureStartup,
-      });
+      candidate = reader.read({ restore: !this.#force, captureStartup });
+      if (!candidate && this.#buildSeed && !this.#force) {
+        reader = this.#buildSeed;
+        candidate = reader.read({ captureStartup });
+      }
     }
     const stored = this.#storedImporters;
     if (
@@ -150,16 +183,27 @@ export class AnalysisCacheController {
       stored.snapshot === candidate
     )
       startup = refreshStoredStartup(candidate, stored.importerVersions);
-    const admission = this.#store.admissionDecision;
+    const admission = reader.admissionDecision;
+    const configModules = this.#configuration.snapshot();
+    // A prior graph may have no Source-only runtime context. Supplement
+    // missing queries without displacing its snapshot or admitting a project.
+    const sourceQueries = this.#sourceQueries?.qualified(
+      this.#store.identity,
+      configModules,
+    );
     const cache = new NativeAnalysisCache(this.#store.identity, candidate, {
       allowResidentReuse: !this.#force,
       configVersion: this.#configVersion,
-      configModules: this.#configuration.snapshot(),
-      previousOrigin: this.#store.candidateOrigin,
+      configModules,
+      sourceQueries,
+      previousOrigin:
+        !candidate && sourceQueries
+          ? this.#sourceQueries?.origin
+          : reader.candidateOrigin,
       startup,
       liveConfigTimes:
         candidate !== undefined && candidate.header.baselineTime === undefined
-          ? (previous?.inputs.configTimes() ?? this.#store.sessionConfigTimes)
+          ? (previous?.inputs.configTimes() ?? reader.sessionConfigTimes)
           : undefined,
     });
     this.#storedImporters =
@@ -350,6 +394,31 @@ export class AnalysisCacheController {
     this.#managedOutputs.set(path, observation);
   }
 
+  // Runtime requests from a restored compiler context may first appear
+  // during fact collection. Stage the resident delta once both are ready.
+  async rememberBatch(): Promise<void> {
+    if (this.#publication === 'batch' && this.#analyzed)
+      await this.#store.remember(this.cache);
+  }
+
+  async publishSourceQueries(): Promise<void> {
+    if (!this.#analyzed || !this.#sourceQueries) return;
+    const epoch = this.cache;
+    const assertCurrent = async () => {
+      this.assertConfigurationStable();
+      await epoch.epoch.assertStable();
+      this.#assertEpoch(epoch);
+    };
+    if (this.#buildSeed && epoch.allowResidentReuse)
+      await this.#store.publish(epoch, assertCurrent, () =>
+        this.#assertEpoch(epoch),
+      );
+    await this.#sourceQueries.publish(epoch, async () => {
+      await assertCurrent();
+      epoch.inputs.assertStable();
+    });
+  }
+
   stageDetachedPublication(): StagedDetachedPublication | undefined {
     this.assertConfigurationStable();
     return this.#analyzed
@@ -390,6 +459,10 @@ export class AnalysisCacheController {
     assertEpoch();
     this.assertConfigurationStable();
     if (!this.#analyzed) {
+      // A membership-only Proof can commit observations without requesting a
+      // full graph. It must still reject drift before completing the command.
+      await epoch.epoch.assertStable();
+      assertEpoch();
       this.#recordSkippedPublication('analysis-not-completed');
       return;
     }

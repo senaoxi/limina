@@ -1,37 +1,64 @@
 import { z } from 'zod';
+import { compileProofGlob } from '../proof-glob';
 import {
   type ConfigValidationContext,
+  isAbsolutePublicSelector,
+  isNonEmptyString,
   validateGovernanceShape,
 } from './shared';
 
 const referenceEntry = z.strictObject({ path: z.string(), reason: z.string() });
 const fromSelector = z.union([z.string(), z.array(z.string())]);
-const graphRuleDeny = z
-  .strictObject({
-    deps: z.unknown().optional(),
-    refs: z.array(referenceEntry).optional(),
-  })
-  .superRefine((value, context) => {
-    if (Object.hasOwn(value, 'deps')) {
-      context.addIssue({
-        code: 'custom',
-        message:
-          'deny.deps has moved to source.rules; configure dependency denials under source.rules[].deny instead.',
-        path: ['deps'],
-      });
-    }
-  });
+const referenceSection = z.strictObject({
+  refs: z.array(referenceEntry).optional(),
+});
 const graphRule = z.strictObject({
   from: fromSelector,
-  allow: z
-    .strictObject({ refs: z.array(referenceEntry).optional() })
-    .optional(),
-  deny: graphRuleDeny.optional(),
+  allow: referenceSection.optional(),
+  deny: referenceSection.optional(),
 });
 
 const graphShape = z.strictObject({ rules: z.array(graphRule) });
-const proofEntry = z.strictObject({ file: z.string(), reason: z.string() });
-const proofShape = z.strictObject({ allowlist: z.array(proofEntry) });
+const selector = z
+  .string()
+  .refine(
+    (value) =>
+      isNonEmptyString(value) &&
+      !value.includes('\0') &&
+      !isAbsolutePublicSelector(value),
+    'Expected a non-empty path relative to config.rootDir.',
+  );
+const proofEntry = z
+  .strictObject({
+    file: selector.optional(),
+    glob: selector
+      .refine((pattern) => {
+        try {
+          compileProofGlob(pattern);
+          return true;
+        } catch {
+          return false;
+        }
+      }, 'Invalid proof.allowlist glob.')
+      .optional(),
+    reason: z
+      .string()
+      .refine(isNonEmptyString, 'A non-empty reason is required.'),
+  })
+  .refine(
+    ({ file, glob }) => (file === undefined) !== (glob === undefined),
+    'Specify exactly one of file or glob.',
+  );
+const proofShape = z
+  .strictObject({
+    allowlist: z.array(proofEntry).optional(),
+    requireAncestorEntry: z.boolean().optional(),
+  })
+  .refine(
+    ({ allowlist, requireAncestorEntry }) =>
+      allowlist !== undefined || requireAncestorEntry !== undefined,
+    'Expected proof.allowlist or proof.requireAncestorEntry.',
+  );
 
 export function validateGraphConfig(
   value: unknown,

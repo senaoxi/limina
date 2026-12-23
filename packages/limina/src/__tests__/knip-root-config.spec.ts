@@ -140,12 +140,11 @@ describe('rootDir knip.json layered inheritance', () => {
 
     // @fixture/unused-dep is ignored in both packages/app (exact key) and packages/lib (glob key) via rootDir/knip.json.
     expect(unusedDependencies).toEqual([]);
-    // packages/app: Tier 1 entry + ignoreFiles win over knip.json, while knip.json project override adds scripts/orphan.mjs.
+    // Custom project inputs do not grant Source governance over scripts/orphan.mjs.
     // packages/lib: Limina default project & entry still report src/dead.ts.
     // packages/excluded: excluded by regions.scope, never reported.
     expect(unusedModules).toEqual(
       [
-        fixture.path('packages/app/scripts/orphan.mjs'),
         fixture.path('packages/app/src/knip-entry.ts'),
         fixture.path('packages/app/src/knip-ignored.ts'),
         fixture.path('packages/lib/src/dead.ts'),
@@ -153,7 +152,29 @@ describe('rootDir knip.json layered inheritance', () => {
     );
   });
 
-  it('inherits rootDir/knip.json plugin configuration while preserving virtual entries for apps without exports', async () => {
+  it('keeps literal route names distinct from matching siblings in generated Knip inputs', async () => {
+    const fixture = await createFixture({
+      'package.json': json({
+        name: '@fixture/routes',
+        private: true,
+        exports: { '.': './src/index.ts', './id': './dist/src/[id].js' },
+      }),
+      'limina.config.mjs': 'export default { source: { knip: true } };',
+      'tsconfig.json': baseTsconfig,
+      'src/index.ts': 'export const index = 1;',
+      'src/[id].ts': 'export const route = 1;',
+      'src/i.ts': 'export const unused = 1;',
+    });
+    const issues: SourceCheckIssue[] = [];
+    expect(
+      await isRunSourceCheck(await fixture.load(), { sourceIssues: issues }),
+    ).toBe(false);
+    expect(issues.map(({ code, filePath }) => [code, filePath])).toEqual([
+      ['LIMINA_SOURCE_UNUSED_MODULE', fixture.path('src/i.ts')],
+    ]);
+  });
+
+  it('inherits rootDir/knip.json plugin configuration for apps without exports', async () => {
     const fixture = await createFixture({
       'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
       'package.json': json({ name: '@fixture/root', private: true }),
@@ -573,7 +594,7 @@ describe('rootDir knip.json layered inheritance', () => {
     ]);
   });
 
-  it('defaults ignoreWorkspaces to regions.scope exclusions and lets rootDir/knip.json override it', async () => {
+  it('keeps excluded workspaces isolated even when ignoreWorkspaces is explicitly empty', async () => {
     const fixture = await createFixture({
       'pnpm-workspace.yaml': 'packages:\n  - packages/*\n  - examples/*\n',
       'package.json': json({ name: '@fixture/root', private: true }),
@@ -621,13 +642,13 @@ describe('rootDir knip.json layered inheritance', () => {
     ).toBe(true);
     expect(defaultIssues).toEqual([]);
 
-    // Explicit empty ignoreWorkspaces in rootDir/knip.json overrides Limina's default ignoreWorkspaces.
+    // An explicit empty filter must not enable sibling execution.
     await fixture.write('knip.json', json({ ignoreWorkspaces: [] }));
     await expect(
       isRunSourceCheck(await fixture.load(), {
         sourceIssues: [],
       }),
-    ).rejects.toThrow('excluded example vite config must not run by default');
+    ).resolves.toBe(true);
   });
 
   it('respects rootDir/knip.json ignoreWorkspaces over active workspaces while keeping workspace package names and prod-only patterns', async () => {

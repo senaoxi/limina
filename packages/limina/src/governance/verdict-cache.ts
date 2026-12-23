@@ -9,20 +9,24 @@ import { isDeepStrictEqual } from 'node:util';
 import { deserialize, serialize } from 'node:v8';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import {
+  isSourceConfigHistory,
+  isSourceQueryHistory,
+} from '../core/analysis-cache/snapshot-schema';
+import {
   type LiminaArtifactNamespace,
   resolveArtifactNamespacePath,
 } from '../domain/artifacts/namespace';
 import type { GraphFinding } from '../graph-check/findings';
-import type { ProofFinding } from '../proof/findings';
 import type { SourceFinding } from '../source-check/findings';
-import type { SourceCheckIssue } from '../source-check/report';
+import type { KnipMemberPages } from './knip-members';
+import type { ProofMembership } from './proof-membership';
 import {
   observeVerdict,
   publishVerdict,
   type VerdictPublication,
 } from './verdict-store';
 
-const VERDICT_CACHE_SCHEMA = 4;
+const VERDICT_CACHE_SCHEMA = 5;
 const CHECKSUM_BYTES = 32;
 const liminaVersion: string = (() => {
   try {
@@ -40,7 +44,7 @@ interface VerdictCacheEnvelope<TData> {
   readonly configPath: string;
   readonly configVersion: string;
   readonly data: TData;
-  readonly domain: VerdictDomain;
+  readonly domain: VerdictFile;
   readonly liminaVersion: string;
   readonly schema: typeof VERDICT_CACHE_SCHEMA;
   readonly publication: string;
@@ -61,45 +65,75 @@ export interface GraphVerdictCacheData {
   readonly projects: Record<string, GraphVerdictEntry>;
 }
 
+export interface SourceKnipPlanEntry {
+  readonly target: string;
+  readonly digest: string;
+  readonly closure: readonly string[];
+  readonly projectFiles: readonly string[];
+  readonly entryFiles: readonly string[];
+}
+
+export type KnipPlans = Record<string, SourceKnipPlanEntry>;
+
 export interface SourceKnipVerdictEntry {
   readonly checks: number;
   readonly digest: string;
-  readonly findings: readonly SourceFinding[];
-  readonly sourceIssues: readonly SourceCheckIssue[];
+  readonly plan: string;
+  readonly target: string;
+  readonly groups: 1;
 }
 
-export interface SourceImportVerdictEntry
-  extends ProjectVerdictEntry<SourceFinding> {
-  readonly factsDigest: string;
-  readonly files: Record<string, { checks: number; digest: string }>;
+interface SourceImportRules {
+  readonly files: Record<
+    string,
+    {
+      checks: number;
+      records: Record<string, Record<string, string>>;
+    }
+  >;
 }
+
+// An individual rule can succeed beside a failed one. Only a complete
+// project has the digests and check count needed to skip the entire read.
+export type SourceImportVerdictEntry = SourceImportRules &
+  (
+    | { readonly partial: true }
+    | (ProjectVerdictEntry<SourceFinding> & {
+        readonly partial?: false;
+        readonly factsDigest: string;
+        readonly selection?: string;
+        readonly observed?: {
+          readonly workspace: string;
+          readonly imports: string;
+        };
+      })
+  );
+
 export interface SourceVerdictCacheData {
   readonly importAuthority: Record<string, SourceImportVerdictEntry>;
-  readonly knip?: SourceKnipVerdictEntry;
+  readonly knip?: Record<string, SourceKnipVerdictEntry>;
+  readonly knipPlans?: KnipPlans;
+  readonly knipMembers?: KnipMemberPages;
   readonly ownership: Record<string, ProjectVerdictEntry<SourceFinding>>;
-  readonly tsconfigGovernance?: ProjectVerdictEntry<SourceFinding>;
+  readonly tsconfigGovernance?: Record<
+    string,
+    ProjectVerdictEntry<SourceFinding>
+  >;
 }
 
-const proofPhases = [
-  'project routes and configs',
-  'checker coverage targets',
-  'proof allowlist',
-  'source coverage',
-] as const;
-
 export interface ProofVerdictCacheData {
-  readonly phaseChecks: Readonly<Record<(typeof proofPhases)[number], number>>;
-  readonly checks: number;
-  readonly checkerCoverageCount: number;
-  readonly digest: string;
-  readonly dtsConfigCount: number;
-  readonly entryProjectCount: number;
-  readonly expectedSourceFileCount: number;
-  readonly findings: readonly ProofFinding[];
-  readonly graphCoverageCount: number;
+  readonly membership?: ProofMembership;
+  readonly coverage?: {
+    readonly policy: string;
+    // Only a fully covered inventory has a reusable success digest.
+    readonly digest?: string;
+    readonly allowed: readonly string[];
+  };
+  readonly ancestors: Readonly<Record<string, string>>;
 }
 
 export type VerdictDomain = 'graph' | 'proof' | 'source';
+type VerdictFile = VerdictDomain | 'source-queries';
 
 export interface PendingVerdict {
   readonly namespace: LiminaArtifactNamespace;
@@ -117,7 +151,7 @@ export interface VerdictCacheScope extends VerdictPublication {
 function verdictFilePath(
   namespace: LiminaArtifactNamespace,
   configPath: string,
-  domain: VerdictDomain,
+  domain: VerdictFile,
 ): string {
   return resolveArtifactNamespacePath(
     namespace,
@@ -153,6 +187,47 @@ function isCount(value: unknown): boolean {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
+function isPathList(value: unknown): value is string[] {
+  return (
+    Array.isArray(value) &&
+    value.every((file) => typeof file === 'string' && file.length > 0)
+  );
+}
+
+function isMembershipRow(input: unknown): boolean {
+  if (
+    !isRecord(input) ||
+    !isPathList(input.files) ||
+    !isPathList(input.entries) ||
+    typeof input.checker !== 'string'
+  )
+    return false;
+  const item = input.ancestor;
+  return (
+    item === undefined ||
+    (isRecord(item) &&
+      typeof item.commonDirectory === 'string' &&
+      typeof item.configPath === 'string' &&
+      isPathList(item.entries) &&
+      isPathList(item.witnesses))
+  );
+}
+
+function isMembershipIndex(input: unknown): boolean {
+  return (
+    isRecord(input) &&
+    (input.history === undefined || isSourceConfigHistory(input.history)) &&
+    isPathList(input.required) &&
+    isPathList(input.gaps) &&
+    isRecord(input.counts) &&
+    Object.values(input.counts).every(
+      (count) => isCount(count) && count !== 0,
+    ) &&
+    isRecord(input.projects) &&
+    Object.values(input.projects).every(isMembershipRow)
+  );
+}
+
 // Only reuse clean checks. Diagnostics belong to the current execution and
 // may carry domain-specific data that cannot be validated as a generic row.
 function isCleanEntry(value: unknown): boolean {
@@ -179,23 +254,46 @@ function isFactEntry(value: unknown): value is Record<string, unknown> {
   );
 }
 
+function isImportSummary(value: Record<string, unknown>): boolean {
+  if (value.partial === true) return Object.keys(value).length === 2;
+  const { observed, partial, selection } = value;
+  return (
+    (partial === undefined || partial === false) &&
+    isFactEntry(value) &&
+    (observed === undefined ||
+      (isRecord(observed) &&
+        typeof observed.workspace === 'string' &&
+        observed.workspace.length > 0 &&
+        typeof observed.imports === 'string' &&
+        observed.imports.length > 0)) &&
+    (selection === undefined || typeof selection === 'string')
+  );
+}
+
 function isSourceImportEntry(value: unknown): boolean {
-  if (!isFactEntry(value) || !isRecord(value.files)) return false;
+  if (!isRecord(value) || !isRecord(value.files) || !isImportSummary(value))
+    return false;
   let count = 0;
   for (const file of Object.values(value.files)) {
     if (
       !isRecord(file) ||
       !isCount(file.checks) ||
-      typeof file.digest !== 'string' ||
-      !file.digest
+      !isRecord(file.records) ||
+      Object.values(file.records).some(
+        (record) =>
+          !isRecord(record) ||
+          Object.values(record).some(
+            (value) => typeof value !== 'string' || !value,
+          ),
+      )
     )
       return false;
     count += Number(file.checks);
   }
-  return count === value.checks;
+  return value.partial === true || count === value.checks;
 }
 
-function isReusableVerdict(domain: VerdictDomain, data: unknown): boolean {
+function isReusableVerdict(domain: VerdictFile, data: unknown): boolean {
   if (!isRecord(data)) return false;
   switch (domain) {
     case 'graph': {
@@ -207,36 +305,68 @@ function isReusableVerdict(domain: VerdictDomain, data: unknown): boolean {
         (data.cycles === undefined || isCleanEntry(data.cycles))
       );
     }
+    case 'source-queries': {
+      return isSourceQueryHistory(data);
+    }
     case 'source': {
       return (
         isRecord(data.importAuthority) &&
         Object.values(data.importAuthority).every(isSourceImportEntry) &&
         isProjectTable(data.ownership) &&
         (data.tsconfigGovernance === undefined ||
-          isCleanEntry(data.tsconfigGovernance)) &&
+          isProjectTable(data.tsconfigGovernance)) &&
+        (data.knipMembers === undefined ||
+          (isRecord(data.knipMembers) &&
+            Object.values(data.knipMembers).every(
+              (page) =>
+                isRecord(page) &&
+                typeof page.bytes === 'string' &&
+                isCount(page.expandedLength) &&
+                (page.compression === 'deflate' || page.compression === 'zstd'),
+            ))) &&
+        (data.knipPlans === undefined ||
+          (isRecord(data.knipPlans) &&
+            Object.entries(data.knipPlans).every(
+              ([target, plan]) =>
+                isRecord(plan) &&
+                plan.target === target &&
+                typeof plan.digest === 'string' &&
+                Boolean(plan.digest) &&
+                isPathList(plan.closure) &&
+                isPathList(plan.projectFiles) &&
+                isPathList(plan.entryFiles),
+            ))) &&
         (data.knip === undefined ||
           (isRecord(data.knip) &&
-            isCleanEntry(data.knip) &&
-            Array.isArray(data.knip.sourceIssues) &&
-            data.knip.sourceIssues.length === 0))
+            Object.entries(data.knip).every(
+              ([target, row]) =>
+                Boolean(target) &&
+                isRecord(row) &&
+                row.target === target &&
+                isCount(row.checks) &&
+                row.groups === 1 &&
+                typeof row.digest === 'string' &&
+                Boolean(row.digest) &&
+                typeof row.plan === 'string' &&
+                Boolean(row.plan),
+            )))
       );
     }
     case 'proof': {
-      const phases = data.phaseChecks;
-      if (!isRecord(phases) || proofPhases.some((key) => !isCount(phases[key])))
-        return false;
+      const coverage = data.coverage;
       return (
-        proofPhases.reduce((sum, key) => sum + Number(phases[key]), 0) ===
-          data.checks &&
-        phases['source coverage'] === data.expectedSourceFileCount &&
-        isCleanEntry(data) &&
-        [
-          data.checkerCoverageCount,
-          data.dtsConfigCount,
-          data.entryProjectCount,
-          data.expectedSourceFileCount,
-          data.graphCoverageCount,
-        ].every(isCount)
+        (data.membership === undefined || isMembershipIndex(data.membership)) &&
+        isRecord(data.ancestors) &&
+        Object.values(data.ancestors).every(
+          (digest) => typeof digest === 'string' && digest.length > 0,
+        ) &&
+        (coverage === undefined ||
+          (isRecord(coverage) &&
+            typeof coverage.policy === 'string' &&
+            (coverage.digest === undefined ||
+              typeof coverage.digest === 'string') &&
+            Array.isArray(coverage.allowed) &&
+            coverage.allowed.every((file) => typeof file === 'string')))
       );
     }
     default: {
@@ -252,12 +382,12 @@ interface VerdictObservation {
 
 const observations = new WeakMap<
   VerdictCacheScope,
-  Partial<Record<VerdictDomain, VerdictObservation>>
+  Partial<Record<VerdictFile, VerdictObservation>>
 >();
 
 export function verdictCacheRevision(
   scope: VerdictCacheScope,
-  domain: VerdictDomain,
+  domain: VerdictFile,
 ): string | undefined {
   return observations.get(scope)?.[domain]?.revision;
 }
@@ -274,7 +404,7 @@ function freezeVerdict(value: unknown): void {
 function decodeVerdict<TData>(
   bytes: Buffer,
   revision: string,
-  domain: VerdictDomain,
+  domain: VerdictFile,
   configPath: string,
   configVersion: string,
 ): TData | undefined {
@@ -309,12 +439,24 @@ function decodeVerdict<TData>(
     : undefined;
 }
 
+// Proof and Source qualify their rows against current facts and applicable
+// rules. The full config version still gates whether serialization is safe.
+function verdictConfigVersion(
+  config: ResolvedLiminaConfig,
+  domain: VerdictFile,
+) {
+  const version = effectiveConfigVersion(config);
+  return version === undefined || domain === 'graph'
+    ? version
+    : analysisHash(JSON.stringify([domain, config.rootDir, config.configPath]));
+}
+
 export function readVerdictCache<TData>(
   scope: VerdictCacheScope,
-  domain: VerdictDomain,
+  domain: VerdictFile,
 ): TData | undefined {
   if (!scope.enabled) return undefined;
-  const configVersion = effectiveConfigVersion(scope.config);
+  const configVersion = verdictConfigVersion(scope.config, domain);
   if (configVersion === undefined) return undefined;
   const { configPath } = scope.config;
   const { bytes, revision } = observeVerdict(
@@ -346,7 +488,7 @@ export function readVerdictCache<TData>(
 
 export async function writeVerdictCache<TData>(
   scope: VerdictCacheScope,
-  domain: VerdictDomain,
+  domain: VerdictFile,
   data: TData,
 ): Promise<string | undefined> {
   if (!scope.enabled || !isReusableVerdict(domain, data)) return undefined;
@@ -354,7 +496,7 @@ export async function writeVerdictCache<TData>(
   const baseline = observed ? observed.revision : 'missing';
   if (baseline === undefined || isDeepStrictEqual(observed?.data, data))
     return undefined;
-  const configVersion = effectiveConfigVersion(scope.config);
+  const configVersion = verdictConfigVersion(scope.config, domain);
   if (configVersion === undefined) return undefined;
   const { configPath } = scope.config;
   let payload: Buffer;

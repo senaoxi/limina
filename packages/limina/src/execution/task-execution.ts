@@ -9,7 +9,7 @@ import type {
   StartDecision,
 } from './executor-types';
 import { createTaskProgressReporter } from './progress';
-import { runObservedTask } from './task-observers';
+import { firstIssueDetail, runObservedTask } from './task-observers';
 import type {
   ExecutionTask,
   ExecutionTaskRunResult,
@@ -135,12 +135,7 @@ export async function normalizeRunnerResult(options: {
           execute,
           isPassed: (value) =>
             value.status === 'disabled' || value.status === 'passed',
-          failureDetail: ({ issues }) => {
-            const [issue] = issues;
-            return (
-              issue?.detailLines?.join('\n') || issue?.reason || issue?.code
-            );
-          },
+          failureDetail: ({ issues }) => firstIssueDetail(issues),
         }));
     assertRunnerStatus(result, options.task);
   } catch (error) {

@@ -28,6 +28,23 @@ describe('parseKnipJsonReport', () => {
     expect(report.issues[0]?.file).toBe('package.json');
   });
 
+  it.each([
+    '',
+    '{"issues":[{"file":"src/a.ts","files":[{}]}]}',
+    '{"issues":[{"file":"src/a.ts","files":[]}]}',
+    '{"issues":[{"file":"src/a.ts","dependencies":"bad"}]}',
+    '{"issues":[null]}',
+    '{"files":["unused.ts"],"issues":[]}',
+    '{"report":{"issues":[]}}',
+    '{"issues":[]}\n{"issues":[]}',
+    '{"issues":[]}truncated',
+    '{"issues":[{"issues":[]}',
+  ])('rejects malformed, partial or duplicate reports (%s)', (source) => {
+    expect(() => parseKnipJsonReport(source)).toThrow(
+      'Failed to parse Knip JSON report',
+    );
+  });
+
   it('rejects output that does not contain a Knip JSON report', () => {
     const expectedParseError = expect.objectContaining({
       message: expect.stringContaining('Failed to parse Knip JSON report.'),
@@ -132,6 +149,37 @@ async function createKnipFixture(files: Record<string, string> = {}) {
 }
 
 describe('collectKnipSourceIssues', () => {
+  it('does not fall back to an unrestricted scan for absent or duplicate groups', async () => {
+    const fixture = await createKnipFixture();
+    let calls = 0;
+    const knipRunner = async () => {
+      calls++;
+      return '{"issues":[]}';
+    };
+    const group = { workspaceNames: ['.'] };
+    try {
+      for (const analysisGroups of [
+        [],
+        [group, group],
+        [{ workspaceNames: [] }],
+      ]) {
+        await expect(
+          collectKnipSourceIssues({
+            ...fixture,
+            analysisGroups,
+            ignoredKeys: new Set(),
+            includeFiles: false,
+            ownerProjects: [],
+            knipRunner,
+          }),
+        ).rejects.toThrow('Missing or ambiguous Knip analysis group');
+      }
+      expect(calls).toBe(0);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   it('keeps a root manifest changed during Knip analysis intact', async () => {
     const fixture = await createKnipFixture();
     const userManifest = '{"name":"user-root"}\n';
@@ -172,8 +220,7 @@ describe('collectKnipSourceIssues', () => {
             directory: fixture.path(),
             entryFiles: ['src/index.ts'],
             ignoreFiles: [],
-            projectFiles: ['src/**/*.ts'],
-            virtualEntrySourceFiles: [],
+            projectFiles: ['src/index.ts', 'src/unused.ts'],
           },
         ],
       });
@@ -206,8 +253,7 @@ describe('collectKnipSourceIssues', () => {
             directory: fixture.path(),
             entryFiles: ['src/index.ts'],
             ignoreFiles: [],
-            projectFiles: ['src/**/*.ts'],
-            virtualEntrySourceFiles: [],
+            projectFiles: ['src/index.ts', 'src/generated-unused.ts'],
           },
         ],
       });
@@ -255,7 +301,6 @@ describe('collectKnipSourceIssues', () => {
             entryFiles: ['src/entry.ts'],
             ignoreFiles: ['src/ignored.ts'],
             projectFiles: selected,
-            virtualEntrySourceFiles: [],
           },
         ],
       });
@@ -267,13 +312,12 @@ describe('collectKnipSourceIssues', () => {
     }
   });
 
-  it('isolates concurrent configs and virtual entries and cleans both after failure', async () => {
+  it('isolates concurrent configs, cleans up after failure and never manufactures application entries', async () => {
     const fixture = await createKnipFixture({
       'src/app.ts': 'export const app = 1;',
     });
     await mkdir(fixture.path('.tsbuild'));
     const configs: string[] = [];
-    const entries: string[] = [];
     const { promise: ready, resolve: release } = Promise.withResolvers<void>();
     const run = (isFail: boolean) =>
       collectKnipSourceIssues({
@@ -286,7 +330,6 @@ describe('collectKnipSourceIssues', () => {
             entryFiles: [],
             ignoreFiles: [],
             projectFiles: [],
-            virtualEntrySourceFiles: [fixture.path('src/app.ts')],
           },
         ],
         knipRunner: async (invocation) => {
@@ -296,9 +339,7 @@ describe('collectKnipSourceIssues', () => {
           const config = JSON.parse(
             await readFile(invocation.configPath, 'utf8'),
           );
-          const entry = fixture.path(config.workspaces['.'].entry[0]);
-          entries.push(entry);
-          expect(await readFile(entry, 'utf8')).toContain('src/app.ts');
+          expect(config.workspaces['.'].entry).toBeUndefined();
           if (isFail) throw new Error('controlled Knip failure');
           return '{"issues":[]}';
         },
@@ -311,7 +352,6 @@ describe('collectKnipSourceIssues', () => {
           .sort((left, right) => Number(left > right) - Number(left < right)),
       ).toEqual(['fulfilled', 'rejected']);
       expect(new Set(configs).size).toBe(2);
-      expect(new Set(entries).size).toBe(2);
       expect(results[1]).toMatchObject({
         status: 'rejected',
         reason: new Error('controlled Knip failure'),

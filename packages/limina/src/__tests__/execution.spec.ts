@@ -38,7 +38,10 @@ import { runPool } from '../execution/pool';
 import { ResourceLockSet, type ResourceRequest } from '../execution/resources';
 import { createCheckRunRecorder } from '../execution/run-recorder';
 import { transitionTask } from '../execution/state-store';
-import { createCheckItemStats } from '../execution/stats';
+import {
+  createCheckItemAccumulator,
+  createCheckItemStats,
+} from '../execution/stats';
 import type {
   ExecutionTask,
   ExecutionTaskOutcome,
@@ -317,6 +320,21 @@ function interceptProject(
     originalProject(identity, event);
   };
 }
+
+it('reports buffered check durations in display order without timing the replay', () => {
+  const items = createCheckItemAccumulator(
+    () => 0,
+    () => 1,
+  );
+  items.start('knip source usage');
+  items.record('knip source usage', { durationMs: 137.25 });
+  items.start('source import authority');
+  items.record('source import authority', { durationMs: 0 });
+  expect(items.getItems()).toMatchObject([
+    { name: 'knip source usage', durationMs: 137.25 },
+    { name: 'source import authority', durationMs: 0 },
+  ]);
+});
 
 describe('validateExecutionPlan', () => {
   const validate = (tasks: ExecutionTask[]): void =>

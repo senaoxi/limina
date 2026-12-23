@@ -9,12 +9,14 @@ import type {
   AnalysisSnapshot,
   DiscoveryRecord,
   SourceConfigAuthority,
+  SourceConfigHistory,
   SourceConfigProjectionRecord,
   SourceConfigRecord,
 } from './contracts';
 import { decodeData, encodeData } from './data-codec';
 import { EpochInputReplay, EpochInputs } from './epoch-inputs';
 import { analysisHash } from './identity';
+import { invalidatedPackageConfigs } from './package-scopes';
 import {
   type CacheOrigin,
   recordCacheHit,
@@ -112,13 +114,13 @@ function hasConfigClosure(
 export class SourceConfigProjectionCache {
   readonly #records: AnalysisSnapshot['sourceConfigs'] = {};
   readonly #revoked = new Set<string>();
-  readonly #previous: AnalysisSnapshot | undefined;
+  readonly #previous: SourceConfigHistory | undefined;
   readonly #previousOrigin: CacheOrigin;
   readonly #packageScopes: () => AnalysisSnapshot['header']['packageScopes'];
   readonly #invalidate: (file: string) => void;
 
   constructor(options: {
-    previous?: AnalysisSnapshot;
+    previous?: SourceConfigHistory;
     previousOrigin: CacheOrigin;
     packageScopes(): AnalysisSnapshot['header']['packageScopes'];
     invalidate(file: string): void;
@@ -129,8 +131,8 @@ export class SourceConfigProjectionCache {
     this.#invalidate = options.invalidate;
   }
 
-  #hasSameScope(file: string): boolean {
-    const before = this.#previous?.header.packageScopes;
+  #hasSameScope(file: string, history = this.#previous): boolean {
+    const before = history?.packageScopes;
     const after = this.#packageScopes();
     const scope = after.configs[file];
     if (
@@ -197,6 +199,17 @@ export class SourceConfigProjectionCache {
     return this.#previous?.sourceConfigs?.[file];
   }
 
+  allowsQuery(file: string, history: SourceConfigHistory): boolean {
+    const previous = history.sourceConfigs[file];
+    const current = this.#records[file];
+    return (
+      previous !== undefined &&
+      current !== undefined &&
+      hasSameSourceConfigSemantics(previous.authority, current.authority) &&
+      this.#hasSameScope(file, history)
+    );
+  }
+
   recordAuthority(file: string, authority: SourceConfigAuthority): boolean {
     const prior = this.#retainPreviousConfig(file);
     const current = this.#records[file];
@@ -222,8 +235,15 @@ export class SourceConfigProjectionCache {
     return isReusable;
   }
 
-  revoke(file: string): void {
-    this.#revoked.add(file);
+  observeScopes(current: SourceConfigHistory['packageScopes']): void {
+    if (!this.#previous) return;
+    for (const file of invalidatedPackageConfigs(
+      this.#previous.packageScopes,
+      current,
+    )) {
+      this.#revoked.add(file);
+      this.#invalidate(file);
+    }
   }
 
   restore(
@@ -298,6 +318,15 @@ export class SourceConfigProjectionCache {
       { data, reads: observations, integrity },
     );
     return true;
+  }
+
+  authorities(): AnalysisSnapshot['sourceConfigs'] {
+    return Object.fromEntries(
+      Object.entries(this.#records).map(([file, { authority }]) => [
+        file,
+        { authority, projections: {} },
+      ]),
+    );
   }
 
   snapshotRecords(): AnalysisSnapshot['sourceConfigs'] {

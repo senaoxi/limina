@@ -132,7 +132,7 @@ pnpm exec limina check --issues --task proof:check --verbose
 
 现在运行 `pnpm exec limina check`。这次 `scripts/tool.ts` 有了负责它的配置，遗漏报告应该消失。每次修改后都要重新检查。`--issues` 只能读取已经保存的结果。
 
-如果脚本需要另一套类型环境，可以为它[单独准备一份配置](./concepts.md)。如果它本来就不属于项目源码，再考虑调整[源码范围](./config/source-boundary.md)。
+如果脚本需要另一套类型环境，可以为它[单独准备一份配置](./concepts.md)。对于有意不检查的样例，请[记录覆盖例外](./config/proof-allowlist.md)。
 
 ## 再试一次，区分文件遗漏和类型错误
 

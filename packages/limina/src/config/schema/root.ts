@@ -16,17 +16,6 @@ import { validateSourceKnipConfig } from './source-knip';
 import { validateSourceRulesConfig } from './source-rules';
 import { validateSourceRuntimeModulesConfig } from './source-runtime-modules';
 
-const liminaConfigKeys = new Set([
-  'regions',
-  'graph',
-  'source',
-  'proof',
-  'package',
-  'release',
-  'pipelines',
-  'concurrency',
-  'cache',
-]);
 const sourceConfigKeys = new Set([
   'forbidCrossPackageRelativeImports',
   'importAuthority',
@@ -121,21 +110,34 @@ function validateSourceFields(
       'expected a boolean.',
     );
   validateSourceKnipConfig(value.knip, context);
+  if (
+    (value.knip === true || isPlainConfigRecord(value.knip)) &&
+    value.forbidCrossPackageRelativeImports === false
+  )
+    addConfigIssue(
+      context,
+      ['source', 'forbidCrossPackageRelativeImports'],
+      'Enabling source.knip requires source.forbidCrossPackageRelativeImports. Omit the field or set it to true.',
+    );
 }
 
+const fields = {
+  regions: regionsConfigShapeSchema.optional(),
+  graph: z.unknown().optional(),
+  source: z.unknown().optional(),
+  proof: z.unknown().optional(),
+  package: z.unknown().optional(),
+  release: releaseConfigShapeSchema.optional(),
+  pipelines: z.unknown().optional(),
+  cache: cacheConfigShapeSchema.optional(),
+  concurrency: executionConfigShapeSchema.optional(),
+};
+const liminaConfigKeys = new Set(Object.keys(fields));
+
 export const liminaConfigShapeSchema: z.ZodType<Record<string, unknown>> = z
-  .looseObject({
-    // A rejecting field catches non-enumerable legacy declarations too.
-    configDependencies: z.never().optional(),
-    regions: regionsConfigShapeSchema.optional(),
-    graph: z.unknown().optional(),
-    source: z.unknown().optional(),
-    proof: z.unknown().optional(),
-    release: releaseConfigShapeSchema.optional(),
-    cache: cacheConfigShapeSchema.optional(),
-    concurrency: executionConfigShapeSchema.optional(),
-  })
+  .custom<Record<string, unknown>>(isPlainConfigRecord)
   .superRefine((config, context) => {
+    // Unknown keys must be checked on the input before Zod copies its fields.
     addUnknownFieldIssues({
       allowed: liminaConfigKeys,
       ctx: context,
@@ -143,6 +145,9 @@ export const liminaConfigShapeSchema: z.ZodType<Record<string, unknown>> = z
       path: [],
       value: config,
     });
+  })
+  .pipe(z.object(fields))
+  .superRefine((config, context) => {
     if (Object.hasOwn(config, 'graph'))
       validateGraphConfig(config.graph, context);
     validateSourceConfig(config.source, context);

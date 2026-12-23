@@ -22,15 +22,15 @@
 
 ### 共享职责聚合化
 
-用一个 `regions` 对象聚合所有激活包共用的治理输入。`regions.scope` 决定包是否参与、嵌套边界及精确的项目配置排除。`regions.source` 选择边界内需要获得覆盖的文件。`regions.checkers` 选择入口并指定检查器归属。将结构排除集中放在一处，方便使用者区分移除项目配置、跳过自动发现的入口和收窄源码覆盖范围。
+`regions.scope` 控制包参与、嵌套边界和精确项目排除。`regions.checkers` 选择入口及检查器归属。跳过自动发现的入口不会截断已经选中的引用闭包。
 
-尤其要区分：`regions.source` 回答哪些源码需要获得治理覆盖，顶层 `source` 配置源码检查策略。源码选择器不能激活未受治理的区域，checker 入口排除也不会截断已经选定的引用闭包。类型、字段注释、[源码边界](../../../docs/zh/config/source-boundary.md)与[检查器](../../../docs/zh/config/checkers.md)参考都应明确这些区别。
+[必须覆盖的文件](../../../docs/zh/config/source-boundary.md)由独立清单决定。用同一份选择器同时缩小预期文件集与实际项目输入会掩盖遗漏。顶层 `source` 管辖实际直接输入。只有必须覆盖且尚未覆盖的文件才能使用 [Proof 例外](../../../docs/zh/config/proof-allowlist.md)。
 
 ### 默认行为约定化
 
-能够由已验证的项目事实和既有默认值确定的行为，不要求使用者重复声明。不要为让配置显得完整，要求重复填写工作区声明、自动 checker 发现或默认源码模式。默认行为必须受支持的语义约束，不能借此猜测缺失的治理权限。就 `regions.source` 而言，默认展开严格依据冻结的 `semanticAuthority` 自动追加活跃框架主后缀（`.vue`、`.svelte`、`.astro`），在已激活且未排除的边界内对已覆盖的隐藏 TypeScript 文件、隐藏框架组件、辅助 JS/JSON 与 Vue 扩展后缀按需放行，并使内置治理边界（含 `proof:check` 与 `source:check` 内置 Knip）彻底与 `.gitignore` 解耦，仅依赖确定性的依赖目录、受管框架缓存目录及显式输出根排除。
+优先使用已经校验的事实和有语义依据的默认值。[检查器选择](../../../docs/zh/config/checkers.md)通过具名选择或冻结的框架语义启用组件主后缀。仅共享声明构建不能赋予框架语义。Proof 和 Knip 依据激活区域与确定的产物边界工作，不依赖 `.gitignore`。
 
-只有需要定制时才暴露复杂度。省略选项应保留对应默认值，但显式空对象或空数组并不自动等价于省略。例如，[源码选择](../../../docs/zh/config/source-boundary.md)为 `...` 定义了明确的默认展开语义，[缓存 Schema](../../../packages/limina/src/config/schema/root.ts)则要求对象形式的缓存配置包含 `dependencies`。示例必须遵守这些契约，而不是为每个配置域填上 `{}`。
+显式空集合与省略字段可能语义不同。`source.runtimeModules: []` 关闭默认豁免，`proof.allowlist: []` 不授予例外。对象形式的[缓存配置](../../../packages/limina/src/config/schema/root.ts)必须提供 `dependencies`。
 
 ## 框架推导策略
 
@@ -42,7 +42,7 @@
 
 区分治理范围、检查策略、工作流定义、并发控制与分析缓存复用。`pipelines` 回答执行哪些步骤以及顺序；并发选项控制并行工作数量；`cache` 控制持久化分析复用，并非所有 checker 自身的缓存。具体机制仍由[流水线参考](../../../docs/zh/config/pipelines.md)、[并发参考](../../../docs/zh/config/execution.md)和[生命周期记录](./lifecycle.md)维护。
 
-当前[公共类型](../../../packages/limina/src/config/root-types.ts)和[消费方](../../../packages/limina/src/execution/config.ts)采用 `concurrency` 命名。这是源码层面的事实，不意味着为了满足本模型，必须重命名一个原本已经可以理解的字段。重命名或重新分组应有足以抵消迁移成本的具体易用性或语义收益。本记录不证明迁移已经通过运行时验收，也不证明其已随版本发布。
+1.0.0 发布前，配置项尚未稳定。[公共类型](../../../packages/limina/src/config/root-types.ts)和[校验器](../../../packages/limina/src/config/schema/root.ts)只维护当前契约。无法识别的配置统一按未知字段处理，指出它在公开配置中的路径。加载器和规则实现不识别历史名称、不提供别名或自动转换，诊断和用户文档只说明当前配置，不提供字段迁移指南。
 
 公共分组不必映射内部 provider、分析阶段或缓存 epoch。反过来，移动公共字段也不能改变它的治理权限与消费关系：例如，[包产物声明](../../../packages/limina/src/core/workspace/validated/outputs/collection.ts)虽然位于 `package` 下，仍会影响工作区输出边界。除非明确进行独立的行为变更，否则保持路径基准、默认行为、checker 归属、pipeline 顺序与缓存有效性语义不变。
 
@@ -52,7 +52,7 @@
 
 1. **使用者要决定什么，作用范围是什么？** 区分共享治理输入、单一检查领域或具体条目，选择最近且有明确含义的归属。
 2. **这个选项是否有必要存在？** 既有默认值或可靠项目事实已经能够表达意图时，优先复用；不要为假设的未来需求新增输入、覆盖机制或通用包装层。
-3. **新路径具体改善了什么？** 将发现成本或语义清晰度的收益，与额外嵌套、顶层噪声及兼容成本比较。减少顶层字段数量本身并不构成收益。
+3. **新路径具体改善了什么？** 将发现成本或语义清晰度的收益，与额外嵌套和顶层噪声比较。减少顶层字段数量本身并不构成收益。
 
 合法值和拒绝条件保留在可执行契约中，设计理由由本文维护。语义影响遵循[架构工作流](./architecture-workflow.md)，验证遵循[开发工作流](./development-workflow.md)。优先进行最小必要调整，不为形式统一重新组织已经清晰的公共 API。
 
@@ -60,7 +60,7 @@
 
 independent 默认计划始终包含 `graph:check`、`source:check`、`proof:check`、`checker:build` 和 `checker:typecheck`。`regions` 提供输入和 Checker 权威；顶层治理域配置规则、例外及可选子能力，不决定任务是否存在。空配置使用默认策略，不缩减覆盖。显式流水线自行选择步骤，独立检查保留各自领域合同；package/release 不加入默认任务。
 
-配置域仍须遵守显式结构：配置 Graph、Proof 时分别要求 `graph.rules`、`proof.allowlist`，Source 要求至少一个支持的字段。这些输入约束不决定默认任务集合。空集合表示没有附加规则或例外，`source: { knip: false }` 仅关闭 Knip。未知字段和显式 undefined 仍无效。原始属性验证先于 Zod 形状验证，保留非枚举顶层域，同时拒绝 accessor、Proxy、继承及隐藏的嵌套字段。动态值在配置函数内计算，验证不补默认值、不替换返回数据。
+配置 Graph 时必须提供 `graph.rules`，配置 Proof 时必须提供 `allowlist` 或 `requireAncestorEntry`。每条例外必须在相对路径字面量 `file` 和 `glob` 中二选一并给出非空原因，暂时未命中仍然合法。Source 至少需要一个受支持的字段。启用 Knip 会同时启用相对导入边界，显式关闭该边界在加载时即报冲突。`source: { knip: false }` 仅关闭 Knip。原生属性校验先于 Zod。未知字段、显式 undefined、访问器、Proxy、继承或隐藏的嵌套字段仍然无效，保留不可枚举的顶层配置域。
 
 现有 Zod 与 Node 属性描述符足以实现，不增加依赖或工作流抽象。Graph/Knip 的结构错误前移到配置加载；依赖工作区事实的语义诊断仍属于领域检查。`fixtures/config-errors` 保留原非法输入，替代的语义 detector fixture 继续保护领域诊断边界。
 

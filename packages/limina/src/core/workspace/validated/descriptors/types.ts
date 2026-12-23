@@ -7,8 +7,26 @@ import type {
 import type { CompiledExclusionRule } from '../exclusions';
 import type { WorkspaceDescriptorCandidate } from '../types';
 
+export interface DirectoryListing {
+  readonly markers: ReadonlySet<string>;
+  readonly children: readonly string[];
+  readonly configs: readonly string[];
+  readonly sources: readonly string[];
+}
+
+interface StampedListing {
+  readonly stamp: string;
+  readonly listing: DirectoryListing;
+}
+
+export interface DirectoryReplay {
+  readonly previous?: ReadonlyMap<string, StampedListing>;
+  readonly current: Map<string, StampedListing>;
+}
+
 export interface PackageIslandCollection {
   descriptorStamps: Map<string, string | undefined>;
+  sourceCandidates: string[];
   boundaries: PackageScopeRegionBoundary[];
   descriptors: WorkspaceDescriptorCandidate[];
   extendedScopes: ExtendedPackageScope[];
@@ -17,15 +35,10 @@ export interface PackageIslandCollection {
 
 export interface IslandWalkContext {
   canonicalChildRoots: ReadonlySet<string>;
-  childRoots: readonly string[];
+  childRoots: ReadonlySet<string>;
+  replay?: DirectoryReplay;
   config: ResolvedLiminaInputs;
   ownerRootDir: string;
   result: PackageIslandCollection;
   rules: readonly CompiledExclusionRule[];
 }
-
-export interface DirectoryEntryStats {
-  isDirectory(): boolean;
-  isFile(): boolean;
-}
-export type DirectoryEntries = Map<string, DirectoryEntryStats>;

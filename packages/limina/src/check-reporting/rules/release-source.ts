@@ -83,6 +83,12 @@ export const releaseSourceIssueRules: readonly LiminaCheckIssueRuleDefinition[] 
       task: 'source:check',
     }),
     defineIssueRule({
+      code: C.sourcePackageSubpathNotExported,
+      description:
+        'A cross-package import names a private workspace package subpath.',
+      task: 'source:check',
+    }),
+    defineIssueRule({
       code: C.sourcePackageImportUnauthorized,
       description:
         'A source import is not authorized by the nearest package owner.',

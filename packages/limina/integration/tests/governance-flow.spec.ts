@@ -12,9 +12,9 @@ it('keeps governance reuse details in verbose Flow and out of check totals', asy
       `export default {
         regions: {
           checkers: { tsc: { include: ['packages/library/tsconfig.json'] } },
-          source: { include: ['packages/library/src/**/*.ts'] },
-        },
+          },
         source: { knip: false },
+        proof: { allowlist: [{file: 'limina.config.mts', reason: 'Test harness configuration'}] },
       };`,
     );
     await writeFile(

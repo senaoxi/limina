@@ -1,95 +1,71 @@
+import { isPlainRecord } from '#utils/values';
 import type { JSONReport } from 'knip';
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
+const issueFields = [
+  'files',
+  'dependencies',
+  'devDependencies',
+  'optionalPeerDependencies',
+] as const;
+
+function validateRow(row: unknown) {
+  if (!isPlainRecord(row) || typeof row.file !== 'string' || !row.file.trim())
+    throw new TypeError('Invalid Knip issue file.');
+  let count = 0;
+  for (const field of issueFields) {
+    const entries = row[field];
+    if (entries === undefined) continue;
+    if (
+      !Array.isArray(entries) ||
+      entries.some(
+        (item) =>
+          !isPlainRecord(item) ||
+          typeof item.name !== 'string' ||
+          !item.name.trim(),
+      )
+    )
+      throw new TypeError(`Invalid Knip ${field} issue.`);
+    count += entries.length;
+  }
+  if (count === 0) throw new TypeError('Empty Knip issue row.');
 }
 
-function assertKnipJsonReport(value: unknown): JSONReport {
-  if (!isRecord(value)) {
-    throw new TypeError('JSON report must be an object with an issues array.');
-  }
-
-  if (!Array.isArray(value.issues)) {
-    throw new TypeError('JSON report must be an object with an issues array.');
-  }
-
-  return value as unknown as JSONReport;
-}
-
-function tryParseKnipJsonReport(source: string): JSONReport | undefined {
+export function parseKnipJsonReport(source: string): JSONReport {
+  // Some project plugins log before the JSON reporter. Consume exactly one
+  // complete report, never a nested object or a prefix of truncated output.
+  const trimmed = source.trim();
   try {
-    return assertKnipJsonReport(JSON.parse(source) as unknown);
-  } catch {
-    return undefined;
-  }
-}
-
-function getMatchStart(match: RegExpMatchArray): number {
-  return match.index === undefined ? 0 : match.index;
-}
-
-function findReportFromStart(
-  source: string,
-  start: number,
-): JSONReport | undefined {
-  let end = source.indexOf('}', start) + 1;
-
-  while (end > start) {
-    const report = tryParseKnipJsonReport(source.slice(start, end));
-    if (report !== undefined) {
-      return report;
-    }
-    end = source.indexOf('}', end) + 1;
-  }
-
-  return undefined;
-}
-
-function findEmbeddedReport(source: string): JSONReport | undefined {
-  const reportStartPattern = /\{\s*"issues"\s*:/gu;
-
-  for (const match of source.matchAll(reportStartPattern)) {
-    const report = findReportFromStart(source, getMatchStart(match));
-    if (report !== undefined) {
-      return report;
-    }
-  }
-
-  return undefined;
-}
-
-function getErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function throwKnipParseError(source: string): never {
-  try {
-    return assertKnipJsonReport(JSON.parse(source) as unknown) as never;
+    const start = trimmed.search(/^[ \t]*\{/mu);
+    const value: unknown = JSON.parse(
+      start < 0 ? trimmed : trimmed.slice(start),
+    );
+    if (
+      !isPlainRecord(value) ||
+      !Array.isArray(value.issues) ||
+      Object.keys(value).length !== 1
+    )
+      throw new TypeError(
+        'JSON report must be an object with an issues array.',
+      );
+    for (const row of value.issues) validateRow(row);
+    return value as unknown as JSONReport;
   } catch (error) {
     throw new Error(
       [
         'Failed to parse Knip JSON report.',
         "  reason: Limina expects Knip's json reporter to write a JSON object with an issues array.",
-        `  error: ${getErrorMessage(error)}`,
+        `  error: ${error instanceof Error ? error.message : String(error)}`,
         '  output:',
-        source.slice(0, 2000),
+        trimmed.slice(0, 2000),
       ].join('\n'),
       { cause: error },
     );
   }
 }
 
-function parseNonEmptyReport(source: string): JSONReport {
-  const direct = tryParseKnipJsonReport(source);
-  if (direct !== undefined) {
-    return direct;
-  }
-
-  const embedded = findEmbeddedReport(source);
-  return embedded === undefined ? throwKnipParseError(source) : embedded;
-}
-
-export function parseKnipJsonReport(source: string): JSONReport {
-  const trimmed = source.trim();
-  return trimmed.length === 0 ? { issues: [] } : parseNonEmptyReport(trimmed);
+export function countKnipIssues(report: JSONReport): number {
+  let count = 0;
+  for (const row of report.issues)
+    for (const field of issueFields) count += row[field]?.length ?? 0;
+  return count;
 }

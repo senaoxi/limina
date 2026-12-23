@@ -59,7 +59,6 @@ export type {
   ReleaseNpmPackageJsonLintRuleConfig,
   ReleaseNpmPackageJsonLintSeverity,
   RuntimeEnvironment,
-  SourceBoundaryConfig,
   SourceCheckConfig,
   SourceImportAuthorityConfig,
   SourceImportAuthorityWorkspaceRootGrant,

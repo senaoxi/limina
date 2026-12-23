@@ -101,7 +101,7 @@ export function createVueCacheFixture(options: { noLib?: boolean } = {}) {
   }
   write(
     'limina.config.mjs',
-    `export default {regions:{source:{include:['vue/src/**/*.{ts,vue}','native/src/**/*.ts']},checkers:{'vue-tsc':{include:['vue/tsconfig.json']},tsc:{include:['native/tsconfig.json']}}}};`,
+    `export default {regions:{checkers:{'vue-tsc':{include:['vue/tsconfig.json']},tsc:{include:['native/tsconfig.json']}}}};`,
   );
   const compilerOptions = {
     composite: true,
@@ -371,7 +371,7 @@ export function crossProjectFixture(options: { noLib?: boolean } = {}) {
   const fixture = createFixture(options);
   fixture.writeFiles({
     'limina.config.mjs':
-      "export default {regions:{source:{include:['vue/src/**/*.{ts,vue}','vue/provider/*.ts','native/src/**/*.ts']},checkers:{'vue-tsc':{include:['vue/tsconfig.json','vue/provider/tsconfig.json']},tsc:{include:['native/tsconfig.json']}}}};",
+      "export default {regions:{checkers:{'vue-tsc':{include:['vue/tsconfig.json','vue/provider/tsconfig.json']},tsc:{include:['native/tsconfig.json']}}}};",
     'vue/provider/index.ts': 'export const shared = 1;',
     'vue/provider/tsconfig.json': tsconfigJson(
       { ...compositeDistributionOptions, noLib: options.noLib },

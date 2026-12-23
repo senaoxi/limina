@@ -8,6 +8,7 @@ import {
   type PackageOwnerIdentity,
 } from '../../core/workspace/owner-identity';
 import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-context';
+import type { KnipPlans } from '../../governance/verdict-cache';
 import type { KnipSourceAnalysisGroup } from '../knip';
 
 export {
@@ -33,59 +34,43 @@ export function createKnipSourceAnalysisGroups(options: {
     'generatedFiles' | 'generatedKnipConfigs'
   >;
   requiredOwnerIdentities: Set<PackageOwnerIdentity>;
+  plans?: KnipPlans;
   workspacePackages: WorkspacePackage[];
   workspaceContext: ValidatedWorkspaceContext;
 }): KnipSourceAnalysisGroup[] {
-  const groups = options.workspacePackages.flatMap((workspacePackage) =>
-    createPackageGroups({ ...options, workspacePackage }),
+  const generatedByOwner = new Map(
+    options.generatedGraph.generatedKnipConfigs.map((entry) => [
+      getPackageOwnerIdentity(options.workspaceContext, entry.packageDirectory),
+      entry,
+    ]),
   );
-  const defaultNames = groups
-    .filter((group) => group.tsConfigFile === undefined)
-    .flatMap((group) => group.workspaceNames ?? []);
-  const defaults =
-    defaultNames.length === 0 ? [] : [{ workspaceNames: defaultNames }];
-  return [
-    ...defaults,
-    ...groups.filter((group) => group.tsConfigFile !== undefined),
-  ];
-}
-
-function createPackageGroups(
-  options: Parameters<typeof createKnipSourceAnalysisGroups>[0] & {
-    workspacePackage: WorkspacePackage;
-  },
-): KnipSourceAnalysisGroup[] {
-  const { workspacePackage } = options;
-  const identity = getPackageOwnerIdentity(
-    options.workspaceContext,
-    workspacePackage.directory,
-  );
-  if (!options.requiredOwnerIdentities.has(identity)) return [];
-  const workspaceNames = [
-    toRelativePath(
-      options.config.governanceRoot.rootDir,
-      workspacePackage.directory,
-    ),
-  ];
-  const generated = options.generatedGraph.generatedKnipConfigs.find(
-    (entry) =>
-      getPackageOwnerIdentity(
-        options.workspaceContext,
-        entry.packageDirectory,
-      ) === identity,
-  );
-  if (generated === undefined) return [{ workspaceNames }];
-  return collectKnipConfigClosure(
-    generated.references,
-    options.generatedGraph.generatedFiles,
-  )
-    .filter(
-      (reference) => !options.generatedGraph.generatedFiles.has(reference),
-    )
-    .map((reference) => ({
-      tsConfigFile: toRelativePath(workspacePackage.directory, reference),
-      workspaceNames,
-    }));
+  return options.workspacePackages.flatMap((workspacePackage) => {
+    const directory = workspacePackage.directory;
+    const identity = getPackageOwnerIdentity(
+      options.workspaceContext,
+      directory,
+    );
+    if (!options.requiredOwnerIdentities.has(identity)) return [];
+    const workspaceNames = [
+      toRelativePath(options.config.governanceRoot.rootDir, directory),
+    ];
+    const generated = generatedByOwner.get(identity);
+    if (!generated) return [{ workspaceNames }];
+    const references = (
+      options.plans?.[identity]?.closure ??
+      collectKnipConfigClosure(
+        generated.references,
+        options.generatedGraph.generatedFiles,
+      )
+    ).filter((file) => !options.generatedGraph.generatedFiles.has(file));
+    return [
+      {
+        workspaceNames,
+        tsConfigFile: toRelativePath(directory, generated.configPath),
+        references,
+      },
+    ];
+  });
 }
 
 function parseVirtualConfig(content: string): VirtualKnipConfig {

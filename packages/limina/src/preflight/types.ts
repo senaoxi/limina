@@ -10,10 +10,13 @@ import type {
 import type { AnalysisMetricsRecorder } from '../application/analysis/analysis-run';
 import type { AnalysisBlockReadFilter } from '../core/analysis-cache/snapshot-shards';
 import type { LiminaPreflightManager } from './manager';
+import type { SourceQuerySeed } from './source-query-history';
 
 export interface LiminaPreflightManagerOptions {
-  analysisCache?: boolean | 'read-only' | 'detached';
+  analysisCache?: boolean | 'read-only' | 'batch' | 'detached';
   cacheBlockReadFilter?: AnalysisBlockReadFilter;
+  sourceQueries?: SourceQuerySeed;
+  sourceOnly?: boolean;
   forceAnalysisCache?: boolean;
   config: ResolvedLiminaConfig;
   generatedGraphProvider?: () => Promise<GeneratedTsconfigGraphResult>;

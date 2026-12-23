@@ -1,10 +1,14 @@
-import type { PreparedTsconfigGraph } from '#core/build-graph/runner';
+import type {
+  AnalyzedTsconfigGraph,
+  PreparedTsconfigGraph,
+} from '#core/build-graph/runner';
 import type { PackageOwner, WorkspacePackage } from '#core/workspace/actions';
 import { compareCodeUnits } from '#utils/collections';
 import { createHash } from 'node:crypto';
 import { isDeclarationFile } from '../core/import-graph/declaration-classifier';
 import type { WorkspaceDependencyDeclaration } from '../core/packages/authority';
 import type { ValidatedWorkspaceContext } from '../core/workspace/validated-context';
+import { observeFile } from './observed-content';
 
 function stableDigest(value: unknown): string {
   const hash = createHash('sha256');
@@ -81,7 +85,7 @@ export function hashGovernanceInput(value: unknown): string {
 
 interface GraphTopologyInputs
   extends Pick<
-    PreparedTsconfigGraph,
+    AnalyzedTsconfigGraph,
     | 'checkers'
     | 'checkerEntries'
     | 'dtsToSource'
@@ -92,11 +96,11 @@ interface GraphTopologyInputs
   > {
   governedSummary: [string, string, unknown][];
   virtualInputs: Map<string, string | null>;
-  ownership: PreparedTsconfigGraph['manifest']['ownership']['configs'];
+  ownership: AnalyzedTsconfigGraph['manifest']['ownership']['configs'];
 }
 
 export function graphTopologyInputs(
-  graph: PreparedTsconfigGraph,
+  graph: AnalyzedTsconfigGraph,
 ): GraphTopologyInputs {
   const governedSummary: [string, string, unknown][] = [];
   for (const [checkerName, units] of graph.governedSources) {
@@ -149,8 +153,8 @@ export function graphTopologyInputs(
     dtsToSource: graph.dtsToSource,
     virtualInputs,
     governedSummary,
-    // Proof reads the final role and owner. Internal resolution traces,
-    // candidate evidence and Knip metadata are not coverage inputs.
+    // Preserve the final role and owner without internal resolution traces,
+    // candidate evidence or Knip metadata.
     ownership: graph.manifest.ownership.configs,
     purpose: graph.purpose,
     sourceToBuild: graph.sourceToBuild,
@@ -165,6 +169,25 @@ export function computeGraphTopologyDigest(
   return stableDigest(graphTopologyInputs(graph));
 }
 
+// Scope changes depend on placement and identity, not package metadata.
+export function packageScopeVersion(
+  context: ValidatedWorkspaceContext,
+): string {
+  return stableDigest({
+    packages: context.packageIdentities.map(
+      ({ canonicalDirectory, displayDirectory, package: owner }) => [
+        canonicalDirectory,
+        displayDirectory,
+        owner.name,
+      ],
+    ),
+    boundaries: context.boundaries,
+    extended: context.extendedPackageScopes,
+    outputs: context.outputRoots,
+    root: context.workspaceRootDir,
+  });
+}
+
 export function computeWorkspaceDigest(options: {
   packageOwners: readonly PackageOwner[];
   workspaceContext: ValidatedWorkspaceContext;
@@ -173,6 +196,9 @@ export function computeWorkspaceDigest(options: {
 }): string {
   return stableDigest({
     descriptorCandidates: options.workspaceContext.descriptorCandidates,
+    extended: options.workspaceContext.extendedPackageScopes.map(
+      ({ packageJsonPath }) => [packageJsonPath, observeFile(packageJsonPath)],
+    ),
     outputRoots: options.workspaceContext.outputRoots,
     packageIdentities: options.workspaceContext.packageIdentities,
     packageOwners: options.packageOwners,

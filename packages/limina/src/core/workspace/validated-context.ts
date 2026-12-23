@@ -2,6 +2,7 @@ export {
   collectValidatedWorkspaceContext,
   collectWorkspaceInputSnapshot,
 } from './validated/create';
+export type { DirectoryReplay } from './validated/descriptors/types';
 export { readWorkspaceTsconfigOutputRoot } from './validated/outputs/read';
 export {
   WorkspaceRegionPathIndex,

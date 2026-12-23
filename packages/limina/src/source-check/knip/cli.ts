@@ -81,6 +81,7 @@ function createKnipArguments(options: KnipCliInvocation): string[] {
   }
   appendOptionalArgument(arguments_, '--tsConfig', options.tsConfigFile);
   appendWorkspaceArguments(arguments_, options.workspaceNames);
+  appendOptionalArgument(arguments_, '--reporter', options.coverageReporter);
   arguments_.push(
     '--reporter',
     'json',
@@ -167,7 +168,14 @@ export const runKnipCli: KnipCliRunner = (
 ): Promise<string> => {
   requestSignal()?.throwIfAborted();
   const arguments_ = createKnipArguments(options);
-  const environment = { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' };
+  // Jiti otherwise creates node_modules/.cache on first use. That changes
+  // a directory the compiler observed for workspace package resolution.
+  const environment = {
+    ...process.env,
+    FORCE_COLOR: '0',
+    NO_COLOR: '1',
+    JITI_FS_CACHE: 'false',
+  };
   if (workflowMode() === 'active')
     return runOwnedKnip(arguments_, options.rootDir, environment);
   return new Promise((resolve, reject) => {

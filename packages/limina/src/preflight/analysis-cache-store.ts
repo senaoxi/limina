@@ -76,6 +76,7 @@ interface MemoryCandidate {
   blocks: ReadonlyMap<string, Buffer>;
 }
 interface CacheStoreOptions {
+  sourceOnly?: boolean;
   blockReadFilter?: AnalysisBlockReadFilter;
   governanceRoot?: string;
   namespace: LiminaArtifactNamespace;
@@ -140,7 +141,7 @@ export class AnalysisCacheStore {
     this.path = resolveArtifactNamespacePath(
       options.namespace,
       'cache',
-      'analysis-v2',
+      options.sourceOnly ? 'source-analysis-v1' : 'analysis-v2',
       analysisHash(options.configPath),
       'index.liminainfo',
     );

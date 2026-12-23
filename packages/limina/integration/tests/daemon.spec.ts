@@ -326,13 +326,13 @@ it('checks every revision in one server, with fresh config and independent issue
   expect(profileMetric(profile, 'daemon.connect')).toBeGreaterThan(0);
   expect(profileMetric(profile, 'daemon.ipc.open-facts.frames')).toBe(0);
   expect(profileMetric(profile, 'daemon.ipc.governance-task-skip.frames')).toBe(
-    13,
+    9,
   );
   expect(profileMetric(profile, 'governance.graph.hit-projects')).toBe(1);
   expect(profileMetric(profile, 'governance.graph.dirty-projects')).toBe(0);
   expect(profileMetric(profile, 'governance.graph.ipc-projects')).toBe(0);
   expect(profileMetric(profile, 'governance.graph.facts.collected')).toBe(0);
-  expect(profileMetric(profile, 'governance.proof.hit')).toBe(1);
+  expect(profileMetric(profile, 'governance.proof.coverage.reused')).toBe(1);
   expect(profileMetric(profile, 'governance.proof.facts.collected')).toBe(0);
   expect(profileMetric(profile, 'daemon.ipc.fact-page.bytes')).toBe(0);
   expect(
@@ -450,10 +450,10 @@ it('reuses a read-only edit while keeping the physical baseline for the next wri
     const profile = await readAnalysisProfile(report('read-profile'));
     // An unchanged coverage verdict needs no snapshot reopen. The subsequent
     // writer must still consume the unpublished edit against its original index.
-    expect(profileMetric(profile, 'governance.proof.hit')).toBe(1);
+    expect(profileMetric(profile, 'governance.proof.coverage.reused')).toBe(1);
     expect(
       profileMetric(profile, 'daemon.ipc.governance-task-skip.frames'),
-    ).toBe(4);
+    ).toBe(1);
     expect(profileMetric(profile, 'daemon.decoded-blocks')).toBe(0);
     expect(readFileSync(index)).toEqual(before);
     await run('check', '--profile-output', report('write-profile'));
@@ -490,7 +490,9 @@ it('rejects a read-only delta after an independent process replaces its parent',
   expect(independent.code, independent.stderr + independent.stdout).toBe(0);
   const replacement = readFileSync(index);
   expect(replacement.equals(parent)).toBe(false);
-  await run('proof', 'check', '--profile');
+  // Source needs a physical analysis snapshot. Slim graph and direct Proof
+  // subscriptions can answer from topology or membership alone.
+  await run('source', 'check', '--profile');
   const profile = await readAnalysisProfile(file('.limina', 'profiles'));
   expect(profileMetric(profile, 'snapshot.session-candidate')).toBe(0);
   expect(profile.decisions).toContainEqual(
@@ -982,6 +984,1002 @@ function verdictWorkspace(names = ['pkg-a', 'pkg-b']) {
   return { root, file };
 }
 
+function governanceRun(
+  { root, file }: ReturnType<typeof verdictWorkspace>,
+  isDaemonEnabled: boolean,
+) {
+  return async (
+    label: string,
+    domain: 'proof' | 'source',
+    issue?: string | { code: string; locations?: unknown },
+  ) => {
+    const output = file('.limina', 'profiles', label);
+    const result = await runLimina({
+      cwd: root,
+      args: [domain, 'check', '--profile-output', output],
+      env: {
+        ...environment,
+        LIMINA_DAEMON: String(isDaemonEnabled),
+        LIMINA_DAEMON_PREWARM: 'false',
+      },
+      fixtureName: 'governance-incremental',
+    });
+    const text = result.stderr + result.stdout;
+    expect(result.code, text).toBe(issue ? 1 : 0);
+    if (typeof issue === 'string') expect(text).toContain(issue);
+    if (typeof issue === 'object') {
+      const invocation = /Standalone issue invocation: ([a-f0-9-]+)/u.exec(
+        text,
+      )?.[1];
+      expect(invocation, text).toBeDefined();
+      const report = JSON.parse(
+        await execute(root, [
+          'check',
+          '--issues',
+          '--invocation',
+          invocation!,
+          '--format',
+          'json',
+        ]),
+      );
+      expect(report.issues).toMatchObject([issue]);
+    }
+    const profile = await readAnalysisProfile(output);
+    if (domain === 'proof') expect(profile.graphs).toEqual([]);
+    return (metric: string) =>
+      profileMetric(profile, `governance.${domain}.${metric}`);
+  };
+}
+
+function linkedVerdictWorkspace() {
+  const workspace = verdictWorkspace();
+  const { file } = workspace;
+  const manifest = file('packages', 'pkg-a', 'package.json');
+  const consumer = JSON.parse(readFileSync(manifest, 'utf8'));
+  writeFileSync(
+    manifest,
+    JSON.stringify({
+      ...consumer,
+      dependencies: { '@verdict/pkg-b': '*' },
+    }),
+  );
+  mkdirSync(file('node_modules', '@verdict'));
+  symlinkSync(
+    file('packages', 'pkg-b'),
+    file('node_modules', '@verdict', 'pkg-b'),
+    'junction',
+  );
+  return workspace;
+}
+
+it.each([false, true])(
+  'reports linked private subpaths at the import and rejects malformed exports (daemon %s)',
+  async (isDaemonEnabled) => {
+    const workspace = linkedVerdictWorkspace();
+    const { file } = workspace;
+    const run = governanceRun(workspace, isDaemonEnabled);
+    writeFileSync(
+      file('packages', 'pkg-a', 'src', 'index.ts'),
+      "export * from './reader.js';\nexport { local as other } from '@verdict/pkg-b/helper';",
+    );
+    const manifest = file('packages', 'pkg-b', 'package.json');
+    const provider = JSON.parse(readFileSync(manifest, 'utf8'));
+    const expose = (target: string | null) =>
+      writeFileSync(
+        manifest,
+        JSON.stringify({
+          ...provider,
+          exports: { './helper': target, './*': './src/*.ts' },
+        }),
+      );
+    expose('./src/local.ts');
+    expect((await run('public', 'source'))('exports.checked')).toBe(1);
+    expose(null);
+    const blocked = await run('private', 'source', {
+      code: 'LIMINA_SOURCE_PACKAGE_SUBPATH_NOT_EXPORTED',
+      locations: expect.arrayContaining([
+        expect.objectContaining({
+          filePath: 'packages/pkg-a/src/index.ts',
+          label: 'import',
+          line: 2,
+        }),
+        expect.objectContaining({
+          filePath: 'packages/pkg-b/package.json',
+          label: 'exports',
+        }),
+      ]),
+    });
+    expect(blocked('exports.checked')).toBe(1);
+    expose('../invalid.ts');
+    await run('invalid', 'source', { code: 'LIMINA_GRAPH_PREPARE_FAILED' });
+    expose('./src/reader.ts');
+    await run('restored', 'source');
+  },
+);
+
+it.each([false, true])(
+  'rechecks a runtime-only package export without resolving unchanged ES imports (daemon %s)',
+  async (isDaemonEnabled) => {
+    const workspace = linkedVerdictWorkspace();
+    const { file } = workspace;
+    const run = governanceRun(workspace, isDaemonEnabled);
+    writeFileSync(
+      file('packages', 'pkg-a', 'src', 'index.ts'),
+      "export * from './reader.js';\nconst helper = require('@verdict/pkg-b/helper');\n",
+    );
+    const manifest = file('packages', 'pkg-b', 'package.json');
+    const provider = JSON.parse(readFileSync(manifest, 'utf8'));
+    const observe = async (label: string, target: string | null) => {
+      writeFileSync(
+        manifest,
+        JSON.stringify({ ...provider, exports: { './helper': target } }),
+      );
+      await run(
+        label,
+        'source',
+        target === null
+          ? 'LIMINA_SOURCE_PACKAGE_SUBPATH_NOT_EXPORTED'
+          : undefined,
+      );
+      const profile = await readAnalysisProfile(
+        file('.limina', 'profiles', label),
+      );
+      return profileMetric(profile, 'native.module-resolution.calls');
+    };
+    // The provider's own reader depends on its package format. Only
+    // that import and the consumer's require read the changed manifest.
+    expect(await observe('initial', './src/index.ts')).toBe(4);
+    expect(await observe('retargeted', './src/local.ts')).toBe(2);
+    expect(await observe('private', null)).toBe(2);
+    expect(await observe('restored', './src/index.ts')).toBe(2);
+  },
+);
+
+it('keeps cross-package resolutions hot immediately after the first Knip run', async () => {
+  const workspace = linkedVerdictWorkspace();
+  const { file } = workspace;
+  const run = governanceRun(workspace, true);
+  writeFileSync(
+    file('limina.config.mjs'),
+    'export default {source:{knip:true}};',
+  );
+  writeFileSync(
+    file('packages', 'pkg-a', 'src', 'index.ts'),
+    "export * from './reader.js'; export { local as other } from '@verdict/pkg-b';",
+  );
+  writeFileSync(
+    file('packages', 'pkg-b', 'src', 'index.ts'),
+    "export * from './reader.js';",
+  );
+  const cold = await run('initial', 'source');
+  expect(cold('knip.processes')).toBe(2);
+  expect(cold('phase.knip-source-usage')).toBeGreaterThan(0);
+  expect(cold('phase.prepare-source-check-inputs')).toBeGreaterThan(0);
+  const read = (label: string) =>
+    readAnalysisProfile(file('.limina', 'profiles', label));
+  expect(
+    profileMetric(await read('initial'), 'native.module-resolution.calls'),
+  ).toBe(5);
+  const warm = await run('unchanged', 'source');
+  expect(warm('knip.reused')).toBe(2);
+  const profile = await read('unchanged');
+  expect(profileMetric(profile, 'source-config.live-parse.calls')).toBe(0);
+  expect(profileMetric(profile, 'native.module-resolution.calls')).toBe(0);
+});
+
+it.each([false, true])(
+  'isolates Knip package execution from plan reuse and retries only the failed package (daemon %s)',
+  async (isDaemonEnabled) => {
+    const workspace = verdictWorkspace();
+    const { file } = workspace;
+    const run = governanceRun(workspace, isDaemonEnabled);
+    const config = file('limina.config.mjs');
+    writeFileSync(config, 'export default {source:{knip:true}};');
+    for (const name of ['pkg-a', 'pkg-b'])
+      writeFileSync(
+        file('packages', name, 'src', 'index.ts'),
+        "export * from './reader.js';",
+      );
+    const cold = await run('cold', 'source');
+    expect(cold('knip.processes')).toBe(2);
+    if (isDaemonEnabled) expect(cold('knip.members-transferred')).toBe(2);
+    const warm = await run('warm', 'source');
+    expect(warm('knip.plans-reused')).toBe(2);
+    expect(warm('knip.members-transferred')).toBe(0);
+    expect(warm('knip.processes')).toBe(0);
+    expect(warm('checks')).toBe(cold('checks'));
+    const local = file('packages', 'pkg-a', 'src', 'local.ts');
+    writeFileSync(local, 'export const local = 42;');
+    const body = await run('edited', 'source');
+    expect(body('knip.plans-reused')).toBe(2);
+    expect(body('knip.members-transferred')).toBe(0);
+    expect(body('knip.reused')).toBe(1);
+    expect(body('knip.processes')).toBe(1);
+    expect(body('checks')).toBe(cold('checks'));
+    expect(body('scope.checked')).toBe(0);
+    writeFileSync(
+      file('packages', 'pkg-a', 'src', 'extra.ts'),
+      'export const extra = 1;',
+    );
+    const unused = 'LIMINA_SOURCE_UNUSED_MODULE';
+    const added = await run('added', 'source', unused);
+    expect(added('knip.plans-reused')).toBe(1);
+    if (isDaemonEnabled) expect(added('knip.members-transferred')).toBe(1);
+    expect(added('knip.processes')).toBe(1);
+    expect(added('scope.checked')).toBe(1);
+    const retry = await run('retry', 'source', unused);
+    expect(retry('knip.plans-reused')).toBe(2);
+    expect(retry('knip.members-transferred')).toBe(0);
+    expect(retry('knip.processes')).toBe(1);
+    writeFileSync(
+      local,
+      "export * from './extra.js'; export const local = 42;",
+    );
+    expect((await run('fixed', 'source'))('knip.processes')).toBe(1);
+    writeFileSync(
+      config,
+      "export default {source:{knip:true},proof:{allowlist:[{glob:'examples/**/*.ts', reason:'examples'}]}};",
+    );
+    const policy = await run('policy', 'source');
+    expect(policy('knip.processes')).toBe(0);
+    expect(policy('scope.checked')).toBe(0);
+    expect(policy('ownership.checked')).toBe(0);
+    expect(policy('ipc-projects')).toBe(0);
+
+    // Excluding B retires B. A already excluded that sibling in its own execution.
+    writeFileSync(
+      file('knip.json'),
+      JSON.stringify({ ignoreWorkspaces: ['packages/pkg-b'] }),
+    );
+    const shrink = await run('shrink', 'source');
+    expect(shrink('knip.targets')).toBe(1);
+    expect(shrink('knip.reused')).toBe(1);
+    expect(shrink('knip.processes')).toBe(0);
+    rmSync(file('knip.json'));
+    const expand = await run('expand', 'source');
+    expect(expand('knip.targets')).toBe(2);
+    expect(expand('knip.reused')).toBe(1);
+    expect(expand('knip.processes')).toBe(1);
+  },
+);
+
+it.each([false, true])(
+  'tracks an exported Knip entry outside direct membership and keeps its peer cached (daemon %s)',
+  async (isDaemonEnabled) => {
+    const workspace = verdictWorkspace();
+    const { file } = workspace;
+    const run = governanceRun(workspace, isDaemonEnabled);
+    writeFileSync(
+      file('limina.config.mjs'),
+      'export default {source:{knip:true}};',
+    );
+    for (const name of ['reader.ts', 'local.ts'])
+      rmSync(file('packages', 'pkg-a', 'src', name));
+    writeFileSync(
+      file('packages', 'pkg-b', 'src', 'index.ts'),
+      "export * from './reader.js';",
+    );
+    writeFileSync(
+      file('packages', 'pkg-a', 'package.json'),
+      JSON.stringify({
+        name: '@verdict/pkg-a',
+        private: true,
+        type: 'module',
+        exports: { '.': './src/index.ts', './script': './scripts/use.ts' },
+        dependencies: { '@verdict/pkg-b': 'workspace:*' },
+      }),
+    );
+    mkdirSync(file('packages', 'pkg-a', 'scripts'));
+    const entry = file('packages', 'pkg-a', 'scripts', 'use.ts');
+    const used = "export * from '@verdict/pkg-b';";
+    const unused = 'LIMINA_SOURCE_UNUSED_WORKSPACE_DEPENDENCY';
+    writeFileSync(entry, used);
+    expect((await run('initial', 'source'))('knip.processes')).toBe(2);
+    expect((await run('warm', 'source'))('knip.processes')).toBe(0);
+    writeFileSync(entry, 'export const value = 1;');
+    const edited = await run('changed', 'source', unused);
+    expect(edited('knip.processes')).toBe(1);
+    expect(edited('knip.plans-reused')).toBe(2);
+    expect(edited('scope.checked')).toBe(0);
+    writeFileSync(entry, used);
+    expect((await run('restored', 'source'))('knip.processes')).toBe(1);
+    rmSync(entry);
+    expect((await run('removed', 'source', unused))('knip.processes')).toBe(1);
+  },
+);
+
+it('keeps Knip aliases scoped to the importing Source Config, including missing mappings', async () => {
+  const workspace = verdictWorkspace(['pkg-a']);
+  const { file } = workspace;
+  const run = governanceRun(workspace, true);
+  const project = (...parts: string[]) => file('packages', 'pkg-a', ...parts);
+  const put = (name: string, content: string) =>
+    writeFileSync(project('src', name), content);
+  writeFileSync(
+    file('limina.config.mjs'),
+    "export default {source:{knip:true,runtimeModules:['...','local-x','local-x/*']}};",
+  );
+  writeFileSync(
+    project('package.json'),
+    JSON.stringify({
+      name: '@verdict/pkg-a',
+      type: 'module',
+      exports: { './a': './src/index.ts', './b': './src/reader.ts' },
+    }),
+  );
+  const route = (names: string[]) =>
+    writeFileSync(
+      project('tsconfig.json'),
+      JSON.stringify({
+        files: [],
+        references: names.map((name) => ({ path: `./tsconfig.${name}.json` })),
+      }),
+    );
+  const configure = (
+    name: string,
+    entry: string,
+    target: string,
+    key: string,
+  ) =>
+    writeFileSync(
+      project(`tsconfig.${name}.json`),
+      JSON.stringify({
+        compilerOptions: {
+          module: 'NodeNext',
+          types: [],
+          lib: ['es5'],
+          paths: { [key]: [`./src/${target}`] },
+        },
+        files: [`src/${entry}`, `src/${target}`],
+      }),
+    );
+  const denied = 'LIMINA_SOURCE_UNUSED_MODULE';
+  const unused = () => {
+    const snapshot = JSON.parse(
+      readFileSync(file('.limina', 'source-check', 'last-run.json'), 'utf8'),
+    );
+    return snapshot.issues
+      .map((item: { filePath: string }) => item.filePath)
+      .sort((a: string, b: string) => a.localeCompare(b));
+  };
+  const source = "export { local } from 'local-x/foo';";
+  put('another.ts', 'export const local=2;');
+  route(['a', 'b']);
+  configure('a', 'index.ts', 'local.ts', 'local-x/*');
+  configure('b', 'reader.ts', 'another.ts', 'local-x/foo');
+  put('index.ts', source);
+  put('reader.ts', source);
+  expect((await run('both', 'source'))('knip.processes')).toBe(1);
+  put('reader.ts', 'export const local=1;');
+  await run('single', 'source', denied);
+  expect(unused()).toEqual(['packages/pkg-a/src/another.ts']);
+  configure('a', 'index.ts', 'local.ts', 'local-x/foo');
+  put('reader.ts', source);
+  await run('same-key', 'source');
+  route(['b', 'a']);
+  await run('reversed', 'source');
+  configure('b', 'reader.ts', 'another.ts', 'other');
+  put('index.ts', 'export const local=1;');
+  await run('unmapped', 'source', denied);
+  expect(unused()).toEqual([
+    'packages/pkg-a/src/another.ts',
+    'packages/pkg-a/src/local.ts',
+  ]);
+});
+
+it.each([false, true])(
+  'retries only failed import rules after a first-run policy violation (daemon %s)',
+  async (isDaemonEnabled) => {
+    const workspace = fixture();
+    const { file } = workspace;
+    const run = governanceRun(workspace, isDaemonEnabled);
+    function configure(isAllowed: boolean, reason?: string) {
+      const source = {
+        forbidCrossPackageRelativeImports: true,
+        runtimeModules: isAllowed ? ['fixture-runtime'] : [],
+        rules: reason
+          ? [
+              {
+                from: 'tsconfig.json',
+                deny: [{ dep: 'fixture-runtime', reason }],
+              },
+            ]
+          : [],
+      };
+      writeFileSync(
+        file('limina.config.mjs'),
+        `export default ${JSON.stringify({ source })};`,
+      );
+    }
+    async function resolutions(label: string) {
+      const profile = await readAnalysisProfile(
+        file('.limina', 'profiles', label),
+      );
+      return profileMetric(profile, 'native.module-resolution.calls');
+    }
+    writeFileSync(
+      file('src', 'index.ts'),
+      "import './local.js';\nimport 'fixture-runtime';",
+    );
+    writeFileSync(file('src', 'local.ts'), 'export {};');
+    configure(false);
+    const missing = 'LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED';
+    const first = await run('first', 'source', missing);
+    expect(first('relative.checked')).toBe(1);
+    expect(first('authority.checked')).toBe(1);
+    expect(await resolutions('first')).toBeGreaterThan(0);
+    const repeat = await run('repeat', 'source', missing);
+    expect(await resolutions('repeat')).toBe(0);
+    expect(repeat('relative.checked')).toBe(0);
+    expect(repeat('region.checked')).toBe(0);
+    expect(repeat('authority.checked')).toBe(1);
+    expect(repeat('checks')).toBe(first('checks'));
+    configure(true);
+    const allowed = await run('allowed', 'source');
+    expect(await resolutions('allowed')).toBe(0);
+    expect(allowed('relative.checked')).toBe(0);
+    expect(allowed('authority.checked')).toBe(1);
+    configure(true, 'policy rule');
+    const denied = 'LIMINA_SOURCE_DEPENDENCY_DENIED';
+    const deny = await run('denied', 'source', denied);
+    expect(deny('rules.checked')).toBe(2);
+    configure(true, 'new reason');
+    const renamed = await run('renamed', 'source', denied);
+    expect(renamed('rules.checked')).toBe(1);
+    expect(renamed('authority.checked')).toBe(0);
+    expect(renamed('relative.checked')).toBe(0);
+    expect(await resolutions('renamed')).toBe(0);
+    configure(false);
+    const revoked = await run('revoked', 'source', missing);
+    expect(revoked('authority.checked')).toBe(1);
+    expect(revoked('rules.checked')).toBe(0);
+    expect(revoked('relative.checked')).toBe(0);
+    expect(await resolutions('revoked')).toBe(0);
+  },
+);
+
+it.each([false, true])(
+  'checks only affected exports and deny selections with unchanged importers (daemon %s)',
+  async (isDaemonEnabled) => {
+    const workspace = verdictWorkspace(['pkg-a', 'pkg-b', 'pkg-c']);
+    const { file } = workspace;
+    const run = governanceRun(workspace, isDaemonEnabled);
+    const manifest = (name: string, fields: object) =>
+      writeFileSync(
+        file('packages', name, 'package.json'),
+        JSON.stringify({
+          name: `@verdict/${name}`,
+          type: 'module',
+          private: true,
+          ...fields,
+        }),
+      );
+    const provider = (local: string | null, other: string | null) =>
+      manifest('pkg-b', {
+        exports: { './*': './src/*.ts', './local': local, './other': other },
+      });
+    const entry = './src/local.ts';
+    provider(entry, null);
+    manifest('pkg-a', { dependencies: { '@verdict/pkg-b': 'workspace:*' } });
+    writeFileSync(
+      file('packages', 'pkg-a', 'src', 'index.ts'),
+      "export { local } from '@verdict/pkg-b/local';",
+    );
+    writeFileSync(
+      file('packages', 'pkg-a', 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          types: [],
+          lib: ['es5'],
+          module: 'NodeNext',
+          paths: { '@verdict/pkg-b/*': ['../pkg-b/src/*.ts'] },
+        },
+        include: ['src/**/*.ts'],
+      }),
+    );
+    const cold = await run('cold', 'source');
+    expect(cold('exports.checked')).toBe(1);
+    provider(entry, './src/index.ts');
+    const unrelated = await run('unrelated', 'source');
+    expect(unrelated('exports.checked')).toBe(0);
+    expect(unrelated('ipc-projects')).toBe(0);
+    provider(null, './src/index.ts');
+    const blocked = await run(
+      'blocked',
+      'source',
+      'LIMINA_SOURCE_PACKAGE_SUBPATH_NOT_EXPORTED',
+    );
+    expect(blocked('exports.checked')).toBe(1);
+    expect(blocked('scope.checked')).toBe(0);
+    if (isDaemonEnabled) expect(blocked('ipc-projects')).toBe(1);
+    provider(entry, './src/index.ts');
+    await run('restored', 'source');
+    const restrict = (name: string) =>
+      writeFileSync(
+        file('limina.config.mjs'),
+        `export default {source:{rules:[{from:'packages/${name}/tsconfig.json',deny:[{dep:'@verdict/pkg-b',reason:'no package imports'}]}]}};`,
+      );
+    restrict('pkg-c');
+    const allowed = await run('allowed', 'source');
+    expect(allowed('rules.checked')).toBe(1);
+    if (isDaemonEnabled) expect(allowed('ipc-projects')).toBe(1);
+    const resolutions = async (label: string) => {
+      const profile = await readAnalysisProfile(
+        file('.limina', 'profiles', label),
+      );
+      return profileMetric(profile, 'native.module-resolution.calls');
+    };
+    expect(await resolutions('allowed')).toBe(0);
+    restrict('pkg-a');
+    const denied = await run(
+      'denied',
+      'source',
+      'LIMINA_SOURCE_DEPENDENCY_DENIED',
+    );
+    expect(await resolutions('denied')).toBe(0);
+    if (isDaemonEnabled) expect(denied('ipc-projects')).toBe(2);
+    expect(denied('rules.checked')).toBe(2);
+    expect(denied('exports.checked')).toBe(0);
+    expect(denied('ownership.checked')).toBe(0);
+  },
+);
+
+it.each([false, true])(
+  'shares TypeScript classification under tsgo and still rechecks physical resources (daemon %s)',
+  async (isDaemonEnabled) => {
+    const workspace = verdictWorkspace(['pkg-a']);
+    const { file } = workspace;
+    const run = governanceRun(workspace, isDaemonEnabled);
+    mkdirSync(file('node_modules', '@typescript'));
+    symlinkSync(
+      path.dirname(
+        createRequire(import.meta.url).resolve(
+          '@typescript/native-preview/package.json',
+        ),
+      ),
+      file('node_modules', '@typescript', 'native-preview'),
+      'junction',
+    );
+    writeFileSync(
+      file('limina.config.mjs'),
+      'export default {regions:{checkers:{auto:{useTsgo:true}}}};',
+    );
+    const sourcePath = (name: string) => file('packages', 'pkg-a', 'src', name);
+    const entry = "import './theme.css';\nexport * from './reader.js';\n";
+    writeFileSync(sourcePath('index.ts'), entry);
+    writeFileSync(sourcePath('theme.d.ts'), "declare module '*.css';\n");
+    writeFileSync(sourcePath('theme.css'), 'body {}');
+    const observe = async (label: string, issue?: string) => {
+      await run(label, 'source', issue);
+      const profile = await readAnalysisProfile(
+        file('.limina', 'profiles', label),
+      );
+      expect(profileMetric(profile, 'typescript-resolution.calls'), label).toBe(
+        0,
+      );
+      return profileMetric(profile, 'native.module-resolution.calls');
+    };
+    expect(await observe('initial')).toBeGreaterThan(0);
+    expect(await observe('warm')).toBe(0);
+    writeFileSync(sourcePath('index.ts'), `${entry}export const n = 1;\n`);
+    expect(await observe('body')).toBe(0);
+    rmSync(sourcePath('theme.css'));
+    await observe('missing', 'LIMINA_SOURCE_RESOURCE_MODULE_NOT_FOUND');
+    writeFileSync(sourcePath('theme.css'), 'body {}');
+    await observe('restored');
+  },
+);
+
+it.each([false, true])(
+  'uses current Source Config observations for unchanged requests and resolves a retargeted import once (daemon %s)',
+  async (isDaemonEnabled) => {
+    const workspace = verdictWorkspace();
+    const { file } = workspace;
+    const run = governanceRun(workspace, isDaemonEnabled);
+    const initial = await run('initial', 'source');
+    const reader = file('packages', 'pkg-a', 'src', 'reader.ts');
+    const observe = async (label: string, calls: number, programs = 0) => {
+      const outcome = await run(label, 'source');
+      const profile = await readAnalysisProfile(
+        file('.limina', 'profiles', label),
+      );
+      expect(profileMetric(profile, 'source-config.live-parse.calls')).toBe(0);
+      expect(profileMetric(profile, 'native.module-resolution.calls')).toBe(
+        calls,
+      );
+      if (!isDaemonEnabled) {
+        const creations = profile.work.filter(
+          (work) => work.op === 'native-program-create',
+        );
+        expect(creations, label).toHaveLength(programs);
+      }
+      expect(outcome('region.checked')).toBe(calls);
+      expect(outcome('checks')).toBe(initial('checks'));
+    };
+    await run('primed', 'source');
+    await observe('noop', 0);
+    writeFileSync(
+      reader,
+      "export { local } from './local.js'; export const n = 5;",
+    );
+    await observe('body', 0, 1);
+    writeFileSync(
+      reader,
+      "export { value_pkg_a } from './index.js'; export const n = 5;",
+    );
+    await observe('retargeted', 1, 1);
+    await observe('retargeted-warm', 0);
+    if (!isDaemonEnabled) {
+      const cache = file('.limina', 'cache', 'source-analysis-v1');
+      const [bucket] = readdirSync(cache);
+      const index = path.join(cache, bucket!, 'index.liminainfo');
+      writeFileSync(index, 'broken');
+      await observe('corrupt-index', 0, 2);
+      await observe('repaired', 0);
+    }
+    expect(existsSync(file('.limina', 'cache', 'analysis-v2'))).toBe(false);
+  },
+);
+
+it('keeps the invalid output field visible when Source repeats a Proof preparation failure', async () => {
+  const workspace = fixture();
+  const config = workspace.file('tsconfig.json');
+  const input = JSON.parse(readFileSync(config, 'utf8'));
+  input.liminaOptions = { outputs: { rootDir: 9 } };
+  writeFileSync(config, JSON.stringify(input));
+  const run = governanceRun(workspace, true);
+  await run('invalid-proof', 'proof', 'liminaOptions.outputs.rootDir');
+  await run('invalid-source', 'source', 'liminaOptions.outputs.rootDir');
+  input.liminaOptions.outputs.rootDir = 'src';
+  writeFileSync(config, JSON.stringify(input));
+  await run('fixed-source', 'source');
+});
+
+it.each([false, true])(
+  'keeps standalone Source on source inputs and reserves output work for a later build (daemon %s)',
+  async (isDaemonEnabled) => {
+    const workspace = fixture();
+    const { file, root } = workspace;
+    writeFileSync(
+      file('limina.config.mjs'),
+      "export default {pipelines:{only:['source:check']}};",
+    );
+    const write = (target: string) =>
+      writeFileSync(
+        file('src', 'index.ts'),
+        `export { value } from "./local.js";\nconst util = require("${target}");\n`,
+      );
+    const config = {
+      compilerOptions: {
+        types: [],
+        lib: ['es5'],
+        module: 'NodeNext',
+        rootDir: 'src',
+        outDir: 'lib',
+      },
+      include: ['src/**/*.ts'],
+      liminaOptions: { outputs: { rootDir: 'src', outDir: 'lib' } },
+    };
+    writeFileSync(file('tsconfig.json'), JSON.stringify(config));
+    writeFileSync(file('src', 'local.ts'), 'export const value = 1;');
+    writeFileSync(file('src', 'util.ts'), 'export const util = 2;');
+    write('./util.js');
+    const run = governanceRun(workspace, isDaemonEnabled);
+    const inspect = async (label: string, calls: number, issue?: string) => {
+      const result = await run(label, 'source', issue);
+      const profile = await readAnalysisProfile(
+        file('.limina', 'profiles', label),
+      );
+      expect(
+        profileMetric(profile, 'native.module-resolution.calls'),
+        label,
+      ).toBe(calls);
+      if (label === 'warm' || label === 'body')
+        expect(
+          profileMetric(profile, 'source-config.live-parse.calls'),
+          label,
+        ).toBe(0);
+      expect(profile.graphs.some((graph) => graph.purpose === 'complete')).toBe(
+        false,
+      );
+      expect(
+        profile.work.some(
+          (work) => work.op === 'graph.validate.declaration-contexts',
+        ),
+      ).toBe(false);
+      return result;
+    };
+    await inspect('initial', 2);
+    await inspect('warm', 0);
+    writeFileSync(file('src', 'local.ts'), 'export const value = 3;');
+    expect((await inspect('body', 0))('region.checked')).toBe(0);
+    write('missing-runtime');
+    await inspect('denied', 1, 'LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED');
+    await inspect(
+      'still-denied',
+      0,
+      'LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED',
+    );
+    write('./util.js');
+    await inspect('restored', 1);
+    const cache = file('.limina', 'cache', 'analysis-v2');
+    expect(existsSync(cache)).toBe(false);
+    expect(existsSync(file('.limina', 'manifest.json'))).toBe(false);
+    const output = file('.limina', 'profiles', 'build');
+    const build = await runLimina({
+      cwd: root,
+      fixtureName: 'governance-output',
+      env: {
+        ...environment,
+        LIMINA_DAEMON: String(isDaemonEnabled),
+        LIMINA_DAEMON_PREWARM: 'false',
+      },
+      args: ['graph', 'prepare', '--profile-output', output],
+    });
+    expect(build.code, build.stdout + build.stderr).toBe(0);
+    const prepared = await readAnalysisProfile(output);
+    expect(prepared.graphs.some((graph) => graph.purpose === 'complete')).toBe(
+      true,
+    );
+    expect(existsSync(file('.limina', 'manifest.json'))).toBe(true);
+
+    const [name] = readdirSync(cache);
+    const index = path.join(cache, name!, 'index.liminainfo');
+    const original = readFileSync(index);
+    // The build can restore a compiler context with no runtime queries.
+    // Keep its baseline, then reuse new Source reads beside it.
+    await run('after-build', 'source');
+    await inspect('after-build-warm', 0);
+    writeFileSync(file('src', 'local.ts'), 'export const value = 4;');
+    await inspect('after-build-body', 0);
+    const location = file('.limina', 'profiles', 'only');
+    const only = await runLimina({
+      cwd: root,
+      fixtureName: 'source-only',
+      env: {
+        ...environment,
+        LIMINA_DAEMON: String(isDaemonEnabled),
+        LIMINA_DAEMON_PREWARM: 'false',
+      },
+      args: ['check', 'only', '--profile-output', location],
+    });
+    expect(only.code, only.stdout + only.stderr).toBe(0);
+    const named = await readAnalysisProfile(location);
+    expect(named.graphs.some((graph) => graph.purpose === 'complete')).toBe(
+      false,
+    );
+    expect(readFileSync(index)).toEqual(original);
+  },
+);
+
+it.each([false, true])(
+  'replays direct Checker config reads and refreshes only changed selectors or inherited inputs (daemon %s)',
+  async (isDaemonEnabled) => {
+    const workspace = verdictWorkspace();
+    const { file } = workspace;
+    const run = governanceRun(workspace, isDaemonEnabled);
+    const base = file('packages', 'pkg-a', 'base.json');
+    const config = file('packages', 'pkg-a', 'tsconfig.json');
+    const include = (pattern: string) =>
+      writeFileSync(base, JSON.stringify({ include: [pattern] }));
+    include('src/**/*.ts');
+    writeFileSync(
+      config,
+      JSON.stringify({
+        extends: './base.json',
+        compilerOptions: { types: [], lib: ['es5'], module: 'NodeNext' },
+      }),
+    );
+    // Discovery only needs the output declaration. Looking up its target
+    // before the compiler scope is known would reparse pkg-b on every edit.
+    const sibling = file('packages', 'pkg-b', 'tsconfig.json');
+    const siblingConfig = JSON.parse(readFileSync(sibling, 'utf8'));
+    writeFileSync(
+      sibling,
+      JSON.stringify({
+        ...siblingConfig,
+        liminaOptions: { outputs: { rootDir: 'src', outDir: 'lib' } },
+      }),
+    );
+    const parses = async (label: string) =>
+      profileMetric(
+        await readAnalysisProfile(file('.limina', 'profiles', label)),
+        'source-config.live-parse.calls',
+      );
+    const before = await run('before', 'proof');
+    expect(before('covered')).toBe(6);
+    expect(await parses('before')).toBe(2);
+    const added = file('packages', 'pkg-a', 'src', 'new.ts');
+    writeFileSync(added, 'export const x = 3;');
+    const more = await run('new', 'proof');
+    expect(more('covered')).toBe(7);
+    expect(more('membership.compared')).toBe(1);
+    expect(await parses('new')).toBe(1);
+    if (isDaemonEnabled) {
+      const profile = await readAnalysisProfile(
+        file('.limina', 'profiles', 'new'),
+      );
+      // Only the directory with the new file needs a fresh listing.
+      expect(
+        profileMetric(profile, 'workspace.descriptor.source-candidates'),
+      ).toBe(4);
+      expect(
+        profileMetric(profile, 'workspace.descriptor.source-candidates-reused'),
+      ).toBe(3);
+    }
+    include('src/index.ts');
+    const changed = await run(
+      'changed',
+      'proof',
+      'LIMINA_PROOF_UNCOVERED_SOURCE_FILE',
+    );
+    expect(changed('covered')).toBe(4);
+    expect(await parses('changed')).toBe(1);
+    if (isDaemonEnabled) {
+      const profile = await readAnalysisProfile(
+        file('.limina', 'profiles', 'changed'),
+      );
+      expect(
+        profileMetric(profile, 'workspace.descriptor.source-candidates'),
+      ).toBe(0);
+      expect(
+        profileMetric(profile, 'workspace.descriptor.source-candidates-reused'),
+      ).toBe(7);
+    }
+    include('src/**/*.ts');
+    rmSync(added);
+    const final = await run('restored', 'proof');
+    expect(final('covered')).toBe(6);
+    expect(await parses('restored')).toBe(1);
+    await run('noop', 'proof');
+    expect(await parses('noop')).toBe(0);
+  },
+);
+
+it.each([false, true])(
+  'retains direct Proof inputs across policy edits and failed coverage (daemon %s)',
+  async (isDaemonEnabled) => {
+    const workspace = fixture();
+    const { file } = workspace;
+    const run = governanceRun(workspace, isDaemonEnabled);
+    function policy(glob: string, reason: string) {
+      const proof = {
+        requireAncestorEntry: true,
+        allowlist: [{ glob, reason }],
+      };
+      writeFileSync(
+        file('limina.config.mjs'),
+        `export default ${JSON.stringify({ proof })};`,
+      );
+    }
+    policy('standalone.ts', 'script');
+    writeFileSync(file('standalone.ts'), 'export {};');
+    const first = await run('cold', 'proof');
+    expect(first('required')).toBe(2);
+    expect(first('allowlist.checked')).toBe(1);
+    expect(first('ancestor-entry.checked')).toBe(1);
+
+    policy('standalone.ts', 'explanation only');
+    const reason = await run('reason', 'proof');
+    expect(reason('membership.compared')).toBe(0);
+    expect(reason('membership.configs')).toBe(0);
+    expect(reason('allowlist.checked')).toBe(0);
+    expect(reason('ancestor-entry.checked')).toBe(0);
+    const profile = await readAnalysisProfile(
+      file('.limina', 'profiles', 'reason'),
+    );
+    expect(profileMetric(profile, 'source-config.live-parse.calls')).toBe(0);
+    if (isDaemonEnabled) {
+      expect(
+        profileMetric(profile, 'workspace.descriptor.source-candidates-reused'),
+      ).toBeGreaterThan(0);
+    }
+
+    const gap = 'LIMINA_PROOF_UNCOVERED_SOURCE_FILE';
+    writeFileSync(file('missing.ts'), 'export {};');
+    const extra = await run('extra', 'proof', gap);
+    expect(extra('membership.compared')).toBe(1);
+    expect(extra('allowlist.checked')).toBe(1);
+    const repeated = await run('repeat', 'proof', gap);
+    expect(repeated('membership.compared')).toBe(0);
+    expect(repeated('allowlist.checked')).toBe(1);
+    expect(repeated('ancestor-entry.checked')).toBe(0);
+
+    policy('*.ts', 'root scripts');
+    const broader = await run('broader', 'proof');
+    expect(broader('membership.compared')).toBe(0);
+    expect(broader('allowlist.checked')).toBe(2);
+    expect(broader('ancestor-entry.checked')).toBe(0);
+
+    // A concurrent selector edit still has to revive a newly uncovered file.
+    policy('*.ts', 'updated');
+    writeFileSync(
+      file('tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: { types: [] },
+        files: ['standalone.ts'],
+      }),
+    );
+    const selector = await run('selector', 'proof', gap);
+    expect(selector('required')).toBe(3);
+    expect(selector('covered')).toBe(1);
+    expect(selector('membership.compared')).toBe(2);
+    expect(selector('allowlist.checked')).toBe(1);
+    expect(selector('ancestor-entry.checked')).toBe(1);
+  },
+);
+
+it.each([false, true])(
+  'checks ancestor reachability for extended members without reopening Proof coverage (daemon %s)',
+  async (isDaemonEnabled) => {
+    const workspace = fixture();
+    const { file } = workspace;
+    const run = governanceRun(workspace, isDaemonEnabled);
+    rmSync(file('tsconfig.json'));
+    mkdirSync(file('app'));
+    writeFileSync(
+      file('limina.config.mjs'),
+      'export default {proof:{requireAncestorEntry:true}};',
+    );
+    writeFileSync(
+      file('app', 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          allowJs: true,
+          types: [],
+          strict: true,
+          module: 'NodeNext',
+        },
+        include: ['*.ts', '../src/*.js'],
+      }),
+    );
+    rmSync(file('src', 'index.ts'));
+    writeFileSync(file('app', 'index.ts'), 'export const value = 1;');
+    const cold = await run('cold', 'proof');
+    expect(cold('required')).toBe(1);
+    expect(cold('covered')).toBe(1);
+    writeFileSync(file('app', 'index.ts'), 'export const value = 42;');
+    const body = await run('body', 'proof');
+    expect(body('coverage.reused')).toBe(1);
+    expect(body('ancestor-entry.checked')).toBe(0);
+    const bodyProfile = await readAnalysisProfile(
+      file('.limina', 'profiles', 'body'),
+    );
+    if (isDaemonEnabled) {
+      expect(
+        profileMetric(bodyProfile, 'workspace.descriptor.directories'),
+      ).toBe(0);
+      expect(profileMetric(bodyProfile, 'source-config.live-parse.calls')).toBe(
+        0,
+      );
+    }
+    const script = file('src', 'tool.js');
+    writeFileSync(script, 'export const tool = 2;');
+    const extended = await run(
+      'extended',
+      'proof',
+      'LIMINA_PROOF_ANCESTOR_ENTRY_MISSING',
+    );
+    expect(extended('coverage.reused')).toBe(1);
+    expect(extended('ancestor-entry.checked')).toBe(1);
+    expect(extended('required')).toBe(1);
+    writeFileSync(
+      file('tsconfig.json'),
+      JSON.stringify({ files: [], references: [{ path: './app' }] }),
+    );
+    const covered = await run('root-entry', 'proof');
+    expect(covered('ancestor-entry.checked')).toBe(1);
+    writeFileSync(file('missing.ts'), 'export const missed = 3;');
+    const missing = await run(
+      'gap',
+      'proof',
+      'LIMINA_PROOF_UNCOVERED_SOURCE_FILE',
+    );
+    expect(missing('required')).toBe(2);
+    expect(missing('ancestor-entry.checked')).toBe(0);
+  },
+);
+
 it('still checks Source policy when there are no project nodes', async () => {
   const { root, file } = fixture();
   rmSync(file('tsconfig.json'));
@@ -1003,7 +2001,7 @@ it('still checks Source policy when there are no project nodes', async () => {
     profileMetric(profile, 'daemon.ipc.governance-task-execute.frames'),
   ).toBe(1);
   expect(profileMetric(profile, 'daemon.ipc.governance-task-skip.frames')).toBe(
-    2,
+    1,
   );
   expect(profileMetric(profile, 'governance.source.facts.visited')).toBe(0);
 });
@@ -1045,7 +2043,7 @@ it('replays unmatched Source warnings exactly once on policy hits and matcher re
   expect(profileMetric(edit, 'governance.source.import-authority.hit')).toBe(0);
 });
 
-it('rechecks cross-config overlap even when each Source scope passed', async () => {
+it('rejects conflicting direct implementations in Core before executing Source rules', async () => {
   const { root, file } = verdictWorkspace(['pkg-a']);
   const config = file('packages', 'pkg-a', 'tsconfig.json');
   const ordinary = JSON.parse(readFileSync(config, 'utf8'));
@@ -1073,29 +2071,31 @@ it('rechecks cross-config overlap even when each Source scope passed', async () 
   await execute(root, ['source', 'check'], 1);
   const output = file('.limina', 'profiles', 'overlap');
   await execute(root, ['source', 'check', '--profile-output', output], 1);
-  const snapshot = JSON.parse(
-    readFileSync(file('.limina', 'source-check', 'last-run.json'), 'utf8'),
-  );
-  expect(snapshot.issues).toContainEqual(
+  const latest = await execute(root, [
+    'check',
+    '--issues',
+    '--format',
+    'json',
+    '--invocation',
+    readdirSync(file('.limina', 'check', 'invocations'))[0]!.replace(
+      /\.json$/u,
+      '',
+    ),
+  ]);
+  expect(JSON.parse(latest).issues).toContainEqual(
     expect.objectContaining({
-      code: 'LIMINA_SOURCE_TSCONFIG_GOVERNANCE',
+      code: 'LIMINA_GRAPH_DUPLICATE_SOURCE_OWNER',
       filePath: 'packages/pkg-a/src/index.ts',
     }),
   );
   const profile = await readAnalysisProfile(output);
   expect(
-    profileMetric(profile, 'daemon.ipc.governance-task-execute.frames'),
-  ).toBe(1);
-  expect(
-    profileMetric(profile, 'governance.source.tsconfig-scope.hit'),
-  ).toBeGreaterThanOrEqual(2);
-  expect(profileMetric(profile, 'governance.source.tsconfig-overlap.hit')).toBe(
-    0,
-  );
+    profileMetric(profile, 'governance.source.import-authority.checked'),
+  ).toBe(0);
   expect(profileMetric(profile, 'governance.source.ipc-projects')).toBe(0);
 });
 
-it('keeps the valid Proof configuration while a removed allowlist path fails coverage', async () => {
+it('retires a deleted Proof gap without rejecting its now unused exception', async () => {
   const { root, file, run } = fixture();
   const extra = file('extra.ts');
   writeFileSync(extra, 'export const extra=1;\n');
@@ -1106,14 +2106,14 @@ it('keeps the valid Proof configuration while a removed allowlist path fails cov
   await run('proof', 'check');
   rmSync(extra);
   const output = file('.limina', 'profiles', 'removed');
-  await execute(root, ['proof', 'check', '--profile-output', output], 1);
+  await execute(root, ['proof', 'check', '--profile-output', output]);
   const profile = await readAnalysisProfile(output);
-  expect(profileMetric(profile, 'governance.proof.allowlist.hit')).toBe(1);
+  expect(profileMetric(profile, 'governance.proof.allowlist.checked')).toBe(0);
   expect(profileMetric(profile, 'governance.proof.source-coverage.hit')).toBe(
     0,
   );
   expect(profileMetric(profile, 'daemon.ipc.governance-task-skip.frames')).toBe(
-    3,
+    0,
   );
   expect(
     profileMetric(profile, 'daemon.ipc.governance-task-execute.frames'),
@@ -1122,7 +2122,7 @@ it('keeps the valid Proof configuration while a removed allowlist path fails cov
   await run('proof', 'check');
 });
 
-it('stops Proof before target and coverage requests on a blocking configuration finding', async () => {
+it('accepts multiple leaves without imposing a separate default configuration role', async () => {
   const { root, file } = verdictWorkspace(['pkg-a']);
   writeFileSync(
     file('limina.config.mjs'),
@@ -1159,10 +2159,7 @@ it('stops Proof before target and coverage requests on a blocking configuration 
     env: environment,
     fixtureName: 'daemon-proof',
   });
-  expect(result.code).toBe(1);
-  expect(result.stdout + result.stderr).toContain(
-    'LIMINA_PROOF_DEFAULT_TSCONFIG_INVALID',
-  );
+  expect(result.code, result.stderr + result.stdout).toBe(0);
   const profile = await readAnalysisProfile(output);
   expect(
     profileMetric(profile, 'daemon.ipc.governance-task-execute.frames'),
@@ -1279,7 +2276,11 @@ it('keeps fact reads local across import edits and rechecks policy when a depend
   expect(snapshot.issues).toEqual(coldSnapshot.issues);
   const profile = await readAnalysisProfile(output);
   expect(profileMetric(profile, 'governance.source.import-policy.hit')).toBe(0);
-  expect(profileMetric(profile, 'governance.source.dirty-projects')).toBe(3);
+  // Only A used the declaration. B's import of C and C's clean project still qualify.
+  expect(profileMetric(profile, 'governance.source.dirty-projects')).toBe(1);
+  expect(profileMetric(profile, 'governance.source.hit-projects')).toBe(2);
+  expect(profileMetric(profile, 'governance.source.ipc-projects')).toBe(1);
+  expect(profileMetric(profile, 'governance.source.authority.checked')).toBe(1);
 });
 
 it('discards the old analysis after the Checker changes a managed declaration and still diagnoses its consumers', async () => {
@@ -1315,7 +2316,7 @@ it('discards the old analysis after the Checker changes a managed declaration an
     expect(profileMetric(warm, 'governance.graph.facts.collected')).toBe(0);
     expect(profileMetric(warm, 'daemon.ipc.open-facts.frames')).toBe(0);
     expect(profileMetric(warm, 'daemon.ipc.governance-task-skip.frames')).toBe(
-      16,
+      12,
     );
     expect(profileMetric(warm, 'governance.source.facts.reused')).toBe(2);
     expect(profileMetric(warm, 'governance.source.facts.collected')).toBe(0);
@@ -1353,7 +2354,7 @@ it('qualifies policy inputs before rechecking affected projects and import files
     expect(profileMetric(cold, 'governance.graph.dirty-projects')).toBe(2);
     expect(profileMetric(cold, 'governance.source.hit-projects')).toBe(0);
     expect(profileMetric(cold, 'governance.source.dirty-projects')).toBe(2);
-    expect(profileMetric(cold, 'governance.proof.hit')).toBe(0);
+    expect(profileMetric(cold, 'governance.proof.coverage.reused')).toBe(0);
 
     // A clean rerun reuses both projects' published decisions.
     await execute(root, ['check', '--profile-output', report('clean')]);
@@ -1366,7 +2367,7 @@ it('qualifies policy inputs before rechecking affected projects and import files
     expect(profileMetric(clean, 'governance.source.hit-projects')).toBe(2);
     expect(profileMetric(clean, 'governance.source.dirty-projects')).toBe(0);
     expect(profileMetric(clean, 'governance.source.tsconfig-hit')).toBe(1);
-    expect(profileMetric(clean, 'governance.proof.hit')).toBe(1);
+    expect(profileMetric(clean, 'governance.proof.coverage.reused')).toBe(1);
 
     expect(profileMetric(clean, 'governance.graph.ipc-projects')).toBe(0);
     expect(profileMetric(clean, 'governance.source.ipc-projects')).toBe(0);
@@ -1381,7 +2382,7 @@ it('qualifies policy inputs before rechecking affected projects and import files
     expect(profileMetric(edited, 'governance.graph.dirty-projects')).toBe(0);
     expect(profileMetric(edited, 'governance.source.hit-projects')).toBe(2);
     expect(profileMetric(edited, 'governance.source.dirty-projects')).toBe(0);
-    expect(profileMetric(edited, 'governance.proof.hit')).toBe(1);
+    expect(profileMetric(edited, 'governance.proof.coverage.reused')).toBe(1);
 
     // Internal local import does not change cross-project derived reference topology,
     // so graph:check skips while source:check re-evaluates only pkg-a.
@@ -1426,7 +2427,7 @@ it('qualifies policy inputs before rechecking affected projects and import files
     expect(profileMetric(forced, 'governance.graph.dirty-projects')).toBe(2);
     expect(profileMetric(forced, 'governance.source.hit-projects')).toBe(0);
     expect(profileMetric(forced, 'governance.source.dirty-projects')).toBe(2);
-    expect(profileMetric(forced, 'governance.proof.hit')).toBe(0);
+    expect(profileMetric(forced, 'governance.proof.coverage.reused')).toBe(0);
   } finally {
     rmSync(output, { recursive: true, force: true });
   }

@@ -11,6 +11,34 @@ export type PackageOwnerIdentity = string & {
   readonly [packageOwnerIdentityBrand]: true;
 };
 
+interface OwnerIdentities {
+  byDirectory: Map<string, PackageOwnerIdentity>;
+  canonical: Set<PackageOwnerIdentity>;
+}
+
+// Several rule projections map every package (and each Knip issue) back to
+// the same immutable validation result. Never share an index across trees.
+const indexes = new WeakMap<
+  ValidatedWorkspaceContext['packageIdentities'],
+  OwnerIdentities
+>();
+
+function ownerIdentities({ packageIdentities }: ValidatedWorkspaceContext) {
+  const previous = indexes.get(packageIdentities);
+  if (previous) return previous;
+  const byDirectory = new Map<string, PackageOwnerIdentity>();
+  const canonical = new Set<PackageOwnerIdentity>();
+  for (const item of packageIdentities) {
+    const owner = item.canonicalDirectory as PackageOwnerIdentity;
+    canonical.add(owner);
+    for (const key of [item.package.directory, owner])
+      if (!byDirectory.has(key)) byDirectory.set(key, owner);
+  }
+  const result = { byDirectory, canonical };
+  indexes.set(packageIdentities, result);
+  return result;
+}
+
 /**
 Only an already validated canonical package identity can become an owner key.
 */
@@ -19,14 +47,10 @@ export function getPackageOwnerIdentity(
   directory: string,
 ): PackageOwnerIdentity {
   const normalized = normalizeAbsolutePath(directory);
-  const identity = context.packageIdentities.find(
-    (entry) =>
-      entry.package.directory === normalized ||
-      entry.canonicalDirectory === normalized,
-  );
+  const identity = ownerIdentities(context).byDirectory.get(normalized);
   if (identity === undefined)
     throw new Error(`No validated package owner at ${directory}.`);
-  return identity.canonicalDirectory as PackageOwnerIdentity;
+  return identity;
 }
 
 /**
@@ -39,10 +63,8 @@ export function findPackageOwnerIdentity(
   if (path.basename(manifestPath) !== 'package.json') return undefined;
   // The manifest may itself be a symlink; its target does not relocate the package owner.
   const normalized = canonicalProjectedPathSync(path.dirname(manifestPath));
-  const identity = context.packageIdentities.find(
-    (entry) => entry.canonicalDirectory === normalized,
-  );
-  return identity?.canonicalDirectory as PackageOwnerIdentity | undefined;
+  const owner = normalized as PackageOwnerIdentity;
+  return ownerIdentities(context).canonical.has(owner) ? owner : undefined;
 }
 /**
 Keep source provenance on the validated owner's retained lexical path.

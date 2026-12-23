@@ -1,6 +1,6 @@
 import { isBuildCapablePreset } from '#checkers';
 import type { ResolvedLiminaInputs } from '#config/runner';
-import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
+import type { SourceCheckGraph } from '#core/build-graph/runner';
 import { toRelativePath } from '#utils/path';
 import type {
   CheckerGraphRouteDiagnostic,
@@ -199,7 +199,7 @@ export function projectCheckerEntryProjectRoutes(
 
 export function collectGraphProjectRoutes(
   config: ResolvedLiminaInputs,
-  generatedGraph?: GeneratedTsconfigGraphResult,
+  generatedGraph?: SourceCheckGraph,
 ): CollectCheckerGraphProjectRoutesResult {
   return projectGraphProjectRoutes(
     config,

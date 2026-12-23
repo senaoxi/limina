@@ -101,20 +101,18 @@ Initialization searches upward for the nearest `package.json` and creates a conf
 
 If you already have `limina.config.mts`, review its coverage directly. You can skip initialization.
 
-The default source scope includes `.ts`, `.tsx`, `.mts`, `.cts`, and corresponding declaration files. A `limina.config.mts` therefore also needs coverage by a suitable `tsconfig`, or an exclusion from `regions.source` when appropriate. Otherwise it may be reported as uncovered. A manually created `.mjs` config does not match those default TypeScript patterns by extension.
+A `limina.config.mts` file in an active region [requires coverage](./config/source-boundary.md). Include it in a suitable `tsconfig` and rerun the check. A `.mjs` file falls outside the required TypeScript suffixes.
 
-For example, if the `.mts` file should not be checked and is not included by a `tsconfig`, add an exclusion under `regions.source`:
-
-`limina.config.mts`:
+If the config is intentionally checked elsewhere, document that exception in `limina.config.mts`.
 
 ```ts
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  regions: {
-    source: { exclude: ['...', 'limina.config.mts'] },
+  proof: {
+    allowlist: [{ file: 'limina.config.mts', reason: 'Checked by the tooling pipeline' }],
   },
 });
 ```
 
-The `...` keeps the default exclusions and adds this config file. Merge the exclusion into any existing source-scope config. If `regions.source.exclude` already has an array, add `limina.config.mts` to that array. Alternatively, include the file in an appropriate `tsconfig` and run the check again.
+Run `pnpm exec limina proof check` to see how many gaps are covered by [exceptions](./config/proof-allowlist.md).

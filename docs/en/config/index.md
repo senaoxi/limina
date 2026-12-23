@@ -4,14 +4,14 @@ Suppose a report mentions `scripts/tool.ts`. First, find out whether the file **
 
 ## Go from a finding to the right file
 
-| Symptom                                                 | Open first                                                                  | Why                                                                                                                                                                                             |
-| ------------------------------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The script reports `TS2322`                             | `scripts/tool.ts`                                                           | The checker already read that line. Compare the types in the assignment.                                                                                                                        |
-| The script reports `LIMINA_PROOF_UNCOVERED_SOURCE_FILE` | The script's intended `tsconfig`                                            | Inspect `files`, `include` and `exclude`. With multiple configs, check [whether the entry reaches it](../concepts.md).                                                                          |
-| An entire package seems to be missing                   | The workspace declaration and [`regions.scope`](./regions.md)               | A package must participate before you can select its files.                                                                                                                                     |
-| You want to know when checks miss a `.vue` file         | The framework `tsconfig` and [`regions.checkers`](./checkers.md#components) | Once a `source config` activates `vue-tsc`, `.vue` files enter the default [`regions.source`](./source-boundary.md) boundary automatically; also install a tool that understands the component. |
-| An import from `@acme/ui` lacks authorization           | The nearest `package.json` to the importing file                            | Usually the package using the dependency should declare it. For shared root dependencies, see [import authorization](./source-checks.md#importauthority).                                       |
-| Checks pass but installed types are missing             | The manifest in the output directory                                        | Check whether the type entry points to [the declaration you actually ship](../build-and-package.md).                                                                                            |
+| Symptom                                                 | Open first                                                                  | Why                                                                                                                                                       |
+| ------------------------------------------------------- | --------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The script reports `TS2322`                             | `scripts/tool.ts`                                                           | The checker already read that line. Compare the types in the assignment.                                                                                  |
+| The script reports `LIMINA_PROOF_UNCOVERED_SOURCE_FILE` | The script's intended `tsconfig`                                            | Inspect `files`, `include` and `exclude`. With multiple configs, check [whether the entry reaches it](../concepts.md).                                    |
+| An entire package seems to be missing                   | The workspace declaration and [`regions.scope`](./regions.md)               | A package must participate before you can select its files.                                                                                               |
+| Find a missed `.vue` file                               | The project's `tsconfig` and [`regions.checkers`](./checkers.md#components) | Selecting `vue-tsc` adds `.vue` to [required coverage](./source-boundary.md). Install the framework tools too.                                            |
+| An import from `@acme/ui` lacks authorization           | The nearest `package.json` to the importing file                            | Usually the package using the dependency should declare it. For shared root dependencies, see [import authorization](./source-checks.md#importauthority). |
+| Checks pass but installed types are missing             | The manifest in the output directory                                        | Check whether the type entry points to [the declaration you actually ship](../build-and-package.md).                                                      |
 
 Unsure which symptom fits? [Open the saved findings](../built-in-tasks.md#issues) first.
 
@@ -23,8 +23,8 @@ Start with `defineConfig({})` when [adding Limina to a project](../existing-proj
 
 - To run from another directory, select environment-specific rules or control caching, see [config files, discovery and defaults](./config-file.md).
 - Choose packages and decide which subdirectories to handle separately with [`regions.scope`](./regions.md).
-- Select files you expect to check with [`regions.source`](./source-boundary.md). To pick the checker as well, see [`regions.checkers`](./checkers.md).
-- If a particular file needs to stay in scope without ordinary coverage for a reason, use [`proof.allowlist`](./proof-allowlist.md).
+- Review [required coverage](./source-boundary.md) and choose [checker entries](./checkers.md).
+- Use [`proof`](./proof-allowlist.md) to explain gaps by file or glob, or to require an associated ancestor `tsconfig.json`.
 
 ### Apply team conventions on every check
 

@@ -6,14 +6,13 @@ import { deserialize, serialize } from 'node:v8';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
 import type { WorkspaceDependencyDeclaration } from '../core/packages/authority';
 import type { ValidatedWorkspaceContext } from '../core/workspace/validated-context';
+import type { KnipOwnerInput } from '../governance/knip-members';
 import type { SourceImportInput } from '../governance/source-imports';
 import type {
   GovernanceDataKind,
   GovernanceSubtaskId,
 } from '../governance/subscriptions';
-import type { CoverageSource } from '../proof/coverage';
-import type { ProofFinding } from '../proof/findings';
-import type { OwnerSourceModuleSet } from '../source-check/knip/unused/types';
+import type { KnipMemberEvidence } from '../source-check/knip/member-evidence';
 import type {
   DaemonProfileMetricEntry,
   DaemonProfileTelemetry,
@@ -107,26 +106,6 @@ export interface RegionFileOwnersData {
   readonly rootDir: string;
 }
 
-export interface ProofPhaseData {
-  readonly checks: number;
-  readonly findings: readonly ProofFinding[];
-  readonly counts?: Readonly<Record<string, number>>;
-}
-
-export interface ProofSourceCoverageData {
-  readonly allowlistCoverage: readonly (readonly [
-    string,
-    readonly CoverageSource[],
-  ])[];
-  readonly allowlistInExpected: readonly string[];
-  readonly boundaryFindings: readonly ProofFinding[];
-  readonly checkerCoverageCount: number;
-  readonly duplicateFindings: readonly ProofFinding[];
-  readonly expectedSourceFileCount: number;
-  readonly graphCoverageCount: number;
-  readonly uncoveredFindings: readonly ProofFinding[];
-}
-
 export interface SourceProjectManifestEntry {
   // target is always the source node. configPath can be a generated project.
   readonly target: string;
@@ -165,10 +144,11 @@ export interface SourceFactsPage {
 }
 
 export interface SourceKnipPlanData {
+  readonly evidence: KnipMemberEvidence;
   readonly generatedFiles: ReadonlyMap<string, string>;
   readonly generatedKnipConfigs: GeneratedTsconfigGraphResult['generatedKnipConfigs'];
   readonly generatedKnipDiagnostics: GeneratedTsconfigGraphResult['generatedKnipDiagnostics'];
-  readonly ownerModuleSets: readonly OwnerSourceModuleSet[];
+  readonly ownerModuleSets: readonly KnipOwnerInput[];
   readonly workspaceContext: ValidatedWorkspaceContext;
   readonly workspaceDependencyDeclarations: readonly WorkspaceDependencyDeclaration[];
   readonly workspacePackages: readonly WorkspacePackage[];
@@ -176,7 +156,7 @@ export interface SourceKnipPlanData {
 
 export interface BindWorkspaceRequest {
   readonly restartClosure?: string;
-  readonly checkPipeline?: boolean;
+  readonly deferPreparationFailure?: boolean;
   readonly analysis?: Pick<
     PrepareRequest,
     'force' | 'profile' | 'subscriptionCapabilities'
@@ -204,6 +184,11 @@ export type ReadGovernanceDataRequest = GovernanceRead &
   (
     | { readonly kind: 'source-projects-manifest'; readonly cache: boolean }
     | { readonly kind: 'region-file-owners' }
+    | {
+        readonly kind: 'source-knip-plan';
+        readonly graphVersion: number;
+        readonly knownMembers?: ReadonlyMap<string, string>;
+      }
     | { readonly kind: 'source-import-policy'; readonly graphVersion: number }
     | {
         readonly kind: 'source-project-facts';
@@ -217,6 +202,7 @@ export interface ReadGovernanceDataResponse {
   readonly payload:
     | SourceProjectsManifestData
     | SourceImportPolicyData
+    | SourceKnipPlanData
     | SourceFactsPage
     | RegionFileOwnersData;
   readonly telemetry?: DaemonProfileTelemetry;
@@ -238,7 +224,7 @@ interface GovernanceRequestIdentity {
 export interface RequestGovernanceTask
   extends GovernanceRead,
     GovernanceRequestIdentity {
-  readonly allowlistPaths?: readonly string[];
+  readonly policyDigest?: string;
   readonly cache: boolean;
   readonly clientHasVersion?: string;
   readonly dependencies: readonly GovernanceDataKind[];

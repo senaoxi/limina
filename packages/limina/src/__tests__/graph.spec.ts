@@ -2756,7 +2756,8 @@ describe('runGraphCheck graph rules', () => {
     name: string;
   }>([
     {
-      error: /graph\.rules\[0\]\.deny\.deps[\s\S]*source\.rules/u,
+      error:
+        /graph\.rules\[0\]\.deny\.deps[\s\S]*unknown governance config field/u,
       files: () =>
         createWorkspacePackageFiles({ appSource: 'export const value = 1;\n' }),
       graph: {
@@ -2767,14 +2768,14 @@ describe('runGraphCheck graph rules', () => {
               deps: [
                 {
                   name: 'node:*',
-                  reason: 'moved to source.rules',
+                  reason: 'not a reference rule',
                 },
               ],
             },
           },
         ],
       } as unknown as GraphConfig,
-      name: 'rejects moved deny.deps graph rule config with migration guidance',
+      name: 'rejects an unsupported deny key without interpreting dependencies',
     },
     {
       error: 'graph.rules[0].deny.workspaceDeps',

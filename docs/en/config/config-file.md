@@ -10,7 +10,7 @@ import { defineConfig } from 'limina';
 export default defineConfig({});
 ```
 
-An `.mts` or `.ts` config can itself enter the default source scope. If no project `tsconfig` covers it, adjust coverage or source scope as described in [the setup guide](../existing-project.md#config-coverage).
+A `.ts` or `.mts` config itself [requires coverage](../existing-project.md#config-coverage) inside active regions.
 
 A config module can export an object, a `Promise`, or a function that receives `{ command, mode }`. `defineConfig` provides type hints and preserves its input; Limina handles loading and validation. See the [configuration overview](./index.md) for each field's responsibility.
 
@@ -59,7 +59,7 @@ Save the file and run `pnpm exec limina check`. Even `{}` schedules the [five de
 The outer config can be empty. Once you add a group of rules, supply its required fields. For example, to clear your graph rules, omit `graph` or write `graph: { rules: [] }`. Writing `graph: {}` fails during loading.
 
 - `graph` requires `rules`. Use `rules: []` when there are no additional rules.
-- `proof` requires `allowlist`. Use `allowlist: []` when there are no exceptions.
+- `proof` accepts `allowlist`, `requireAncestorEntry` or both. An empty allowlist permits no gaps.
 - `source` requires at least one of `knip`, `forbidCrossPackageRelativeImports`, `importAuthority`, `rules`, or `runtimeModules`. `importAuthority` requires `allow` (`allow: {}` grants no root exceptions), `rules: []` declares no additional dependency deny rules, and `runtimeModules: []` disables default runtime module exemptions. The object form of `knip` requires `root` or `workspaces`.
 
 The `graph`, `source`, and `proof` domains and their nested fields do not accept an explicit `undefined`. Omit a field when you want its default. Unknown fields, invalid types, and empty domains fail at loading. Checks report paths, ownership, and coverage problems that require examining the workspace.
@@ -215,13 +215,12 @@ The `limina` root entry exports `defineConfig` at runtime. Use `import type` to 
 
 ## Configuration structure {#configuration-structure}
 
-Use `regions` to choose the inputs to govern. Its three fields are optional and apply across the active packages.
+The two optional `regions` fields apply across the active packages.
 
-| Field                                    | What it controls                                                                          |
-| ---------------------------------------- | ----------------------------------------------------------------------------------------- |
-| [`regions.scope`](./regions.md)          | Which packages participate, where discovery stops and which project configs are excluded. |
-| [`regions.source`](./source-boundary.md) | Which files need checker coverage inside those boundaries.                                |
-| [`regions.checkers`](./checkers.md)      | Which project entries to use and which checkers own them.                                 |
+| Field                               | What it controls                                                                          |
+| ----------------------------------- | ----------------------------------------------------------------------------------------- |
+| [`regions.scope`](./regions.md)     | Which packages participate, where discovery stops and which project configs are excluded. |
+| [`regions.checkers`](./checkers.md) | Which project entries to use and which checkers own them.                                 |
 
 For example, suppose `scripts/tsconfig.json` covers tools in `scripts/.tools/`. This config lets discovery continue through eligible nested package scopes, adds the hidden tools to the default coverage requirements and assigns the scripts project to `tsc`.
 
@@ -231,14 +230,13 @@ import { defineConfig } from 'limina';
 export default defineConfig({
   regions: {
     scope: { extendNestedPackageScopes: true },
-    source: { include: ['...', 'scripts/.tools/**/*.ts'] },
     checkers: { tsc: { include: ['scripts/tsconfig.json'] } },
   },
   source: { forbidCrossPackageRelativeImports: true },
 });
 ```
 
-The top-level [`source`](./source-checks.md) sets source-check policy. Here it prohibits cross-package relative imports. Adding files to `regions.source.include` does not change the files selected by the project's `tsconfig`.
+The top-level [`source`](./source-checks.md) sets import policy. The example prohibits cross-package relative imports. See [required coverage](./source-boundary.md) for the files Proof inventories across active regions.
 
 The other top-level fields are `graph`, `proof`, `package`, `release`, `pipelines`, `concurrency` and `cache`. Omitted fields use their defaults.
 

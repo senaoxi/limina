@@ -18,7 +18,6 @@ export const ruleDependencies = {
   'graph:reference-completeness': ['derived-reference-graph'],
   'source:routes': ['source-routes'],
   'source:tsconfig-scope': ['source-tsconfig-scope'],
-  'source:tsconfig-overlap': ['source-tsconfig-overlap'],
   'source:project-ownership': ['source-project-ownership'],
   'source:import-policy': ['source-import-policy'],
   'source:import-authority': [
@@ -27,14 +26,8 @@ export const ruleDependencies = {
     'source-project-facts',
   ],
   'source:knip': ['source-knip-plan'],
-  'proof:project-routes': ['proof-project-routes'],
-  'proof:checker-targets': ['proof-checker-targets'],
-  'proof:allowlist': ['proof-allowlist'],
-  'proof:source-coverage': [
-    'proof-coverage',
-    'proof-allowlist',
-    'proof-allowlist-paths',
-  ],
+  'proof:ancestor-entry': ['proof-ancestor-entry'],
+  'proof:source-coverage': ['proof-coverage'],
 } as const;
 
 export type GovernanceSubtaskId = Extract<
@@ -44,12 +37,13 @@ export type GovernanceSubtaskId = Extract<
 export type GovernanceDataKind =
   (typeof ruleDependencies)[GovernanceSubtaskId][number];
 
-export function isProjectDependency(kind: GovernanceDataKind): boolean {
+export function isTargetedDependency(kind: GovernanceDataKind): boolean {
   return [
     'source-project-context',
     'source-project-facts',
     'source-project-ownership',
     'source-tsconfig-scope',
+    'source-knip-plan',
   ].includes(kind);
 }
 
@@ -81,7 +75,9 @@ export function validateSubscription(request: RequestGovernanceTask): void {
           kind === 'source-project-ownership'
         ),
     ) ||
-    (required.some(isProjectDependency) ? !target : target !== undefined)
+    (subtaskId === 'source:knip' &&
+      (typeof request.policyDigest !== 'string' || !request.policyDigest)) ||
+    (required.some(isTargetedDependency) ? !target : target !== undefined)
   ) {
     throw new Error(`Invalid ${taskId.split(':', 1)[0]} rule subscription.`);
   }
@@ -134,6 +130,9 @@ export function hasRuleSummary(
   if (!summary || !isCount(summary.checks)) return false;
   const counts = summary.counts;
   switch (rule) {
+    case 'source:knip': {
+      return counts?.groups === 1;
+    }
     case 'source:import-policy': {
       return (
         summary.warnings === undefined ||
@@ -144,15 +143,10 @@ export function hasRuleSummary(
     case 'source:import-authority': {
       return isCount(counts?.importFiles);
     }
-    case 'proof:project-routes': {
-      return (
-        isCount(counts?.entryProjectCount) && isCount(counts?.dtsConfigCount)
-      );
-    }
     case 'proof:source-coverage': {
       return (
-        isCount(counts?.graphCoverageCount) &&
-        isCount(counts?.checkerCoverageCount)
+        isCount(counts?.checkerCoverageCount) &&
+        counts!.checkerCoverageCount! <= summary.checks
       );
     }
     default: {

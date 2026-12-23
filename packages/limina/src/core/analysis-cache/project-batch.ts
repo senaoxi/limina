@@ -5,7 +5,7 @@ import {
 } from '#utils/physical-file-identity';
 import { isPlainRecord } from '#utils/values';
 import type { CheckerOwnershipDiscovery } from '../build-graph/checker-ownership-discovery';
-import type { PreparedTsconfigGraph } from '../build-graph/types';
+import type { AnalyzedTsconfigGraph } from '../build-graph/types';
 import { effectiveCompilerOptions } from '../typescript-semantic/compiler-options';
 import { nativeCompilerPathPolicy } from '../typescript-semantic/compiler-path-key';
 import { observeBatch } from './batch-observation';
@@ -235,6 +235,20 @@ export class ProjectBatch {
     return lookup;
   }
 
+  #lookupChange(
+    paths: ReadonlySet<string>,
+    probes: ReadonlySet<string>,
+  ): 'none' | 'manifest' | 'other' {
+    let hasManifest = false;
+    for (const file of probes) {
+      this.#counts.lookups++;
+      if (!paths.has(file)) continue;
+      if (!file.endsWith('/package.json')) return 'other';
+      hasManifest = true;
+    }
+    return hasManifest ? 'manifest' : 'none';
+  }
+
   async run<T>(execute: () => Promise<T>): Promise<T> {
     const scope = {
       current: this as ProjectBatch | undefined,
@@ -352,6 +366,7 @@ export class ProjectBatch {
         this.#changes.overflow ||
         prior.environment !== definition.environment;
       let isDirty = false;
+      let canRevalidateQueries = false;
       if (prior && !isFull) {
         const roots = definition.roots;
         isDirty = roots.size !== prior.roots.size;
@@ -372,17 +387,23 @@ export class ProjectBatch {
             prior.reads.values().some(isInsideDirectory))
         )
           isFull = true;
-        if (!isFull)
-          isFull = probes.values().some((file) => {
-            this.#counts.lookups++;
-            return prior.paths.has(file);
-          });
+        if (!isFull) {
+          const change = this.#lookupChange(prior.paths, probes);
+          isFull = change !== 'none';
+          // A manifest hit schedules the consumer. Unrelated writes in the batch
+          // must not discard its individual Native query receipts.
+          canRevalidateQueries =
+            change === 'manifest' &&
+            definition.native &&
+            prior.complete &&
+            !isDirty;
+        }
       }
       this.#actions.set(
         config,
         isFull ? 'full' : isDirty ? 'incremental' : 'reused',
       );
-      if (isFull && previous) invalidated.push(config);
+      if (isFull && previous && !canRevalidateQueries) invalidated.push(config);
     }
     if (invalidated.length > 0) cache?.invalidateSourceConfigs(invalidated);
   }
@@ -398,7 +419,7 @@ export class ProjectBatch {
 
   finish(
     cache: NativeAnalysisCache | undefined,
-    graph: PreparedTsconfigGraph,
+    graph: AnalyzedTsconfigGraph,
   ): ProjectVersion {
     const projects = new Map<string, ProjectSnapshot>();
     const updated = new Map<string, LookupPaths>();

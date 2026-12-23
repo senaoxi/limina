@@ -51,6 +51,7 @@ export class NativeRuntimeReceipts {
   readonly #cache: NativeAnalysisCache | undefined;
   readonly #contextId: string;
   readonly #configPaths: readonly string[];
+  readonly #source: string;
 
   constructor(project: TypeScriptSemanticProject, cache?: NativeAnalysisCache) {
     this.#cache = cache?.supports(project, ts) ? cache : undefined;
@@ -59,6 +60,7 @@ export class NativeRuntimeReceipts {
       compilationObligationScope: undefined,
     });
     const owner = project.sourceConfigPath ?? project.configPath;
+    this.#source = owner;
     this.#configPaths = [
       ...(this.#cache?.configClosures.get(owner) ?? []),
       owner,
@@ -87,7 +89,7 @@ export class NativeRuntimeReceipts {
       file: normalizeAbsolutePath(record.filePath),
       identity: ['bounded-runtime-module-v1', identity, explicitMode ?? null],
       configPaths: this.#configPaths,
-      observeSource: true,
+      runtimeSource: this.#source,
       prepare,
     });
   }

@@ -22,10 +22,7 @@ import { receiveConfig } from '../config/transfer';
 import { DaemonComputeService } from '../daemon/compute-service';
 import type { DaemonProfileMetricEntry } from '../daemon/compute-snapshot';
 import { endpoint } from '../daemon/endpoint';
-import type {
-  DerivedReferenceGraphData,
-  RegionFileOwnersData,
-} from '../daemon/protocol';
+import type { DerivedReferenceGraphData } from '../daemon/protocol';
 import { WorkspaceSession } from '../daemon/session';
 import { SnapshotFacts } from '../daemon/snapshot-facts';
 import {
@@ -848,34 +845,20 @@ describe('derived-graph fast path and P0 prewarm', () => {
     }
   });
 
-  it('excludes multi-owner source files from the derived-graph fast path', async () => {
+  it('rejects duplicate direct implementations before admitting a derived graph', async () => {
     process.env.LIMINA_DAEMON_PREWARM = 'false';
     const { file, recordChange, service, signal } = await createFastPathFixture(
       { multiOwner: true },
     );
-
-    const first = await service.requestGovernanceTask(
-      graphRule('first'),
-      signal,
-    );
-    expect(first.kind).toBe('execute');
-    const ownersTask = await service.readGovernanceData(
-      { kind: 'region-file-owners', checkId: 'ownersTask' },
-      signal,
-    );
+    await expect(
+      service.requestGovernanceTask(graphRule('first'), signal),
+    ).rejects.toThrow('Duplicate implementation owner');
     const sharedFile = file('packages', 'a', 'src', 'shared.ts');
-    {
-      const owners = ownersTask.payload as RegionFileOwnersData;
-      expect(owners.ownersByFile[sharedFile]).toHaveLength(2);
-    }
-
     writeFileSync(sharedFile, 'export const sharedValue: number = 2;\n');
     recordChange(sharedFile);
-
-    const second = await readStandaloneGraph(service, signal, 'second');
-    expect(
-      sumMetric(second.telemetry?.metrics, 'daemon.derived-graph.fast-path'),
-    ).toBe(0);
+    await expect(
+      service.requestGovernanceTask(graphRule('second'), signal),
+    ).rejects.toThrow('Duplicate implementation owner');
     expect(service.status().derivedGraphFastPath.hits).toBe(0);
   });
 });

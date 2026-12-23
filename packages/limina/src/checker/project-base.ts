@@ -48,6 +48,7 @@ export function observeConfigParse<T>(
 ): T {
   const observer = currentProfile();
   if (observer === undefined) return parse();
+  observer.metric(`${operation}.calls`, ['invocation'], 'calls', 1);
   if (operation === 'source-config.role-probe')
     return observeWork(observer, operation, parse, [
       'project',

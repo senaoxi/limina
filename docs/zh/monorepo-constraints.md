@@ -114,7 +114,7 @@ pnpm exec limina source check
 
 ## 看懂跨包提示，改用包名 {#relative}
 
-先看刚才的检查结果。不同版本对跨包相对导入的默认处理有所不同。
+启用 Knip 时会同时启用跨包相对导入限制。关闭 Knip 后，这项限制可以单独配置。
 
 - **已经看到 `LIMINA_SOURCE_RELATIVE_IMPORT_ESCAPES_SCOPE`**，说明 Limina 已经指出了这条导入。保留当前配置，直接[改用包名](#use-package-name)。
 - **检查通过了**，如果你希望 Limina 拦下这类导入，请在根目录的 `limina.config.mjs` 里启用下面的规则。

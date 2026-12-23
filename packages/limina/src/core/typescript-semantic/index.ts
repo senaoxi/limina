@@ -45,7 +45,7 @@ export function createTypeScriptDependencyContext(
     collectFileDependencyFacts?: boolean;
     syntaxFileNames?: readonly string[];
     captureRuntimeModuleQuery?: CaptureNativeRuntimeModuleQuery;
-    requireRuntimeModuleQuery?: boolean;
+    runtimeProgram?: 'initial' | 'reopen';
   } = {},
 ): TypeScriptSemanticDependencyContext & { dispose(): void } {
   return createNativeDependencyContext(

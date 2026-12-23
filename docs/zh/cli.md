@@ -81,7 +81,7 @@ pnpm exec limina daemon stop
 
 从命令开始执行到批准发布结果之前，如果 Daemon 观察到已启用的源码区域内有文件变更，命令会提示变更路径并以非零状态退出。保存修改后，请重新运行命令。完整检查中止后，`limina check --issues --format json` 会返回 `aborted`，不会显示上一次的结果。批准发布后才观察到的变更留给下一条命令处理。
 
-命令正常发布结果后，即使部分检查失败，后续命令也可以逐项复用已通过的 Graph、Source 和 Proof 检查。复用要求启用缓存，且该项检查的全部输入仍然匹配。例如，只有一个项目的导入违反规则时，下次运行会重新检查它的导入，其他项目可以复用已有结果。启用 Knip 后，每次仍会运行 Knip。中止的命令不会新增成功记录。如果配置在排队期间发生变化，请重新运行命令以加载新配置。
+命令正常发布结果后，即使部分检查失败，后续命令也可以逐项复用已通过的 Graph、Source 和 Proof 检查。复用要求启用缓存，且该项检查的全部输入仍然匹配。例如，只有一个项目的导入违反规则时，下次运行会重新检查它的导入，其他项目可以复用已有结果。启用 Knip 后，输入可追踪且未变化的包可以复用已有成功结果。中止的命令不会新增成功记录。如果配置在排队期间发生变化，请重新运行命令以加载新配置。
 
 对比连续命令前后的 `daemon status --json` 输出，查看 `pid` 和 `requests` 即可判断是否复用了同一进程。同一工作区的服务每次只放行一条命令。`active` 覆盖前台 Checker 执行和发布阶段，`queued` 统计等待中的命令。`rss` 表示进程常驻内存字节数，`cache.bytes` 估算保留的分析数据量，`cache.evictions` 统计因后续分析不再使用而移除的条目数。`watch.limited` 表示可选的目录监听已达到预算，受管源码和配置仍优先获得监听。
 
@@ -273,7 +273,9 @@ pnpm exec limina graph export
 pnpm exec limina graph export --view source --output graph.json
 ```
 
-`graph prepare` 验证输入并生成 `.limina` 下的工程图与检查器入口。它使用编译器证据推导引用，完整的 `graph check` 和检查器构建由各自的命令执行。受管构建和类型检查会自动生成所需文件。需要查看或刷新磁盘文件时，可以单独运行 `graph prepare`。`graph check`、`source check` 和 `proof check` 在内存中计算图，不生成检查器配置。
+`graph prepare` 验证输入并生成 `.limina` 下的工程图与检查器入口。它使用编译器证据推导引用，完整的 `graph check` 和检查器构建由各自的命令执行。受管构建和类型检查会自动生成所需文件。需要查看或刷新磁盘文件时，可以单独运行 `graph prepare`。`graph check` 在内存中计算工程图。单独运行 `source check` 时，在内存中检查源码、包边界和项目引用绑定。构建输出与声明上下文由需要它们的命令校验。单独运行 `proof check` 直接使用成员关系，无需请求完整图。这三条命令都不会写入托管检查器配置。
+
+启用缓存后，普通 CLI 多次运行 `source check` 时，可以跨进程复用未变化的编译器上下文。Source 单独使用 `.limina/cache/source-analysis-v1`，保留构建缓存。Daemon 可以在内存中复用这些事实。
 
 启用分析缓存时，`graph prepare` 成功后可以保存经校验的分析事实，供后续调用使用。`graph check` 和 `graph export` 可以读取这些事实。每次调用都从当前项目配置与合格的依赖事实构建本次的图。
 
@@ -310,9 +312,9 @@ pnpm exec limina proof check
 pnpm exec limina proof check --verbose
 ```
 
-拿 `scripts/tool.ts` 举例。若它在 [`regions.source`](./config/source-boundary.md) 范围内，却没有检查器覆盖，先看负责脚本的 `tsconfig` 是否包含它。反过来，检查器直接包含了它，源码范围却把它排除在外，也可能报告范围不一致。
+如果 `scripts/tool.ts` 缺少覆盖，检查选中的检查器入口，以及本应纳入该脚本的源码 `tsconfig`。即使没有项目纳入它，Proof 也会清点[必须覆盖的文件](./config/source-boundary.md)。
 
-这一步还会检查项目归属、聚合配置、检查器目标、声明关系和 [`proof.allowlist`](./config/proof-allowlist.md)。它不会编译脚本。即使这里通过，`const n: number = 'wrong'` 仍会在 `limina checker build` 中触发类型错误。
+有意保留的缺口可用 [`proof.allowlist`](./config/proof-allowlist.md) 放行。启用 [`proof.requireAncestorEntry`](./config/proof-allowlist.md#ancestor-entry) 时，还会按全部直接成员检查入口位置。独立命令可以在没有构建完整引用图时执行。需要类型诊断时请运行检查器。
 
 ## 构建和检查类型
 

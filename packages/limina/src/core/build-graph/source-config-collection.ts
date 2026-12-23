@@ -23,7 +23,7 @@ import {
 } from './build-modules';
 import {
   addSourceReferenceConfigProblems,
-  readOutputOptions,
+  readOutputDeclaration,
 } from './generated/config-readers';
 import { createGeneratedGraphStructuredError } from './problems';
 import type { CheckerSourceConfigCollection } from './types';
@@ -260,7 +260,7 @@ function collectSolutionConfig(
   packageRootDirectory: string,
   analysis: SourceConfigAnalysis,
 ): void {
-  const outputOptions = readOutputOptions(
+  const outputOptions = readOutputDeclaration(
     options.config,
     options.sourceConfigPath,
     analysis.configObject,
@@ -322,7 +322,7 @@ function collectValidConfig(options: {
     );
     return;
   }
-  const outputOptions = readOutputOptions(
+  const outputOptions = readOutputDeclaration(
     options.visit.config,
     options.visit.sourceConfigPath,
     options.analysis.configObject,

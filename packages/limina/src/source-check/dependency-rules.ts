@@ -223,13 +223,13 @@ export function getDeniedDependencyRulesForImport(options: {
   const violations: SourceRuleDependencyDeny[] = [];
   for (const rule of options.rules.rules) {
     if (!rule.fromSources.has(fromSource)) continue;
-    const matched =
-      findRuleForSpecifier(rule.deny, options.specifier) ??
-      (options.resolvedPackageName === null
-        ? null
-        : findPackageRule(rule.deny, options.resolvedPackageName));
-    if (matched !== null) {
-      violations.push(matched);
+    for (const deny of rule.deny) {
+      if (
+        findRuleForSpecifier([deny], options.specifier) ||
+        (options.resolvedPackageName !== null &&
+          findPackageRule([deny], options.resolvedPackageName))
+      )
+        violations.push(deny);
     }
   }
   return violations;

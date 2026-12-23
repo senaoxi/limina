@@ -1,7 +1,8 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type {
+  AnalyzedTsconfigGraph,
   GeneratedTsconfigGraphResult,
-  PreparedTsconfigGraph,
+  SourceCheckGraph,
 } from '#core/build-graph/runner';
 import {
   type CheckerRouteSnapshotCollection,
@@ -26,8 +27,8 @@ import {
 import { graphPreparationWork } from '../core/build-graph/graph-profile';
 import type { CheckerSelectionResolution } from '../core/build-graph/types';
 import {
+  type ActiveFrameworkSourceFamily,
   collectExpectedSourceFiles,
-  isUsingDefaultSourceInclude,
 } from '../core/workspace/expected-source-files';
 import type {
   ValidatedWorkspaceContext,
@@ -44,7 +45,7 @@ import type { PackageEntryPlanOptions } from './types';
 
 export async function loadCheckerRouteSnapshot(
   config: ResolvedLiminaConfig,
-  graph: Promise<GeneratedTsconfigGraphResult>,
+  graph: Promise<SourceCheckGraph>,
   getMetrics: () => AnalysisMetricsRecorder,
 ): Promise<CheckerRouteSnapshotCollection> {
   const result = await graph;
@@ -63,9 +64,7 @@ export async function loadWorkspacePackages(
 
 export async function loadSourceGraphProjectExtensions(
   config: ResolvedLiminaConfig,
-  prerequisite: Promise<
-    [CheckerRouteSnapshotCollection, GeneratedTsconfigGraphResult]
-  >,
+  prerequisite: Promise<[CheckerRouteSnapshotCollection, SourceCheckGraph]>,
 ): Promise<CollectSourceGraphProjectExtensionsResult> {
   const [snapshot, graph] = await prerequisite;
   return projectSourceGraphProjectExtensions(config, snapshot, graph);
@@ -116,25 +115,25 @@ export async function loadExpectedSourceFiles(
   config: ResolvedLiminaConfig,
   workspaceContext: Promise<ValidatedWorkspaceContext>,
   options?: {
+    families?: ReadonlySet<ActiveFrameworkSourceFamily>;
     coreAnalysis?: Promise<CheckerSelectionResolution>;
     generatedGraph?: Promise<GeneratedTsconfigGraphResult>;
     workspacePathIndex?: () => Promise<WorkspaceRegionPathIndex>;
   },
 ): Promise<Set<string>> {
   const validated = await workspaceContext;
-  if (!isUsingDefaultSourceInclude(config)) {
-    return collectExpectedSourceFiles(config, undefined, validated);
-  }
   const activeFrameworkFamilies =
-    await resolveActiveFrameworkFamiliesForSourceBoundary({
+    options?.families ??
+    (await resolveActiveFrameworkFamiliesForSourceBoundary({
       config,
       coreAnalysis: options?.coreAnalysis,
       generatedGraph: options?.generatedGraph,
       validated,
       workspacePathIndex: options?.workspacePathIndex,
-    });
+    }));
   return collectExpectedSourceFiles(config, undefined, validated, {
     activeFrameworkFamilies,
+    pathIndex: await options?.workspacePathIndex?.(),
   });
 }
 
@@ -163,7 +162,7 @@ async function analyzeWithoutCache<T>(
   return result;
 }
 
-export function loadAnalyzedGraph<T extends PreparedTsconfigGraph>(options: {
+export function loadAnalyzedGraph<T extends AnalyzedTsconfigGraph>(options: {
   cache: AnalysisCacheController | undefined;
   configObservation?: Pick<ConfigObservation, 'assertStable'>;
   source: Pick<LiminaPreflightManager, 'ensureWorkspaceValidated'>;

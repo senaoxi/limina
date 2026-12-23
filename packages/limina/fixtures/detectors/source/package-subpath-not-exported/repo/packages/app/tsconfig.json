@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "noEmit": true,
+    "paths": { "@fixture/source-subpath-internal/*": ["../internal/src/*.ts"] },
+    "strict": true,
+    "target": "ES2023",
+    "types": [],
+  },
+  "include": ["src/**/*.ts"],
+}

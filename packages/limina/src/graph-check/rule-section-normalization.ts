@@ -7,11 +7,7 @@ import {
 } from './rule-normalization-shared';
 import type { GraphRuleReference } from './rule-types';
 
-const graphRuleAllowKeys = new Set(['refs']);
-const graphRuleDenyKeys = new Set(['refs']);
-const graphRuleDenyKnownKeys = new Set(['deps', 'refs']);
-const movedDenyDependenciesReason =
-  'deny.deps has moved to source.rules; configure dependency denials under source.rules[].deny instead.';
+const referenceSectionKeys = new Set(['refs']);
 
 type RuleSection = 'allow' | 'deny';
 
@@ -79,22 +75,8 @@ export function normalizeDenySection(options: {
   if (deny === undefined) {
     return { refs: references };
   }
-  const hasMovedDependencies = Object.hasOwn(deny, 'deps');
-  if (hasMovedDependencies) {
-    addConfigFinding({
-      details: [
-        `  field: ${ruleField}.deny.deps`,
-        `  value: ${formatUnknownValue(deny.deps)}`,
-        `  reason: ${movedDenyDependenciesReason}`,
-      ],
-      reason: movedDenyDependenciesReason,
-      state,
-    });
-  }
   addUnknownFields({
-    allowedKeys: hasMovedDependencies
-      ? graphRuleDenyKnownKeys
-      : graphRuleDenyKeys,
+    allowedKeys: referenceSectionKeys,
     fieldPrefix: `${ruleField}.deny`,
     record: deny,
     reason: 'unknown graph rule deny field.',
@@ -133,7 +115,7 @@ export function normalizeAllowSection(options: {
     return { patterns: undefined, refs: undefined };
   }
   addUnknownFields({
-    allowedKeys: graphRuleAllowKeys,
+    allowedKeys: referenceSectionKeys,
     fieldPrefix: `${ruleField}.allow`,
     record: allow,
     reason: 'unknown graph rule allow field.',

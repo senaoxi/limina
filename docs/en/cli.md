@@ -81,7 +81,7 @@ The daemon exits after three idle hours by default. Limina sets no fixed byte li
 
 If the daemon detects an edit in an active source region after command execution starts and before approving its results for publication, the command reports the changed path and exits with a nonzero status. Run it again after saving your changes. For a full check, `limina check --issues --format json` reports `aborted` instead of showing an older result. Edits detected after approval apply to the next command.
 
-After a command publishes its results, a later command can reuse individual Graph, Source and Proof checks that passed, even if another check failed. Caching must be enabled and all inputs to that check must still match. For example, if only one project's imports violate a rule, the next run checks those imports again and can reuse other projects' results. Enabled Knip checks still run. An aborted command adds no new successes. If your configuration changed while the command was queued, rerun it to load the new configuration.
+After a command publishes its results, a later command can reuse individual Graph, Source and Proof checks that passed, even if another check failed. Caching must be enabled and all inputs to that check must still match. For example, if only one project's imports violate a rule, the next run checks those imports again and can reuse other projects' results. Enabled Knip checks reuse successful packages whose inputs remain traceable and unchanged. An aborted command adds no new successes. If your configuration changed while the command was queued, rerun it to load the new configuration.
 
 Compare `pid` and `requests` in `daemon status --json` across commands. The service admits one command at a time per workspace. `active` includes foreground Checker execution and publication, and `queued` counts waiting commands. `rss` measures resident memory in bytes. `cache.bytes` estimates retained analysis data. `cache.evictions` counts entries retired after their last use. `watch.limited` indicates that optional directory watches reached their budget. Governed source and config watches still take priority.
 
@@ -273,7 +273,9 @@ pnpm exec limina graph export
 pnpm exec limina graph export --view source --output graph.json
 ```
 
-`graph prepare` validates inputs and generates the project graph and checker entries under `.limina`. It uses compiler evidence to derive references and leaves the full `graph check` and checker builds to their own commands. Managed builds and typechecks automatically materialize the files they need. Run `graph prepare` separately to inspect or refresh files on disk. `graph check`, `source check`, and `proof check` calculate the graph in memory without materializing checker configs.
+`graph prepare` validates inputs and generates the project graph and checker entries under `.limina`. It uses compiler evidence to derive references and leaves the full `graph check` and checker builds to their own commands. Managed builds and typechecks automatically materialize the files they need. Run `graph prepare` separately to inspect or refresh files on disk. `graph check` computes the graph in memory. Standalone `source check` checks source files, package boundaries and reference bindings in memory. It leaves build outputs and declaration validation to the commands that need them. Standalone `proof check` uses direct membership without requesting the full graph. These commands leave managed checker configs untouched.
+
+When caching is enabled, repeated local `source check` runs can reuse unchanged compiler contexts across processes. They keep their own cache under `.limina/cache/source-analysis-v1` and leave the build cache intact. The daemon can reuse the same facts in memory.
 
 With analysis caching enabled, a successful `graph prepare` can save validated analysis facts for later invocations. `graph check` and `graph export` can read those facts. Each invocation constructs its graph from current project configurations and qualified dependency facts.
 
@@ -310,9 +312,9 @@ pnpm exec limina proof check
 pnpm exec limina proof check --verbose
 ```
 
-Consider `scripts/tool.ts`. If [`regions.source`](./config/source-boundary.md) includes it but no checker covers it, look at the `tsconfig` responsible for scripts. The reverse can also produce a mismatch when a checker directly includes it but your source scope excludes it.
+If `scripts/tool.ts` lacks coverage, inspect the selected checker entry and the source `tsconfig` that should include the script. Proof inventories [required files](./config/source-boundary.md) even if no project includes them.
 
-This step also checks project ownership, aggregators, checker targets, declaration relationships, and [`proof.allowlist`](./config/proof-allowlist.md). It does not compile the script. Even when this passes, `const n: number = 'wrong'` can still fail in `limina checker build`.
+[`proof.allowlist`](./config/proof-allowlist.md) can excuse an intentional gap. Enable [`proof.requireAncestorEntry`](./config/proof-allowlist.md#ancestor-entry) to check entry placement across all direct members. The standalone command can run without building the entire reference graph. Run the checker separately for type diagnostics.
 
 ## Build and check types
 

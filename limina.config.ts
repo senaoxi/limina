@@ -7,14 +7,7 @@ function checkCommand(command: string, arguments_: string[]): PipelineStep {
 export default defineConfig({
   regions: {
     scope: { extendNestedPackageScopes: true },
-    source: {
-      include: ['...', 'docs/.vitepress/**/*.{ts,tsx,mts,cts,vue}'],
-      exclude: ['...', 'examples/**'],
-    },
     checkers: {
-      auto: {
-        exclude: ['examples/**/tsconfig.json'],
-      },
       tsgo: {
         include: ['smoke/tsconfig.json'],
       },
@@ -39,7 +32,51 @@ export default defineConfig({
   source: {
     forbidCrossPackageRelativeImports: true,
     knip: {
+      root: {
+        entry: [
+          {
+            files: ['limina.config.ts', 'scripts/**/*.spec.ts'],
+            reason:
+              'Limina loads its own config and the tooling test script invokes Node test files directly.',
+          },
+          {
+            files: [
+              'scripts/docs/capture-command-transcripts.ts',
+              'scripts/docs/export-evals.ts',
+              'scripts/docs/export-evals-calibration.ts',
+              'scripts/docs/export-evals-supplement.ts',
+              'scripts/release/check-tag-cli.ts',
+              'scripts/release/publish-approved.ts',
+            ],
+            reason: 'Maintainers and release jobs run these commands directly.',
+          },
+        ],
+      },
       workspaces: {
+        '@limina/evals': {
+          entry: [
+            {
+              files: [
+                'packages/evals/src/**/*.spec.ts',
+                'packages/evals/src/cli.ts',
+                'packages/evals/src/trace-cli.ts',
+              ],
+              reason: 'Node runs these tests and evaluation commands directly.',
+            },
+          ],
+        },
+        '@limina/docs': {
+          entry: [
+            {
+              files: [
+                'docs/.vitepress/theme/index.ts',
+                'docs/.vitepress/theme/evals-cohorts.spec.ts',
+              ],
+              reason:
+                'VitePress loads the theme and the root tooling tests run the cohort cases.',
+            },
+          ],
+        },
         limina: {
           entry: [
             {

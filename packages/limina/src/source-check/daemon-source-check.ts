@@ -15,6 +15,8 @@ import {
   createCheckItemAccumulator,
 } from '../execution/stats';
 import { hashGovernanceInput } from '../governance/digests';
+import { knownKnipMembers, readKnipMembers } from '../governance/knip-members';
+import { sourcePolicyVersion } from '../governance/source-inputs';
 import { sourcePageSize } from '../governance/subscriptions';
 import {
   canUseVerdictCache,
@@ -33,8 +35,8 @@ import {
 import type { CaptureTaskReadView } from '../preflight/task-read-view';
 import { createSourceDiagnosticFinding } from './finding-utilities';
 import type { SourceFinding } from './findings';
-import { addGovernanceOverlapFindings } from './governance-overlap-findings';
 import { findWorkspaceRootPackage } from './import-authorization-resolution';
+import { projectDenySelection } from './import-evidence';
 import { addKnipBackedSourceProblems } from './knip/source-validation';
 import {
   compileSourcePolicy,
@@ -54,10 +56,7 @@ import {
 } from './runner-types';
 import type { SourceImportOptions } from './source-import-validation';
 import { addTsconfigScopeFindings } from './tsconfig-governance-collection';
-import type {
-  TsconfigOverlapFacts,
-  TsconfigScopeFacts,
-} from './tsconfig-governance-types';
+import type { TsconfigScopeFacts } from './tsconfig-governance-types';
 
 function sourcePhase(config: ResolvedLiminaConfig) {
   return {
@@ -65,6 +64,7 @@ function sourcePhase(config: ResolvedLiminaConfig) {
     checks: createCheckCounter(),
     findings: [] as SourceFinding[],
     reused: true,
+    durationMs: 0,
   };
 }
 
@@ -116,6 +116,7 @@ export async function isRunDaemonSourceCheck(
     checkId: randomUUID(),
     snapshotId: preflight.daemonSnapshotId,
   };
+  const preparing = performance.now();
   const manifest = await readGovernanceData<SourceProjectsManifestData>({
     ...binding,
     cache: canCache,
@@ -135,8 +136,10 @@ export async function isRunDaemonSourceCheck(
   const imports = sourcePhase(config);
   const knip = sourcePhase(config);
   const sourceIssues: SourceCheckIssue[] = [];
-  const next: SourceVerdictCacheData = { importAuthority: {}, ownership: {} };
-  const scopeDigests: string[] = [];
+  let next: SourceVerdictCacheData = { importAuthority: {}, ownership: {} };
+  const scopeResults: NonNullable<
+    SourceVerdictCacheData['tsconfigGovernance']
+  > = {};
   let areAllAccepted = true;
   const reports: (() => Promise<boolean>)[] = [];
   const flush = async () => {
@@ -178,6 +181,15 @@ export async function isRunDaemonSourceCheck(
     return checks;
   }
 
+  // Buffer progress until all deliveries belong to a current read view. The
+  // report order differs from the request order, so measure each segment here.
+  let started = performance.now();
+  const preparationMs = started - preparing;
+  const finishPhase = (phase: SourcePhase) => {
+    const now = performance.now();
+    phase.durationMs = now - started;
+    started = now;
+  };
   const route = await requestGovernanceRule<SourceRoutesData>({
     ...request,
     subtaskId: 'source:routes',
@@ -204,6 +216,7 @@ export async function isRunDaemonSourceCheck(
     }
   });
   await flush();
+  finishPhase(routes);
 
   for (const page of pages(manifest.configPaths)) {
     const scopes = await Promise.all(
@@ -215,25 +228,25 @@ export async function isRunDaemonSourceCheck(
         }),
       ),
     );
-    for (const scope of scopes) {
+    for (const [index, scope] of scopes.entries()) {
       if (!scope) return undefined;
-      scopeDigests.push(scope.dataVersion);
-      evaluate(tsconfig, scope, (data) =>
-        addTsconfigScopeFindings({ ...tsconfig, scope: data }),
-      );
+      const before = tsconfig.findings.length;
+      const cached = previous?.tsconfigGovernance?.[page[index]!];
+      const checks = evaluate(tsconfig, scope, (data) => {
+        if (cached?.digest === scope.dataVersion)
+          tsconfig.checks.add(cached.checks);
+        else addTsconfigScopeFindings({ ...tsconfig, scope: data });
+      });
+      if (before === tsconfig.findings.length)
+        scopeResults[page[index]!] = {
+          checks,
+          digest: scope.dataVersion,
+          findings: [],
+        };
     }
     await flush();
   }
-  const overlap = await requestGovernanceRule<readonly TsconfigOverlapFacts[]>({
-    ...request,
-    subtaskId: 'source:tsconfig-overlap',
-  });
-  if (!overlap) return undefined;
-  evaluate(tsconfig, overlap, (data) =>
-    addGovernanceOverlapFindings({ ...tsconfig, overlap: data }),
-  );
-  await flush();
-
+  finishPhase(tsconfig);
   for (const page of pages(projects)) {
     const owners = await Promise.all(
       page.map(({ target }) =>
@@ -246,18 +259,24 @@ export async function isRunDaemonSourceCheck(
     );
     for (const [index, delivery] of owners.entries()) {
       if (!delivery) return undefined;
-      const count = evaluate(ownership, delivery, (data) =>
-        addProjectOwnerProblems({ ...ownership, owners: data }),
-      );
-      next.ownership[page[index]!.configPath] = {
-        checks: count,
-        digest: delivery.dataVersion,
-        findings: [],
-      };
+      const before = ownership.findings.length;
+      const cached = previous?.ownership[page[index]!.configPath];
+      const count = evaluate(ownership, delivery, (data) => {
+        if (cached?.digest === delivery.dataVersion)
+          ownership.checks.add(cached.checks);
+        else addProjectOwnerProblems({ ...ownership, owners: data });
+      });
+      if (before === ownership.findings.length)
+        next.ownership[page[index]!.configPath] = {
+          checks: count,
+          digest: delivery.dataVersion,
+          findings: [],
+        };
     }
     await flush();
   }
 
+  finishPhase(ownership);
   let isHydrated = binding.snapshotId !== undefined;
   const workspace = async (context: ValidatedWorkspaceContext) => {
     if (!isHydrated) {
@@ -272,7 +291,9 @@ export async function isRunDaemonSourceCheck(
     ]);
     return { workspaceLookup, pathIndex };
   };
+  const clientPolicy = sourcePolicyVersion(config);
   const policy = await requestGovernanceRule<SourceImportPolicyData>({
+    policyDigest: clientPolicy,
     ...request,
     subtaskId: 'source:import-policy',
   });
@@ -303,6 +324,17 @@ export async function isRunDaemonSourceCheck(
   await flush();
 
   let base: SourceImportOptions | undefined;
+  const currentRules = compiled?.sourceRules;
+  const otherPolicy = sourcePolicyVersion(config, null);
+  const selectionDigest = (
+    project: (typeof projects)[number],
+    rules: SourceImportOptions['sourceRules'],
+  ) =>
+    hashGovernanceInput([
+      project.policyDigest,
+      otherPolicy,
+      projectDenySelection(rules, project.resolverConfigPath),
+    ]);
   let hitCount = 0;
   const files = { hit: 0, dirty: 0 };
   let transferred = 0;
@@ -322,14 +354,31 @@ export async function isRunDaemonSourceCheck(
         requestGovernanceRule<void>({
           ...request,
           subtaskId: 'source:import-authority',
+          policyDigest: clientPolicy,
           target,
         }),
       ),
     );
     if (decisions.includes(undefined)) return undefined;
-    const targets = page
-      .filter((_, index) => decisions[index]!.kind === 'execute')
-      .map((project) => project.target);
+    // A daemon rebinding can evict the in-memory decision. Compare the
+    // validated project and effective deny selection before requesting imports.
+    const candidates = page.map((project, index) => {
+      const delivery = decisions[index]!;
+      const earlier = previous?.importAuthority[project.configPath];
+      const digest = hashGovernanceInput([project.policyDigest, clientPolicy]);
+      const selection = currentRules && selectionDigest(project, currentRules);
+      const cached =
+        !earlier?.partial &&
+        earlier?.factsDigest === delivery.dataVersion &&
+        (earlier.digest === digest ||
+          (selection && earlier.selection === selection))
+          ? earlier
+          : undefined;
+      return { project, delivery, earlier, cached, digest, selection };
+    });
+    const targets = candidates
+      .filter(({ delivery, cached }) => delivery.kind === 'execute' && !cached)
+      .map(({ project }) => project.target);
     const facts =
       targets.length > 0
         ? await readGovernanceData<SourceFactsPage>({
@@ -363,17 +412,32 @@ export async function isRunDaemonSourceCheck(
       };
     }
     const rows = new Map(facts?.rows.map((row) => [row.target, row]));
-    for (const [index, project] of page.entries()) {
-      const delivery = decisions[index]!;
-      const { configPath, policyDigest, target } = project;
-      const earlier = previous?.importAuthority[configPath];
-      const cached = earlier?.digest === policyDigest ? earlier : undefined;
+    for (const {
+      project,
+      delivery,
+      earlier,
+      cached,
+      digest,
+      selection,
+    } of candidates) {
+      const { configPath, target } = project;
       if (delivery.kind === 'skip') {
         hitCount++;
         files.hit += delivery.summary.counts!.importFiles!;
         imports.checks.add(delivery.summary.checks);
-        if (cached && cached.factsDigest === delivery.dataVersion)
-          next.importAuthority[configPath] = cached;
+        if (cached) next.importAuthority[configPath] = cached;
+        continue;
+      }
+      if (cached) {
+        const total = Object.keys(cached.files).length;
+        hitCount++;
+        files.hit += total;
+        evaluate(imports, delivery, () => {
+          imports.checks.add(cached.checks);
+          return total;
+        });
+        next.importAuthority[configPath] =
+          cached.digest === digest ? cached : { ...cached, digest, selection };
         continue;
       }
       const row = rows.get(target);
@@ -381,13 +445,14 @@ export async function isRunDaemonSourceCheck(
       if (!projectBase || !row || row.factsDigest !== delivery.dataVersion)
         return undefined;
       transferred++;
+      const entries = next.importAuthority;
       evaluate(imports, delivery, () => {
         const result = evaluateSourceProjectImports({
           base: projectBase,
-          cached,
+          cached: earlier,
           checkerNames: project.checkerNames,
           configPath,
-          digest: canCache ? policyDigest : undefined,
+          digest: canCache ? digest : undefined,
           factsDigest: row.factsDigest,
           imports: row.imports,
           resolverConfigPath: project.resolverConfigPath,
@@ -395,26 +460,50 @@ export async function isRunDaemonSourceCheck(
         files.hit += result.hitFiles;
         files.dirty += result.dirtyFiles;
         if (result.cacheEntry)
-          next.importAuthority[configPath] = result.cacheEntry;
+          entries[configPath] = result.cacheEntry.partial
+            ? result.cacheEntry
+            : {
+                ...result.cacheEntry,
+                selection:
+                  selection ??
+                  selectionDigest(project, projectBase.sourceRules),
+              };
         return result.hitFiles + result.dirtyFiles;
       });
     }
     await flush();
   }
 
+  finishPhase(imports);
   const isKnipEnabled = isSourceKnipEnabled(config);
+  let areMembersChanged = false;
   if (isKnipEnabled) {
-    // Knip can discover plugin inputs outside of the prepared workspace
-    // plan. Its external execution does not qualify for a reusable verdict.
-    const delivery = await requestGovernanceRule<SourceKnipPlanData>({
-      ...request,
-      subtaskId: 'source:knip',
-      cache: false,
+    const knownMembers = knownKnipMembers(previous?.knipMembers);
+    const plan = await readGovernanceData<SourceKnipPlanData>({
+      knownMembers,
+      ...binding,
+      graphVersion,
+      kind: 'source-knip-plan',
     });
-    if (!delivery || delivery.kind !== 'execute') return undefined;
-    const plan = delivery.payload;
-    knip.reused = false;
-    await addKnipBackedSourceProblems({
+    if (!plan) return undefined;
+    const members = readKnipMembers(
+      plan.ownerModuleSets,
+      previous?.knipMembers,
+    );
+    areMembersChanged = members.changed;
+    const outcome = await addKnipBackedSourceProblems({
+      enabled: canCache,
+      previous: previous?.knip,
+      previousPlans: previous?.knipPlans,
+      evidence: plan.evidence,
+      request: (target, inputs) =>
+        requestGovernanceRule({
+          ...request,
+          subtaskId: 'source:knip',
+          target,
+          policyDigest: inputs.digest,
+          cache: canCache && inputs.reusable,
+        }),
       checks: knip.checks,
       config,
       findings: knip.findings,
@@ -424,7 +513,7 @@ export async function isRunDaemonSourceCheck(
         generatedKnipConfigs: plan.generatedKnipConfigs,
         generatedKnipDiagnostics: plan.generatedKnipDiagnostics,
       },
-      ownerModuleSets: [...plan.ownerModuleSets],
+      ownerModuleSets: members.modules,
       workspaceContext: plan.workspaceContext,
       workspaceDependencyDeclarations: [
         ...plan.workspaceDependencyDeclarations,
@@ -432,8 +521,15 @@ export async function isRunDaemonSourceCheck(
       workspacePackages: [...plan.workspacePackages],
       ...(await workspace(plan.workspaceContext)),
     });
-    if (knip.findings.length > 0 || sourceIssues.length > 0)
-      await delivery.report({ status: 'error' });
+    knip.reused = outcome.executed === 0;
+    areAllAccepted &&= outcome.accepted;
+    next = {
+      ...next,
+      knip: outcome.cache,
+      knipPlans: outcome.plans,
+      knipMembers: members.pages,
+    };
+    finishPhase(knip);
   }
 
   readView?.assertCurrent();
@@ -449,6 +545,12 @@ export async function isRunDaemonSourceCheck(
     () => checks.value,
     { plannedItems: SOURCE_CHECK_ITEM_NAMES, progress: options.progress },
   );
+  checkItems.recordPhase({
+    itemKind: 'phase',
+    name: 'prepare source check inputs',
+    durationMs: preparationMs,
+    status: 'passed',
+  });
   function record(
     phase: SourcePhase,
     name: (typeof SOURCE_CHECK_ITEM_NAMES)[number],
@@ -458,7 +560,7 @@ export async function isRunDaemonSourceCheck(
     findings.push(...phase.findings);
     if (phase === knip) issues.push(...sourceIssues);
     checks.add(phase.checks.value);
-    checkItems.record(name, { unit });
+    checkItems.record(name, { durationMs: phase.durationMs, unit });
   }
   record(routes, 'source graph routes', 'projects');
   record(tsconfig, 'tsconfig governance', 'checks');
@@ -471,12 +573,6 @@ export async function isRunDaemonSourceCheck(
     );
   if (isKnipEnabled) {
     record(knip, 'knip source usage', 'checks');
-    currentProfile()?.metric(
-      'governance.source.knip-hit',
-      ['invocation'],
-      'calls',
-      0,
-    );
   } else {
     checkItems.skip('knip source usage', 'source.knip is disabled', {
       unit: 'checks',
@@ -496,17 +592,17 @@ export async function isRunDaemonSourceCheck(
   if (
     canCache &&
     areAllAccepted &&
-    findings.length === 0 &&
-    issues.length === 0 &&
-    [routes, tsconfig, ownership, imports].some((phase) => !phase.reused)
+    (areMembersChanged ||
+      [routes, tsconfig, ownership, imports, knip].some(
+        (phase) => !phase.reused,
+      ) ||
+      hashGovernanceInput(previous?.knip) !== hashGovernanceInput(next.knip) ||
+      hashGovernanceInput(previous?.knipPlans) !==
+        hashGovernanceInput(next.knipPlans))
   ) {
     await writeVerdictCache(verdictScope, 'source', {
       ...next,
-      tsconfigGovernance: {
-        checks: tsconfig.checks.value,
-        digest: hashGovernanceInput([...scopeDigests, overlap.dataVersion]),
-        findings: [],
-      },
+      tsconfigGovernance: scopeResults,
     });
   }
   return isFinishSourceCheck({

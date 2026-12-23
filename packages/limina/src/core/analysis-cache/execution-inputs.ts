@@ -14,7 +14,10 @@ import {
   nativeSummary,
 } from '../build-graph/native-analysis-payload';
 import type { OutputProjectionReceipt } from '../build-graph/output-projection';
-import type { PreparedTsconfigGraph } from '../build-graph/types';
+import type {
+  AnalyzedTsconfigGraph,
+  PreparedTsconfigGraph,
+} from '../build-graph/types';
 import { AnalysisInputDriftError, type InputDependency } from './contracts';
 import type { EpochInputs } from './epoch-inputs';
 import { EpochInputReplay } from './epoch-inputs';
@@ -67,7 +70,7 @@ export interface RemoteGraphInputValidator {
   ) => Promise<readonly string[]>;
 }
 
-const graphs = new WeakMap<PreparedTsconfigGraph, EpochInputs>();
+const graphs = new WeakMap<AnalyzedTsconfigGraph, EpochInputs>();
 const remoteGraphValidators = new WeakMap<
   PreparedTsconfigGraph,
   RemoteGraphInputValidator
@@ -130,23 +133,24 @@ export function retainContextExecutionInputs(
   });
 }
 export function retainGraphExecutionInputs(
-  graph: PreparedTsconfigGraph,
+  graph: AnalyzedTsconfigGraph,
   inputs: EpochInputs,
 ): void {
   if (!graphs.has(graph)) graphs.set(graph, inputs);
 }
 
 export function getObservedGraphInputPaths(
-  graph: PreparedTsconfigGraph,
+  graph: AnalyzedTsconfigGraph,
 ): ReadonlySet<string> | undefined {
   return graphs.get(graph)?.paths;
 }
 
 export async function assertObservedGraphInputsStable(
-  graph: PreparedTsconfigGraph,
+  graph: AnalyzedTsconfigGraph,
   replay?: EpochInputReplay,
 ): Promise<void> {
-  const remote = remoteGraphValidators.get(graph);
+  const remote =
+    graph.purpose === 'source' ? undefined : remoteGraphValidators.get(graph);
   if (remote !== undefined) {
     await remote.assertGraphStable();
     return;

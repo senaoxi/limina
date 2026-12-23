@@ -53,11 +53,13 @@ async function fixture(name = 'detectors/checker/build-valid') {
   return {
     cwd,
     file: createFixturePathResolver(cwd),
-    config: (value: unknown) =>
-      writeFile(
-        file('repo/limina.config.mts'),
+    config: async (value: unknown) => {
+      await rm(file('repo/limina.config.mts'), { force: true });
+      return writeFile(
+        file('repo/limina.config.mjs'),
         `export default ${JSON.stringify(value)};\n`,
-      ),
+      );
+    },
     run: (arguments_: string[]) =>
       runLimina({ cwd, args: arguments_, fixtureName: name }),
   };
@@ -85,7 +87,7 @@ const full = {
   source: { knip: false },
   proof: { allowlist: [] },
 };
-const regions = { source: { include: ['packages/**/*.ts'] } };
+const regions = { checkers: { auto: {} } };
 
 it('refreshes all default task inventories after governance domains are omitted', async () => {
   const f = await fixture();
