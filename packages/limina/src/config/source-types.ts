@@ -56,6 +56,9 @@ export interface SourceRule {
 }
 
 interface SourceCheckOptions {
+  /**
+  Defaults to true with Knip. Explicit false conflicts with enabled Knip.
+  */
   forbidCrossPackageRelativeImports?: boolean;
   importAuthority?: SourceImportAuthorityConfig;
   knip?: boolean | SourceKnipCheckConfig;
@@ -71,8 +74,3 @@ export type SourceCheckConfig = SourceCheckOptions &
     | { rules: SourceRule[] }
     | { runtimeModules: string[] }
   );
-
-export interface SourceBoundaryConfig {
-  exclude?: string[];
-  include?: string[];
-}

@@ -109,9 +109,9 @@
   "counterexamples": "Late-receipt removes three guards together; never infer that each is necessary. A producer graph with a failed or copied receipt must be rejected. Skipping mirror publication or accepting changed declarations also breaks the consumer contract.",
   "empiricalVerification": "Run preflight.spec.ts (in-flight materialization and replacement cases). Run producer-handoff-reuse.spec.ts for the real same-command handoff with an unchanged analysis epoch. Use daemon-consumer.spec.ts to challenge the generation, mirror contents and one-time handoff. Run mixed-svelte-producers.spec.ts to check the built CLI prepares consumers in the daemon and repairs missing output on a later command. The producer reuse witness checks pre-build mapping eligibility. Receipt issue still observes the post-build mapping independently.",
   "driftReview": {
-    "baseline": "14769d0a1776b513ea1936c304707540c2353a18",
-    "committedSourceHash": "8c9e0390663bce50a438538c78de72c8283247a8422d853df634a1c8553911b6",
-    "sourceHash": "1d9702be44f8644cb238253f129c157cc0c44eeff05ca72f02018580bb8a574f",
+    "baseline": "19310f0834087e014e67e5bf6c20e1ac8f252b99",
+    "committedSourceHash": "1d9702be44f8644cb238253f129c157cc0c44eeff05ca72f02018580bb8a574f",
+    "sourceHash": "ec92cc3c64db66a974dfff924e87760bdebeb423444f4634207043c6876adb26",
     "modelHash": "a96a8966688c2d5019be0ef9291b9af2066710dbccc4b35d0d90f87882f75971"
   }
 }

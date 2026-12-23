@@ -152,10 +152,16 @@ export class SnapshotFacts {
     const { config, graph, preflight } = snapshot;
     const { domain, configVersion, generation, snapshotId } = request;
     if (
-      graph.purpose !== 'complete' ||
+      graph.purpose === 'producer-build' ||
+      (domain !== 'source' && graph.purpose === 'source') ||
       !snapshot.capabilities.includes(`${domain}:check`)
     )
       throw new Error('Unsubscribed governance capability.');
+    if (domain === 'proof')
+      throw new Error(
+        'Proof reads direct membership through the rule subscription.',
+      );
+
     const binding = {
       configVersion,
       generation,
@@ -163,31 +169,6 @@ export class SnapshotFacts {
       changeVersion: this.#session.changes.version,
       factId: randomUUID(),
     };
-    if (domain === 'proof') {
-      // Routes and expected members already travelled with the prepared graph.
-      // Only the client qualifies its coverage verdict against those inputs.
-      const inputs = snapshot.proofInputs;
-      if (!inputs) throw new Error('Missing coverage observations.');
-      return new LiveFactSet(
-        snapshot,
-        {
-          ...binding,
-          domain,
-          projects: [],
-          matches: [],
-          metrics: {
-            visited: 0,
-            collected: 0,
-            reused: 0,
-            adopted: 0,
-            validationUs: elapsedUs(start),
-            collectionUs: 0,
-          },
-        },
-        (except, replay) => inputs.assertStable(except, replay),
-      );
-    }
-
     const providers = preflight.providers;
     const workspaceLookup = await preflight.ensureWorkspaceLookupIndex();
     const graphRoute =
@@ -197,9 +178,10 @@ export class SnapshotFacts {
       source?.inputs ??
       new EpochInputs(preflight.getAnalysisCache()?.cache.inputs);
     const context =
-      domain === 'graph'
+      domain === 'graph' && graph.purpose === 'complete'
         ? {
             domain,
+            generatedGraph: graph,
             ...(await inputs.run(() =>
               collectGraphProjects({
                 config,
@@ -212,7 +194,7 @@ export class SnapshotFacts {
             )),
           }
         : {
-            domain,
+            domain: 'source' as const,
             entries:
               source?.entries ??
               (await inputs.run(async () =>
@@ -280,7 +262,13 @@ export class SnapshotFacts {
         const { managedOutputLookup, projects } = context;
         await evidence.collect((targetPaths) =>
           visitGraphProjectDependencies(
-            { ...common, managedOutputLookup, projects, targetPaths },
+            {
+              ...common,
+              generatedGraph: context.generatedGraph,
+              managedOutputLookup,
+              projects,
+              targetPaths,
+            },
             ({ declaration, project, runtime }) => {
               signal.throwIfAborted();
               const projectPath = project.configPath;

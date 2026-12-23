@@ -11,14 +11,14 @@ The default `limina check` includes source checks. Omitting `source` and setting
 | `source.importAuthority`                   | Grant selected source access to dependencies declared by the governance root | Normally, the importing package declares the dependency   |
 | `source.rules`                             | Forbid packages, `#imports`, or Node built-ins per source `tsconfig`         | No dependency deny rules are applied                      |
 | `source.runtimeModules`                    | Configure runtime environment modules exempt from bare package authorization | Node.js built-ins and unresolved runtime protocol modules |
-| `source.forbidCrossPackageRelativeImports` | Restrict relative imports to one package scope                               | `false` in releases that support the option               |
+| `source.forbidCrossPackageRelativeImports` | Restrict relative imports to one package scope                               | `true` with Knip enabled, otherwise `false`               |
 | `source.knip`                              | Check unused workspace dependencies and unused source modules                | Disabled; enabling it requires `knip` to be installed     |
 
-These fields do not select the global source set. File scope is determined by [`regions.source`](./source-boundary.md).
+Source checks the files that active source configs actually govern, including JavaScript admitted by `allowJs`. The [required coverage list](./source-boundary.md) only determines which files Proof expects a checker to cover. A Proof exception grants no import permission.
 
 ## Package Ownership and Discovery Scope
 
-Limina discovers source within the independent governance scope of each validated, activated package, including external and unnamed packages. The package root manifest determines source ownership and dependency authorization. Source selectors relative to `config.rootDir` may contain `../`, but only filter discovered candidates; they cannot add inactive directories to governance.
+Each activated package has a validated identity, including external and unnamed packages. Its root manifest supplies dependency declarations. The nearest `package.json` determines the package scope, which can be narrower.
 
 By default, a nested `package.json` stops traversal by the outer package. With [`regions.scope.extendNestedPackageScopes`](./regions.md#extendnestedpackagescopes), eligible unnamed nested scopes can remain in the outer region. Their source uses the outer package's dependency declarations, while the nested manifest still defines the package scope for strict relative imports and `#imports`. See [Regions](./regions.md) for the full rules on nested workspace boundaries and exclusions.
 
@@ -32,11 +32,28 @@ For the source leaf itself and every directly governed root, the compiler path a
 
 ## Relative imports
 
-Try the [cross-package example](../monorepo-constraints.md#relative) first. If you already get `LIMINA_SOURCE_RELATIVE_IMPORT_ESCAPES_SCOPE` with the default config, fix the import directly. Some releases enforce this restriction by default and do not accept a separate switch.
+Set `source.forbidCrossPackageRelativeImports: true` to require the importer and target to share their nearest `package.json`. This includes type imports, literal CommonJS calls and triple-slash path references. Relative `package.json#imports` targets must stay in the declaring scope and imports into stopped or excluded regions always fail.
 
-In releases that support `source.forbidCrossPackageRelativeImports`, ordinary relative imports may cross package scopes inside active regions by default. This includes type imports, literal CommonJS calls and triple-slash path references. Set `source.forbidCrossPackageRelativeImports: true` to require the importer and target to share their nearest `package.json`. Relative targets in `package.json#imports` must stay within their declaring scope. Imports into stopped or excluded regions always fail.
+With `source.knip: true` or a Knip options object, this restriction turns on automatically. Explicit `false` conflicts with either form and configuration loading fails before Knip starts. Remove `false` or disable Knip. With Knip off, this restriction defaults to `false`.
 
-To see what the rule catches, compare relative and package imports in [the two-package exercise](../monorepo-constraints.md#relative).
+Compare the two forms in the [cross-package example](../monorepo-constraints.md#relative).
+
+## Public workspace subpaths {#workspace-subpaths}
+
+When `app` imports `@acme/core/helper`, it needs dependency authorization and `@acme/core` must expose `./helper` in `exports`. No `exports`, a root-only export or a blocked subpath causes `LIMINA_SOURCE_PACKAGE_SUBPATH_NOT_EXPORTED`, even if TypeScript `paths` resolves the file. This check runs with Knip off too. It leaves package-root imports, same-package references and third-party imports to the other checks.
+
+An exact key wins over patterns. Otherwise the most specific matching pattern wins. A `null` entry blocks that path even if a broader pattern permits it. In conditional objects and arrays, one valid target is enough for this public API check. The compiler and runtime still resolve their own conditions.
+
+```json
+{
+  "name": "@acme/core",
+  "exports": {
+    "./helper": "./src/helper.ts",
+    "./internal/*": null,
+    "./*": "./src/*.ts"
+  }
+}
+```
 
 ## Resource module imports
 
@@ -221,7 +238,7 @@ Run `pnpm exec limina source check` to see the result. Findings depend on the pr
 
 Start by checking the entry points. For instance, a test runner can discover tests without any imports in your application code. Use `entry` for files the runner loads. If generated code loads a dependency, establish why it is needed before deciding whether to add it to `ignoreDependencies`.
 
-`source.knip.root` is the only way to configure the governance root package, in both single-package projects and workspaces. It works with or without a package name. Root entries, ignores, build-script inference, multiple tsconfig groups, and findings retain that package's validated ownership. The package must already be active: `root` cannot reactivate an excluded root.
+Use `source.knip.root` for an active governance root package, whether named or unnamed. This setting cannot reactivate an excluded root.
 
 `source.knip.workspaces` keys name active, non-root workspace packages, such as `@acme/app`. Unknown or excluded names fail `source check`. Configure the root package under `root`, not with `"."` or its package name in `workspaces`. Relative directories are not supported keys. Unnamed non-root packages remain source owners but cannot be configured here by package name.
 
@@ -264,7 +281,7 @@ export default defineConfig({
 
 - **Type:** `Array<{ files: string[]; reason: string }>`
 
-Use `entry` to add package-owned source roots beyond package exports. For example, test runners may load `*.spec.ts` files directly.
+Use `entry` to declare package-owned entry points, such as `*.spec.ts` files discovered by a test runner. An explicit list replaces inferred entry patterns for that field. Include every pattern you still need. Knip can also discover entries from manifests, scripts and plugins.
 
 Entry configs must use positive `glob` patterns relative to `config.rootDir`, stay inside the package directory addressed by `root` or `workspaces[pkg]`, and provide a non-empty `reason`. External activated packages use `../`; patterns still only filter the corresponding owner's discovered source modules.
 
@@ -331,22 +348,36 @@ Limina merges configuration per activated workspace in strict priority order:
 
 1. **Fields explicitly configured in `source.knip.root` or `source.knip.workspaces[pkg]`** (`entry`, `ignoreDependencies`, `ignoreFiles`) have the highest priority and cannot be overridden by `knip.json`, including explicit empty arrays such as `ignoreDependencies: []` or `ignoreFiles: []`.
 2. **`config.rootDir/knip.json`** fills any remaining fields for that workspace (including Knip plugin configurations such as `eslint`, `prettier`, `vitest`, `paths`, `ignore`, and any of `entry`, `ignoreDependencies`, or `ignoreFiles` not set in `source.knip`). In a monorepo `knip.json`, workspace entries match exact relative paths or glob keys (such as `packages/*`) using Knip's workspace matching rules; in a single-package `knip.json` without `workspaces`, top-level workspace fields apply to the governance root.
-3. **Limina defaults** fill any remaining unset fields: derived manifest/build entries (plus virtual entries for application packages without `exports`), Limina's governed `project` source set, and empty `ignoreDependencies`.
+3. **Limina defaults** supply manifest and build-output entries where available, directly governed implementation files for `project` and the applicable root dependency exemptions.
 
-Because `source.knip` has no `project` or `ignoreWorkspaces` fields, both default to Limina semantics and are directly overridden when `config.rootDir/knip.json` configures them:
+Two fields are available in `knip.json` only.
 
 - **`project`**: Limina supplies its governed source files by default; when `config.rootDir/knip.json` configures `project` for a workspace, that `project` overrides Limina's default `project`.
-- **`ignoreWorkspaces`**: Limina defaults `ignoreWorkspaces` to workspace packages excluded by `regions.scope` so Knip does not pull excluded workspaces into plugin execution; when `config.rootDir/knip.json` defines `ignoreWorkspaces` (including `[]`), that value overrides Limina's default and any matched active workspaces are omitted from Knip's `--workspace` analysis.
+- `ignoreWorkspaces` omits matching workspaces from Knip checks. Each package run also isolates the selected package from its siblings, even with an empty list.
 
 Workspace activation and reported file boundaries still stay inside Limina's active `regions.scope`: `knip.json` cannot activate excluded workspaces or report files outside active regions.
 
-Limina tracks `config.rootDir/knip.json` in its Knip cache digest and input stability checks, so creating, editing, or deleting `knip.json` invalidates cached Knip verdicts. Third-party tool config files referenced inside Knip plugins outside governed `tsconfig` projects are not individually tracked by Limina's cache digest; run `limina check --force` after editing only those external plugin configs.
+### Package boundaries and reuse {#package-reuse}
+
+Limina runs Knip from the governance root for one activated workspace at a time. It keeps the root context, including root scripts, and isolates siblings. An application without `exports` still needs real entry points. A script in `app` that calls `../tools/src/generate.ts` cannot keep that file alive in `tools`. If it is a supported tool, declare it in the provider's workspace in the root `knip.json`. Use workspace-relative paths here.
+
+```json
+{
+  "workspaces": {
+    "packages/tools": { "entry": ["src/index.ts", "src/generate.ts"] }
+  }
+}
+```
+
+A valid `workspaceRootDependencies` grant exempts matching workspace dependencies declared by the root from the root's unused-dependency check. It leaves child declarations and every import authorization check intact. While the grant remains, Knip may miss an unused root declaration even after its last use disappears. Remove obsolete grants.
+
+A change to one package's source normally reruns only that package. Its plan can still be reused if membership and entry inputs are unchanged. Limina rechecks affected packages when manifests, selected configuration, plugin inputs such as Vite's `index.html`, or shared tooling change. A root script can affect several packages. For dynamic configuration or plugins whose inputs cannot be tracked reliably, the package runs again. Only complete successful reports qualify for reuse. [`concurrency.packageEntries`](./execution.md) limits parallelism, with at most four Knip processes.
 
 ### How does Knip find the source behind a dist entry?
 
-`source.knip.root` and `source.knip.workspaces[pkg]` only configure extra reachability and ignore rules. Package-specific `Knip tsconfig` selection comes from static direct `limina build <config>` scripts. If a package does not declare one, Limina runs Knip for that package without `--tsConfig`, so `Knip` uses its own default `tsconfig` behavior.
+Limina groups the package's active source configs in a solution, including projects with no build script. It passes the selected references to Knip in a temporary config, so a standalone check does not depend on a previous `graph prepare`. A package that only needs dependency checks can run without a source project.
 
-A static package script can override that default and give Limina a package-specific `Knip tsconfig` source:
+A static build script can supply additional output mappings. For example, add the following to the package manifest.
 
 ```json
 {
@@ -358,7 +389,9 @@ A static package script can override that default and give Limina a package-spec
 
 The `<config>` path is resolved from the package directory. It must be a `JSON` file inside the workspace. Managed scripts must point at a Limina-managed config whose output build module exists. Raw package-script configs must use `--raw --preset <tsc|tsgo|vue-tsc>`, stay inside the owning package directory, and never point at generated `.limina` configs. Limina supports only direct static forms such as `limina build tsconfig.json`, `limina build tsconfig.dts.json --raw --preset tsgo`, `pnpm limina build tsconfig.json`, and `pnpm exec limina build tsconfig.json`. Dynamic Shell scripts such as `limina build $CONFIG` are reported as unsupported. Single-package support does not expand this parser's invocation syntax to npm, Yarn, or Bun wrappers; direct `limina build` remains available in those projects.
 
-Limina disables `Knip`'s implicit `index` / `main` / `cli` entry guessing by writing `entry: []` for governed owner workspaces. Default reachability still includes package manifest entries (`exports`, `main`, `module`, `browser`, `bin`, `types`, `typings`), `Knip` plugin-discovered entries, package scripts, and Limina-generated virtual entries for application-style owners.
+Package manifest fields such as `exports`, `main` and `bin`, scripts and plugins can supply entries. Check that Knip discovers each independent application or tool. A broad export pattern can still leave a file unreachable.
+
+Limina escapes literal filenames when it generates Knip project patterns. Knip also reads the original manifest and imports. With Knip 6.38, a source export such as `./src/[id].ts` can also match `src/i.ts`, and a relative import of `./!note.js` may leave `!note.ts` listed as unused. Check these paths directly before removing files.
 
 When package entries point at build artifacts, `Knip` may need a `tsconfig` with enough `rootDir` / `outDir` information to map those artifacts back to source files. In managed mode, declare that layout with `liminaOptions.outputs` on the source leaf and point a static `limina build <config>` package script at the managed source or aggregator config. For a package-local hand-authored build `tsconfig`, use `limina build <config> --raw --preset <checker>`.
 

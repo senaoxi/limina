@@ -686,7 +686,7 @@ it('restores unaffected sibling projects and observes only added roots when a pe
   });
   workspace.writeFiles({
     'limina.config.mjs':
-      "export default {regions:{source:{include:['packages/*/src/**/*.ts']},checkers:{tsc:{include:['packages/*/tsconfig.json']}}}};",
+      "export default {regions:{checkers:{tsc:{include:['packages/*/tsconfig.json']}}}};",
     'package.json': JSON.stringify({
       name: 'workspace',
       private: true,

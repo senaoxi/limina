@@ -1,4 +1,5 @@
 import type { AnalysisObserver } from '../application/analysis/observability';
+import type { LiminaCheckIssue } from '../check-reporting/snapshot';
 import type { LiminaFlowTreeNode } from '../flow';
 import type { CheckRunRecorder } from './run-recorder';
 import type { ExecutionTask, TaskLifecycleEvent } from './tasks';
@@ -130,6 +131,13 @@ export async function projectRecorderAndFlow(options: {
 export function ignoreError(error: unknown): void {
   String(error);
 }
+export function firstIssueDetail(
+  issues: readonly LiminaCheckIssue[] | undefined,
+): string | undefined {
+  const issue = issues?.[0];
+  return issue?.detailLines?.join('\n') || issue?.reason || issue?.code;
+}
+
 export async function runObservedTask<T>(options: {
   observer: AnalysisObserver;
   operation: 'execution.standalone-action' | 'execution.task-runner';

@@ -10,7 +10,7 @@ import { defineConfig } from 'limina';
 export default defineConfig({});
 ```
 
-使用 `.mts` 或 `.ts` 时，配置文件本身也可能进入默认源码范围；如果没有被项目的 `tsconfig` 覆盖，请按[接入项目时的建议](../existing-project.md#config-coverage)调整覆盖或源码范围。
+激活区域内的 `.ts` 或 `.mts` 配置文件自身也[需要获得覆盖](../existing-project.md#config-coverage)。
 
 配置模块可以导出对象、`Promise`，或接收 `{ command, mode }` 的函数。`defineConfig` 提供类型提示并保留传入值；实际加载和格式检查由 Limina 完成。各字段的职责见[配置概览](./index.md)。
 
@@ -59,7 +59,7 @@ pnpm exec limina --config ./limina.config.mjs check
 配置最外层可以留空。开始写某一组规则后，要提供该组要求的字段。例如，想暂时清空图规则，可以省略 `graph` 或写 `graph: { rules: [] }`，写成 `graph: {}` 会在加载时出错。
 
 - `graph` 需要 `rules`，没有额外规则时可写 `rules: []`。
-- `proof` 需要 `allowlist`，没有例外时可写 `allowlist: []`。
+- `proof` 接受 `allowlist` 和 `requireAncestorEntry`，至少提供其中一项。空的 `allowlist` 不放行任何缺口。
 - `source` 至少需要 `knip`、`forbidCrossPackageRelativeImports`、`importAuthority`、`rules` 或 `runtimeModules` 之一。其中 `importAuthority` 需要 `allow`（空集合写成 `allow: {}`），`rules: []` 表示没有额外依赖禁止规则，`runtimeModules: []` 表示关闭默认运行时环境模块豁免。对象形式的 `knip` 至少需要 `root` 或 `workspaces`。
 
 这三个配置域及其内部字段不接受显式 `undefined`；需要使用默认值时，省略对应字段。未知字段、错误的字段类型和空的配置域会在加载时报错；需要结合工作区判断的路径、归属和覆盖问题由相应检查报告。
@@ -219,13 +219,12 @@ export default defineConfig({
 
 ## 配置结构 {#configuration-structure}
 
-用 `regions` 选择治理输入。下面三个字段都可以省略，设置后对本次参与治理的包共同生效。
+`regions` 的两个可选字段对所有激活包共同生效。
 
-| 字段                                     | 用途                                                   |
-| ---------------------------------------- | ------------------------------------------------------ |
-| [`regions.scope`](./regions.md)          | 决定哪些包参与、从哪里停止查找，以及排除哪些项目配置。 |
-| [`regions.source`](./source-boundary.md) | 选择区域内需要检查器覆盖的源码文件。                   |
-| [`regions.checkers`](./checkers.md)      | 选择项目入口并指定负责的检查器。                       |
+| 字段                                | 用途                                                   |
+| ----------------------------------- | ------------------------------------------------------ |
+| [`regions.scope`](./regions.md)     | 决定哪些包参与、从哪里停止查找，以及排除哪些项目配置。 |
+| [`regions.checkers`](./checkers.md) | 选择项目入口并指定负责的检查器。                       |
 
 假设 `scripts/tsconfig.json` 已经覆盖 `scripts/.tools/` 中的工具。下面的配置允许 Limina 继续查找符合条件的嵌套包作用域，在默认覆盖范围上加上隐藏目录中的工具，并指定 `tsc` 负责脚本项目。
 
@@ -235,14 +234,13 @@ import { defineConfig } from 'limina';
 export default defineConfig({
   regions: {
     scope: { extendNestedPackageScopes: true },
-    source: { include: ['...', 'scripts/.tools/**/*.ts'] },
     checkers: { tsc: { include: ['scripts/tsconfig.json'] } },
   },
   source: { forbidCrossPackageRelativeImports: true },
 });
 ```
 
-顶层 [`source`](./source-checks.md) 配置源码检查策略。上例要求禁止跨包相对导入。在 `regions.source.include` 中添加文件不会改变项目的 `tsconfig` 所选的文件。
+顶层 [`source`](./source-checks.md) 设置导入策略。上例禁止跨包相对导入。Proof 在激活区域清点哪些文件，见[必须覆盖的文件](./source-boundary.md)。
 
 其他顶层字段包括 `graph`、`proof`、`package`、`release`、`pipelines`、`concurrency` 和 `cache`。省略的字段使用各自的默认行为。
 

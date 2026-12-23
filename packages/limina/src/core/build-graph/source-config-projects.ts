@@ -1,11 +1,15 @@
 import type { CheckerProjectConfigCache } from '#checkers';
 import type { ResolvedLiminaInputs } from '#config/runner';
+import { compareCodeUnits } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
 import { TypeScriptConfigInputError } from '../../checker/project-base';
+import { vueCompilerPathPolicy } from '../../checker/vue-semantic-identity';
 import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import { bindDeclarationRegions } from '../declaration-governance/regions';
+import { isDeclarationFile } from '../import-graph/declaration-classifier';
+import { nativeCompilerPathPolicy } from '../typescript-semantic/compiler-path-key';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 import type {
   AutoScopeProject,
@@ -126,6 +130,42 @@ function unavailableExtendsProblem(
   ].join('\n');
 }
 
+// Only the Checker's actual roots convey ownership. The wider discovery
+// inventory also contains possible inputs for other framework adapters.
+function implementationConflicts(
+  config: ResolvedLiminaInputs,
+  projects: Iterable<AutoScopeProject>,
+): string[] {
+  const owners = new Map<string, string>();
+  const conflicts = new Map<string, Set<string>>();
+  for (const project of projects) {
+    const vue = project.context.vueSemanticIdentity;
+    const { key } = vue
+      ? vueCompilerPathPolicy(vue)
+      : nativeCompilerPathPolicy();
+    for (const file of project.fileNames) {
+      if (file.endsWith('.json') || isDeclarationFile(file)) continue;
+      const identity = key(file);
+      const prior = owners.get(identity);
+      if (prior === undefined) owners.set(identity, project.configPath);
+      else if (prior !== project.configPath) {
+        const group = conflicts.get(file) ?? new Set([prior]);
+        group.add(project.configPath);
+        conflicts.set(file, group);
+      }
+    }
+  }
+  return Array.from(conflicts, ([file, paths]) =>
+    [
+      'Duplicate implementation owner:',
+      `  file: ${toRelativePath(config.rootDir, file)}`,
+      ...[...paths]
+        .sort(compareCodeUnits)
+        .map((path) => `  config: ${toRelativePath(config.rootDir, path)}`),
+    ].join('\n'),
+  );
+}
+
 export function prepareSourceConfigProjects(
   input: PreparationInput,
 ): PreparedSourceConfigProjects {
@@ -180,7 +220,7 @@ export function prepareSourceConfigProjects(
         input.config,
         input.activatedRegions,
         configPath,
-        members,
+        frozen.project.fileNames,
       );
       if (scopeProblems.length > 0) {
         problems.push(...scopeProblems);
@@ -217,6 +257,9 @@ export function prepareSourceConfigProjects(
     }
   }
   removeEmptyProjects(input.plan, empty);
+  problems.push(
+    ...implementationConflicts(input.config, projectByConfigPath.values()),
+  );
   if (input.scopes.every((scope) => !scope.collection.incompleteTopology))
     discovery.close();
   return {

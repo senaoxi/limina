@@ -28,6 +28,7 @@
     "packages/limina/src/graph-check/reference-governance.ts": "adjudicateReferences",
     "packages/limina/src/core/build-graph/implicit-references.ts": "addImplicitProjectReferences",
     "packages/limina/src/core/build-graph/prepare.ts": "prepareProducerBuildPlan",
+    "packages/limina/src/core/build-graph/finish-prepared-graph.ts": "if (input.sourceOnly)",
     "packages/limina/src/core/build-graph/producer-receipt.ts": "assertProducerBuildReceipt",
     "verification/formal/evidence/managed-cache/replay.mjs": "runImplementationReplay('managed-cache')",
     "verification/formal/run-implementation.mjs": "spawnSync",
@@ -194,9 +195,9 @@
   "counterexamples": "Mutants model stale admission or wrong effects. Cover profiles intentionally negate observable legal states. Skipping the final compilation recheck lets a launch use a permit issued before its scope lost evidence. Reusing the issue-time read skips a source edit. Promoting a failed replay accepts unqualified observations. Promoting a replay overtaken by invalidation can displace the newer read-only baseline.",
   "empiricalVerification": "Exercise both mutation and launch in the immediate build path. Removing the launch input recheck must allow compilation after the generated output library changes. Run evidence/managed-cache/replay.mjs for stale artifact repair, live permit refusal after evidence loss, and a fresh pass crossing an intervening invalidation. Run execution-admission.spec.ts for read-only baseline preservation during a pending replay, failed and successful promotion, and same-mtime edits during mutation and launch. Run execution-input-handoff.spec.ts and checker/admission-denied-reference. Run both Svelte handoff cases in typecheck.spec.ts. Removing the ownership input publication must allow the current-generation stale membership case to reach the runner. Run active-completeness.spec.ts for selected output receipt loss and an independent declaration target. Run managed-outputs.spec.ts and source-package-incremental.spec.ts for membership and reference changes while watching. Exercise a source edit during the first tsc build before its watchers are active. Each replacement launch, including a forced recovery, needs current admission. Event delivery and restart progress are outside this model.",
   "driftReview": {
-    "baseline": "14769d0a1776b513ea1936c304707540c2353a18",
-    "committedSourceHash": "6460dc21032fd75f73ed88bbc6ffa949003135b0529eb1b7c913dcf86c4cfdc6",
-    "sourceHash": "8c4fc62da81ad0b5ba8e3a09c76ea9f46e87ce9c2977ca7d7bbb3f35fe826fe2",
+    "baseline": "19310f0834087e014e67e5bf6c20e1ac8f252b99",
+    "committedSourceHash": "8c4fc62da81ad0b5ba8e3a09c76ea9f46e87ce9c2977ca7d7bbb3f35fe826fe2",
+    "sourceHash": "ff851f5fdbdc9388b0a8b702d735b43b7f7090b48f342a1dd984b335a45ba2b8",
     "modelHash": "d3e637245fced3bdacd346d534066684dce5f86a173381021b5f1396b228e11f"
   }
 }

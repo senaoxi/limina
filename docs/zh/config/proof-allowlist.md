@@ -1,12 +1,10 @@
-# 为单个文件记录覆盖例外
+# 覆盖例外和入口祖先约束
 
-看到一条未覆盖报告，先问自己，这个文件原本应该由谁检查？如果是刚写的脚本，通常应该补上 `tsconfig` 的 `include`。如果是完全不属于项目的测试素材，可以调整[源码边界](./source-boundary.md)。
+Proof 默认检查覆盖，不放行任何缺口。配置 `proof` 时，至少设置 `proof.allowlist` 和 `proof.requireAncestorEntry` 中的一项。单独运行 `limina proof check` 与流水线中的 `proof:check` 使用相同规则。
 
-还有一种情况。你想让生成的声明文件继续留在源码范围里，但这次检查确实不需要它。这时可以把**这个文件**写入 `proof.allowlist`，并说明原因。这样下次再漏掉另一个文件，仍然会收到提醒。
+## `allowlist`
 
-## 将例外写入 Limina 配置
-
-例如，假设下面的生成声明文件存在于源码范围内，并且有意不让普通检查覆盖：
+每条例外都要填写非空的 `reason`，并在 `file` 和 `glob` 中二选一。路径相对 `config.rootDir`，使用 `/` 分隔。已激活的外部包可以使用 `../`。
 
 ```ts
 import { defineConfig } from 'limina';
@@ -14,37 +12,25 @@ import { defineConfig } from 'limina';
 export default defineConfig({
   proof: {
     allowlist: [
-      {
-        file: 'packages/core/src/generated/runtime.d.ts',
-        reason: '由运行时构建步骤生成，本次类型检查不使用该文件。',
-      },
+      { file: 'fixtures/pages/[id].ts', reason: '保留路由样例的字面文件名' },
+      { glob: 'examples/**/*.ts', reason: '每个示例自行运行检查' },
     ],
   },
 });
 ```
 
-## 例外如何影响结果
+`file` 按字面量匹配，方括号等字符没有特殊含义。`glob` 只匹配[必须覆盖的文件](./source-boundary.md)中还没有检查器覆盖的路径，包括已准入的点目录内的路径。它不会触发新的目录遍历。合法例外暂时没有命中时不会报错。例外失效后建议删掉，避免将来放行意外遗漏。
 
-先运行 `pnpm exec limina proof check`。在示例条件下，原本针对 `runtime.d.ts` 的未覆盖报告应该消失。如果看到 `LIMINA_PROOF_ALLOWLIST_INVALID`，请检查路径、文件是否存在、它是否仍在范围内，或是否已经有配置覆盖它。
+运行 `pnpm exec limina proof check`，分别查看检查器覆盖数量与例外放行数量。例外不会把文件加入编译器，也不能消除类型错误、解决归属冲突或授予导入权限。
 
-一旦文件已被正常覆盖，就删除该条目再检查。允许清单不会把文件交给编译器，也不会隐藏类型错误、解决重复归属或授权跨包导入。
+## `requireAncestorEntry` {#ancestor-entry}
 
-## `allowlist`
+该布尔值默认为 `false`。如果项目依赖沿父目录查找 `tsconfig.json` 的工具，可以启用这项约束。对于每份有直接成员的源码配置，至少要有一个关联入口位于**所有直接管辖文件**的最长公共目录或其祖先目录。入口可以是该配置本身，也可以经项目引用到达它。更近但无关的 `tsconfig.json` 不影响结果。两个入口各覆盖一个分支也不能合并通过。
 
-- **类型：** `Array<{ file: string; reason: string }>`
+例如，`app/tsconfig.json` 引用 `app/tsconfig.web.json`。后者纳入了 `app/src/a.ts`，还通过 `allowJs` 纳入了 `shared/tool.js`。两个文件的公共目录是仓库根目录，`app` 下的入口位置太深。可以在根目录添加引用 `./app` 的 `tsconfig.json`，也可以把脚本交给合适的项目管辖。配置例外不能解决 `LIMINA_PROOF_ANCESTOR_ENTRY_MISSING`。
 
-省略 `proof` 时，Limina 仍会执行覆盖检查，不设置例外。配置 `proof` 时必须声明 `allowlist`，其中 `allowlist: []` 表示没有例外。单独运行 `limina proof check` 或在流水线中添加该步骤时，覆盖检查的规则相同。
+```ts
+import { defineConfig } from 'limina';
 
-### `file`
-
-- **类型：** `string`
-
-`file` 相对于 `config.rootDir`，外部激活包可以使用 `../`。它必须指向源码边界内、尚无检查器或生成图覆盖的现有具体文件，不能用通配模式扩大例外范围。
-
-文件不存在、已在源码边界之外，或无需允许清单就已有覆盖时，条目无效。文件恢复普通覆盖后，应删除对应例外。
-
-### `reason`
-
-- **类型：** `string`，不能为空
-
-说明为什么保留这个文件、为什么当前检查范围不覆盖它。原因应能帮助维护者判断例外是否仍然成立。
+export default defineConfig({ proof: { requireAncestorEntry: true } });
+```

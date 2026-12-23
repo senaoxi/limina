@@ -644,6 +644,67 @@ describe('bounded compiler context replacement and incremental inputs', () => {
     });
   });
 
+  it('rebuilds occurrence positions without resolving unchanged module requests after a body edit', () => {
+    const f = fixture({
+      'a.ts': 'import { version } from "./one"; export const n = version;',
+      'one.ts': 'export const version = 1;',
+    });
+    const project = f.project(['a.ts', 'one.ts']);
+    const first = collect(project);
+    f.write(
+      'a.ts',
+      '// shifted\nimport { version } from "./one"; export const n = version + 1;',
+    );
+    const warm = collect(project, first.cache);
+    const cold = collect(project);
+    expect(warm.records).not.toEqual(first.records);
+    expect(warm.records).toEqual(cold.records);
+    expect(warm.facts.map((fact) => fact.resolution.target)).toEqual(
+      cold.facts.map((fact) => fact.resolution.target),
+    );
+    expect(warm.targets).toEqual(cold.targets);
+    expect(warm.cache.metrics.syntaxFactBuilds).toBe(1);
+    expect(warm.cache.metrics.resolverCalls).toBe(0);
+    expect(warm.cache.metrics.queryHits).toBe(1);
+    expect(collect(project, warm.cache).cache.metrics.semanticPrograms).toBe(0);
+  });
+
+  it('distinguishes require and import conditions for a repeated module specifier', () => {
+    const f = fixture({
+      'a.mts':
+        'import type { V } from "conditional" with { "resolution-mode": "import" }; export type T = V;',
+      'node_modules/conditional/package.json': {
+        name: 'conditional',
+        type: 'module',
+        exports: { '.': { import: './index.d.mts', require: './index.d.cts' } },
+      },
+      'node_modules/conditional/index.d.mts': 'export type V = 1;',
+      'node_modules/conditional/index.d.cts': 'export type V = 2;',
+    });
+    const project = f.project(['a.mts'], {
+      module: ts.ModuleKind.NodeNext,
+      moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    });
+    const first = collect(project);
+    f.write(
+      'a.mts',
+      'import type { V } from "conditional" with { "resolution-mode": "require" }; export type T = V;',
+    );
+    const warm = collect(project, first.cache);
+    const cold = collect(project);
+    expect(first.facts[0]?.resolution.target?.resolvedFileName).toBe(
+      f.file('node_modules/conditional/index.d.mts'),
+    );
+    expect(warm.facts[0]?.resolution.target?.resolvedFileName).toBe(
+      f.file('node_modules/conditional/index.d.cts'),
+    );
+    expect(warm.facts.map((fact) => fact.resolution.target)).toEqual(
+      cold.facts.map((fact) => fact.resolution.target),
+    );
+    expect(warm.targets).toEqual(cold.targets);
+    expect(warm.cache.metrics.resolverCalls).toBe(1);
+  });
+
   it('reuses the unchanged peer callback and rebuilds the edited import in the current Program', () => {
     const f = fixture({
       'a.ts': 'import "./one";',

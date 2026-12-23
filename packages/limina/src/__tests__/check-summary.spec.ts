@@ -231,7 +231,7 @@ describe('check run summary reporting', () => {
 
   it('renders advisory proof warnings separately without marking proof:check as failing', () => {
     const warning = createLiminaCheckIssue({
-      code: CODES.proofDefaultTsconfigInvalid,
+      code: CODES.proofAncestorEntryMissing,
       detailLines: [
         'config: packages/pkg/tsconfig.src.json',
         'default: packages/pkg/tsconfig.json',
@@ -369,24 +369,24 @@ describe('check run summary reporting', () => {
         'Rule B',
       ),
       issueRow(
-        CODES.proofAllowlistInvalid,
+        CODES.proofAncestorEntryMissing,
         'lib/src/c.ts',
         '@example/lib',
         'proof:check',
         'Rule C',
       ),
       issueRow(
-        CODES.proofCheckerCoverageInvalid,
+        CODES.proofCheckFailed,
         'lib/src/d.ts',
         '@example/lib',
         'proof:check',
         'Rule D',
       ),
       issueRow(
-        CODES.proofDefaultTsconfigInvalid,
+        CODES.sourceDependencyDenied,
         'lib/src/e.ts',
         '@example/lib',
-        'proof:check',
+        'source:check',
         'Rule E',
       ),
       issueRow(
@@ -415,7 +415,7 @@ describe('check run summary reporting', () => {
     ).toHaveLength(1);
     expect(
       blockers.map((blocker: CheckTopBlocker) => blocker.code),
-    ).not.toContain(CODES.proofUncoveredSourceFile);
+    ).not.toContain(CODES.sourceDependencyDenied);
   });
 
   it('formats a human run summary with task state and next commands', () => {

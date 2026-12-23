@@ -62,6 +62,17 @@ export const GRAPH_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
       'packages/limina/src/__tests__/graph.spec.ts',
     ],
   },
+  [LIMINA_CHECK_ISSUE_CODES.graphDuplicateSourceOwner]: {
+    kind: 'fixture',
+    producers: [
+      'packages/limina/src/core/build-graph/problems.ts#createGeneratedGraphStructuredError',
+    ],
+    task: 'graph:prepare',
+    tests: [
+      'packages/limina/fixtures/detectors/graph/duplicate-source-owner/case.mts',
+      'packages/limina/integration/tests/detector-fixtures.spec.ts',
+    ],
+  },
   [LIMINA_CHECK_ISSUE_CODES.graphImportTargetUnmapped]: {
     kind: 'fixture',
     producers: [

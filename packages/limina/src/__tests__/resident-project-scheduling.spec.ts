@@ -178,6 +178,9 @@ function createSession(fixture: Awaited<ReturnType<typeof createWorkspace>>) {
             (entry) => entry.key === 'graph.locked-projects.reindexed',
           ),
           scheduled,
+          resolutions: metrics
+            .filter(({ key }) => key === 'native.module-resolution.calls')
+            .reduce((count, metric) => count + metric.value, 0),
           version,
           requests,
           sequence,
@@ -428,7 +431,7 @@ describe.runIf(workflowMode() === 'active')(
       },
     );
 
-    it('retargets a workspace import when the real manifest of a linked package changes', async () => {
+    it('retargets only a linked workspace import when a manifest edit shares a batch with an unrelated write', async () => {
       const fixture = await createWorkspace('tsc');
       try {
         await linkSemanticWorkspacePackages(fixture.root, ['lib']);
@@ -438,10 +441,17 @@ describe.runIf(workflowMode() === 'active')(
         const original = fixture.path('packages/lib/src/index.ts');
         const replacement = fixture.path('packages/lib/src/other.ts');
         const owner = fixture.path(app);
-        await writeFile(fixture.path(source), withImport);
+        await writeFile(
+          fixture.path('packages/app/src/local.ts'),
+          'export const local = 3;',
+        );
+        await writeFile(
+          fixture.path(source),
+          `${withImport}export { local } from "./local.js";`,
+        );
         await writeFile(replacement, 'export const value = 2;');
         const empty = { files: [], overflow: false, contentOnly: false };
-        const seed = await run('warm', new ProjectBatch(undefined, empty));
+        const seed = await run('publish', new ProjectBatch(undefined, empty));
         expect(seed.dependencies).toContainEqual({
           consumerConfigPath: owner,
           physicalTargetPath: original,
@@ -455,9 +465,11 @@ describe.runIf(workflowMode() === 'active')(
           manifest,
           JSON.stringify({ name: '@example/lib', exports: './src/other.ts' }),
         );
+        const unrelated = fixture.path('run.log');
+        await writeFile(unrelated, 'test run');
         const batch = new ProjectBatch(seed.version, {
           ...empty,
-          files: [manifest],
+          files: [manifest, unrelated],
         });
         const updated = await run('warm', batch);
         expect(updated.dependencies).toContainEqual({
@@ -469,6 +481,8 @@ describe.runIf(workflowMode() === 'active')(
           physicalTargetPath: original,
         });
         expect(batch.summary()).toMatchObject({ full: 2, incremental: 0 });
+        expect(seed.resolutions).toBe(2);
+        expect(updated.resolutions).toBe(1);
         const cold = await run('force', new ProjectBatch(undefined, empty));
         expect(updated.plan).toEqual(cold.plan);
         expect(updated.version).toEqual(cold.version);

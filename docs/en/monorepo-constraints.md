@@ -114,7 +114,7 @@ With `NodeNext`, TypeScript resolves `Button.js` to `Button.ts` here. But `app` 
 
 ## Read the result and switch to a package import {#relative}
 
-Check the result first. Releases differ in how they handle relative imports across packages by default.
+Enabling Knip also enables the relative import restriction. Without Knip the restriction is optional.
 
 - **You see `LIMINA_SOURCE_RELATIVE_IMPORT_ESCAPES_SCOPE`.** Limina already flags the import. Keep your config and [switch to the package name](#use-package-name).
 - **The check passes.** If you want Limina to flag such imports, enable the following rule in the root `limina.config.mjs`.

@@ -54,7 +54,7 @@ export function createNativeDependencyContext(
     collectFileDependencyFacts?: boolean;
     syntaxFileNames?: readonly string[];
     captureRuntimeModuleQuery?: CaptureNativeRuntimeModuleQuery;
-    requireRuntimeModuleQuery?: boolean;
+    runtimeProgram?: 'initial' | 'reopen';
   },
 ): CollectedContext {
   const reads = new EpochInputs(cache?.inputs);
@@ -73,7 +73,7 @@ export function createNativeDependencyContext(
         : undefined,
     metrics,
   }));
-  if (cache && input.queries && options?.requireRuntimeModuleQuery !== true) {
+  if (cache && input.queries && options?.runtimeProgram === undefined) {
     const plan = cache.observationPlan(input.project);
     if (plan !== undefined) {
       const partial = observeChangedImporters(input, cache, reads, plan);
@@ -117,17 +117,23 @@ export function createNativeDependencyContext(
     input.project.stagedOutputIdentity === undefined
       ? undefined
       : reads.stagedFiles();
+  // The borrowed context remains authoritative. A temporary Program
+  // needed for a runtime miss must not supersede its evidence or binding.
   const record =
     ids &&
     cache &&
-    captureBoundedContext({
-      project: input.project,
-      context,
-      cache,
-      queryIds: ids,
-      discovery: reads.snapshot({ physicalOnly: input.captureStagedOutput }),
-      stagedFiles,
-    });
+    (options?.runtimeProgram === 'reopen'
+      ? undefined
+      : captureBoundedContext({
+          project: input.project,
+          context,
+          cache,
+          queryIds: ids,
+          discovery: reads.snapshot({
+            physicalOnly: input.captureStagedOutput,
+          }),
+          stagedFiles,
+        }));
   retainContextExecutionInputs(
     context.nativeEvidence,
     input.project.configPath,

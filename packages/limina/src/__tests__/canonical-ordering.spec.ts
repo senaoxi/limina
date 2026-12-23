@@ -22,8 +22,9 @@ import {
   sortEdges,
 } from '../dependency-graph/model';
 import { createMaterializationRevision } from '../domain/artifacts/plan';
+import { createCheckCounter } from '../execution/stats';
 import type { SourceFinding } from '../source-check/findings';
-import { addNearestTsconfigOwnershipProblem } from '../source-check/tsconfig-ownership-finding';
+import { addProjectOwnerProblems } from '../source-check/project-owner-findings';
 
 const unicodeValues = ['z', 'ä', 'a'] as const;
 
@@ -208,37 +209,27 @@ describe('canonical code-unit ordering', () => {
       });
 
     try {
-      addNearestTsconfigOwnershipProblem({
+      const owners = ['a', 'z', 'ä'].map(
+        (name) => `${rootDirectory}/packages/${name}/package.json`,
+      );
+      addProjectOwnerProblems({
+        checks: createCheckCounter(),
         config: { rootDir: rootDirectory } as ResolvedLiminaConfig,
-        fileName: `${rootDirectory}/src/index.ts`,
         findings,
-        matchedOwnerConfigPaths: [
-          `${rootDirectory}/packages/ä/tsconfig.json`,
-          `${rootDirectory}/packages/a/tsconfig.json`,
-          `${rootDirectory}/packages/z/tsconfig.json`,
+        owners: [
+          {
+            configPath: `${rootDirectory}/tsconfig.json`,
+            role: 'governed source',
+            checks: 3,
+            ownerPaths: owners,
+            missingOwnerFiles: [],
+          },
         ],
-        reason: 'test reason',
-        searchedTsconfigPaths: [
-          `${rootDirectory}/search/ä/tsconfig.json`,
-          `${rootDirectory}/search/a/tsconfig.json`,
-          `${rootDirectory}/search/z/tsconfig.json`,
-        ],
-        status: 'multiple',
-        tsconfigPath: null,
       });
-
       expect(findings).toHaveLength(1);
       expect(findings[0]!.facts).toMatchObject({
-        candidateConfigPaths: [
-          `${rootDirectory}/search/a/tsconfig.json`,
-          `${rootDirectory}/search/z/tsconfig.json`,
-          `${rootDirectory}/search/ä/tsconfig.json`,
-        ],
-        matchedConfigPaths: [
-          `${rootDirectory}/packages/a/tsconfig.json`,
-          `${rootDirectory}/packages/z/tsconfig.json`,
-          `${rootDirectory}/packages/ä/tsconfig.json`,
-        ],
+        kind: 'config-mixed-owners',
+        packageManifestPaths: owners,
       });
     } finally {
       localeCompare.mockRestore();

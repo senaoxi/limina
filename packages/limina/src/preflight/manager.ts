@@ -8,9 +8,11 @@ import {
   type WorkspaceValidatedHandoff,
 } from '#core';
 import type {
+  AnalyzedTsconfigGraph,
   GeneratedTsconfigGraphResult,
   PreparedTsconfigGraph,
   ProducerBuildPlan,
+  SourceCheckGraph,
 } from '#core/build-graph/runner';
 import type { ImportAnalysisContext } from '#core/import-analysis/runner';
 import type * as CheckerRoutes from '#core/tsconfig/actions';
@@ -61,6 +63,7 @@ import {
   type SourceGovernanceFacts,
 } from '../core/facts/source-projects';
 import type { WorkspaceDependencyDeclaration } from '../core/packages/authority';
+import type { ActiveFrameworkSourceFamily } from '../core/workspace/expected-source-files';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import type * as ValidatedWorkspace from '../core/workspace/validated-context';
 import type {
@@ -114,7 +117,23 @@ export class LiminaPreflightManager {
       'config' | 'analysisCache' | 'forceAnalysisCache' | 'subscriptionPlan'
     >,
   ): LiminaPreflightManager {
-    const manager = new LiminaPreflightManager(options);
+    const capabilities = options.subscriptionPlan?.capabilities;
+    const sourceOnly =
+      workflowMode() === 'active' &&
+      capabilities?.includes('source:check') &&
+      capabilities.every(
+        (task) => task === 'proof:check' || task === 'source:check',
+      );
+    const manager = new LiminaPreflightManager(
+      sourceOnly
+        ? {
+            ...options,
+            analysisCache: options.analysisCache && 'read-only',
+            sourceQueries: 'standalone',
+            sourceOnly,
+          }
+        : options,
+    );
     manager.#ownedCheck = workflowMode() === 'active';
     return manager;
   }
@@ -126,6 +145,7 @@ export class LiminaPreflightManager {
   readonly #metrics: AnalysisMetricsRecorder;
   readonly #profilingMetrics: AnalysisMetricsRecorder | undefined;
   readonly #signal: AbortSignal;
+  readonly #sourceOnly: boolean;
   readonly #subscriptionPlan: SubscriptionPlan | undefined;
   #ownedCheck = false;
   #tasks:
@@ -178,6 +198,11 @@ export class LiminaPreflightManager {
     this.#signal = setup.resolveSignal(options);
     this.#subscriptionPlan = options.subscriptionPlan;
     this.#usesCustomProviders = options.providers !== undefined;
+    this.#sourceOnly =
+      options.sourceOnly === true &&
+      workflowMode() === 'active' &&
+      options.generatedGraphProvider === undefined &&
+      !this.#usesCustomProviders;
     this.artifactNamespace = setup.resolveArtifactNamespace(options);
     const activeDaemon =
       options.providers === undefined &&
@@ -459,7 +484,7 @@ export class LiminaPreflightManager {
   #ensureCheckerRouteSnapshot(): Promise<CheckerRoutes.CheckerRouteSnapshotCollection> {
     this.#cache.checkerRouteSnapshot ??= queries.loadCheckerRouteSnapshot(
       this.config,
-      this.ensureGeneratedGraph(),
+      this.ensureSourceGraph(),
       () => this.run.metrics,
     );
     return this.#cache.checkerRouteSnapshot;
@@ -620,14 +645,16 @@ export class LiminaPreflightManager {
     });
     this.#cache.coreAnalysis = previous.coreAnalysis;
   }
-  #retryAnalysis(purpose: PreparedTsconfigGraph['purpose']): void {
+  #retryAnalysis(purpose: AnalyzedTsconfigGraph['purpose']): void {
     const previous = this.#cache;
     this.#replaceProviderGeneration({
       slot: previous.materializationSlot,
       clearDiagnostics: true,
       reason: 'analysis-retry',
     });
-    if (purpose === 'complete') {
+    if (purpose === 'source') {
+      this.#cache.sourceGraph = previous.sourceGraph;
+    } else if (purpose === 'complete') {
       this.#cache.generatedGraph = previous.generatedGraph;
     } else {
       this.#cache.producerBuildPlan = previous.producerBuildPlan;
@@ -809,7 +836,7 @@ export class LiminaPreflightManager {
     if (!hasSvelte) this.#svelteRouteExcluded = true;
     return hasSvelte;
   }
-  async #validateSvelteRoute<T extends PreparedTsconfigGraph>(
+  async #validateSvelteRoute<T extends AnalyzedTsconfigGraph>(
     pending: Promise<T>,
     isCurrent: () => boolean,
     assertCurrent?: () => void,
@@ -968,6 +995,82 @@ export class LiminaPreflightManager {
     controller.cache.inputs.releaseMemos();
     releasePhysicalObservationMemos(controller.cache.inputs);
   }
+  #requestGraph<T extends SourceCheckGraph>(
+    purpose: T['purpose'],
+    cached: () => Promise<T> | undefined,
+    getGraph: (providers: AnalysisProviderSet) => Promise<T>,
+    willObserveJoin?: true,
+  ): Promise<T> {
+    const captureAttempt = () => ({
+      cache: this.#cache,
+      providerGeneration: this.#providerGeneration,
+      providerReason: this.#providerReason,
+      providers: this.providers,
+      run: this.run,
+    });
+    let attempt = workflowMode() === 'active' ? captureAttempt() : undefined;
+    const isAttemptCurrent = () =>
+      attempt === undefined ||
+      (!this.#disposed &&
+        attempt.run.snapshotToken === this.run.snapshotToken &&
+        attempt.cache === this.#cache &&
+        attempt.providers === this.providers);
+    const assertCurrent = () => {
+      if (attempt === undefined) return;
+      this.#assertActive();
+      if (!isAttemptCurrent())
+        throw new Error(
+          'Graph inputs changed before preparation completed. Rerun the command.',
+        );
+    };
+    const request: Promise<T> = observeGraphRequest(
+      purpose,
+      cached(),
+      () =>
+        this.#observeInferenceDiagnostics(
+          this.#validateSvelteRoute(
+            queries.loadAnalyzedGraph({
+              cache: this.#analysisCache,
+              canRetry: isAttemptCurrent,
+              configObservation: this.#configuration,
+              source: {
+                ensureWorkspaceValidated: () => {
+                  if (attempt === undefined)
+                    return this.ensureWorkspaceValidated();
+                  assertCurrent();
+                  return (attempt.cache.validatedWorkspaceContext ??=
+                    attempt.providers.workspace.getValidatedContext());
+                },
+              },
+              getGraph: () => {
+                assertCurrent();
+                return getGraph(attempt?.providers ?? this.providers);
+              },
+              providerRun: (profile) =>
+                attempt === undefined
+                  ? this.#observeProviderRun(profile)
+                  : profile.provider(
+                      attempt.providers.buildGraph,
+                      Number(attempt.run.generation),
+                      attempt.providerGeneration,
+                      attempt.providerReason,
+                      attempt.run,
+                    ),
+              refresh: () => {
+                assertCurrent();
+                this.#retryAnalysis(purpose);
+                if (attempt !== undefined) attempt = captureAttempt();
+              },
+            }),
+            () => cached() === request,
+            assertCurrent,
+          ),
+        ),
+      'preflight',
+      willObserveJoin,
+    );
+    return request;
+  }
   get providers(): AnalysisProviderSet {
     return this.#activeTasks.providers;
   }
@@ -1044,6 +1147,10 @@ export class LiminaPreflightManager {
 
   async publishAnalysisCache(): Promise<void> {
     this.assertExecutionConfigurationStable();
+    if (this.#sourceOnly) {
+      await this.#analysisCache?.publishSourceQueries();
+      return;
+    }
     if (
       this.#daemonSession !== undefined &&
       this.#daemonPrepared !== undefined
@@ -1169,6 +1276,16 @@ export class LiminaPreflightManager {
               config: this.config,
               providers,
               run,
+              ...(this.#sourceOnly && {
+                ensureSourceGraph: () => {
+                  if (cache.sourceGraph !== undefined) return cache.sourceGraph;
+                  if (!isCurrent())
+                    throw new Error(
+                      'Task input view changed. Rerun the command.',
+                    );
+                  return this.ensureSourceGraph();
+                },
+              }),
               ensureGeneratedGraph: () => {
                 const graph = cache.generatedGraph;
                 if (graph !== undefined)
@@ -1258,78 +1375,24 @@ export class LiminaPreflightManager {
         return this.ensureGeneratedGraph(willObserveJoin);
       })();
     }
-    const captureAttempt = () => ({
-      cache: this.#cache,
-      providerGeneration: this.#providerGeneration,
-      providerReason: this.#providerReason,
-      providers: this.providers,
-      run: this.run,
-    });
-    let attempt = workflowMode() === 'active' ? captureAttempt() : undefined;
-    const isAttemptCurrent = () =>
-      attempt === undefined ||
-      (!this.#disposed &&
-        attempt.run.snapshotToken === this.run.snapshotToken &&
-        attempt.cache === this.#cache &&
-        attempt.providers === this.providers);
-    const assertCurrent = () => {
-      if (attempt === undefined) return;
-      this.#assertActive();
-      if (!isAttemptCurrent())
-        throw new Error(
-          'Graph inputs changed before preparation completed. Rerun the command.',
-        );
-    };
-    const request: Promise<GeneratedTsconfigGraphResult> = observeGraphRequest(
+    const request = this.#requestGraph(
       'complete',
-      this.#cache.generatedGraph,
-      () =>
-        this.#observeInferenceDiagnostics(
-          this.#validateSvelteRoute(
-            queries.loadAnalyzedGraph({
-              cache: this.#analysisCache,
-              canRetry: isAttemptCurrent,
-              configObservation: this.#configuration,
-              source: {
-                ensureWorkspaceValidated: () => {
-                  if (attempt === undefined)
-                    return this.ensureWorkspaceValidated();
-                  assertCurrent();
-                  return (attempt.cache.validatedWorkspaceContext ??=
-                    attempt.providers.workspace.getValidatedContext());
-                },
-              },
-              getGraph: () => {
-                assertCurrent();
-                return (
-                  this.#generatedGraphProvider?.() ??
-                  (attempt?.providers ?? this.providers).buildGraph.getGraph()
-                );
-              },
-              providerRun: (profile) =>
-                attempt === undefined
-                  ? this.#observeProviderRun(profile)
-                  : profile.provider(
-                      attempt.providers.buildGraph,
-                      Number(attempt.run.generation),
-                      attempt.providerGeneration,
-                      attempt.providerReason,
-                      attempt.run,
-                    ),
-              refresh: () => {
-                assertCurrent();
-                this.#retryAnalysis('complete');
-                if (attempt !== undefined) attempt = captureAttempt();
-              },
-            }),
-            () => this.#cache.generatedGraph === request,
-            assertCurrent,
-          ),
-        ),
-      'preflight',
+      () => this.#cache.generatedGraph,
+      (providers) =>
+        this.#generatedGraphProvider?.() ?? providers.buildGraph.getGraph(),
       willObserveJoin,
     );
     this.#cache.generatedGraph ??= request;
+    return request;
+  }
+  ensureSourceGraph(): Promise<SourceCheckGraph> {
+    if (!this.#sourceOnly) return this.ensureGeneratedGraph();
+    const request = this.#requestGraph(
+      'source',
+      () => this.#cache.sourceGraph,
+      (providers) => providers.buildGraph.getSourceGraph(),
+    );
+    this.#cache.sourceGraph ??= request;
     return request;
   }
   getMaterializedCheckers():
@@ -1527,7 +1590,9 @@ export class LiminaPreflightManager {
       },
     });
   }
-  ensureWorkspaceValidated(): Promise<ValidatedWorkspace.ValidatedWorkspaceContext> {
+  ensureWorkspaceValidated(
+    replay?: ValidatedWorkspace.DirectoryReplay,
+  ): Promise<ValidatedWorkspace.ValidatedWorkspaceContext> {
     const command = this.#daemonSession?.command;
     const shouldDeferGraphUntilBuild =
       command?.name === 'check' && command.pipeline !== undefined;
@@ -1545,7 +1610,7 @@ export class LiminaPreflightManager {
         : this.#cache.validatedWorkspaceContext;
     }
     this.#cache.validatedWorkspaceContext ??=
-      this.providers.workspace.getValidatedContext();
+      this.providers.workspace.getValidatedContext(replay);
     return this.#cache.validatedWorkspaceContext;
   }
   async ensureGeneratedArtifactsMaterialized(
@@ -1684,7 +1749,7 @@ export class LiminaPreflightManager {
         this.config,
         Promise.all([
           this.#ensureCheckerRouteSnapshot(),
-          this.ensureGeneratedGraph(),
+          this.ensureSourceGraph(),
         ]),
       );
     return this.#cache.sourceGraphProjectExtensions;
@@ -1724,11 +1789,14 @@ export class LiminaPreflightManager {
       );
     return this.#cache.checkerEntryProjectRoutes;
   }
-  ensureExpectedSourceFiles(): Promise<Set<string>> {
+  ensureExpectedSourceFiles(
+    families?: ReadonlySet<ActiveFrameworkSourceFamily>,
+  ): Promise<Set<string>> {
     this.#cache.expectedSourceFiles ??= queries.loadExpectedSourceFiles(
       this.config,
       this.ensureWorkspaceValidated(),
       {
+        families,
         coreAnalysis: this.#cache.coreAnalysis,
         generatedGraph: this.#cache.generatedGraph,
         workspacePathIndex: () => this.ensureWorkspacePathIndex(),

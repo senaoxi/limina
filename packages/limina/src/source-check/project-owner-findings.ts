@@ -1,5 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { toRelativePath } from '#utils/path';
+import { currentProfile } from '../application/analysis/observability';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import type { CheckCounter } from '../execution/stats';
@@ -137,6 +138,12 @@ export function addProjectOwnerProblems(options: {
   findings: SourceFinding[];
   owners: readonly ProjectOwnerFacts[];
 }): void {
+  currentProfile()?.metric(
+    'governance.source.ownership.checked',
+    ['invocation'],
+    'items',
+    1,
+  );
   for (const owner of options.owners) {
     options.checks.add(owner.checks);
     const target = {

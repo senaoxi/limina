@@ -1386,6 +1386,35 @@ export class EpochInputs {
         yield { path, version: observation.version };
     }
   }
+  // A positive binding describes a regular path and its physical identity.
+  // Do not relax a second read that also depends on bytes, metadata or a
+  // different interpretation of that path.
+  bindingOnlyFiles(): ReadonlyMap<string, string> {
+    const eligible = new Map<string, string>();
+    const other = new Set<string>();
+    for (const { input } of this.#reads.values()) {
+      if (input.virtual) continue;
+      if (input.descriptor?.kind !== 'file-binding') {
+        other.add(input.path);
+        continue;
+      }
+      const receipt = input.value;
+      if (
+        receipt !== null &&
+        typeof receipt === 'object' &&
+        'state' in receipt &&
+        receipt.state === 'verified' &&
+        'canonicalPath' in receipt &&
+        receipt.canonicalPath === input.path &&
+        'canonicalId' in receipt &&
+        typeof receipt.canonicalId === 'string'
+      )
+        eligible.set(input.path, receipt.canonicalId);
+      else other.add(input.path);
+    }
+    for (const file of other) eligible.delete(file);
+    return eligible;
+  }
   *contentPaths(): Iterable<string> {
     for (const { input } of this.#reads.values()) {
       if (input.virtual || input.pathOnly) continue;

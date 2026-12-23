@@ -53,6 +53,22 @@ const SPECIALIZED_ISSUE_FACTORIES: ReadonlyMap<
   SpecializedIssueFactory
 > = new Map([
   [
+    'Duplicate implementation owner',
+    ({ config, lines }) =>
+      createTaskFailureIssue({
+        code: LIMINA_CHECK_ISSUE_CODES.graphDuplicateSourceOwner,
+        detailLines: lines,
+        filePath: findGeneratedGraphProblemLineValue(lines, ['file']),
+        fix: 'Narrow files or include so only one Source Config directly owns this implementation.',
+        reason:
+          'An implementation can be a direct input of only one Source Config.',
+        rootDir: config.rootDir,
+        task: 'graph:prepare',
+        title: getGeneratedGraphProblemTitle(lines),
+        verifyCommands: ['limina graph prepare'],
+      }),
+  ],
+  [
     'Source project crosses its nearest package.json scope',
     sourcePackageScopeIssue,
   ],

@@ -46,7 +46,7 @@ for (const { name, extension, packages } of checkers) {
         lockfileVersion: 3,
         packages: { '': {} },
       }),
-      'limina.config.mjs': `export default ${JSON.stringify({ regions: { source: { include: ['src/**/*'] }, checkers: { [name]: { include: ['tsconfig.json'] } } }, source: { knip: false } })};`,
+      'limina.config.mjs': `export default ${JSON.stringify({ regions: { checkers: { [name]: { include: ['tsconfig.json'] } } }, source: { knip: false } })};`,
       'tsconfig.json': JSON.stringify({
         compilerOptions: {
           target: 'ES2022',

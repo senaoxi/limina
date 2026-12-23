@@ -1,6 +1,7 @@
 import { readReplayStat } from '#utils/physical-file-identity';
 
-// The stamps only accelerate invocation-local validation of the stable descriptor set.
+// Qualify a directory listing or validate descriptor observations. A matching
+// stamp alone never authorizes the contents of a config or package manifest.
 export function descriptorStamp(file: string): string | undefined {
   const value = readReplayStat(file);
   return value === undefined || value.ino === 0n || value.ctimeNs <= 0n

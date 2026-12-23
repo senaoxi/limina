@@ -1,6 +1,4 @@
-import type { CheckerProjectParseContext } from '#checkers';
 import type { PackageOwner } from '#core/workspace/actions';
-import type { TsconfigOwnershipResolution } from './source-types';
 
 export interface TsconfigScopeFacts {
   readonly configPath: string;
@@ -10,22 +8,6 @@ export interface TsconfigScopeFacts {
   readonly files: readonly (readonly [string, string | null])[];
 }
 
-export interface GovernanceUnits {
-  readonly configPaths: string[];
-  readonly packageManifestPaths: string[];
-  readonly ownerRootDir: string;
-}
-
-export interface TsconfigOverlapFacts {
-  readonly fileName: string;
-  readonly configPaths: string[];
-  readonly packageManifestPaths: string[];
-  readonly resolution?: TsconfigOwnershipResolution;
-}
-
 export interface TsconfigGovernanceCollection {
-  context: CheckerProjectParseContext;
-  governanceUnitsByFile: Map<string, GovernanceUnits>;
-  projectFileSetsByConfigPath: Map<string, Set<string>>;
   scopes: TsconfigScopeFacts[];
 }

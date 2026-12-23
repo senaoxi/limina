@@ -171,6 +171,13 @@ export interface SourceConfigRecord {
   projections: Record<string, SourceConfigProjectionRecord>;
 }
 
+// Standalone Proof retains only replayable compiler reads. It never creates
+// a semantic snapshot, publishes a Program or grants a graph cache hit.
+export interface SourceConfigHistory {
+  readonly packageScopes: PackageScopeSnapshot;
+  readonly sourceConfigs: Record<string, SourceConfigRecord>;
+}
+
 export interface ConfigModuleFile {
   path: string;
   logicalPath?: string;

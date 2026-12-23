@@ -7,7 +7,7 @@
 1. 哪份 `tsconfig` 负责它？检查那份配置的 `files` 或 `include`。
 2. 用什么工具读懂它？在那份配置里直接写 `src/**/*.vue` 可以让 Limina 选择 `vue-tsc`，也可以用下文的 `regions.checkers` 指定工具。
 
-一旦有受管源码配置持有 Vue、Astro 或 Svelte 语义权威，Limina 会自动把该框架的主组件后缀（`.vue`、`.astro` 或 `.svelte`）纳入默认的 [`regions.source`](./source-boundary.md) 边界；只有需要收窄或替换默认范围时才需要手写 `regions.source`。
+具名框架检查器和[自动推断](#框架推导)还会决定哪些组件后缀[必须获得覆盖](./source-boundary.md)。
 
 这样就能分清漏选文件和选错工具两种问题。只想给某个应用指定检查器、切换到 `tsgo` 或排除自动发现的入口时，再改 `regions.checkers`。
 
@@ -25,7 +25,7 @@ Limina 支持以下固定名称：
 
 ## 把框架组件加入检查 {#components}
 
-当工作区中至少有一份受管源码配置持有 `vue-tsc`、`astro` 或 `svelte-check` 语义权威时，默认的 `regions.source` 边界会自动追加 `**/*.vue`、`**/*.astro` 或 `**/*.svelte`。如果显式配置了不含 `...` 的 `regions.source.include`，则仍需手动补齐框架通配模式，让 `regions.source` 与 `tsconfig` 描述的范围一致。
+激活 `vue-tsc`、`astro` 或 `svelte-check` 时，Proof 会在所有激活区域中分别查找 `.vue`、`.astro` 或 `.svelte` 文件。每个组件仍需要相应的源码配置直接纳入，并由能处理它的检查器负责。
 
 例如，已有 Vue 和 TypeScript 的单包项目想让 `src/App.vue` 参与检查，可以按以下步骤操作：
 
@@ -43,17 +43,17 @@ Limina 支持以下固定名称：
    }
    ```
 
-然后运行 `pnpm exec limina check`，检查报告中的覆盖结果和 `vue-tsc` 构建结果。由于 `src/**/*.vue` 会选定 `vue-tsc`，Limina 会自动将 `**/*.vue` 纳入默认源码边界，无需额外手写 `regions.source`。Vue 使用 `checker:build`。没有 Astro 或 Svelte 目标时，`checker:typecheck` 显示 `disabled` 并不表示 Vue 检查被跳过。
+运行 `pnpm exec limina check`，分别查看覆盖情况和 `vue-tsc` 构建结果。这里的 `src/**/*.vue` 让项目选中 `vue-tsc`。Vue 使用 `checker:build`，没有 Astro 或 Svelte 目标时，`checker:typecheck` 可以处于禁用状态。
 
 ::: details Vue 检查失败时
 
-如果 `proof:check` 报告 `App.vue` 未被覆盖，先检查负责 Vue 源码的 `tsconfig` 是否包含该文件。如果报告源码边界不一致，则对照 `regions.source` 和 `tsconfig` 包含的文件。覆盖检查通过，并不代表组件的类型检查也已通过。
+如果 `proof:check` 报告 `App.vue` 未覆盖，检查选中的入口能否到达包含它的源码 `tsconfig`。覆盖检查通过后，仍须查看组件的类型检查结果。
 
 如果 `checker:build` 失败，但摘要没有显示具体编译错误，可以运行 `pnpm exec limina checker build`，重新执行内部声明构建并查看检查器输出。这个命令可能写入 `.limina/`，不会执行生产构建。详见[故障排查](../troubleshooting.md#checker-build-diagnostics)。
 
 :::
 
-Astro 或 Svelte 项目只需让各自的框架配置覆盖相应文件以获得检查器归属，激活后 `**/*.astro` 或 `**/*.svelte` 同样会自动进入默认源码边界。它们需要不同的检查器依赖；依赖框架生成类型的项目应在检查前运行对应的同步步骤。依赖位置、受支持版本和前置步骤见[检查器配置](#框架前置条件)。`regions.source` 不会单独改变框架检查器自己的文件选择。
+对于 Astro 或 Svelte，在相应源码配置中纳入组件，并安装[框架所需依赖](#框架前置条件)。如果项目使用框架生成的类型，请先执行框架的同步步骤。
 
 ## 框架前置条件
 
@@ -93,7 +93,7 @@ Astro 和 Svelte 检查器负责类型检查，不生成声明项目。如果某
 | `vue-tsc`      | `vueCompilerOptions` 对象，包括 `{}`；或 `files`、`include` 项以 `.vue` 结尾。                                                                                                                                                                                                        |
 | `svelte-check` | `extends` 项末尾路径段为 `.svelte-kit/tsconfig` 或 `.svelte-kit/tsconfig.json`；或 `files`、`include` 项以 `.svelte` 结尾。                                                                                                                                                           |
 
-如果项目过去依靠组件文件或导入选择框架，可以指定具名检查器，也可以在源配置中添加对应选择器。例如，保留 `src/**/*`，再加上 `src/**/*.vue`，即可表达 Vue 归属并保留项目的其他输入。请安装[框架所需工具](#框架前置条件)；对应框架检查器激活后，其主组件后缀会自动进入默认源码边界，除非你配置了不含 `...` 的 `regions.source.include`。
+如果原先依靠组件文件或导入来选择框架，请指定具名检查器，或在源码配置里添加选择器。例如，保留 `src/**/*` 并加入 `src/**/*.vue`，既表达 Vue 归属，也保留其他输入。记得安装[框架所需依赖](#框架前置条件)。
 
 直接声明 Astro preset 可以让纯 TypeScript 项目使用 `astro`。即使尚无匹配文件，`**/*.vue` 也能选定 `vue-tsc`。选择器必须以完整框架后缀结尾。在 `**/*` 或 `**/*.{ts,vue}` 范围内新增组件、导入组件或安装框架包，均不会改变检查器选择。
 
@@ -141,9 +141,9 @@ export default defineConfig({
 });
 ```
 
-路径和模式相对于 `config.rootDir`。这只排除**自动发现入口**：具名检查器仍可选择该入口，其他已选入口的项目引用也仍可到达它。这不等同于从期望覆盖的源码中排除文件。排除源码文件的方法见[源码边界](./source-boundary.md)。
+路径和模式相对 `config.rootDir`。这里只排除自动发现的入口。具名检查器仍能选中它，其他已选入口也可以通过项目引用到达它。
 
-如果没有其他已选入口覆盖 playground 的源码，`proof:check` 可能报告这些文件未被覆盖。可以为它们选择合适的检查器入口。如果这些文件不应属于本次治理，也可以调整源码范围。调整时还要检查其他已选配置是否仍包含这些文件。
+如果没有入口覆盖这个示例项目，请选择合适的入口，或用 [`proof.allowlist`](./proof-allowlist.md) 说明有意保留的缺口。
 
 ## 为入口指定检查器 {#named-入口约束与-solution-closure}
 
@@ -165,7 +165,7 @@ export default defineConfig({
 
 `apps/web/tsconfig.json` 会按指定的 `vue-tsc` 处理。其他没有被具名规则选中的入口仍由自动发现处理。如果 Web 入口是聚合配置，这项指定也适用于它引用到的所有终端源码配置。
 
-由于 `vue-tsc` 已激活，省略 `regions.source.include` 或其中包含 `...` 时，Limina 会自动将 `**/*.vue` 纳入默认源码边界。它不会改变 `tsconfig` 的文件列表：负责 Vue 的源码配置仍需包含这些组件。如果你只需要收窄到特定目录的 `.vue` 文件，再额外配置 [`regions.source`](./source-boundary.md)。
+显式指定 `vue-tsc` 后，所有激活区域内的 `.vue` 文件都必须获得覆盖。各项目 `tsconfig` 选择的文件仍由项目自身决定。
 
 每个具名检查器都使用相同的字段：
 
@@ -176,7 +176,7 @@ export default defineConfig({
 
 例如，`include: ['apps/*/tsconfig.json']` 可以选择多个应用入口，再用 `exclude: ['apps/playground/tsconfig.json']` 将其中一个从该检查器的范围移除。移除后，这个入口仍可能被自动发现或其他具名规则选中。这与 `auto.exclude` 的作用不同。两种排除方式都不会截断已选入口的有效引用。
 
-要检查点目录中的项目，可以设置 `regions.checkers.tsc.include: ['.tools/**/tsconfig.json']`。这会选中 `.tools/tsconfig.json` 和 `.tools/scripts/tsconfig.json`。要同时选中 `.tools/.cache/tsconfig.json`，需要再写出这条路径。自动发现从各激活包根开始。具名检查器和[源码选择](./source-boundary.md#dot-segments)使用相同的点路径段匹配规则。`include` 中的 `!**/scripts/**` 等反向模式会从正向选择结果中移除匹配项。反向模式和 `exclude` 都能匹配隐藏路径。
+要检查点目录中的项目，可以设置 `regions.checkers.tsc.include: ['.tools/**/tsconfig.json']`。这会选中 `.tools/tsconfig.json` 和 `.tools/scripts/tsconfig.json`。要同时选中 `.tools/.cache/tsconfig.json`，需要再写出这条路径。自动发现从各激活包根开始。检查器模式需要显式写出每层点目录的前导点。选中入口后，[Proof 会清点准入目录中的文件](./source-boundary.md#dot-segments)。`include` 中的 `!**/scripts/**` 等反向模式会从正向选择结果中移除匹配项。反向模式和 `exclude` 都能匹配隐藏路径。
 
 选择器的路径相对于 `config.rootDir`。它们只直接选择默认名称的 `tsconfig.json`，不能直接选择 `tsconfig.lib.json` 或 `tsconfig.test.json` 等其他名称。后者需要由已选入口通过项目引用纳入。对于已激活的外部包，路径可以使用 `../`。选择器不能激活区域或跨越工作区边界。
 
@@ -275,6 +275,6 @@ Limina 从 Svelte 项目所在包解析 `svelte/compiler`、`svelte2tsx` 和 Typ
 
 ## 生成图与生成清单 {#生成图与-manifest}
 
-通常无需手动生成检查器配置：受 Limina 管理的构建、类型检查和流水线会在需要时准备它们。如果需要单独刷新磁盘上的文件，可以在项目中运行 `limina graph prepare`。该命令会生成 `.limina/manifest.json` 和检查器配置。图检查、源码检查与覆盖证明检查只在内存中计算图。
+通常无需手动生成检查器配置：受 Limina 管理的构建、类型检查和流水线会在需要时准备它们。如果需要单独刷新磁盘上的文件，可以在项目中运行 `limina graph prepare`。该命令会生成 `.limina/manifest.json` 和检查器配置。图检查和源码检查在内存中计算图。单独运行覆盖证明检查时，Limina 直接使用源码配置的成员和关联入口，无须准备完整的图。
 
 如果想对照生成配置里的 `references` 和源码导入，参考[查看实际项目引用](../import-resolution-to-declaration-build-graph.md#source)。有计划向用户交付文件时，另看[库文件输出配置](../build-and-package.md#outputs)。

@@ -152,6 +152,17 @@ const findingByCode = {
       targetPackageName: '@example/lib',
     },
   },
+  [LIMINA_CHECK_ISSUE_CODES.sourcePackageSubpathNotExported]: {
+    ...commonFindingFields('Workspace package subpath is not exported'),
+    code: LIMINA_CHECK_ISSUE_CODES.sourcePackageSubpathNotExported,
+    facts: {
+      kind: 'private-workspace-subpath',
+      specifier: '@example/lib/internal',
+      line: 7,
+      subpath: './internal',
+      targetManifestPath: '/repo/packages/lib/package.json',
+    },
+  },
   [LIMINA_CHECK_ISSUE_CODES.sourcePackageImportUnauthorized]: {
     ...commonFindingFields('Bare package import is unauthorized'),
     code: LIMINA_CHECK_ISSUE_CODES.sourcePackageImportUnauthorized,

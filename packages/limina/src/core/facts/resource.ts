@@ -61,8 +61,15 @@ export class ResourceFactCollector {
         ? checkerPreset
         : undefined;
     for (const checkerName of request.checkerNames) {
+      // A tsgo execution can carry the tsc preset. Both use the same host
+      // Compiler API occurrence, including its import/require resolution mode.
+      const canReuse =
+        evidenceChecker !== undefined &&
+        (checkerName === evidenceChecker ||
+          (evidence.context.authority.family === 'typescript' &&
+            (checkerName === 'tsc' || checkerName === 'tsgo')));
       const runtimeEvidence =
-        (checkerName === evidenceChecker ? evidence.runtime : undefined) ??
+        (canReuse ? evidence.runtime : undefined) ??
         typeEvidence.classifyImportRuntime({
           checkerName,
           importRecord,

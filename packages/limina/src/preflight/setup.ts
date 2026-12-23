@@ -79,6 +79,7 @@ export function createAnalysisCache(
         publication:
           options.analysisCache === true ? 'direct' : options.analysisCache,
         force: options.forceAnalysisCache,
+        sourceQueries: options.sourceQueries,
       })
     : undefined;
 }

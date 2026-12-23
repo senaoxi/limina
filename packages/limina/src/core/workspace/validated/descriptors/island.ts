@@ -1,50 +1,21 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
 import { normalizeAbsolutePath } from '#utils/path';
-import type { WorkspacePackage } from '../../actions';
+import { getAncestorDirectories } from '../../lookup/shared';
 import type { CompiledExclusionRule } from '../exclusions';
-import { isInsideOrEqual } from '../shared';
 import type { WorkspacePackageIdentity } from '../types';
-import type { IslandWalkContext, PackageIslandCollection } from './types';
+import type { DirectoryReplay, PackageIslandCollection } from './types';
 import { walkPackageIsland } from './walk';
 
-function findOwnerIdentity(options: {
-  identities: readonly WorkspacePackageIdentity[];
-  owner: WorkspacePackage;
-  ownerRootDir: string;
-}): WorkspacePackageIdentity {
-  const identity = options.identities.find(
-    (candidate) => candidate.package === options.owner,
-  );
-  if (identity !== undefined) return identity;
-  throw new Error(`Missing workspace identity for ${options.ownerRootDir}.`);
-}
-
-function collectChildRoots(options: {
-  activatedPackages: readonly WorkspacePackage[];
-  ownerRootDir: string;
-}): string[] {
-  return options.activatedPackages
-    .map((workspacePackage) =>
-      normalizeAbsolutePath(workspacePackage.directory),
-    )
-    .filter((candidate) => candidate !== options.ownerRootDir)
-    .filter((candidate) => isInsideOrEqual(options.ownerRootDir, candidate));
-}
-
-function collectCanonicalChildRoots(options: {
-  activatedIdentities: readonly WorkspacePackageIdentity[];
-  ownerIdentity: WorkspacePackageIdentity;
-}): Set<string> {
-  return new Set(
-    options.activatedIdentities
-      .map((identity) => identity.canonicalDirectory)
-      .filter(
-        (candidate) => candidate !== options.ownerIdentity.canonicalDirectory,
-      )
-      .filter((candidate) =>
-        isInsideOrEqual(options.ownerIdentity.canonicalDirectory, candidate),
-      ),
-  );
+// Index package cuts once by path depth instead of comparing every pair of
+// packages. Physical descendants can differ from the lexical workspace tree.
+function indexDescendants(roots: readonly string[]): Map<string, Set<string>> {
+  const index = new Map(roots.map((root) => [root, new Set<string>()]));
+  for (const root of roots) {
+    for (const parent of getAncestorDirectories(root)) {
+      if (parent !== root) index.get(parent)?.add(root);
+    }
+  }
+  return index;
 }
 
 function createIslandResult(): PackageIslandCollection {
@@ -53,55 +24,42 @@ function createIslandResult(): PackageIslandCollection {
     descriptors: [],
     extendedScopes: [],
     descriptorStamps: new Map(),
+    sourceCandidates: [],
     workspaceBoundaries: [],
   };
 }
 
-function createWalkContext(options: {
-  activatedIdentities: readonly WorkspacePackageIdentity[];
-  activatedPackages: readonly WorkspacePackage[];
+export async function collectPackageIslands(options: {
+  identities: readonly WorkspacePackageIdentity[];
   config: ResolvedLiminaInputs;
-  owner: WorkspacePackage;
-  ownerIdentity: WorkspacePackageIdentity;
-  ownerRootDir: string;
   rules: readonly CompiledExclusionRule[];
-}): IslandWalkContext {
-  return {
-    canonicalChildRoots: collectCanonicalChildRoots({
-      activatedIdentities: options.activatedIdentities,
-      ownerIdentity: options.ownerIdentity,
+  replay?: DirectoryReplay;
+}): Promise<PackageIslandCollection[]> {
+  const roots = options.identities.map(({ package: owner }) =>
+    normalizeAbsolutePath(owner.directory),
+  );
+  const children = indexDescendants(roots);
+  const canonical = indexDescendants(
+    options.identities.map(({ canonicalDirectory }) => canonicalDirectory),
+  );
+  return Promise.all(
+    options.identities.map(async ({ canonicalDirectory }, index) => {
+      const ownerRootDirectory = roots[index]!;
+      const result = createIslandResult();
+      await walkPackageIsland(
+        {
+          canonicalChildRoots: canonical.get(canonicalDirectory)!,
+          childRoots: children.get(ownerRootDirectory)!,
+          config: options.config,
+          ownerRootDir: ownerRootDirectory,
+          result,
+          rules: options.rules,
+          replay: options.replay,
+        },
+        ownerRootDirectory,
+        true,
+      );
+      return result;
     }),
-    childRoots: collectChildRoots({
-      activatedPackages: options.activatedPackages,
-      ownerRootDir: options.ownerRootDir,
-    }),
-    config: options.config,
-    ownerRootDir: options.ownerRootDir,
-    result: createIslandResult(),
-    rules: options.rules,
-  };
+  );
 }
-
-export async function collectPackageIsland(options: {
-  activatedIdentities: readonly WorkspacePackageIdentity[];
-  activatedPackages: readonly WorkspacePackage[];
-  config: ResolvedLiminaInputs;
-  owner: WorkspacePackage;
-  rules: readonly CompiledExclusionRule[];
-}): Promise<PackageIslandCollection> {
-  const ownerRootDirectory = normalizeAbsolutePath(options.owner.directory);
-  const ownerIdentity = findOwnerIdentity({
-    identities: options.activatedIdentities,
-    owner: options.owner,
-    ownerRootDir: ownerRootDirectory,
-  });
-  const context = createWalkContext({
-    ...options,
-    ownerIdentity,
-    ownerRootDir: ownerRootDirectory,
-  });
-  await walkPackageIsland(context, ownerRootDirectory, true);
-  return context.result;
-}
-
-export type { PackageIslandCollection } from './types';

@@ -1,20 +1,11 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import type { PackageOwner } from '#core/workspace/actions';
 import type { WorkspaceDependencyDeclaration } from '../../../core/packages/authority';
 import {
   createWorkspaceDependencyKey as createPackageDependencyIssueKey,
   createWorkspaceDependencyKey,
 } from '../../../core/packages/dependency-authority';
-import type { WorkspaceLookupIndex } from '../../../core/workspace/lookup';
-import {
-  getPackageOwnerIdentity,
-  type PackageOwnerIdentity,
-  projectToPackageOwnerPath,
-} from '../../../core/workspace/owner-identity';
-import type {
-  ValidatedWorkspaceContext,
-  WorkspaceRegionPathIndex,
-} from '../../../core/workspace/validated-context';
+import { projectToPackageOwnerPath } from '../../../core/workspace/owner-identity';
+import type { WorkspaceRegionPathIndex } from '../../../core/workspace/validated-context';
 import type { CheckCounter } from '../../../execution/stats';
 import {
   createSourceUnusedModuleFinding,
@@ -100,10 +91,6 @@ function indexModuleSet(options: {
   moduleSet: OwnerSourceModuleSet;
   moduleSetByFilePath: Map<string, OwnerSourceModuleSet>;
 }): void {
-  if (!options.moduleSet.checkUnusedFiles) {
-    return;
-  }
-
   for (const filePath of options.moduleSet.files) {
     options.checks.add();
     options.moduleSetByFilePath.set(filePath, options.moduleSet);
@@ -127,49 +114,6 @@ function createModuleSetIndex(options: {
   return index;
 }
 
-interface ResolvedUnusedModuleOwner {
-  owner: PackageOwner;
-  ownerIdentity: PackageOwnerIdentity;
-}
-
-function resolveUnusedModuleOwner(options: {
-  checks: CheckCounter;
-  filePath: string;
-  knipFileReportingOwners?: ReadonlySet<PackageOwnerIdentity>;
-  moduleSetByFilePath: Map<string, OwnerSourceModuleSet>;
-  workspaceContext?: ValidatedWorkspaceContext;
-  workspaceLookup?: WorkspaceLookupIndex;
-}): ResolvedUnusedModuleOwner | null {
-  const moduleSet = options.moduleSetByFilePath.get(options.filePath);
-  if (moduleSet !== undefined) {
-    return {
-      owner: moduleSet.owner,
-      ownerIdentity: moduleSet.ownerIdentity,
-    };
-  }
-  if (
-    options.knipFileReportingOwners === undefined ||
-    options.knipFileReportingOwners.size === 0 ||
-    options.workspaceContext === undefined ||
-    options.workspaceLookup === undefined
-  ) {
-    return null;
-  }
-  const owner = options.workspaceLookup.findOwnerForFile(options.filePath);
-  if (owner === null) {
-    return null;
-  }
-  const ownerIdentity = getPackageOwnerIdentity(
-    options.workspaceContext,
-    owner.directory,
-  );
-  if (!options.knipFileReportingOwners.has(ownerIdentity)) {
-    return null;
-  }
-  options.checks.add();
-  return { owner, ownerIdentity };
-}
-
 function isModuleIssueReported(options: {
   ignoredModuleKeys: Set<string>;
   issueKey: string;
@@ -188,14 +132,11 @@ function addUnusedModuleIfReported(options: {
   filePath: string;
   ignoredModuleKeys: Set<string>;
   issues: SourceCheckIssue[];
-  knipFileReportingOwners?: ReadonlySet<PackageOwnerIdentity>;
   moduleSetByFilePath: Map<string, OwnerSourceModuleSet>;
   reportedKeys: Set<string>;
-  workspaceContext?: ValidatedWorkspaceContext;
-  workspaceLookup?: WorkspaceLookupIndex;
 }): void {
-  const resolvedOwner = resolveUnusedModuleOwner(options);
-  if (resolvedOwner === null) {
+  const resolvedOwner = options.moduleSetByFilePath.get(options.filePath);
+  if (!resolvedOwner) {
     return;
   }
 
@@ -224,13 +165,10 @@ export function addUnusedModuleProblems(options: {
   checks: CheckCounter;
   ignoredModuleKeys: Set<string>;
   issues: SourceCheckIssue[];
-  knipFileReportingOwners?: ReadonlySet<PackageOwnerIdentity>;
   knipIssues: KnipSourceIssues;
   ownerModuleSets: OwnerSourceModuleSet[];
   config: ResolvedLiminaConfig;
   pathIndex: WorkspaceRegionPathIndex;
-  workspaceContext?: ValidatedWorkspaceContext;
-  workspaceLookup?: WorkspaceLookupIndex;
 }): void {
   const moduleSetByFilePath = createModuleSetIndex(options);
   const reportedKeys = new Set<string>();
@@ -248,11 +186,8 @@ export function addUnusedModuleProblems(options: {
       filePath,
       ignoredModuleKeys: options.ignoredModuleKeys,
       issues: options.issues,
-      knipFileReportingOwners: options.knipFileReportingOwners,
       moduleSetByFilePath,
       reportedKeys,
-      workspaceContext: options.workspaceContext,
-      workspaceLookup: options.workspaceLookup,
     });
   }
 }

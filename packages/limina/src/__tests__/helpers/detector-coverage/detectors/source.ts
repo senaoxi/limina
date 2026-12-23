@@ -120,6 +120,17 @@ export const SOURCE_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
       'packages/limina/src/__tests__/source.spec.ts',
     ],
   },
+  [LIMINA_CHECK_ISSUE_CODES.sourcePackageSubpathNotExported]: {
+    kind: 'fixture',
+    producers: [
+      'packages/limina/src/source-check/workspace-exports.ts#addWorkspaceExportProblem',
+    ],
+    task: 'source:check',
+    tests: [
+      'packages/limina/fixtures/detectors/source/package-subpath-not-exported/case.mts',
+      'packages/limina/integration/tests/detector-fixtures.spec.ts',
+    ],
+  },
   [LIMINA_CHECK_ISSUE_CODES.sourceRelativeImportEscapesScope]: {
     kind: 'fixture',
     producers: [
@@ -159,14 +170,15 @@ export const SOURCE_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
     ],
   },
   [LIMINA_CHECK_ISSUE_CODES.sourceTsconfigGovernance]: {
-    kind: 'fixture',
+    kind: 'unit',
+    reason:
+      'Invalid Checker route facts require injected inputs because Core now rejects conflicting direct roots before Source runs.',
     producers: [
       'packages/limina/src/source-check/tsconfig-governance.ts#addTsconfigGovernanceProblems',
       'packages/limina/src/source-check/runner.ts#isRunSourceCheckImpl',
     ],
     task: 'source:check',
     tests: [
-      'packages/limina/fixtures/detectors/source/tsconfig-module-owner-unresolved/case.mts',
       'packages/limina/integration/tests/detector-fixtures.spec.ts',
       'packages/limina/src/__tests__/source-findings.spec.ts',
       'packages/limina/src/__tests__/source.spec.ts',

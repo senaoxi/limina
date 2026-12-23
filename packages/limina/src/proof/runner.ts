@@ -1,10 +1,15 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { randomUUID } from 'node:crypto';
 import { currentProfile } from '../application/analysis/observability';
-import type { ExecutionPhaseItemSnapshot } from '../check-reporting/snapshot';
+import type { GovernanceTaskSummary } from '../daemon/protocol';
+import { reportGovernanceWork } from '../execution/progress';
+import { recordGovernanceDurations } from '../execution/stats';
 import {
-  measureTaskProgress,
-  reportGovernanceWork,
-} from '../execution/progress';
+  type AncestorInput,
+  collectProofInputs,
+  type ProofCoverage,
+  type ProofInputs,
+} from '../governance/proof-inputs';
 import {
   canUseVerdictCache,
   type ProofVerdictCacheData,
@@ -12,405 +17,237 @@ import {
   type VerdictCacheScope,
   writeVerdictCache,
 } from '../governance/verdict-cache';
+import { ProofLogger } from '../logger';
 import {
-  assertGovernanceInputsStable,
   currentDaemonSession,
   getHydratedGraphBinding,
-  governancePublication,
-  readGovernanceFacts,
+  type GovernanceDelivery,
+  requestGovernanceRule,
 } from '../preflight/daemon-bridge';
 import { withPreflight } from '../preflight/resolve';
 import {
   type CaptureTaskReadView,
   withTaskReadView,
 } from '../preflight/task-read-view';
-import {
-  addAllowlistCoverage,
-  addAllowlistFindings,
-  type AllowlistEntry,
-  collectConfiguredAllowlistEntries,
-} from './allowlist';
-import { collectCheckerCoverageTargets } from './checker-targets';
-import { cloneCoverageByFile, type CoverageSource } from './coverage';
-import { collectCoverage } from './coverage-collection';
-import {
-  collectProofProjectConfigFindings,
-  logProofSuccessCounts,
-  proofUnits,
-  runDaemonProofCheck,
-} from './daemon-proof-check';
-import type { ProofFinding } from './findings';
-import {
-  addDuplicateGraphCoverageFindings,
-  collectConfigFileOwners,
-} from './graph-coverage-ownership';
-import { createProofOnDemandCoverageMatcher } from './on-demand-coverage';
-import { proofCacheScope, type ProofPlan, qualifyProof } from './plan';
+import { evaluateAncestors, evaluateCoverage, proofPolicy } from './plan';
 import {
   createProofRunState,
-  hasBlockingProofFindings,
-  isFinishProofPhase,
-  type ProofPhase,
+  isProofSuccessful,
   type ProofRunState,
-  publishProofWarnings,
 } from './run-state';
-import {
-  PROOF_PROGRESS_ITEM_NAMES,
-  type RunProofCheckImplOptions,
-} from './runner-types';
-import {
-  addSourceBoundaryMismatchFindings,
-  addUncoveredSourceFindings,
-} from './source-coverage-findings';
-
-function reportProofSuccess(
-  state: ProofRunState,
-  counts: NonNullable<ProofRunState['coverageCounts']>,
-): void {
-  state.readView?.assertCurrent();
-  logProofSuccessCounts({
-    checkerCount: counts.checkerCoverageCount,
-    config: state.config,
-    dtsConfigCount: state.dtsConfigPaths.length,
-    entryProjectCount: state.entryProjectPaths.length,
-    graphCount: counts.graphCoverageCount,
-    logSuccess: state.options.logSuccess,
-    sourceFileCount: counts.expectedSourceFileCount,
-  });
-  state.options.onStats?.({
-    items: state.checkItems.getItems(),
-    passed: state.checks.value,
-    total: state.checks.value,
-  });
-  state.readView?.assertCurrent();
-}
+import type { RunProofCheckImplOptions } from './runner-types';
 
 export type { RunProofCheckOptions } from './runner-types';
 
-function proofProjectConfigs(state: ProofRunState) {
-  const cache =
-    state.readView?.queries === undefined
-      ? state.preflight.providers.projectConfigs
-      : state.readView.projectConfigs;
-  state.readView?.observeProjectConfigs(cache);
-  return cache;
+type Delivery<T> = GovernanceDelivery<T> | { kind: 'local'; payload: T };
+interface ProofReads {
+  membership?: ProofInputs['membership'];
+  coverage: Delivery<ProofCoverage>;
+  ancestors?: Delivery<readonly AncestorInput[]>;
 }
 
-function addProjectConfigFindings(state: ProofRunState): void {
-  state.checks.add(
-    collectProofProjectConfigFindings({
-      config: state.config,
-      dtsConfigPaths: state.dtsConfigPaths,
-      entryProjectPaths: state.entryProjectPaths,
-      entryRoutes: state.entryRoutes,
-      findings: state.findings,
-      generatedGraph: state.generatedGraph,
-      getProjectConfigCache: () => proofProjectConfigs(state),
-      ordinaryConfigPaths: state.ordinaryConfigPaths,
-      workspaceLookup: state.workspaceLookup,
-    }),
-  );
-}
-
-async function isRunProjectConfigPhase(state: ProofRunState): Promise<boolean> {
-  state.checkItems.start('project routes and configs');
-  addProjectConfigFindings(state);
-  state.checks.add(
-    state.entryProjectPaths.length + state.dtsConfigPaths.length,
-  );
-  state.checkItems.record('project routes and configs', { unit: 'configs' });
-  return isFinishProofPhase(state);
-}
-
-async function isRunCheckerTargetPhase(state: ProofRunState): Promise<boolean> {
-  state.checkItems.start('checker coverage targets');
-  const collection = collectCheckerCoverageTargets(
-    state.config,
-    state.generatedGraph,
-    state.workspaceLookup,
-  );
-
-  state.findings.push(...collection.findings);
-  state.checkerTargets = collection.targets;
-  state.checks.add(collection.targets.length);
-  state.checkItems.record('checker coverage targets', { unit: 'targets' });
-  return isFinishProofPhase(state);
-}
-
-function addCoverageFindings(options: {
-  allowlistEntries: AllowlistEntry[];
-  baseCoverageByFile: Map<string, CoverageSource[]>;
-  coverageByFile: Map<string, CoverageSource[]>;
-  isAllowedOnDemandCoverage: (filePath: string) => boolean;
-  outsideCoverage: Map<string, CoverageSource[]>;
-  sourceFiles: Set<string>;
-  state: ProofRunState;
-}): void {
-  const uncoveredFindings: ProofFinding[] = [];
-
-  addUncoveredSourceFindings({
-    checkerTargets: options.state.checkerTargets,
-    config: options.state.config,
-    coverageByFile: options.coverageByFile,
-    findings: uncoveredFindings,
-    sourceFiles: options.sourceFiles,
-    workspaceLookup: options.state.workspaceLookup,
-  });
-  options.state.findings.unshift(...uncoveredFindings);
-  addDuplicateGraphCoverageFindings({
-    config: options.state.config,
-    findings: options.state.findings,
-    ownersByFile: collectConfigFileOwners({
-      config: options.state.config,
-      generatedGraph: options.state.generatedGraph,
-      graphRoutes: options.state.graphRoutes,
-      isAllowedOnDemandCoverage: options.isAllowedOnDemandCoverage,
-      projectConfigCache: proofProjectConfigs(options.state),
-      sourceFiles: options.sourceFiles,
-      virtualFiles: options.state.generatedGraph.generatedFiles,
-    }),
-    workspaceLookup: options.state.workspaceLookup,
-  });
-  addAllowlistFindings({
-    allowlistEntries: options.allowlistEntries,
-    baseCoverageByFile: options.baseCoverageByFile,
-    config: options.state.config,
-    findings: options.state.findings,
-    sourceFiles: options.sourceFiles,
-  });
-  addSourceBoundaryMismatchFindings({
-    config: options.state.config,
-    findings: options.state.findings,
-    outsideSourceCoverageByFile: options.outsideCoverage,
-    workspaceLookup: options.state.workspaceLookup,
-  });
-}
-
-async function isRunCoveragePhase(state: ProofRunState): Promise<boolean> {
-  const sourceFiles = await state.checkItems.observe(
-    'expected source files',
-    state.ensureExpectedSourceFiles,
-  );
-  state.readView?.observe('expectedSourceFiles', sourceFiles);
-
-  state.checkItems.start('proof allowlist');
-  const allowlist = collectConfiguredAllowlistEntries(state.config);
-  state.findings.push(...allowlist.findings);
-  state.checks.add(allowlist.entries.length);
-  state.checkItems.record('proof allowlist', { unit: 'rules' });
-  state.checkItems.start('source coverage');
-  const workspaceContext = await (
-    state.readView?.queries ?? state.preflight
-  ).ensureWorkspaceValidated();
-  state.readView?.observe('validatedWorkspaceContext', workspaceContext);
-  const onDemandCoverage = createProofOnDemandCoverageMatcher({
-    config: state.config,
-    generatedGraph: state.generatedGraph,
-    workspaceContext,
-    workspaceLookup: state.workspaceLookup,
-  });
-  const outsideCoverage = new Map<string, CoverageSource[]>();
-  const baseCoverageByFile = collectCoverage({
-    checkerTargets: state.checkerTargets,
-    config: state.config,
-    generatedGraph: state.generatedGraph,
-    graphRoutes: state.graphRoutes,
-    isAllowedOnDemandCoverage: onDemandCoverage.isAllowed,
-    outsideSourceCoverageByFile: outsideCoverage,
-    projectConfigCache: proofProjectConfigs(state),
-    sourceFiles,
-    virtualFiles: state.generatedGraph.generatedFiles,
-  });
-  const coverageByFile = cloneCoverageByFile(baseCoverageByFile);
-
-  addAllowlistCoverage({
-    allowlistEntries: allowlist.entries,
-    coverageByFile,
-    sourceFiles,
-  });
-  addCoverageFindings({
-    baseCoverageByFile,
-    coverageByFile,
-    isAllowedOnDemandCoverage: onDemandCoverage.isAllowed,
-    outsideCoverage,
-    allowlistEntries: allowlist.entries,
-    sourceFiles,
-    state,
-  });
-  state.checks.add(sourceFiles.size);
-  state.checkItems.record('source coverage', { unit: 'files' });
-  reportGovernanceWork(state.options, { unit: 'coverage', reused: false });
-
-  if (!(await isFinishProofPhase(state))) {
-    return false;
-  }
-
-  await publishProofWarnings(state);
-  if (getHydratedGraphBinding(state.generatedGraph))
-    await assertGovernanceInputsStable(state.generatedGraph, 'proof');
-  await state.readView?.commitInputs();
-  state.readView?.assertCurrent();
-  state.readView?.compare();
-  const countCoverageType = (type: CoverageSource['type']): number =>
-    coverageByFile
-      .values()
-      .filter((sources) => sources.some((source) => source.type === type))
-      .toArray().length;
-  state.coverageCounts = {
-    checkerCoverageCount: countCoverageType('checker'),
-    expectedSourceFileCount: sourceFiles.size,
-    graphCoverageCount: countCoverageType('graph'),
-  };
-  return true;
-}
-
-const proofPhases: ProofPhase[] = [
-  isRunProjectConfigPhase,
-  isRunCheckerTargetPhase,
-  isRunCoveragePhase,
-];
-
-function proofPhaseChecks(
+async function prepareProof(
   state: ProofRunState,
-): ProofVerdictCacheData['phaseChecks'] | undefined {
-  const totals = new Map<string, number>();
-  for (const item of state.checkItems.getItems()) {
-    if (
-      item.itemKind === 'check' &&
-      item.status === 'passed' &&
-      item.checksTotal !== undefined
-    )
-      totals.set(item.name, item.checksTotal);
-  }
-  const configs = totals.get('project routes and configs');
-  const targets = totals.get('checker coverage targets');
-  const rules = totals.get('proof allowlist');
-  const files = totals.get('source coverage');
-  if (
-    configs === undefined ||
-    targets === undefined ||
-    rules === undefined ||
-    files === undefined
-  )
-    return undefined;
-  return {
-    'project routes and configs': configs,
-    'checker coverage targets': targets,
-    'proof allowlist': rules,
-    'source coverage': files,
-  };
-}
-
-async function isRestoreProof(
-  state: ProofRunState,
-  cached: ProofVerdictCacheData,
-): Promise<boolean> {
-  for (const name of PROOF_PROGRESS_ITEM_NAMES) {
-    if (name === 'expected source files') {
-      const sourceFiles = await state.checkItems.observe(
-        name,
-        state.ensureExpectedSourceFiles,
-      );
-      state.readView?.observe('expectedSourceFiles', sourceFiles);
-      if (sourceFiles.size !== cached.expectedSourceFileCount)
-        throw new Error('Proof source boundary changed. Rerun the command.');
-      continue;
-    }
-    state.checkItems.start(name);
-    state.checks.add(cached.phaseChecks[name]);
-    state.checkItems.record(name, { unit: proofUnits[name] });
-  }
-  if (getHydratedGraphBinding(state.generatedGraph))
-    await assertGovernanceInputsStable(state.generatedGraph, 'proof');
-  await state.readView?.commitInputs();
-  state.readView?.assertCurrent();
-  state.readView?.compare();
-  reportGovernanceWork(state.options, { unit: 'coverage', reused: true });
-  reportProofSuccess(state, cached);
-  return true;
-}
-
-async function resolveProofPlan(
-  state: ProofRunState,
+  policyDigest: string,
   scope: VerdictCacheScope,
-): Promise<ProofPlan> {
-  await readGovernanceFacts(state.generatedGraph, 'proof', []);
-  if (!scope.enabled || state.findings.length > 0)
-    return { mode: 'full', revision: undefined };
-  const previous = readVerdictCache<ProofVerdictCacheData>(scope, 'proof');
-  const qualify = () => qualifyProof(state, scope, previous);
-  return state.readView === undefined
-    ? qualify()
-    : state.readView.runWithInputs(qualify);
-}
-
-async function isExecuteProofPhases(state: ProofRunState): Promise<boolean> {
-  const publication = governancePublication(state.generatedGraph, 'proof');
-  const scope: VerdictCacheScope = {
-    ...proofCacheScope(state.preflight),
-    ...publication,
-    assertCurrent: () => state.readView?.assertCurrent(),
-    beforePublish: async () => {
-      await publication.beforePublish?.();
-      await state.readView?.assertInputsStable();
-    },
-  };
-  const plan = await resolveProofPlan(state, scope);
-  state.readView?.assertCurrent();
-  if (scope.enabled)
-    currentProfile()?.metric(
-      'governance.proof.hit',
-      ['invocation'],
-      'calls',
-      Number(plan.mode === 'reuse'),
-    );
-  try {
-    if (plan.mode === 'reuse') return await isRestoreProof(state, plan.verdict);
-    for (const phase of proofPhases) {
-      if (
-        !(await (state.readView === undefined
-          ? phase(state)
-          : state.readView.runWithInputs(() => phase(state))))
-      )
-        return false;
-    }
-  } catch (error) {
-    return state.checkItems.failActive(error);
-  }
-
-  if (
-    plan.digest !== undefined &&
-    state.coverageCounts !== undefined &&
-    state.findings.length === 0
-  ) {
-    const phaseChecks = proofPhaseChecks(state);
-    if (phaseChecks !== undefined)
-      await writeVerdictCache<ProofVerdictCacheData>(scope, 'proof', {
-        ...state.coverageCounts,
-        checks: state.checks.value,
-        digest: plan.digest,
-        dtsConfigCount: state.dtsConfigPaths.length,
-        entryProjectCount: state.entryProjectPaths.length,
-        findings: [],
-        phaseChecks,
+  canUseDaemon: boolean,
+  previous: ProofVerdictCacheData | undefined,
+): Promise<ProofReads> {
+  const { config, options, preflight, readView } = state;
+  const graph = preflight.getMaterializedGraph();
+  const isEnabled = config.proof?.requireAncestorEntry === true;
+  if (canUseDaemon) {
+    const common = {
+      cache: scope.enabled,
+      checkId: randomUUID(),
+      taskId: 'proof:check' as const,
+      snapshotId: graph && getHydratedGraphBinding(graph)?.snapshotId,
+    };
+    const coverage = await requestGovernanceRule<ProofCoverage>({
+      ...common,
+      subtaskId: 'proof:source-coverage',
+      policyDigest,
+    });
+    if (coverage) {
+      if (!isEnabled) return { coverage };
+      const ancestors = await requestGovernanceRule<readonly AncestorInput[]>({
+        ...common,
+        subtaskId: 'proof:ancestor-entry',
       });
+      if (ancestors) return { coverage, ancestors };
+    }
   }
-  // onStats is the end of the task. A later workspace edit belongs to the
-  // independent analysis publication barrier, even on a cold Proof run.
-  if (state.coverageCounts) reportProofSuccess(state, state.coverageCounts);
-  return true;
+  const reads = readView?.queries ?? preflight;
+  const load = async (): Promise<ProofInputs> =>
+    collectProofInputs(
+      config,
+      reads,
+      graph ??
+        (preflight.isUsingCustomProviders && options.generatedGraphProvider
+          ? await reads.ensureGeneratedGraph()
+          : undefined),
+      readView,
+      previous?.membership,
+      scope.enabled ? 'prior-disk' : undefined,
+    );
+  const inputs = await (readView ? readView.runWithInputs(load) : load());
+  for (const [key, value] of Object.entries(inputs.changes))
+    currentProfile()?.metric(
+      `governance.proof.membership.${key}`,
+      ['invocation'],
+      'items',
+      value,
+    );
+  return {
+    membership: inputs.membership,
+    coverage: { kind: 'local', payload: inputs.coverage },
+    ancestors: isEnabled
+      ? { kind: 'local', payload: inputs.ancestors }
+      : undefined,
+  };
 }
 
-function isUsingCustomProofProviders(
-  options: RunProofCheckImplOptions,
-): boolean {
-  const preflight = options.preflight;
-  return (
-    preflight === undefined ||
+async function isReportAccepted(
+  delivery: Delivery<unknown>,
+  summary: GovernanceTaskSummary,
+  isPassed: boolean,
+) {
+  if (delivery.kind !== 'execute') return true;
+  return delivery.report(
+    isPassed ? { status: 'ok', summary } : { status: 'error' },
+  );
+}
+
+async function isProofValid(state: ProofRunState): Promise<boolean> {
+  const { config, options, preflight, checks, checkItems, readView } = state;
+  const session = currentDaemonSession();
+  const isCustom =
     preflight.isUsingCustomProviders ||
     (options.providers !== undefined &&
-      options.providers !== preflight.providers)
+      options.providers !== preflight.providers);
+  const canUseDaemon =
+    !isCustom &&
+    session !== undefined &&
+    !session.client.isClosed &&
+    session.config.configPath === config.configPath;
+  const scope: VerdictCacheScope = {
+    config,
+    enabled: canUseVerdictCache({
+      config,
+      force: preflight.isForcedAnalysis || session?.force,
+      hasCustomMocks: isCustom,
+    }),
+    namespace: preflight.artifactNamespace,
+    pending: canUseDaemon ? session.completion?.verdicts : undefined,
+    assertCurrent: () => readView?.assertCurrent(),
+    beforePublish: canUseDaemon
+      ? undefined
+      : () => readView?.assertInputsStable() ?? Promise.resolve(),
+  };
+  const policy = proofPolicy(config);
+  const previous = canUseDaemon
+    ? undefined
+    : readVerdictCache<ProofVerdictCacheData>(scope, 'proof');
+  const reads = await checkItems.observe('prepare proof inputs', () =>
+    prepareProof(state, policy, scope, canUseDaemon, previous),
   );
+  const { coverage, ancestors } = reads;
+  const cached = canUseDaemon
+    ? coverage.kind === 'skip' && (!ancestors || ancestors.kind === 'skip')
+      ? undefined
+      : readVerdictCache<ProofVerdictCacheData>(scope, 'proof')
+    : previous;
+  checkItems.start('source coverage');
+  let covered = cached?.coverage;
+  let count: number;
+  let checkerCount: number;
+  let isReused = true;
+  if (coverage.kind === 'skip') {
+    count = coverage.summary.checks;
+    checkerCount = coverage.summary.counts!.checkerCoverageCount!;
+  } else {
+    const input = coverage.payload;
+    count = input.files;
+    checkerCount = count - input.gaps.length;
+    covered = evaluateCoverage(state, input, policy, cached?.coverage);
+    isReused =
+      covered.digest !== undefined &&
+      covered.digest === cached?.coverage?.digest &&
+      policy === cached.coverage.policy;
+  }
+  checks.add(count);
+  checkItems.record('source coverage', { unit: 'files' });
+  reportGovernanceWork(options, { unit: 'coverage', reused: isReused });
+  currentProfile()?.metric(
+    'governance.proof.coverage.reused',
+    ['invocation'],
+    'calls',
+    Number(isReused),
+  );
+  const isCoveragePassed = state.findings.length === 0;
+  let entries = cached?.ancestors ?? {};
+  let entryChecks = 0;
+  if (ancestors) {
+    checkItems.start('entry ancestry');
+    if (ancestors.kind === 'skip') entryChecks = ancestors.summary.checks;
+    else {
+      entries = evaluateAncestors(state, ancestors.payload, cached?.ancestors);
+      entryChecks = ancestors.payload.length;
+    }
+    checks.add(entryChecks);
+    checkItems.record('entry ancestry', { unit: 'configs' });
+  } else checkItems.skip('entry ancestry', 'Disabled', { unit: 'configs' });
+  await readView?.commitInputs();
+  readView?.assertCurrent();
+  let isAccepted = await isReportAccepted(
+    coverage,
+    { checks: count, counts: { checkerCoverageCount: checkerCount } },
+    isCoveragePassed,
+  );
+  if (ancestors)
+    isAccepted =
+      (await isReportAccepted(
+        ancestors,
+        { checks: entryChecks },
+        Object.keys(entries).length === entryChecks,
+      )) && isAccepted;
+  // Membership is factual even when policy fails. Keep only allowed paths
+  // and passing ancestors. Recreate every outstanding finding on the next run.
+  if (
+    isAccepted &&
+    (coverage.kind !== 'skip' || ancestors?.kind === 'execute')
+  ) {
+    await writeVerdictCache<ProofVerdictCacheData>(scope, 'proof', {
+      membership: reads.membership ?? cached?.membership,
+      coverage: covered,
+      ancestors: entries,
+    });
+  }
+  recordGovernanceDurations('proof', checkItems);
+  currentProfile()?.metric(
+    'governance.proof.checks',
+    ['invocation'],
+    'items',
+    checks.value,
+  );
+  currentProfile()?.metric(
+    'governance.proof.required',
+    ['invocation'],
+    'items',
+    count,
+  );
+  currentProfile()?.metric(
+    'governance.proof.covered',
+    ['invocation'],
+    'items',
+    checkerCount,
+  );
+  const isPassed = await isProofSuccessful(state);
+  if (isPassed && options.logSuccess !== false)
+    ProofLogger.success(
+      `Checker inputs cover ${checkerCount} of ${count} required files. Allowed ${count - checkerCount} uncovered files.`,
+    );
+  return isPassed;
 }
 
 export async function isRunProofCheckImpl(
@@ -418,55 +255,13 @@ export async function isRunProofCheckImpl(
   options: RunProofCheckImplOptions = {},
   capture?: CaptureTaskReadView,
 ): Promise<boolean> {
-  return withPreflight(config, options, undefined, (preflight) => {
-    const isRunProof = async (borrow?: CaptureTaskReadView) => {
-      const scoped = { ...options, preflight };
-      const session = currentDaemonSession();
-      const isDaemonEligible =
-        session !== undefined &&
-        !session.client.isClosed &&
-        session.config.configPath === config.configPath &&
-        !isUsingCustomProofProviders(scoped);
-      if (isDaemonEligible) {
-        const canCache = canUseVerdictCache({
-          config,
-          force: preflight.isForcedAnalysis || session.force,
-          hasCustomMocks: false,
-        });
-        const readView = borrow?.(preflight);
-        const scope: VerdictCacheScope = {
-          pending: session.completion?.verdicts,
-          config,
-          enabled: canCache,
-          namespace: preflight.artifactNamespace,
-          assertCurrent: () => readView?.assertCurrent(),
-        };
-        const outcome = await runDaemonProofCheck({
-          config,
-          preflight,
-          readView,
-          runOptions: scoped,
-          scope,
-        });
-        if (outcome !== undefined) return outcome;
-      }
-      let preparePhase: ExecutionPhaseItemSnapshot | undefined;
-      const state = await measureTaskProgress(
-        options.progress,
-        'prepare proof inputs',
-        () => createProofRunState(config, scoped, borrow),
-        (prepared) => !hasBlockingProofFindings(prepared),
-        (phase) => {
-          preparePhase = phase;
-        },
+  return withPreflight(config, options, 'proof:check', (preflight) => {
+    const run = (borrow?: CaptureTaskReadView) =>
+      isProofValid(
+        createProofRunState(config, options, preflight, borrow?.(preflight)),
       );
-      if (preparePhase !== undefined) {
-        state.checkItems.recordPhase(preparePhase);
-      }
-      return isExecuteProofPhases(state);
-    };
     return capture === undefined
-      ? withTaskReadView('proof', isRunProof)
-      : isRunProof(capture);
+      ? withTaskReadView('proof', run)
+      : run(capture);
   });
 }

@@ -1,26 +1,29 @@
-import { readJsonConfig } from '#core/tsconfig/actions';
-import {
-  compareCodeUnits,
-  uniqueCodeUnitSortedStrings as uniqueSortedStrings,
-} from '#utils/collections';
+import { compareCodeUnits } from '#utils/collections';
 import {
   isInsideNodeModules,
   isPathInsideDirectory,
   normalizeAbsolutePath,
 } from '#utils/path';
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readdirSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, statSync } from 'node:fs';
 import path from 'pathe';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { prepareSourceProjectEntries } from '../core/facts/source-projects';
 import { createUnitByProjectPath } from '../core/project-dependencies/project-alignment';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
+import { getPackageOwnerIdentity } from '../core/workspace/owner-identity';
 import type { WorkspaceRegionPathIndex } from '../core/workspace/validated-context';
 import {
   computeWorkspaceDigest,
   hashGovernanceInput,
+  packageScopeVersion,
 } from '../governance/digests';
+import { projectKnipOwner } from '../governance/knip-members';
+import {
+  collectProofInputs,
+  type ProofInputs,
+} from '../governance/proof-inputs';
 import {
   sourceImportDigest,
   type SourceImportInput,
@@ -30,20 +33,23 @@ import {
   createGeneratedGraphPathAliases,
   sourceConfigPaths,
 } from '../governance/source-inputs';
+import { createSourcePackageReads } from '../governance/source-package-reads';
 import type { GovernanceInput } from '../governance/subscriptions';
-import { collectProofCoverageData } from '../proof/daemon-proof-check';
-import { collectTsconfigOverlap } from '../source-check/governance-overlap-findings';
+import type { LiminaPreflightManager } from '../preflight';
+import {
+  knipPackageVersion,
+  observeKnipMembers,
+} from '../source-check/knip/member-evidence';
 import { getRootKnipConfigPath } from '../source-check/knip/root-config';
 import { collectKnipConfigClosure } from '../source-check/knip/routing';
 import { collectOwnerSourceModuleSets } from '../source-check/knip/unused';
-import { collectSourceProjectOwners } from '../source-check/source-projects';
+import { sourceOwnershipInput } from '../source-check/source-projects';
 import type { SourceProjectEntry } from '../source-check/source-types';
 import { collectTsconfigGovernance } from '../source-check/tsconfig-governance-collection';
 import type { ComputedSnapshot } from './compute-service';
 import type { PrepareResponse } from './compute-snapshot';
 import type { FactMetrics } from './fact-manifest';
 import type {
-  DerivedReferenceGraphData,
   SourceImportPolicyData,
   SourceKnipPlanData,
   SourceProjectManifestEntry,
@@ -177,7 +183,9 @@ export function statStamp(filePath: string, previous?: string): string {
       const real = statSync(filePath, { bigint: true });
       return `l:${stat.dev}:${stat.ino}:${stat.mtimeNs}:${real.dev}:${real.ino}:${real.size}:${real.mtimeNs}:${real.ctimeNs}`;
     }
-    return `f:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    return stat.isFile() && previous?.startsWith('b:')
+      ? `b:${stat.dev}:${stat.ino}`
+      : `f:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
   } catch {
     return 'missing';
   }
@@ -190,9 +198,12 @@ export function captureStamps(
   const stamps = new Map<string, string>();
   for (const file of files) {
     const normalized = normalizeAbsolutePath(file);
-    if (!stamps.has(normalized)) {
-      stamps.set(normalized, statStamp(normalized, previous?.get(normalized)));
-    }
+    if (stamps.has(normalized)) continue;
+    const prior = previous?.get(normalized);
+    stamps.set(
+      normalized,
+      statStamp(normalized, prior?.startsWith('d:') ? prior : undefined),
+    );
   }
   return stamps;
 }
@@ -238,7 +249,7 @@ export function areStampsCurrent(
       if (!isDirectoryStampCurrent(file, expected, stamps)) return false;
       continue;
     }
-    const current = statStamp(file);
+    const current = statStamp(file, expected);
     if (current === expected) continue;
     if (
       !expected.startsWith('f:') ||
@@ -280,74 +291,83 @@ function addFilteredPath(target: Set<string>, rawPath: string): void {
 }
 
 export async function buildProofCoverageEntry(options: {
-  readonly allowlistPaths: readonly string[];
-  readonly activeSnapshot: ComputedSnapshot;
-  readonly baseObservedPaths: ReadonlySet<string>;
+  readonly preflight: LiminaPreflightManager;
   readonly root: string;
-  readonly workspaceLookup: WorkspaceLookupIndex;
+  readonly snapshot?: ComputedSnapshot;
+  readonly previous?: ReadonlyMap<string, string>;
+  readonly baseline?: ProofInputs['membership'];
+  readonly canReuseConfigReads?: boolean;
 }): Promise<{
-  readonly allowlistPaths: readonly string[];
+  readonly membership: ProofInputs['membership'];
+  readonly changes: ProofInputs['changes'];
   readonly slices: GovernanceInput[];
   readonly stamps: Map<string, string>;
 }> {
-  const { activeSnapshot, baseObservedPaths, root, workspaceLookup } = options;
-  const { config, graph, preflight, workspaceContext } = activeSnapshot;
-  if (graph.purpose !== 'complete') {
-    throw new Error('Proof coverage requires a complete prepared graph.');
+  const { preflight, root, snapshot } = options;
+  const inputs = new EpochInputs(preflight.getAnalysisCache()?.cache.inputs);
+  const graph =
+    snapshot?.graph.purpose === 'complete' ? snapshot.graph : undefined;
+  const { coverage, ancestors, membership, changes } = await inputs.collect(
+    () =>
+      collectProofInputs(
+        preflight.config,
+        preflight,
+        graph,
+        undefined,
+        options.baseline,
+        options.canReuseConfigReads ? 'invocation-memory' : undefined,
+      ),
+  );
+  const context = await preflight.ensureWorkspaceValidated();
+  const observed = new Set([
+    root,
+    preflight.config.configPath,
+    ...context.sourceConfigPaths,
+  ]);
+  // Stamp the visited directories, including empty ones. A path missing from
+  // all Checker roots can appear in any of them, even without a watch event.
+  const descriptors = context.descriptorStamps?.keys() ?? [];
+  for (const file of descriptors) addFilteredPath(observed, file);
+  for (const file of inputs.paths)
+    if (!isTransientLiminaPath(file)) observed.add(file);
+  for (const candidate of context.descriptorCandidates)
+    observed.add(candidate.path);
+  const stamps = captureStamps(
+    addObservedParentDirectories(observed, root),
+    options.previous,
+  );
+  // Direct membership does not consume source text. Retain inode checks
+  // (including atomic replacement) without invalidating on an in-place edit.
+  for (const [file, identity] of inputs.bindingOnlyFiles()) {
+    if (
+      Object.hasOwn(membership.counts, file) &&
+      stamps.get(file)?.startsWith(`f:${identity}:`)
+    )
+      stamps.set(file, `b:${identity}`);
   }
-  const allowlistPaths = uniqueSortedStrings(options.allowlistPaths);
-  const extraInputs =
-    activeSnapshot.graphRoutes === undefined ||
-    activeSnapshot.entryRoutes === undefined ||
-    activeSnapshot.expectedSourceFiles === undefined
-      ? new EpochInputs(preflight.getAnalysisCache()?.cache.inputs)
-      : undefined;
-  const loadRoutes = async () => {
-    const [graphCollection, entryCollection, expected] = await Promise.all([
-      activeSnapshot.graphRoutes ?? preflight.ensureGraphProjectRoutes(),
-      activeSnapshot.entryRoutes ?? preflight.ensureCheckerEntryProjectRoutes(),
-      activeSnapshot.expectedSourceFiles === undefined
-        ? (async () =>
-            [...(await preflight.ensureExpectedSourceFiles())].sort(
-              compareCodeUnits,
-            ))()
-        : Promise.resolve(activeSnapshot.expectedSourceFiles),
-    ]);
-    return { entryCollection, expected, graphCollection };
-  };
-  const { entryCollection, expected, graphCollection } =
-    extraInputs === undefined
-      ? await loadRoutes()
-      : await extraInputs.collect(loadRoutes);
-
-  const slices = collectProofCoverageData({
-    allowlistPaths,
-    config,
-    entryCollection,
-    expectedSourceFiles: expected,
-    generatedGraph: graph,
-    graphCollection,
-    projectConfigCache: preflight.providers.projectConfigs,
-    workspaceContext,
-    workspaceLookup,
-  });
-
-  const observed = new Set(baseObservedPaths);
-  addFilteredPath(observed, root);
-  for (const file of expected) addFilteredPath(observed, file);
-  for (const file of allowlistPaths) addFilteredPath(observed, file);
-  if (activeSnapshot.proofInputs !== undefined) {
-    for (const file of activeSnapshot.proofInputs.paths) {
-      addFilteredPath(observed, file);
-    }
-  }
-  if (extraInputs !== undefined) {
-    for (const file of extraInputs.paths) addFilteredPath(observed, file);
-  }
+  await inputs.assertStable();
   return {
-    allowlistPaths,
-    slices,
-    stamps: captureStamps(addObservedParentDirectories(observed, root)),
+    stamps,
+    membership,
+    changes,
+    slices: [
+      {
+        kind: 'proof-coverage',
+        payload: coverage,
+        dataVersion: hashGovernanceInput(coverage),
+      },
+      {
+        kind: 'proof-ancestor-entry',
+        payload: ancestors,
+        dataVersion: hashGovernanceInput(
+          ancestors.map(({ configPath, commonDirectory, entries }) => [
+            configPath,
+            commonDirectory,
+            entries,
+          ]),
+        ),
+      },
+    ],
   };
 }
 
@@ -357,6 +377,8 @@ export interface SourceDirectory {
 }
 
 export interface SourcePreparation {
+  readonly workspaceVersion: string;
+  readonly packageVersion: ReturnType<typeof createSourcePackageReads>;
   readonly snapshot: ComputedSnapshot;
   readonly entries: readonly SourceProjectEntry[];
   readonly inputs: EpochInputs;
@@ -365,7 +387,7 @@ export interface SourcePreparation {
 export async function buildSourceDirectory(options: {
   readonly activeSnapshot: ComputedSnapshot;
   readonly baseObservedPaths: ReadonlySet<string>;
-  readonly derived: DerivedReferenceGraphData;
+  readonly diagnostics: SourceRoutesData['diagnostics'];
   readonly graphVersion: number;
   readonly graphRoute: NonNullable<PrepareResponse['graphRoute']>;
   readonly root: string;
@@ -380,7 +402,7 @@ export async function buildSourceDirectory(options: {
   const {
     activeSnapshot: snapshot,
     baseObservedPaths,
-    derived,
+    diagnostics,
     graphVersion,
     graphRoute,
     root,
@@ -395,8 +417,8 @@ export async function buildSourceDirectory(options: {
     workspaceContext,
     workspacePackages,
   } = snapshot;
-  if (graph.purpose !== 'complete')
-    throw new Error('Source requires a complete graph.');
+  if (graph.purpose === 'producer-build')
+    throw new Error('A producer plan cannot provide Source inputs.');
   const inputs = new EpochInputs(preflight.getAnalysisCache()?.cache.inputs);
   const entries = await inputs.run(() =>
     prepareSourceProjectEntries({
@@ -417,9 +439,8 @@ export async function buildSourceDirectory(options: {
     workspaceLookup,
   };
   const collection = collectTsconfigGovernance(scopeOptions);
-  const overlap = collectTsconfigOverlap({ ...scopeOptions, ...collection });
   const routes: SourceRoutesData = {
-    diagnostics: derived.routeDiagnostics ?? [],
+    diagnostics,
     projectCount: graphRoute.projectExtensionsByPath.size,
   };
   const slices: GovernanceInput[] = [
@@ -428,37 +449,35 @@ export async function buildSourceDirectory(options: {
       dataVersion: hashGovernanceInput(routes),
       payload: routes,
     },
-    {
-      kind: 'source-tsconfig-overlap',
-      dataVersion: hashGovernanceInput(overlap),
-      payload: overlap,
-    },
   ];
   for (const scope of collection.scopes) {
     slices.push({
       kind: 'source-tsconfig-scope',
       target: scope.configPath,
       payload: scope,
-      dataVersion: hashGovernanceInput([
-        collection.context,
-        readJsonConfig(config, scope.configPath),
-        scope,
-      ]),
+      dataVersion: hashGovernanceInput(scope),
     });
   }
   const policyInputs: SourceImportPolicyData = {
     pathAliases: createGeneratedGraphPathAliases(graph),
-    solutionConfigPaths: derived.solutionNodes ?? [],
+    solutionConfigPaths: graph.ownershipPlan.solutions
+      .keys()
+      .map(normalizeAbsolutePath)
+      .toArray()
+      .sort(compareCodeUnits),
     sourceConfigPaths: graph.ownershipPlan.typeConfigs.keys().toArray(),
     packageOwners,
     workspaceContext,
     workspacePackages,
   };
+  const workspaceVersion = await inputs.run(() =>
+    computeWorkspaceDigest(snapshot),
+  );
   const { policy, imports, contexts } = computeSourceImportPolicyDigests({
     config,
     ...policyInputs,
     entries,
-    workspaceDigest: computeWorkspaceDigest(snapshot),
+    scopeVersion: packageScopeVersion(workspaceContext),
   });
   slices.push({
     kind: 'source-import-policy',
@@ -471,12 +490,13 @@ export async function buildSourceDirectory(options: {
   for (const file of configPaths) addFilteredPath(observed, file);
   for (const file of inputs.paths) addFilteredPath(observed, file);
   const units = createUnitByProjectPath(graph);
+  const governed = new Set(configPaths);
   const byTarget = new Map<string, SourceProjectManifestEntry>();
   for (const entry of entries) {
-    const { project, companionFileNames, fileNames, checkerNames } = entry;
+    const { project, fileNames, checkerNames, companionFileNames } = entry;
     const { configPath, resolverConfigPath } = project;
     const target = units.get(configPath)?.configPath ?? resolverConfigPath;
-    if (!Object.hasOwn(derived.nodeCheckers, target) || byTarget.has(target)) {
+    if (!governed.has(target) || byTarget.has(target)) {
       throw new Error(`Invalid or ambiguous source graph node ${target}.`);
     }
     const context = { checkerNames, configPath, resolverConfigPath };
@@ -486,12 +506,8 @@ export async function buildSourceDirectory(options: {
       target,
       policyDigest: imports.get(configPath)!,
     });
-    const hasCompanion = existsSync(resolverConfigPath);
-    const owners = collectSourceProjectOwners(
-      config,
-      entry,
-      workspaceLookup,
-      hasCompanion,
+    const { owners, digest } = inputs.run(() =>
+      sourceOwnershipInput(config, entry, workspaceLookup),
     );
     slices.push(
       { kind: 'source-project-context', target, dataVersion: contextVersion },
@@ -499,13 +515,7 @@ export async function buildSourceDirectory(options: {
         kind: 'source-project-ownership',
         target,
         payload: owners,
-        dataVersion: hashGovernanceInput([
-          context,
-          hasCompanion,
-          project.ownedFileNames,
-          companionFileNames,
-          owners,
-        ]),
+        dataVersion: digest,
       },
     );
     addFilteredPath(observed, configPath);
@@ -520,7 +530,17 @@ export async function buildSourceDirectory(options: {
   };
   return {
     directory: { manifest, byTarget },
-    preparation: { snapshot, entries, inputs },
+    preparation: {
+      snapshot,
+      entries,
+      inputs,
+      workspaceVersion,
+      packageVersion: createSourcePackageReads({
+        root: config.rootDir,
+        packages: workspacePackages,
+        lookup: workspaceLookup,
+      }),
+    },
     slices,
     stamps: captureStamps(addObservedParentDirectories(observed, root)),
   };
@@ -613,6 +633,7 @@ export async function buildSourceKnipPlanEntry(options: {
   readonly workspacePathIndex: WorkspaceRegionPathIndex;
 }): Promise<{
   readonly payload: SourceKnipPlanData;
+  readonly packageVersions: ReadonlyMap<string, string>;
   readonly stamps: Map<string, string>;
 }> {
   const {
@@ -631,8 +652,8 @@ export async function buildSourceKnipPlanEntry(options: {
     workspaceDependencyDeclarations,
     workspacePackages,
   } = activeSnapshot;
-  if (graph.purpose !== 'complete') {
-    throw new Error('Source Knip plan requires a complete graph.');
+  if (graph.purpose === 'producer-build') {
+    throw new Error('A producer plan cannot provide a Source Knip plan.');
   }
   const sourceProjectEntries =
     options.entries ??
@@ -664,8 +685,26 @@ export async function buildSourceKnipPlanEntry(options: {
     }
   }
 
-  // External plugins can read additional workspace files. The client runs
-  // Knip on every check. Only retain the inputs needed to reuse its plan.
+  const evidence = observeKnipMembers(
+    config,
+    sourceProjectEntries,
+    graph,
+    preflight.getAnalysisCache()?.cache.inputs,
+  );
+  const byOwner = Map.groupBy(ownerModuleSets, (set) => set.ownerIdentity);
+  const packageVersions = new Map<string, string>();
+  for (const package_ of workspacePackages) {
+    const target = getPackageOwnerIdentity(
+      workspaceContext,
+      package_.directory,
+    );
+    packageVersions.set(
+      target,
+      knipPackageVersion(target, byOwner.get(target) ?? [], evidence),
+    );
+  }
+  // The client qualifies the effective Knip configuration, plugin and tool inputs.
+
   const observed = new Set(baseObservedPaths);
   addFilteredPath(observed, root);
   addFilteredPath(observed, config.governanceRoot.rootDir);
@@ -694,11 +733,13 @@ export async function buildSourceKnipPlanEntry(options: {
       generatedFiles: generatedFilesSlice,
       generatedKnipConfigs,
       generatedKnipDiagnostics,
-      ownerModuleSets,
+      ownerModuleSets: ownerModuleSets.map(projectKnipOwner),
+      evidence,
       workspaceContext,
       workspaceDependencyDeclarations,
       workspacePackages,
     },
+    packageVersions,
     stamps: captureStamps(addObservedParentDirectories(observed, root)),
   };
 }

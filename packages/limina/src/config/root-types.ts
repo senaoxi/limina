@@ -4,7 +4,7 @@ import type { GraphConfig, ProofConfig } from './graph-proof-types';
 import type { PackageConfig } from './package-types';
 import type { CheckerConfigMode, PipelineStep } from './pipeline-checker-types';
 import type { ReleaseConfig } from './release-types';
-import type { SourceBoundaryConfig, SourceCheckConfig } from './source-types';
+import type { SourceCheckConfig } from './source-types';
 
 export type RegionExcludeKind =
   | 'package-scope'
@@ -35,10 +35,6 @@ export interface RegionsConfig {
   */
   scope?: RegionScopeConfig;
   /**
-  Select source files that require coverage inside active regions.
-  */
-  source?: SourceBoundaryConfig;
-  /**
   Select checker entries and assign ownership.
   */
   checkers?: CheckerConfigMode;
@@ -55,7 +51,7 @@ export interface LiminaConfig {
   */
   source?: SourceCheckConfig;
   /**
-  Coverage exceptions; omitted proof or allowlist: [] grants no exceptions.
+  Optional Checker coverage exceptions and entry ancestry checks.
   */
   proof?: ProofConfig;
   package?: PackageConfig;

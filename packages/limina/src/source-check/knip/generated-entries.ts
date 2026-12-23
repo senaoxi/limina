@@ -262,6 +262,18 @@ export function collectGeneratedArtifactSourceEntryPatterns(options: {
       sourceFiles,
     }),
   );
+  for (const project of options.moduleSet.projects) {
+    if (!project.outDir || !project.rootDir) continue;
+    const members = project.members.filter((file) => sourceFiles.has(file));
+    patterns.push(
+      ...collectProjectEntryPatterns({
+        directories: { outDir: project.outDir, rootDir: project.rootDir },
+        moduleSet: options.moduleSet,
+        entryTargets,
+        sourceFiles: new Set(members),
+      }),
+    );
+  }
   return [...new Set(patterns)].sort(
     (left, right) => Number(left > right) - Number(left < right),
   );

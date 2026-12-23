@@ -10,16 +10,7 @@ import {
   collectValidatedWorkspaceContext,
   type ValidatedWorkspaceContext,
 } from '../workspace/validated-context';
-import { descriptorStamp } from '../workspace/validated/descriptor-stamp';
-
-function areDescriptorStampsCurrent(
-  stamps: ReadonlyMap<string, string | undefined>,
-): boolean {
-  for (const [file, stamp] of stamps) {
-    if (stamp === undefined || descriptorStamp(file) !== stamp) return false;
-  }
-  return true;
-}
+import { areDescriptorStampsCurrent } from '../workspace/validated/source-inventory';
 
 export async function getBuildGraphWorkspace(options: {
   config: ResolvedLiminaInputs;

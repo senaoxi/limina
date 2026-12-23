@@ -1229,6 +1229,7 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
           {
             path: '../../../tsconfig/checkers/tsc/outputs/solutions/packages/pkg/tsconfig.output.json',
           },
+          { path: '../../../../packages/pkg/tsconfig.lib.json' },
         ]);
         expect(result.manifest.knip.packages).toEqual([
           {
@@ -1238,6 +1239,7 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
             packageName: '@example/pkg',
             references: [
               '.limina/tsconfig/checkers/tsc/outputs/solutions/packages/pkg/tsconfig.output.json',
+              'packages/pkg/tsconfig.lib.json',
             ],
             scripts: [
               {
@@ -1273,6 +1275,7 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
           expect.objectContaining({
             references: [
               '.limina/tsconfig/checkers/tsc/outputs/solutions/packages/pkg/tsconfig.output.json',
+              'packages/pkg/tsconfig.lib.json',
             ],
             scripts: [
               {

@@ -204,19 +204,6 @@ export type SourceTsconfigGovernanceFacts =
         | 'declaration leaf'
         | 'governed source'
         | 'typecheck companion';
-    }
-  | {
-      readonly candidateConfigPaths: readonly string[];
-      readonly filePath: string;
-      readonly kind: 'module-owner-unresolved';
-      readonly matchedConfigPaths: readonly string[];
-      readonly resolverConfigPath?: string;
-      readonly status: 'missing' | 'multiple' | 'unmatched';
-    }
-  | {
-      readonly configPaths: readonly string[];
-      readonly filePath: string;
-      readonly kind: 'multiple-governance-units';
     };
 
 export interface SourceUnusedModuleFacts {

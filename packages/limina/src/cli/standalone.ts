@@ -25,7 +25,7 @@ import {
   createTaskProgressReporter,
   type TaskProgressReporter,
 } from '../execution/progress';
-import { runObservedTask } from '../execution/task-observers';
+import { firstIssueDetail, runObservedTask } from '../execution/task-observers';
 import { formatErrorMessage, withDeferredCommandReports } from '../logger';
 import { LiminaPreflightManager } from '../preflight';
 import {
@@ -160,6 +160,10 @@ async function isExecuteStandaloneCommand(
     const preflight = new LiminaPreflightManager({
       config,
       ...(analysisCache && { analysisCache }),
+      ...(domain === 'source' && {
+        sourceQueries: 'standalone' as const,
+        sourceOnly: true,
+      }),
       ...(analysisCache !== false &&
         domain !== 'package' &&
         domain !== 'release' && {
@@ -195,6 +199,10 @@ async function isExecuteStandaloneCommand(
         report: { command, verbose: flags.verbose },
       });
       requestSignal()?.throwIfAborted();
+      // Completed policy failures still have valid compiler observations.
+      // Exceptions, cancellation and incomplete analysis cannot publish them.
+      if (domain === 'source')
+        await preflight.getAnalysisCache()?.publishSourceQueries();
       await beginDaemonFinish();
       await options.publish?.(session);
       return didPass;
@@ -226,6 +234,7 @@ async function isExecuteStandaloneCommand(
             }
           },
           isPassed: Boolean,
+          failureDetail: () => firstIssueDetail(state.session?.issues),
         }));
     return state.commandPassed;
   } catch (error) {

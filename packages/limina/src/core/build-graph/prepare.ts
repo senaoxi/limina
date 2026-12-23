@@ -47,13 +47,15 @@ import {
   projectSvelteConsumerConfigs,
 } from './svelte-consumer-view';
 import type {
+  AnalyzedTsconfigGraph,
   DependencyAnalysisResult,
   GeneratedTsconfigGraphResult,
   PreparedCheckerGraph,
-  PreparedTsconfigGraph,
   PrepareGeneratedTsconfigGraphOptions,
   ProducerBuildPlan,
   ResolvedCheckerEntrySelection,
+  SourceCheckGraph,
+  SourceGovernanceGraph,
 } from './types';
 import { getBuildGraphWorkspace } from './workspace-input';
 
@@ -99,8 +101,8 @@ function prepareGraph(
   config: ResolvedLiminaInputs,
   options: PrepareGeneratedTsconfigGraphOptions,
   isAnalysisOnly: boolean,
-  purpose: PreparedTsconfigGraph['purpose'] = 'complete',
-): Promise<PreparedTsconfigGraph | DependencyAnalysisResult> {
+  purpose: AnalyzedTsconfigGraph['purpose'] = 'complete',
+): Promise<AnalyzedTsconfigGraph | DependencyAnalysisResult> {
   return withSourceConfigTextScope(() =>
     prepareGraphInScope(config, options, isAnalysisOnly, purpose),
   );
@@ -110,8 +112,8 @@ async function prepareGraphInScope(
   config: ResolvedLiminaInputs,
   options: PrepareGeneratedTsconfigGraphOptions,
   isAnalysisOnly: boolean,
-  purpose: PreparedTsconfigGraph['purpose'],
-): Promise<PreparedTsconfigGraph | DependencyAnalysisResult> {
+  purpose: AnalyzedTsconfigGraph['purpose'],
+): Promise<AnalyzedTsconfigGraph | DependencyAnalysisResult> {
   const workspaceContext = await getBuildGraphWorkspace({
     config,
     workspaceContext: options.workspaceContext,
@@ -152,7 +154,11 @@ async function prepareGraphInScope(
     diagnostics: [],
   };
   try {
-    if (!isAnalysisOnly && options.precomputedCheckerSelection === undefined)
+    if (
+      purpose !== 'source' &&
+      !isAnalysisOnly &&
+      options.precomputedCheckerSelection === undefined
+    )
       notifyGraph(
         'buildStart',
         purpose,
@@ -178,7 +184,7 @@ async function prepareGraphInScope(
     const state = createGeneratedGraphPreparationState(
       config.rootDir,
       checkerResolution.ownershipPlan,
-      purpose,
+      purpose === 'source' ? 'complete' : purpose,
     );
     analysis = state.dependencyAnalysis;
     prepareAndRegisterCheckers(
@@ -263,6 +269,7 @@ async function prepareGraphInScope(
       }
     }
     const result = await finishPreparedGraph({
+      sourceOnly: purpose === 'source',
       isAnalysisOnly,
       checkers,
       config,
@@ -405,15 +412,44 @@ export function prepareGeneratedTsconfigGraph(
   config: ResolvedLiminaInputs,
   options: PrepareGeneratedTsconfigGraphOptions,
 ): Promise<GeneratedTsconfigGraphResult> {
+  return prepareInputsGraph(config, options, 'complete');
+}
+
+export function prepareSourceGovernanceGraph(
+  config: ResolvedLiminaInputs,
+  options: PrepareGeneratedTsconfigGraphOptions,
+): Promise<SourceGovernanceGraph> {
+  return prepareInputsGraph(config, options, 'source');
+}
+
+function prepareInputsGraph(
+  config: ResolvedLiminaInputs,
+  options: PrepareGeneratedTsconfigGraphOptions,
+  purpose: 'complete',
+): Promise<GeneratedTsconfigGraphResult>;
+function prepareInputsGraph(
+  config: ResolvedLiminaInputs,
+  options: PrepareGeneratedTsconfigGraphOptions,
+  purpose: 'source',
+): Promise<SourceGovernanceGraph>;
+function prepareInputsGraph(
+  config: ResolvedLiminaInputs,
+  options: PrepareGeneratedTsconfigGraphOptions,
+  purpose: SourceCheckGraph['purpose'],
+): Promise<SourceCheckGraph> {
   return observeCorePreparation(async () => {
     const inputs = new EpochInputs(
       workflowMode() === 'active'
         ? options.projectDependencyCaches?.analysisCache?.inputs
         : undefined,
     );
-    const graph = (await inputs.collect(() =>
-      prepareGraph(config, options, false),
-    )) as GeneratedTsconfigGraphResult;
+    const graph = await inputs.collect(() =>
+      prepareGraph(config, options, false, purpose),
+    );
+    if (!('purpose' in graph) || graph.purpose !== purpose)
+      throw new Error(
+        `Preparation did not establish the requested ${purpose} graph.`,
+      );
     if (workflowMode() === 'active') inputs.compact();
     retainGraphExecutionInputs(graph, inputs);
     return graph;
@@ -450,7 +486,7 @@ export function prepareProducerBuildPlan(
   }, options.coreAnalysisWork);
 }
 
-function observeCorePreparation<T extends PreparedTsconfigGraph>(
+function observeCorePreparation<T extends AnalyzedTsconfigGraph>(
   prepare: () => Promise<T>,
   coreAnalysisWork?: string,
 ): Promise<T> {

@@ -4,18 +4,18 @@
 
 如果终端只有任务名，先[展开这次失败的记录](./built-in-tasks.md#issues)。如果好几项都显示 `blocked`，先读报告开头的准备错误。修改自己维护的文件，重新运行原命令。`.limina/` 下生成的配置会被重写。
 
-| 我遇到的情况                                           | 先检查什么                                                                                                  |
-| ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
-| 新文件报 `LIMINA_PROOF_UNCOVERED_SOURCE_FILE`          | [哪份配置应该包含它](#uncovered)                                                                            |
-| 刚排除的文件报 `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH` | [哪份配置仍在检查它](#mismatch)                                                                             |
-| 一个实现文件有多份配置负责，或共用的声明需要选择配置   | [分别指定项目的文件范围](./concepts.md)                                                                     |
-| 相对路径越过包边界，或包名导入缺少授权                 | [相对路径](#relative)和[依赖声明](#unauthorized)分别处理                                                    |
-| `LIMINA_GRAPH_WORKSPACE_IMPORT_UNRESOLVED`             | [检查器把包入口解析到了哪里](./import-resolution-to-declaration-build-graph.md#unresolved-workspace-import) |
-| `Generated project reference cycle`                    | [两个项目是否都在等对方先构建](./why-import-is-not-references.md)                                           |
-| 组件没有参与检查，或者只看到编译器退出码               | [框架依赖](#framework)和[编译器原始诊断](#checker-build-diagnostics)                                        |
-| 导入 JSON 出现 `TS6307`                                | [如何明确包含 JSON](#json)                                                                                  |
-| pnpm 拒绝把依赖装到根目录                              | [是否应在工作区根安装](#pnpm-root)                                                                          |
-| `regions.scope.exclude` 报错                           | [规则有没有匹配到目标目录或配置](#regions)                                                                  |
+| 我遇到的情况                                         | 先检查什么                                                                                                  |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| 新文件报 `LIMINA_PROOF_UNCOVERED_SOURCE_FILE`        | [哪份配置应该包含它](#uncovered)                                                                            |
+| `LIMINA_PROOF_ANCESTOR_ENTRY_MISSING`                | [查找能覆盖全部成员的关联入口](#mismatch)                                                                   |
+| 一个实现文件有多份配置负责，或共用的声明需要选择配置 | [分别指定项目的文件范围](./concepts.md)                                                                     |
+| 相对路径越过包边界，或包名导入缺少授权               | [相对路径](#relative)和[依赖声明](#unauthorized)分别处理                                                    |
+| `LIMINA_GRAPH_WORKSPACE_IMPORT_UNRESOLVED`           | [检查器把包入口解析到了哪里](./import-resolution-to-declaration-build-graph.md#unresolved-workspace-import) |
+| `Generated project reference cycle`                  | [两个项目是否都在等对方先构建](./why-import-is-not-references.md)                                           |
+| 组件没有参与检查，或者只看到编译器退出码             | [框架依赖](#framework)和[编译器原始诊断](#checker-build-diagnostics)                                        |
+| 导入 JSON 出现 `TS6307`                              | [如何明确包含 JSON](#json)                                                                                  |
+| pnpm 拒绝把依赖装到根目录                            | [是否应在工作区根安装](#pnpm-root)                                                                          |
+| `regions.scope.exclude` 报错                         | [规则有没有匹配到目标目录或配置](#regions)                                                                  |
 
 ## 改了文件，为什么还看到旧报告？
 
@@ -27,16 +27,16 @@
 
 - 应由现有配置检查：检查该 `tsconfig` 的 `files`、`include` 和 `exclude`，把文件纳入合适的源码配置。
 - 需要单独的类型环境：准备独立源码配置，并让已选 `tsconfig.json` 入口能够通过聚合引用找到它。
-- 不应属于本次治理：调整 [`regions.source`](./config/source-boundary.md)，同时检查类型检查器是否仍会包含它。
-- 留在治理范围但有意不覆盖：仅对具体文件使用有原因的[允许清单](./config/proof-allowlist.md)。
+- 如果整个包或作用域都要退出治理，请检查 [`regions.scope`](./config/regions.md)。
+- 对于有意保留的缺口，请在[允许清单](./config/proof-allowlist.md)里填写文件或 glob 和原因。
 
-例如，`limina.config.mts` 本身也会匹配默认 TypeScript 源码范围。如果项目只让 `tsconfig` 包含 `src`，它可能成为未覆盖文件。可以让合适的配置检查它，或[明确排除这个配置文件](./existing-project.md#config-coverage)。
+例如，只包含 `src` 的项目可能漏掉 `limina.config.mts` 本身。请[补齐覆盖或记录例外](./existing-project.md#config-coverage)。
 
-## 排除文件后出现 `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH` {#mismatch}
+## 没有满足条件的祖先入口 {#mismatch}
 
-假设 `tsconfig.json` 已经包含 `scripts/tool.ts`，你又把 `regions.source.include` 限制为 `['src/**/*.ts']`。检查器仍在检查脚本，Limina 期望的文件里却没有它。这个方向和“文件遗漏”正好相反。
+启用 [`proof.requireAncestorEntry`](./config/proof-allowlist.md#ancestor-entry) 后，查看 `LIMINA_PROOF_ANCESTOR_ENTRY_MISSING` 给出的源码配置、公共目录和候选入口。检查配置是否直接纳入了入口目录以外的脚本，包括通过 `allowJs` 纳入的 JavaScript。
 
-如果脚本应该接受检查，恢复默认范围或把脚本加入 `regions.source.include`。如果它确实不属于项目，检查 `tsconfig` 和导入路径，找出它是怎样被包含进来的。允许清单解决不了这种不一致。修改后重新运行 `pnpm exec limina check`。
+请在公共目录或其祖先目录添加引用该项目的 `tsconfig.json`，或将文件分给合适的配置。附近无关的入口无法解决此问题。修改后重跑 `pnpm exec limina proof check`。
 
 ## 相对导入跨过包边界 {#relative}
 
@@ -45,12 +45,13 @@
 ## 包导入没有获得授权 {#unauthorized}
 
 `LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED` 表示导入无法由源码所属包的依赖声明或适用授权解释。查看报告中的包名和清单路径，优先在实际使用该依赖的包中声明它。确实需要共享根目录依赖的场景，再阅读[导入授权](./config/source-checks.md#importauthority)，按需要配置有限的授权。
+如果看到 `LIMINA_SOURCE_PACKAGE_SUBPATH_NOT_EXPORTED`，请检查[提供方的 `exports`](./config/source-checks.md#workspace-subpaths)。在使用方声明依赖不会让私有子路径变成公开入口。
 
 ## 框架检查器缺少依赖或源码未覆盖 {#framework}
 
 先根据报错检查 Vue、Astro 或 Svelte 检查器及其依赖是否位于对应执行范围。Astro 项目还需要提前生成框架类型。
 
-检查器自动发现不会自动把 `.vue`、`.astro`、`.svelte` 加入 Limina 默认源码范围。例如，`tsconfig` 已包含 Vue 组件而 `regions.source` 未包含时，`proof:check` 可能报告 `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`。应按实际需要调整源码范围和框架 `tsconfig`，使两者一致。示例和依赖要求见[组件接入示例](./config/checkers.md#components)和[框架前置条件](./config/checkers.md#框架前置条件)。
+具名或自动推断的框架检查器会让[相应主后缀](./config/source-boundary.md)在所有激活区域内生效。若组件未覆盖，请检查入口能否到达源码配置、选中了哪个框架，以及该配置是否直接包含这个文件。
 
 ## 检查器构建失败，但摘要没有具体诊断 {#checker-build-diagnostics}
 
@@ -114,23 +115,7 @@ export const name = settings.name;
 }
 ```
 
-默认 `regions.source` 不包含 JSON。将文件加入 `tsconfig` 后，如果 `proof:check` 报告 `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`，还需要让 Limina 的源码范围包含这个文件。在项目根目录的 Limina 配置中添加：
-
-`limina.config.mjs`：
-
-```js
-import { defineConfig } from 'limina';
-
-export default defineConfig({
-  regions: {
-    source: {
-      include: ['...', 'src/settings.json'],
-    },
-  },
-});
-```
-
-如果已有 Limina 配置，将这个字段合并进去。`...` 保留默认的 TypeScript 文件范围，JSON 路径相对于 Limina 配置确定的项目根目录。调整后重新运行 `pnpm exec limina check`。有多个 JSON 文件时，可按实际范围添加路径或匹配模式。
+JSON 不在 Proof 必须覆盖的文件集合内。修正编译器输入后，重跑 `pnpm exec limina check`。直接纳入的 JSON 文件仍须遵守包作用域和已启用的入口祖先约束。
 
 ## 排除包或配置时出现错误 {#regions}
 

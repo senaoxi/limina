@@ -121,6 +121,7 @@ export function resolveSupplementalCandidate(options: {
     discoverSupplementalTarget
   )({
     resolvers: options.resolvers,
+    activatedRegions: context.discovery.activatedRegions,
     requestId: premises.requestId,
     contextId: baseline.id,
     importer: options.importRecord.filePath,

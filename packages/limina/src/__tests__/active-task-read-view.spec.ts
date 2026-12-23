@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readSourceIssueSnapshot } from '../check-reporting/snapshot';
@@ -77,21 +77,34 @@ describe('active governance task reads', () => {
     { name: 'Proof', run: isRunProofCheck },
   ])(
     'rejects $name results after replacing the pinned provider without advancing G',
-    async ({ run }) => {
+    async ({ name, run }) => {
       await preflight.ensureGeneratedArtifactsMaterialized();
       const oldRun = preflight.run;
       const old = preflight.providers;
       const dispose = vi.spyOn(old, 'dispose');
-      const lookup = old.workspace.getLookupIndex.bind(old.workspace);
-      vi.spyOn(old.workspace, 'getLookupIndex').mockImplementationOnce(
-        async () => {
-          await preflight.refreshAfterManagedOutputs();
-          expect(preflight.run.generation).toBe(oldRun.generation);
-          expect(preflight.run.snapshotToken).not.toBe(oldRun.snapshotToken);
-          expect(dispose).not.toHaveBeenCalled();
-          return lookup();
-        },
-      );
+      const rotate = async () => {
+        await preflight.refreshAfterManagedOutputs();
+        expect(preflight.run.generation).toBe(oldRun.generation);
+        expect(preflight.run.snapshotToken).not.toBe(oldRun.snapshotToken);
+        expect(dispose).not.toHaveBeenCalled();
+      };
+      if (name === 'Proof') {
+        const getPathIndex = old.workspace.getPathIndex.bind(old.workspace);
+        vi.spyOn(old.workspace, 'getPathIndex').mockImplementationOnce(
+          async () => {
+            await rotate();
+            return getPathIndex();
+          },
+        );
+      } else {
+        const getLookup = old.workspace.getLookupIndex.bind(old.workspace);
+        vi.spyOn(old.workspace, 'getLookupIndex').mockImplementationOnce(
+          async () => {
+            await rotate();
+            return getLookup();
+          },
+        );
+      }
       const scoped = options();
 
       await expect(run(preflight.config, scoped)).rejects.toThrow(
@@ -103,35 +116,44 @@ describe('active governance task reads', () => {
     },
   );
 
-  it('runs Knip before preparing runtime facts and rejects a successful child whose input changed', async () => {
-    await fixture.write(
-      'limina-knip.config.mjs',
-      'export default { source: { knip: true } };',
-    );
-    preflight.dispose();
-    preflight = new LiminaPreflightManager({
-      config: await fixture.load(fixture.path('limina-knip.config.mjs')),
-    });
-    const prepareRuntime = vi.spyOn(
-      preflight.providers.facts,
-      'prepareRuntimeProjectDependencies',
-    );
-    const assertResult = vi.fn();
-    const knipRunner = vi.fn(async () => {
-      expect(prepareRuntime).not.toHaveBeenCalled();
-      await fixture.write('src/index.ts', 'export const value = 2;\n');
-      return JSON.stringify({ files: [], issues: [] });
-    });
-    await expect(
-      isRunSourceCheck(preflight.config, {
-        ...options(),
-        onSourceSnapshot: assertResult,
-        knipRunner,
-      }),
-    ).rejects.toThrow(/input changed|input drift/i);
-    expect(knipRunner).toHaveBeenCalledTimes(1);
-    expect(assertResult).not.toHaveBeenCalled();
-  });
+  it.each([false, true])(
+    'runs Knip before runtime facts and rejects changed input (restore original bytes and mtime %s)',
+    async (restoreOriginal) => {
+      await fixture.write(
+        'limina-knip.config.mjs',
+        'export default { source: { knip: true } };',
+      );
+      preflight.dispose();
+      preflight = new LiminaPreflightManager({
+        config: await fixture.load(fixture.path('limina-knip.config.mjs')),
+      });
+      const prepareRuntime = vi.spyOn(
+        preflight.providers.facts,
+        'prepareRuntimeProjectDependencies',
+      );
+      const assertResult = vi.fn();
+      const knipRunner = vi.fn(async () => {
+        expect(prepareRuntime).not.toHaveBeenCalled();
+        const file = fixture.path('src/index.ts');
+        const original = statSync(file);
+        await fixture.write('src/index.ts', 'export const value = 2;\n');
+        if (restoreOriginal) {
+          await fixture.write('src/index.ts', 'export const value = 1;\n');
+          utimesSync(file, original.atime, original.mtime);
+        }
+        return JSON.stringify({ issues: [] });
+      });
+      await expect(
+        isRunSourceCheck(preflight.config, {
+          ...options(),
+          onSourceSnapshot: assertResult,
+          knipRunner,
+        }),
+      ).rejects.toThrow(/input changed|input drift/i);
+      expect(knipRunner).toHaveBeenCalledTimes(1);
+      expect(assertResult).not.toHaveBeenCalled();
+    },
+  );
 
   it('retains the negative physical resource read through cache publication', async () => {
     await fixture.write('src/index.ts', "import './theme.css';\n");
@@ -146,15 +168,6 @@ describe('active governance task reads', () => {
   });
 
   it('ignores excluded and unselected files created after Proof before cache publication', async () => {
-    await fixture.write(
-      'limina-exclude.config.mjs',
-      "export default { regions: { source: { exclude: ['...', '**/.svelte-kit/**'] } } };\n",
-    );
-    preflight.dispose();
-    preflight = new LiminaPreflightManager({
-      analysisCache: 'read-only',
-      config: await fixture.load(fixture.path('limina-exclude.config.mjs')),
-    });
     await expect(
       isRunProofCheck(preflight.config, {
         ...options(),

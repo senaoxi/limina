@@ -1,9 +1,6 @@
 import { formatUnknownValue } from '#utils/values';
 import type { z } from 'zod';
-import {
-  legacyAutoCheckerConfigReason,
-  unsupportedCheckerNameReason,
-} from './checkers';
+import { unsupportedCheckerNameReason } from './checker-schema-constants';
 
 interface IssueFormatContext {
   field: string;
@@ -40,7 +37,7 @@ export function getValueAtPath(
   let current = value;
   for (const segment of pathSegments) {
     if (isUnavailable(current)) return undefined;
-    current = (current as Record<PropertyKey, unknown>)[segment];
+    current = Object.getOwnPropertyDescriptor(current, segment)?.value;
   }
   return current;
 }
@@ -117,7 +114,6 @@ function getCheckerField(context: IssueFormatContext): string {
 function formatCheckerEntry(context: IssueFormatContext): string {
   const checkerField = getCheckerField(context);
   const reason =
-    context.issue.message === legacyAutoCheckerConfigReason ||
     context.issue.message === unsupportedCheckerNameReason
       ? context.issue.message
       : 'checker entries must be objects.';
@@ -150,12 +146,6 @@ function isReleaseIgnorePattern(context: IssueFormatContext): boolean {
 
 const issueFormatters: readonly IssueFormatter[] = [
   createExactFormatter({
-    field: 'configDependencies',
-    reason:
-      'configDependencies has been removed. Use cache.dependencies instead.',
-    title: 'Invalid Limina cache config:',
-  }),
-  createExactFormatter({
     field: 'regions',
     reason: 'regions must be an object.',
     title: 'Invalid Limina config:',
@@ -173,22 +163,6 @@ const issueFormatters: readonly IssueFormatter[] = [
     format: formatCheckerCollection,
     matches: (context) => isMatchesField(context, 'regions.checkers'),
   },
-  createTreeFormatter({
-    field: 'regions.checkers.mode',
-    title: 'Invalid Limina checker config:',
-  }),
-  createTreeFormatter({
-    field: 'regions.checkers.exclude',
-    title: 'Invalid Limina checker config:',
-  }),
-  createTreeFormatter({
-    field: 'regions.checkers.useTsgo',
-    title: 'Invalid Limina checker config:',
-  }),
-  createTreeFormatter({
-    field: 'regions.source',
-    title: 'Invalid Limina source boundary config:',
-  }),
   createTreeFormatter({
     field: 'source.importAuthority',
     title: 'Invalid source import authority config:',

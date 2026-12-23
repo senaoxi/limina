@@ -1,33 +1,47 @@
-import type { CheckerProjectConfigCache } from '#checkers';
 import type { ResolvedLiminaConfig } from '#config/runner';
-import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
+import type { SourceCheckGraph } from '#core/build-graph/runner';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import type { CheckCounter } from '../execution/stats';
+import { hashGovernanceInput } from '../governance/digests';
+import type { SourceVerdictCacheData } from '../governance/verdict-cache';
 import type { SourceFinding } from './findings';
-import {
-  addGovernanceOverlapFindings,
-  collectTsconfigOverlap,
-} from './governance-overlap-findings';
 import {
   addTsconfigScopeFindings,
   collectTsconfigGovernance,
 } from './tsconfig-governance-collection';
 
-export async function addTsconfigGovernanceProblems(options: {
+type ScopeResults = NonNullable<SourceVerdictCacheData['tsconfigGovernance']>;
+
+export function addTsconfigGovernanceProblems(options: {
   checks: CheckCounter;
   config: ResolvedLiminaConfig;
   configPaths: string[];
   findings: SourceFinding[];
-  generatedGraph: GeneratedTsconfigGraphResult;
-  projectConfigCache?: CheckerProjectConfigCache;
+  generatedGraph: SourceCheckGraph;
+  previous?: ScopeResults;
+  next: ScopeResults;
   workspaceLookup: WorkspaceLookupIndex;
-}): Promise<void> {
-  const collection = collectTsconfigGovernance(options);
-
-  for (const scope of collection.scopes)
+}): number {
+  const { checks, findings, next, previous } = options;
+  let checked = 0;
+  for (const scope of collectTsconfigGovernance(options).scopes) {
+    const digest = hashGovernanceInput(scope);
+    const entry = previous?.[scope.configPath];
+    if (entry?.digest === digest) {
+      next[scope.configPath] = entry;
+      checks.add(entry.checks);
+      continue;
+    }
+    checked++;
+    const before = checks.value;
+    const start = findings.length;
     addTsconfigScopeFindings({ ...options, scope });
-  addGovernanceOverlapFindings({
-    ...options,
-    overlap: collectTsconfigOverlap({ ...options, ...collection }),
-  });
+    if (start === findings.length)
+      next[scope.configPath] = {
+        checks: checks.value - before,
+        digest,
+        findings: [],
+      };
+  }
+  return checked;
 }

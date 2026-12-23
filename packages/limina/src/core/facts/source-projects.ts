@@ -3,7 +3,7 @@ import { compareCodeUnits } from '#utils/collections';
 import { setImmediate } from 'node:timers/promises';
 import type { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { FileOwnerLookup } from '../build-graph/file-owner-lookup';
-import type { GeneratedTsconfigGraphResult } from '../build-graph/types';
+import type { SourceCheckGraph } from '../build-graph/types';
 import type { ProjectDependencyCollection } from '../project-dependencies/contracts';
 import { createUnitByProjectPath } from '../project-dependencies/project-alignment';
 import type { CollectSourceGraphProjectExtensionsResult } from '../tsconfig/actions';
@@ -30,7 +30,7 @@ export interface SourceGovernanceFacts {
 
 interface SourceFactInputs {
   providers: AnalysisProviderSet;
-  generatedGraph: GeneratedTsconfigGraphResult;
+  generatedGraph: SourceCheckGraph;
   graphRoute: CollectSourceGraphProjectExtensionsResult;
   workspaceLookup: WorkspaceLookupIndex;
   pathIndex: WorkspaceRegionPathIndex;
@@ -111,16 +111,18 @@ export async function collectSourceProjectFacts(
         `Source-check semantic dependency collection failed at ${failure.stage}: ${failure.reason}`,
       );
     const governingProject =
-      unit === undefined || unit.configPath === project.configPath
+      entry.governingProject ??
+      (unit === undefined || unit.configPath === project.configPath
         ? project
         : await providers.tsconfig.getProject(
             unit.configPath,
             unit.context,
-            options.generatedGraph.dependencyAnalysis?.referenceValidation
-              ?.state === 'denied'
+            options.generatedGraph.purpose === 'source' ||
+              options.generatedGraph.dependencyAnalysis?.referenceValidation
+                ?.state === 'denied'
               ? options.generatedGraph
               : undefined,
-          );
+          ));
     const collector =
       sharedResources ?? new ResourceFactCollector(workspaceLookup);
     try {

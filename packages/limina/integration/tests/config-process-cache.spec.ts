@@ -876,7 +876,7 @@ it.each([
   [{ cache: { dependencies: [], enabled: false } }, 'cache.enabled'],
   [{ cache: { dependencies: ['*.json'] } }, 'cache.dependencies'],
   [{ cache: { dependencies: ['./'] } }, 'cache.dependencies'],
-  [{ configDependencies: [] }, 'configDependencies has been removed'],
+  [{ configDependencies: [] }, 'field: configDependencies'],
 ])(
   'rejects invalid public cache %j through the CLI',
   async (invalid, message) => {

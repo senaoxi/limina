@@ -1,22 +1,26 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { isDtsProjectConfig } from '#core/import-graph/context';
+import { readAnalysisInput } from '#utils/analysis-input';
 import { existsSync } from 'node:fs';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
-import type { CheckCounter } from '../execution/stats';
-import type { SourceFinding } from './findings';
+import { hashGovernanceInput } from '../governance/digests';
 import {
-  addProjectOwnerProblems,
   collectProjectOwners,
   type ProjectOwnerFacts,
 } from './project-owner-findings';
 import type { SourceProjectEntry } from './source-types';
 
-export function collectSourceProjectOwners(
+export function sourceOwnershipInput(
   config: ResolvedLiminaConfig,
-  { project, companionFileNames }: SourceProjectEntry,
+  { project, companionFileNames, checkerNames }: SourceProjectEntry,
   workspaceLookup: WorkspaceLookupIndex,
-  hasCompanion: boolean = existsSync(project.resolverConfigPath),
-): ProjectOwnerFacts[] {
+): { owners: ProjectOwnerFacts[]; digest: string } {
+  const { configPath, resolverConfigPath } = project;
+  const hasCompanion = readAnalysisInput(
+    resolverConfigPath,
+    () => existsSync(resolverConfigPath),
+    'file',
+  );
   const isDtsProject = isDtsProjectConfig(project.configPath, config.rootDir);
   const owners = [
     collectProjectOwners({
@@ -36,24 +40,14 @@ export function collectSourceProjectOwners(
       }),
     );
   }
-  return owners;
-}
-
-export function addSourceProjectOwnerProblems(options: {
-  checks: CheckCounter;
-  config: ResolvedLiminaConfig;
-  findings: SourceFinding[];
-  sourceProjectEntries: SourceProjectEntry[];
-  workspaceLookup: WorkspaceLookupIndex;
-}): void {
-  for (const entry of options.sourceProjectEntries) {
-    addProjectOwnerProblems({
-      ...options,
-      owners: collectSourceProjectOwners(
-        options.config,
-        entry,
-        options.workspaceLookup,
-      ),
-    });
-  }
+  return {
+    owners,
+    digest: hashGovernanceInput([
+      { checkerNames, configPath, resolverConfigPath },
+      hasCompanion,
+      project.ownedFileNames,
+      companionFileNames,
+      owners,
+    ]),
+  };
 }

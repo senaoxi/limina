@@ -9,7 +9,10 @@ import type { GovernanceCommand } from '../cli/invocation';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import type { EpochInputs } from '../core/analysis-cache/epoch-inputs';
-import type { PreparedTsconfigGraph } from '../core/build-graph/types';
+import type {
+  AnalyzedTsconfigGraph,
+  PreparedTsconfigGraph,
+} from '../core/build-graph/types';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
 import type { ProjectDependencyCollection } from '../core/project-dependencies/contracts';
 import { restoreDependencyEvidence } from '../core/project-dependencies/evidence';
@@ -268,9 +271,9 @@ export function bindHydratedGraph(
 }
 
 export function getHydratedGraphBinding(
-  graph: PreparedTsconfigGraph,
+  graph: AnalyzedTsconfigGraph,
 ): HydratedGraphBinding | undefined {
-  return hydratedGraphs.get(graph);
+  return graph.purpose === 'source' ? undefined : hydratedGraphs.get(graph);
 }
 
 export function restoreSerializedDependencyCollection<
@@ -295,7 +298,7 @@ const subscriptions = new WeakMap<
 >();
 
 export async function readGovernanceFacts(
-  graph: PreparedTsconfigGraph,
+  graph: AnalyzedTsconfigGraph,
   domain: VerdictDomain,
   projectPaths: readonly string[],
   known?: ReadonlyMap<string, string>,
@@ -417,7 +420,7 @@ async function validateFacts(
 }
 
 export async function assertGovernanceInputsStable(
-  graph: PreparedTsconfigGraph,
+  graph: AnalyzedTsconfigGraph,
   domain: VerdictDomain,
 ): Promise<void> {
   const binding = getHydratedGraphBinding(graph);
@@ -426,7 +429,7 @@ export async function assertGovernanceInputsStable(
 }
 
 export function governancePublication(
-  graph: PreparedTsconfigGraph,
+  graph: AnalyzedTsconfigGraph,
   domain: VerdictDomain,
 ): Pick<VerdictCacheScope, 'beforePublish' | 'canPublish'> {
   const binding = getHydratedGraphBinding(graph);

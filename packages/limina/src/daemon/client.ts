@@ -362,9 +362,11 @@ export async function dispatch(options: {
           : undefined;
       const requiresGraph =
         capabilities?.requiresSemanticFacts ??
-        !(command.name === 'graph' && command.action === 'export');
+        (command.name !== 'proof' &&
+          !(command.name === 'graph' && command.action === 'export'));
       const bound = await client.bindWorkspace({
-        checkPipeline: command.name === 'check',
+        deferPreparationFailure:
+          command.name === 'check' || command.name === 'source',
         analysis: requiresGraph
           ? {
               force: session.force,

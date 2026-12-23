@@ -102,10 +102,6 @@ describe('defineConfig', () => {
             include: ['tsconfig.custom.json'],
           },
         },
-        source: {
-          include: ['src/**/*.ts'],
-          exclude: ['dist'],
-        },
       },
       source: {
         importAuthority: {
@@ -217,8 +213,6 @@ describe('defineConfig', () => {
     expect(config.regions?.checkers?.tsc?.include).toEqual([
       'tsconfig.custom.json',
     ]);
-    expect(config.regions?.source?.include).toEqual(['src/**/*.ts']);
-    expect(config.regions?.source?.exclude).toEqual(['dist']);
     expect(config.pipelines?.package).toEqual(['package:check']);
     expect(config.package?.entries?.[0]?.checks).toEqual([
       'publint',
@@ -546,77 +540,36 @@ describe('source.knip configuration contract', () => {
 });
 
 describe('loadConfig', () => {
-  it('rejects unknown source boundary config fields under regions.source', async () => {
-    await expectInvalidLoadedConfig(
-      'export default { regions: { source: { tsconfigOwnership: { ignore: [] } } } };\n',
-      'unknown source boundary config field',
-    );
-  });
-
-  it.each([
-    {
-      error: /regions\.source\.include must be a non-empty string array/u,
-      name: 'empty include',
-      source: { include: [] },
-    },
-    {
-      error: /regions\.source\.exclude must be a non-empty string array/u,
-      name: 'empty exclude',
-      source: { exclude: [] },
-    },
-    {
-      error: /regions\.source\.include entries must be non-empty strings/u,
-      name: 'empty include entry',
-      source: { include: [''] },
-    },
-    {
-      error: /regions\.source\.exclude entries must be non-empty strings/u,
-      name: 'empty exclude entry',
-      source: { exclude: [''] },
-    },
-    {
-      error: /regions\.source\.include may contain "\.\.\." at most once/u,
-      name: 'duplicate include default token',
-      source: { include: ['...', '...'] },
-    },
-    {
-      error: /regions\.source\.exclude may contain "\.\.\." at most once/u,
-      name: 'duplicate exclude default token',
-      source: { exclude: ['...', '...'] },
-    },
-  ])(
-    'rejects invalid source boundary config: $name',
-    async ({ error, source }) => {
+  it.each([{ include: ['src/**'] }, { exclude: ['...'] }, {}])(
+    'rejects unknown regions keys independently of their value (%j)',
+    async (source) => {
       await expectInvalidLoadedConfig(
         `export default ${stringifyConfig({ regions: { source } })}`,
-        error,
+        /field: regions\.source[\s\S]*unknown regions config field/u,
       );
     },
   );
 
-  it('accepts source default tokens and embedded default-like glob segments', async () => {
-    await withConfigWorkspace(
-      {
-        'limina.config.mjs': `export default ${stringifyConfig({
-          regions: {
-            source: {
-              exclude: ['...', 'generated/.../**'],
-              include: ['...', 'src/.../*.ts'],
-            },
-          },
-        })}`,
-      },
-      async (rootDirectory) => {
-        const config = await loadConfig({ cwd: rootDirectory });
-        expect(config.regions?.source?.include).toEqual([
-          '...',
-          'src/.../*.ts',
-        ]);
-        expect(config.regions?.source?.exclude).toEqual([
-          '...',
-          'generated/.../**',
-        ]);
-      },
+  it.each([true, { root: {} }])(
+    'rejects an explicit relative import opt-out with Knip %j',
+    async (knip) => {
+      await expectInvalidLoadedConfig(
+        `export default ${stringifyConfig({ source: { knip, forbidCrossPackageRelativeImports: false } })}`,
+        /source\.knip.*source\.forbidCrossPackageRelativeImports/u,
+      );
+    },
+  );
+
+  it.each([
+    { file: 'src/a.ts', glob: 'src/**', reason: 'both' },
+    { glob: '/absolute/**', reason: 'outside' },
+    { glob: 'fixtures/**/[a', reason: 'broken' },
+    { glob: '*.ts', reason: ' ' },
+    { file: '', reason: 'missing' },
+  ])('rejects invalid proof exceptions %j', async (entry) => {
+    await expectInvalidLoadedConfig(
+      `export default ${stringifyConfig({ proof: { allowlist: [entry] } })}`,
+      /proof\.allowlist/u,
     );
   });
 
@@ -1604,9 +1557,8 @@ export default defineConfig(async ({ mode }) => ({regions: {checkers: { tsc: { i
     {
       config:
         "export default { config: { imports: { vue: 'compiler-sfc' } } };\n",
-      expected:
-        /config\.imports\.vue was removed[\s\S]*Delete config\.imports\.vue; there is no replacement field/u,
-      name: 'rejects the removed Vue import analysis config with migration guidance',
+      expected: /field: config\n[\s\S]*unknown Limina config field/u,
+      name: 'rejects an unknown wrapper without interpreting its contents',
     },
     {
       config: "export default {regions: {checkers: 'auto'}};\n",
@@ -1628,14 +1580,16 @@ export default defineConfig(async ({ mode }) => ({regions: {checkers: { tsc: { i
     },
     {
       config: "export default {regions: {checkers: { mode: 'manual' }}};\n",
-      expected: /regions\.checkers\.mode was removed/u,
-      name: 'rejects the removed checker mode field',
+      expected:
+        /field: regions\.checkers\.mode[\s\S]*regions\.checkers keys must be one of/u,
+      name: 'rejects mode like any other unsupported checker name',
     },
     {
       config:
         "export default {regions: {checkers: { mode: 'auto', tsc: { include: ['tsconfig.json'] } }}};\n",
-      expected: /regions\.checkers\.mode was removed/u,
-      name: 'rejects legacy auto mode even when named checkers are present',
+      expected:
+        /field: regions\.checkers\.mode[\s\S]*regions\.checkers keys must be one of/u,
+      name: 'rejects an unsupported checker alongside a valid named checker',
     },
     {
       config: "export default {regions: {checkers: ['typescript']}};\n",
@@ -1868,26 +1822,6 @@ describe('persistent analysis cache configuration', () => {
     );
   });
 
-  it('rejects the removed top-level field with a migration diagnostic', () => {
-    expect(() =>
-      validateLiminaConfig({
-        configDependencies: [],
-      } as unknown as LiminaConfig),
-    ).toThrow(
-      'configDependencies has been removed. Use cache.dependencies instead.',
-    );
-  });
-
-  it.each([[], undefined])(
-    'rejects non-enumerable legacy declarations even with value %j',
-    (value) => {
-      const config = Object.defineProperty({}, 'configDependencies', { value });
-      expect(() => validateLiminaConfig(config)).toThrow(
-        'configDependencies has been removed. Use cache.dependencies instead.',
-      );
-    },
-  );
-
   it.each(['force', Symbol('force')])(
     'rejects a hidden or symbol cache field %s',
     (key) => {
@@ -1932,91 +1866,56 @@ describe('configuration structure', () => {
   );
 
   it.each([
-    [
-      { config: { checkers: {} } },
-      'config.checkers has moved to regions.checkers.',
-    ],
-    [{ config: { source: {} } }, 'config.source has moved to regions.source.'],
-    [{ scope: {} }, 'scope has moved to regions.'],
-    [{ scope: { regions: {} } }, 'scope.regions has moved to regions.scope.'],
-    [{ scope: { source: {} } }, 'scope.source has moved to regions.source.'],
-    [
-      { scope: { checkers: {} } },
-      'scope.checkers has moved to regions.checkers.',
-    ],
-    [
-      { regions: { exclude: [] } },
-      'regions.exclude has moved to regions.scope.exclude.',
-    ],
-    [
-      { regions: { extendNestedPackageScopes: true } },
-      'regions.extendNestedPackageScopes has moved to regions.scope.extendNestedPackageScopes.',
-    ],
-    [
-      { execution: { pipelines: {} } },
-      'execution.pipelines has moved to pipelines.',
-    ],
-    [
-      { execution: { concurrency: {} } },
-      'execution.concurrency has moved to concurrency.',
-    ],
-    ...[
-      'tasks',
-      'checkerBuild',
-      'checkerTypecheck',
-      'packageEntries',
-      'releaseEntries',
-    ].map(
-      (key) =>
-        [
-          { execution: { [key]: 2 } },
-          `execution.${key} has moved to concurrency.${key}.`,
-        ] as const,
-    ),
-  ] as const)(
-    'rejects legacy and mixed configuration with migration guidance: %j',
-    (legacy, message) => {
+    'config',
+    'scope',
+    'execution',
+    'configDependencies',
+    'checks',
+    'unexpected',
+  ])(
+    'rejects unknown root key %s without interpreting it or accepting hidden fields',
+    (key) => {
       for (const value of [
-        legacy,
-        { regions: {}, source: { knip: true }, ...legacy },
+        { [key]: { source: {}, checkers: {} } },
+        { [key]: undefined, regions: {}, source: { knip: true } },
+        Object.defineProperty({}, key, { value: [] }),
+        Object.defineProperty({}, key, { value: undefined }),
       ]) {
-        expect(() => validateLiminaConfig(value as LiminaConfig)).toThrow(
-          message,
+        expect(() => validateLiminaConfig(value)).toThrow(
+          new RegExp(
+            `field: ${key}\\n[\\s\\S]*unknown Limina config field`,
+            'u',
+          ),
         );
       }
     },
   );
 
-  it('rejects hidden and undefined legacy fields instead of silently ignoring them', () => {
-    for (const value of [
-      { regions: {}, config: undefined },
-      Object.defineProperty({ regions: {} }, 'scope', { value: undefined }),
-      Object.defineProperty({ concurrency: {} }, 'execution', {
+  it.each(['source', 'exclude', 'extendNestedPackageScopes', 'unexpected'])(
+    'reports unknown region key %s on the original settings object',
+    (key) => {
+      const regions = Object.defineProperty({ scope: {} }, key, {
         value: undefined,
-      }),
-      {
-        execution: Object.defineProperty({ concurrency: {} }, 'tasks', {
-          value: undefined,
-        }),
-      },
-    ])
-      expect(() => validateLiminaConfig(value as LiminaConfig)).toThrow(
-        'has moved to',
-      );
-  });
-
-  it.each([
-    { checks: {} },
-    { source: { knip: true }, checks: { source: { knip: false } } },
-    Object.defineProperty({}, 'checks', { value: undefined }),
-  ])(
-    'rejects a checks wrapper without selecting a second source of settings: %j',
-    (value) => {
-      expect(() => validateLiminaConfig(value as LiminaConfig)).toThrow(
-        'checks is not supported. Configure graph, source, proof, package, and release at the top level.',
+      });
+      expect(() => validateLiminaConfig({ regions })).toThrow(
+        new RegExp(
+          `field: regions\\.${key}\\n[\\s\\S]*unknown regions config field`,
+          'u',
+        ),
       );
     },
   );
+
+  it('checks hidden checker names without evaluating unknown options', () => {
+    const checkers = Object.defineProperty({ auto: {} }, 'unsupported', {
+      get() {
+        throw new Error('read unknown checker');
+      },
+    });
+    expect(() => validateLiminaConfig({ regions: { checkers } })).toThrow(
+      /field: regions\.checkers\.unsupported[\s\S]*regions\.checkers keys must be one of/u,
+    );
+  });
 
   it.each([
     [{ regions: false }, 'regions must be an object.'],
@@ -2030,7 +1929,7 @@ describe('configuration structure', () => {
     ],
     [{ concurrency: { unknown: true } }, 'field: concurrency.unknown'],
     [{ concurrency: { tasks: 0 } }, 'field: concurrency.tasks'],
-    [{ regions: { source: { exclude: [] } } }, 'field: regions.source.exclude'],
+    [{ regions: { source: { exclude: [] } } }, 'field: regions.source'],
   ])('reports invalid settings at their public path: %j', (value, message) => {
     expect(() => validateLiminaConfig(value as LiminaConfig)).toThrow(message);
   });
@@ -2041,6 +1940,14 @@ describe('configuration-driven default governance', () => {
     {},
     { graph: { rules: [] } },
     { proof: { allowlist: [] } },
+    { proof: { requireAncestorEntry: true } },
+    {
+      proof: {
+        allowlist: [{ glob: 'fixtures/**/*.ts', reason: 'test cases' }],
+      },
+    },
+    { source: { knip: true, forbidCrossPackageRelativeImports: true } },
+    { source: { knip: false, forbidCrossPackageRelativeImports: false } },
     { source: { knip: false } },
     { source: { knip: true } },
     { source: { knip: { root: {} } } },
@@ -2073,12 +1980,12 @@ describe('configuration-driven default governance', () => {
           rules: [
             {
               from: 'tsconfig.json',
-              deny: { deps: [{ name: 'node:fs', reason: 'moved' }] },
+              deny: { deps: [{ name: 'node:fs', reason: 'not a reference' }] },
             },
           ],
         },
       },
-      field: 'source.rules',
+      field: 'graph.rules[0].deny.deps',
     },
     { config: { proof: { allowlist: undefined } }, field: 'proof.allowlist' },
     { config: { proof: { allowlist: {} } }, field: 'proof.allowlist' },
@@ -2253,7 +2160,7 @@ export default async ({ mode }: { mode: string }) => {
   it('keeps defineConfig identity while public types reject empty domains', () => {
     // @ts-expect-error A configured graph must explicitly declare its rules.
     const graph = defineConfig({ graph: {} });
-    // @ts-expect-error A configured proof must explicitly declare its allowlist.
+    // @ts-expect-error A configured proof must declare at least one option.
     const proof = defineConfig({ proof: {} });
     // @ts-expect-error A configured source must declare a supported field.
     const source = defineConfig({ source: {} });

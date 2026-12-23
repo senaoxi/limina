@@ -5,9 +5,9 @@ import {
 import type { ResolvedLiminaInputs } from '#config/runner';
 import { uniqueValues } from '#utils/collections';
 import {
-  type GeneratedTsconfigGraphResult,
   type GovernedSourceUnit,
   hasGovernedSources,
+  type SourceCheckGraph,
 } from '../build-graph/types';
 import type {
   CheckerRouteSnapshot,
@@ -135,7 +135,7 @@ function projectRouteExtensions(options: {
 }
 
 function projectGovernedSourceExtensions(options: {
-  generatedGraph: GeneratedTsconfigGraphResult;
+  generatedGraph: SourceCheckGraph;
   state: SourceExtensionState;
 }): void {
   for (const governedSources of options.generatedGraph.governedSources.values()) {
@@ -197,7 +197,7 @@ function projectGovernedUnits(options: {
 export function projectSourceGraphProjectExtensions(
   config: ResolvedLiminaInputs,
   snapshot: CheckerRouteSnapshotCollection,
-  generatedGraph?: GeneratedTsconfigGraphResult,
+  generatedGraph?: SourceCheckGraph,
 ): CollectSourceGraphProjectExtensionsResult {
   recordSourceExtensionProjection(snapshot);
   const routeCollection = projectCheckerRoutesForProjection(
@@ -229,7 +229,7 @@ export function projectSourceGraphProjectExtensions(
 
 export function collectSourceGraphProjectExtensions(
   config: ResolvedLiminaInputs,
-  generatedGraph?: GeneratedTsconfigGraphResult,
+  generatedGraph?: SourceCheckGraph,
 ): CollectSourceGraphProjectExtensionsResult {
   return projectSourceGraphProjectExtensions(
     config,

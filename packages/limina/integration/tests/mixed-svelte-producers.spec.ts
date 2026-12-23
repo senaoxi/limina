@@ -40,7 +40,7 @@ it('builds independent producers before resolving all Svelte consumers and repai
     }),
     'package-lock.json': '{"lockfileVersion":3,"packages":{"":{}}}',
     'limina.config.mjs':
-      'export default {regions:{source:{include:["**/*.{ts,vue,svelte}"]},checkers:{auto:{},"svelte-check":{include:["svelte-authority/tsconfig.json"]}}},graph:{rules:[]},source:{knip:false},proof:{allowlist:[]}};',
+      'export default {regions:{checkers:{auto:{},"svelte-check":{include:["svelte-authority/tsconfig.json"]}}},graph:{rules:[]},source:{knip:false},proof:{allowlist:[]}};',
     // Exercise named ownership for A and implicit config intent for the
     // other framework consumers, including D and G whose roots are TS.
     'svelte-authority/tsconfig.json': JSON.stringify({

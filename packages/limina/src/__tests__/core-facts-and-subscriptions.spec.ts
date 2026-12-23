@@ -51,7 +51,7 @@ import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { requiresPipelineSemanticFacts } from '../pipeline/steps';
 import { LiminaPreflightManager } from '../preflight';
 import { AnalysisCacheBlocks } from '../preflight/analysis-cache-blocks';
-import { withTemporaryVirtualEntries } from '../source-check/knip/temporary';
+import { withTemporaryKnipConfig } from '../source-check/knip/temporary';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { observeNativeIssuance } from './helpers/issued-observation';
 import { collectSourceConfigCoverage } from './helpers/native-coverage';
@@ -754,30 +754,23 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     }
   });
 
-  it('cleans up all sibling temporary Knip entries when one concurrent owner fails', async () => {
-    const temporaryRoot = createTemporaryDirectory('limina-knip-gc-');
-    const validDirectory = path.join(temporaryRoot, 'pkg-valid');
-    const blockedParent = path.join(temporaryRoot, 'pkg-blocked', '.tsbuild');
-    const blockedDirectory = path.dirname(blockedParent);
-    mkdirSync(validDirectory, { recursive: true });
-    mkdirSync(blockedDirectory, { recursive: true });
-    writeFileSync(blockedParent, 'not-a-directory');
-
-    const createEntry = (directory: string) => ({
-      directory,
-      entryFiles: [],
-      ignoreFiles: [],
-      projectFiles: [],
-      virtualEntrySourceFiles: [path.join(directory, 'src/index.ts')],
-    });
-    await expect(
-      withTemporaryVirtualEntries(
-        [createEntry(validDirectory), createEntry(blockedDirectory)],
-        async () => 'unexpected',
-      ),
-    ).rejects.toThrow();
-
-    expect(existsSync(path.join(validDirectory, '.tsbuild'))).toBe(false);
+  it('does not invoke Knip without a single explicit package target', async () => {
+    const run = vi.fn();
+    for (const workspaceNames of [[], ['a', 'b']]) {
+      await expect(
+        withTemporaryKnipConfig(
+          {
+            config: { $schema: '' },
+            group: { workspaceNames },
+            modules: [],
+            rootDir: createTemporaryDirectory('limina-knip-gc-'),
+            include: ['files'],
+          },
+          run,
+        ),
+      ).rejects.toThrow('exactly one workspace');
+    }
+    expect(run).not.toHaveBeenCalled();
   });
 
   it('reclaims expired unreachable cache blocks while preserving active and grace-window blocks', async () => {
@@ -976,22 +969,18 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
   });
 
   it('plans rule-level subscriptions and distinguishes Stage A/B1-only rules from Stage B2 rules', () => {
-    const proofFilesPlan = planRuleSubscriptions([
-      'proof:expected-source-files',
-    ]);
-    expect(proofFilesPlan.requiresSemanticFacts).toBe(false);
-    expect(proofFilesPlan.requiresStageB2).toBe(false);
-    expect(proofFilesPlan.products).toEqual(['workspace']);
-
-    const allowlist = planRuleSubscriptions(['proof:allowlist']);
-    expect(allowlist.requiresSemanticFacts).toBe(false);
-    expect(allowlist.products).toEqual(['config', 'workspace']);
-    expect(
-      planRuleSubscriptions(['proof:checker-targets']).requiresStageB2,
-    ).toBe(true);
+    for (const rule of [
+      'proof:source-coverage',
+      'proof:ancestor-entry',
+    ] as const) {
+      const proof = planRuleSubscriptions([rule]);
+      expect(proof.requiresSemanticFacts).toBe(false);
+      expect(proof.requiresStageB2).toBe(false);
+      expect(proof.products).toContain('membership');
+      expect(proof.products).not.toContain('graph');
+    }
     for (const rule of [
       'source:tsconfig-scope',
-      'source:tsconfig-overlap',
       'source:project-ownership',
       'source:import-policy',
     ] as const) {

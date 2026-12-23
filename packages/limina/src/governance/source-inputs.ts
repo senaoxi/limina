@@ -1,17 +1,15 @@
-import type { ResolvedLiminaConfig } from '#config/runner';
+import { isSourceKnipEnabled, type ResolvedLiminaConfig } from '#config/runner';
 import {
-  collectGeneratedSourceConfigPaths,
   collectGovernedSourceConfigPaths,
-  type GeneratedTsconfigGraphResult,
+  type SourceCheckGraph,
 } from '#core/build-graph/runner';
 import { compareCodeUnits } from '#utils/collections';
-import { effectiveConfigVersion } from '../config/analysis-version';
 import type { SourceProjectEntry } from '../core/facts/source-entries';
 import { effectiveCompilerOptions } from '../core/typescript-semantic/compiler-options';
 import { hashGovernanceInput } from './digests';
 
 export function createGeneratedGraphPathAliases(
-  generatedGraph: GeneratedTsconfigGraphResult,
+  generatedGraph: SourceCheckGraph,
 ): Map<string, string> {
   return new Map(
     generatedGraph.sourceToDts
@@ -20,15 +18,22 @@ export function createGeneratedGraphPathAliases(
   );
 }
 
-export function sourceConfigPaths(
-  graph: GeneratedTsconfigGraphResult,
-): string[] {
-  return [
-    ...new Set([
-      ...collectGeneratedSourceConfigPaths(graph),
-      ...collectGovernedSourceConfigPaths(graph),
-    ]),
-  ];
+export function sourceConfigPaths(graph: SourceCheckGraph): string[] {
+  return collectGovernedSourceConfigPaths(graph);
+}
+
+export function sourcePolicyVersion(
+  config: ResolvedLiminaConfig,
+  rules: unknown = config.source?.rules,
+): string {
+  const source = config.source;
+  return hashGovernanceInput([
+    process.versions.node,
+    source?.runtimeModules,
+    rules,
+    source?.importAuthority,
+    source?.forbidCrossPackageRelativeImports ?? isSourceKnipEnabled(config),
+  ]);
 }
 
 export function computeSourceImportPolicyDigests(options: {
@@ -37,17 +42,14 @@ export function computeSourceImportPolicyDigests(options: {
   readonly pathAliases: ReadonlyMap<string, string>;
   readonly solutionConfigPaths: Iterable<string>;
   readonly sourceConfigPaths: Iterable<string>;
-  readonly workspaceDigest: string;
+  readonly scopeVersion: string;
 }): {
   imports: Map<string, string>;
   contexts: Map<string, string>;
   policy: string;
 } {
-  const { config, entries, workspaceDigest } = options;
-  // The transferred config carries the same effective version as the client.
-  // Fall back to raw policy data for local invocations without a stable version.
+  const { config, entries } = options;
   const policy = hashGovernanceInput({
-    configVersion: effectiveConfigVersion(config) ?? config.source,
     pathAliases: options.pathAliases,
     projectPaths: entries
       .map(({ project }) => project.configPath)
@@ -57,8 +59,7 @@ export function computeSourceImportPolicyDigests(options: {
       compareCodeUnits,
     ),
     sourceConfigPaths: [...options.sourceConfigPaths].sort(compareCodeUnits),
-    // This already covers package owner names and directories.
-    workspaceDigest,
+    scopes: options.scopeVersion,
   });
   const imports = new Map<string, string>();
   const contexts = new Map<string, string>();

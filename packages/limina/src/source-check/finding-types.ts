@@ -35,6 +35,7 @@ export type SourceSemanticIssueCode =
   | typeof LIMINA_CHECK_ISSUE_CODES.sourceOwnerInvalid
   | typeof LIMINA_CHECK_ISSUE_CODES.sourcePackageImportInvalid
   | typeof LIMINA_CHECK_ISSUE_CODES.sourcePackageImportUnauthorized
+  | typeof LIMINA_CHECK_ISSUE_CODES.sourcePackageSubpathNotExported
   | typeof LIMINA_CHECK_ISSUE_CODES.sourceRelativeImportEscapesScope
   | typeof LIMINA_CHECK_ISSUE_CODES.sourceResourceModuleNotFound
   | typeof LIMINA_CHECK_ISSUE_CODES.sourceRuleInvalid
@@ -51,6 +52,7 @@ export const SOURCE_SEMANTIC_ISSUE_CODES: readonly SourceSemanticIssueCode[] = [
   LIMINA_CHECK_ISSUE_CODES.sourceOwnerInvalid,
   LIMINA_CHECK_ISSUE_CODES.sourcePackageImportInvalid,
   LIMINA_CHECK_ISSUE_CODES.sourcePackageImportUnauthorized,
+  LIMINA_CHECK_ISSUE_CODES.sourcePackageSubpathNotExported,
   LIMINA_CHECK_ISSUE_CODES.sourceRelativeImportEscapesScope,
   LIMINA_CHECK_ISSUE_CODES.sourceResourceModuleNotFound,
   LIMINA_CHECK_ISSUE_CODES.sourceRuleInvalid,
@@ -68,6 +70,13 @@ export interface SourceFindingFactsByCode {
   readonly [LIMINA_CHECK_ISSUE_CODES.sourceOwnerInvalid]: SourceOwnerInvalidFacts;
   readonly [LIMINA_CHECK_ISSUE_CODES.sourcePackageImportInvalid]: SourcePackageImportInvalidFacts;
   readonly [LIMINA_CHECK_ISSUE_CODES.sourcePackageImportUnauthorized]: SourcePackageImportUnauthorizedFacts;
+  readonly [LIMINA_CHECK_ISSUE_CODES.sourcePackageSubpathNotExported]: {
+    readonly kind: 'private-workspace-subpath';
+    readonly specifier: string;
+    readonly subpath: string;
+    readonly targetManifestPath: string;
+    readonly line: number;
+  };
   readonly [LIMINA_CHECK_ISSUE_CODES.sourceRelativeImportEscapesScope]: SourceRelativeImportEscapesScopeFacts;
   readonly [LIMINA_CHECK_ISSUE_CODES.sourceResourceModuleNotFound]: SourceResourceModuleNotFoundFacts;
   readonly [LIMINA_CHECK_ISSUE_CODES.sourceRuleInvalid]: SourceRuleInvalidFacts;

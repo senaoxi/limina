@@ -128,7 +128,7 @@ export function addUnknownFieldIssues(options: {
   path: PropertyKey[];
   value: Record<string, unknown>;
 }): void {
-  for (const key of Object.keys(options.value)) {
+  for (const key of Object.getOwnPropertyNames(options.value)) {
     if (options.allowed.has(key)) continue;
     addConfigIssue(options.ctx, [...options.path, key], options.message);
   }

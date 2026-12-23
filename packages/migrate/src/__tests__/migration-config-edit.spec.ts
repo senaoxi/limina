@@ -34,7 +34,7 @@ it.each([
 );
 
 it.each([
-  'export default { regions: { source: { include: ["src/**/*.ts"] } }, pipelines: { types: ["checker:build"] }, concurrency: { tasks: 1 } };',
+  'export default { regions: { checkers: { auto: {} } }, pipelines: { types: ["checker:build"] }, concurrency: { tasks: 1 } };',
   'const boundary = { checkers: { tsc: { include: ["tsconfig.json"] } } }; export default { regions: boundary };',
   'export default { regions: { scope: { extendNestedPackageScopes: true } } };',
 ])(

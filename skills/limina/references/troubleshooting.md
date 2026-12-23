@@ -28,8 +28,9 @@ describes a newer contract than the installed version.
 | Package import unauthorized              | Importing owner's dependency fields and any scoped root grant                | Declare the real dependency or correct the import                     |
 | Cross-owner relative import              | Both package owners and the checker-resolved target                          | Use a valid package entry point where that is the intended dependency |
 | Unexpected source/artifact relation      | Actual resolution, export conditions, managed-output attribution             | Correct the manifest or refs that contradict intended consumption     |
-| Uncovered source                         | `regions.source`, checker-owned file sets, solution memberships              | Add valid coverage; use an allowlist only for a justified exception   |
-| Already-covered allowlist entry          | Reported owner and exact allowlisted path                                    | Remove the obsolete exception                                         |
+| Uncovered source                         | Required suffixes, direct checker roots, solution memberships                | Add valid coverage; use an allowlist only for a justified exception   |
+| No associated ancestor entry             | All directly owned files and associated `tsconfig.json` paths                | Use one reachable ancestor, including for `allowJs` members           |
+| Package subpath not exported             | Provider's `exports` and the most specific matching key                      | Use a public entry or expose the supported subpath                    |
 | Redundant implicit reference             | Inferred edge evidence versus `liminaOptions.implicitRefs`                   | Remove the duplicate; preserve only justified non-inferable relations |
 
 Do not infer missing references from `workspace:` or from a filename alone.

@@ -6,6 +6,7 @@ import {
   type ConfigValidationContext,
   isAbsolutePublicSelector,
   isNonEmptyString,
+  isPlainConfigRecord,
 } from './shared';
 
 function validateCheckerSelectorEntry(options: {
@@ -97,7 +98,7 @@ function validateCheckerSelectorArray(options: {
 }
 
 export const checkerConfigShapeSchema: z.ZodType<Record<string, unknown>> = z
-  .looseObject({})
+  .custom<Record<string, unknown>>(isPlainConfigRecord)
   .superRefine((checker, context) => {
     addUnknownFieldIssues({
       allowed: checkerConfigKeys,

@@ -3,7 +3,10 @@ import type {
   CheckerProjectParseContext,
 } from '#checkers';
 import type { ResolvedLiminaInputs } from '#config/runner';
-import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
+import type {
+  GeneratedTsconfigGraphResult,
+  SourceCheckGraph,
+} from '#core/build-graph/runner';
 import {
   createFileOwnerLookup,
   filterProjectInfoToActivatedRegion,
@@ -52,9 +55,9 @@ export class TsconfigCore {
   async getProject(
     configPath: string,
     contextOrExtensions?: CheckerProjectParseContext | string[],
-    preparedGraph?: GeneratedTsconfigGraphResult,
+    preparedGraph?: SourceCheckGraph,
   ): Promise<ProjectInfo> {
-    const parse = (generatedGraph: GeneratedTsconfigGraphResult) =>
+    const parse = (generatedGraph: SourceCheckGraph) =>
       alignProjectWithFrozenSemanticAuthority({
         generatedGraph,
         project: parseProject(

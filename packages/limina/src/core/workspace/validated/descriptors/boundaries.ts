@@ -8,15 +8,7 @@ import path from 'pathe';
 import type { PackageManifest } from '../../actions';
 import { type CompiledExclusionRule, findExactExclusions } from '../exclusions';
 import { createDescriptorCandidate } from '../shared';
-import type { DirectoryEntryStats, IslandWalkContext } from './types';
-
-function hasFileEntry(
-  names: ReadonlyMap<string, DirectoryEntryStats>,
-  name: string,
-): boolean {
-  const stats = names.get(name);
-  return stats !== undefined && stats.isFile();
-}
+import type { IslandWalkContext } from './types';
 
 async function readPackageManifest(
   packageJsonPath: string,
@@ -51,9 +43,9 @@ export async function isAddWorkspaceDescriptor(options: {
   context: IslandWalkContext;
   directory: string;
   isOwnerRoot: boolean;
-  names: ReadonlyMap<string, DirectoryEntryStats>;
+  markers: ReadonlySet<string>;
 }): Promise<boolean> {
-  if (!hasFileEntry(options.names, 'pnpm-workspace.yaml')) return false;
+  if (!options.markers.has('pnpm-workspace.yaml')) return false;
   const workspaceYamlPath = path.join(options.directory, 'pnpm-workspace.yaml');
   options.context.result.descriptors.push(
     await createDescriptorCandidate({
@@ -158,9 +150,9 @@ export async function isAddPackageDescriptor(options: {
   context: IslandWalkContext;
   directory: string;
   isOwnerRoot: boolean;
-  names: ReadonlyMap<string, DirectoryEntryStats>;
+  markers: ReadonlySet<string>;
 }): Promise<boolean> {
-  if (!hasFileEntry(options.names, 'package.json')) return false;
+  if (!options.markers.has('package.json')) return false;
   const packageJsonPath = path.join(options.directory, 'package.json');
   options.context.result.descriptors.push(
     await createDescriptorCandidate({

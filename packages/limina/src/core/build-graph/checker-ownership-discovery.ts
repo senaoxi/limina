@@ -218,6 +218,12 @@ export async function discoverCheckerOwnership(options: {
     (entryPath) =>
       plan.typeConfigs.has(entryPath) || plan.solutions.has(entryPath),
   );
+  // Entry ancestry is fixed by the user's solution references before any
+  // generated references or Checker promotion can affect the build graph.
+  for (const entry of managedEntryPaths) {
+    const sources = plan.solutions.get(entry)?.sourceConfigPaths ?? [entry];
+    plan.sourceConfigPathsByEntry.set(entry, [...sources]);
+  }
   if (observer !== undefined) {
     for (const configPath of plan.typeConfigs.keys())
       observer.project(configPath, {

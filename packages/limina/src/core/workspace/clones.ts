@@ -10,6 +10,7 @@ import type {
   WorkspaceRegionTopology,
 } from './regions';
 import type { ValidatedWorkspaceContext } from './validated-context';
+import { cloneDescriptorStamps } from './validated/source-inventory';
 
 /**
 Immutable root manifests remain the shared fact for this resolution generation.
@@ -71,7 +72,7 @@ export function cloneValidatedWorkspaceContext(
     ...cloneWorkspaceRegionTopology(context),
     configRootDir: context.configRootDir,
     ...(context.descriptorStamps && {
-      descriptorStamps: new Map(context.descriptorStamps),
+      descriptorStamps: cloneDescriptorStamps(context.descriptorStamps),
     }),
     descriptorCandidates: context.descriptorCandidates.map((candidate) => ({
       ...candidate,

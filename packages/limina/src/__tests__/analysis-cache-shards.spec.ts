@@ -72,6 +72,7 @@ import {
   readAnalysisBlocks,
 } from '../core/analysis-cache/snapshot-shards';
 import { VUE_ANALYSIS_ADAPTER } from '../core/analysis-cache/vue-identity';
+import { nativeFingerprint } from '../core/typescript-semantic/native-file-identity';
 import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
 import { NATIVE_EVIDENCE_VERSION } from '../domain/analysis/native-evidence';
 import {
@@ -1966,6 +1967,68 @@ it('detects orphan pruning in isUnchangedCache and reuses untouched src blocks o
     readStoredAnalysisSnapshot(seeded.path).inputs[nextDependencyB.inputId]
       ?.version,
   ).toBe(nextDependencyB.expectedVersion);
+});
+
+it('reuses an untouched source block after another project recaptures a shared declaration', async () => {
+  const workspace = createFixture();
+  const shared = workspace.file('globals.d.ts');
+  const text = 'declare const count: number;\n';
+  writeFileSync(shared, text);
+  const seed = workspace.cache();
+  const a = workspace.file('a', 'tsconfig.json');
+  const b = workspace.file('b', 'tsconfig.json');
+  const project = (configPath: string) => ({
+    ...createContextRecord(configPath).project,
+    fileNames: [shared],
+    workspaceSourceBoundary: createWorkspaceSourceBoundary([shared]),
+  });
+  seed.files[shared] = seed.captureFileSyntax(shared, text, project(a));
+  for (const scope of [a, b]) {
+    seed.writeProjectRecord('projects', scope, createProjectRecord([shared]));
+    seed.writeProjectRecord('contexts', scope, createContextRecord(scope));
+    seed.finishProjectRecords(scope);
+  }
+  const stored = await workspace.seedStore(seed);
+  const previous = openStoredAnalysisSnapshot(
+    JSON.parse(readFileSync(stored.path, 'utf8')),
+    (reference) => readFileSync(analysisBlockPath(stored.path, reference)),
+    'fixture',
+    'fixture-config',
+  );
+  assert(previous);
+  const next = workspace.cache(previous);
+  next.inputs.observe(shared, 'content');
+  next.writeProjectRecord(
+    'projects',
+    a,
+    readAnalysisRecord(previous.projects, a)!,
+  );
+  next.writeProjectRecord(
+    'contexts',
+    a,
+    readAnalysisRecord(previous.contexts, a)!,
+  );
+  next.finishProjectRecords(a);
+  const restored = readAnalysisRecord(previous.files, shared)!;
+  next.retainSyntax(restored, nativeFingerprint(restored));
+  const readReusableBlock = () =>
+    snapshotPublication(next).readUntouchedSrcBlock?.(a);
+  expect(readReusableBlock()).toBeDefined();
+
+  // B was invalidated. Its fresh syntax agrees with A's restored witness.
+  const fresh = next.captureFileSyntax(shared, text, project(b));
+  expect(fresh).not.toBe(restored);
+  expect(nativeFingerprint(fresh)).toBe(nativeFingerprint(restored));
+  next.retainSyntax(fresh, nativeFingerprint(fresh));
+  expect(readReusableBlock()).toBeDefined();
+
+  const updated = text.replace('number', 'string');
+  writeFileSync(shared, updated);
+  const changed = workspace
+    .cache()
+    .captureFileSyntax(shared, updated, project(b));
+  next.retainSyntax(changed, nativeFingerprint(changed));
+  expect(readReusableBlock()).toBeUndefined();
 });
 
 it('reuses untouched pure-Vue src blocks on incremental publication and rejects changed Vue inputs', async () => {

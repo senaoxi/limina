@@ -7,7 +7,7 @@ If you only have a task name, [open the details for this run](./built-in-tasks.m
 | Symptom                                                                | Check first                                                                                                                   |
 | ---------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
 | A new file reports `LIMINA_PROOF_UNCOVERED_SOURCE_FILE`                | [Which config should include it](#uncovered)                                                                                  |
-| An excluded file reports `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`       | [Which config still includes it](#mismatch)                                                                                   |
+| `LIMINA_PROOF_ANCESTOR_ENTRY_MISSING`                                  | [Find one associated entry above the files](#mismatch)                                                                        |
 | An implementation file has two owners or a declaration needs a context | [How to assign files to projects](./concepts.md)                                                                              |
 | An import crosses a package boundary or lacks authorization            | [Relative paths](#relative) and [dependency declarations](#unauthorized) have different fixes                                 |
 | `LIMINA_GRAPH_WORKSPACE_IMPORT_UNRESOLVED`                             | [Where the checker resolved the package entry](./import-resolution-to-declaration-build-graph.md#unresolved-workspace-import) |
@@ -27,16 +27,16 @@ The file is in the source scope expected to be checked but does not have the req
 
 - If an existing config should check it, inspect that `tsconfig`'s `files`, `include`, and `exclude` and add the file to an appropriate source config.
 - If it needs a separate type environment, create a source config and let a selected `tsconfig.json` entry reach it through an aggregator reference.
-- If it should not be governed in this run, adjust [`regions.source`](./config/source-boundary.md) and check whether a checker still includes it.
-- If it remains in scope but is intentionally not covered, use a reasoned [allowlist](./config/proof-allowlist.md) entry for that specific file.
+- If an entire package or scope should leave governance, review [`regions.scope`](./config/regions.md).
+- For an intentional gap, explain the file or glob in the [allowlist](./config/proof-allowlist.md).
 
-For example, `limina.config.mts` itself matches the default TypeScript source scope. If the project's `tsconfig` only includes `src`, the config may be uncovered. Include it in an appropriate config or [exclude this config file explicitly](./existing-project.md#config-coverage).
+For example, a project that only includes `src` can miss `limina.config.mts` itself. [Give the config coverage or document the exception](./existing-project.md#config-coverage).
 
-## Excluding a file triggers `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH` {#mismatch}
+## No associated ancestor entry {#mismatch}
 
-Suppose `tsconfig.json` includes `scripts/tool.ts` and you set `regions.source.include` to `['src/**/*.ts']`. The checker still covers the script, but Limina no longer expects it. This is the reverse of an uncovered file.
+When [`proof.requireAncestorEntry`](./config/proof-allowlist.md#ancestor-entry) is enabled, inspect the source config, common directory and candidate entries in `LIMINA_PROOF_ANCESTOR_ENTRY_MISSING`. Check for directly included scripts outside the entry directory, including JavaScript enabled with `allowJs`.
 
-If the script belongs in the check, restore the default scope or add it to `regions.source.include`. Otherwise, inspect the `tsconfig` and imports to see how it got included. A coverage exception cannot fix this mismatch. Run `pnpm exec limina check` after editing.
+Add a `tsconfig.json` in or above that directory that references the project, or split the inputs between appropriate configs. An unrelated entry nearby does not help. Run `pnpm exec limina proof check` again.
 
 ## A relative import crosses a package boundary {#relative}
 
@@ -45,12 +45,13 @@ If the script belongs in the check, restore the default scope or add it to `regi
 ## A package import is not authorized {#unauthorized}
 
 `LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED` means the import cannot be explained by the owning package's dependency declarations or an applicable grant. Inspect the package name and manifest path, and prefer declaring the dependency in the package that uses it. If you intentionally share a root dependency, see [import authorization](./config/source-checks.md#importauthority) and configure a limited grant as needed.
+For `LIMINA_SOURCE_PACKAGE_SUBPATH_NOT_EXPORTED`, check the [provider’s `exports`](./config/source-checks.md#workspace-subpaths). A declaration in the consuming manifest cannot make a private subpath public.
 
 ## A framework checker is missing dependencies or source coverage {#framework}
 
 Use the error to check whether the Vue, Astro, or Svelte checker and its dependencies are available in the corresponding execution scope. Astro also needs framework types generated ahead of time.
 
-Automatic checker discovery does not add `.vue`, `.astro`, or `.svelte` to Limina's default source scope. For example, if a `tsconfig` includes Vue components but `regions.source` does not, `proof:check` may report `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`. Adjust the source scope and framework `tsconfig` to match your project. See [the component walkthrough](./config/checkers.md#components) and [Framework Prerequisites](./config/checkers.md#framework-prerequisites) for examples and dependencies.
+A named or inferred framework checker adds [its main extension](./config/source-boundary.md) across all active regions. For a missed component, check which entry reaches the source config, which framework was selected and whether that config directly includes the file.
 
 ## A checker build fails without source diagnostics {#checker-build-diagnostics}
 
@@ -114,23 +115,7 @@ For this example, add the JSON to the source `tsconfig`'s `include`, retaining t
 }
 ```
 
-The default `regions.source` does not include JSON. If `proof:check` reports `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH` after the file is added to `tsconfig`, include it in Limina's source scope too. Add this to the Limina config at the project root:
-
-`limina.config.mjs`:
-
-```js
-import { defineConfig } from 'limina';
-
-export default defineConfig({
-  regions: {
-    source: {
-      include: ['...', 'src/settings.json'],
-    },
-  },
-});
-```
-
-Merge this field into an existing Limina config. `...` retains the default TypeScript source patterns; the JSON path is relative to the project root determined by the Limina config. Run `pnpm exec limina check` again. If there are multiple JSON files, add paths or patterns that fit the project.
+JSON is outside the fixed Proof inventory. Once the compiler inputs are correct, rerun `pnpm exec limina check`. Directly included JSON files must still respect package scope and any enabled ancestor entry constraint.
 
 ## Errors excluding a package or config {#regions}
 

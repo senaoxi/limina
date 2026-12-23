@@ -19,6 +19,7 @@ import type {
   GeneratedTsconfigGraphResult,
   GovernedSourceUnit,
   PreparedTsconfigGraph,
+  SourceCheckGraph,
 } from './types';
 
 function toAbsolutePath(rootDirectory: string, relativePath: string): string {
@@ -270,7 +271,7 @@ export function collectGeneratedSourceConfigPaths(
 }
 
 export function collectGovernedSourceConfigPaths(
-  generatedGraph: GeneratedTsconfigGraphResult,
+  generatedGraph: SourceCheckGraph,
 ): string[] {
   return uniqueSortedStrings(
     generatedGraph.governedSources

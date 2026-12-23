@@ -552,7 +552,7 @@ it.each([
     const source = 'tsconfig.json';
     const f = await fixture({
       'limina.config.mjs':
-        'export default {regions:{source:{include:["src/**/*"]},checkers:{"vue-tsc":{include:["tsconfig.json"]}}},pipelines:{probe:["graph:prepare"]}};',
+        'export default {regions:{checkers:{"vue-tsc":{include:["tsconfig.json"]}}},pipelines:{probe:["graph:prepare"]}};',
       [source]: JSON.stringify({
         extends: './base.json',
         compilerOptions: { noLib: true, types: [], module: 'NodeNext' },
@@ -645,7 +645,7 @@ it('profiles proof checks and reports reuse of clean coverage', async () => {
       result: 'passed',
     });
     expect(profile.metrics).toContainEqual({
-      key: 'governance.proof.hit',
+      key: 'governance.proof.coverage.reused',
       value: 1,
     });
   } finally {

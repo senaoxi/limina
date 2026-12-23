@@ -34,6 +34,7 @@ import {
   type WorkspaceRegionTopology,
 } from './workspace/regions';
 import {
+  type DirectoryReplay,
   type ValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
 } from './workspace/validated-context';
@@ -154,7 +155,9 @@ export class WorkspaceCore {
     this.#topologyPromise = Promise.resolve(cloned);
   }
 
-  getValidatedContext(): Promise<ValidatedWorkspaceContext> {
+  getValidatedContext(
+    replay?: DirectoryReplay,
+  ): Promise<ValidatedWorkspaceContext> {
     this.#topologyPromise ??= (async () => {
       const handoff = this.#handoff;
       if (handoff !== undefined) {
@@ -180,6 +183,7 @@ export class WorkspaceCore {
           collectWorkspaceRegionTopology(this.#config, {
             provider: collectRawWorkspacePackages,
             rawPackages,
+            replay,
           }),
         ),
       );

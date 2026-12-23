@@ -47,7 +47,6 @@ import type {
   RegionFileOwnersData,
   ReportGovernanceTask,
   RequestGovernanceTask,
-  SourceKnipPlanData,
 } from '../daemon/protocol';
 import { WorkspaceSession } from '../daemon/session';
 import type { LiminaCheckRunTaskStats } from '../execution/run-recorder';
@@ -60,6 +59,7 @@ import { publishDetachedAnalysisCache } from '../preflight/analysis-cache-store'
 import { computeDaemonConfigHash } from '../preflight/config-observation';
 import { withDaemonSession } from '../preflight/daemon-bridge';
 import { materializeProducerDeclarationMirrors } from '../preflight/materialization';
+import { proofPolicy } from '../proof/plan';
 import { isRunProofCheckImpl } from '../proof/runner';
 import type { SourceCheckIssue } from '../source-check/report';
 import { isRunSourceCheckImpl } from '../source-check/runner';
@@ -658,7 +658,6 @@ export default {
         },
         regions: {
           checkers: { tsc: { include: ['tsconfig.json'] } },
-          source: { include: ['a/**/*.ts', 'b/**/*.ts'] },
         },
       });
       const run = await runDefaultCheckWithResult(config, {
@@ -703,7 +702,6 @@ export default {
       const config = makeConfig(workspace.root, {
         regions: {
           checkers: { tsc: { include: ['tsconfig.json'] } },
-          source: { include: ['a/**/*.ts', 'b/**/*.ts'] },
         },
       });
       const run = await runDefaultCheckWithResult(config, {
@@ -2115,7 +2113,6 @@ export default {
           }),
           regions: {
             checkers: { tsc: { include: ['tsconfig.json'] } },
-            source: { include: ['src/**/*.ts', 'scripts/**/*.ts'] },
           },
         });
       const { service, session } = startService(workspace.root);
@@ -2226,24 +2223,15 @@ export default {
       expect(existsSync(workspace.file('.limina', 'manifest.json'))).toBe(
         false,
       );
-      const proofRules = [
-        'proof:project-routes',
-        'proof:checker-targets',
-        'proof:allowlist',
-        'proof:source-coverage',
-      ];
+      const proofRules = ['proof:source-coverage'];
       const coldRequests = requestSpy.mock.calls.map(([request]) => request);
       expect(coldRequests.map((request) => request.subtaskId)).toEqual(
         proofRules,
       );
       expect(
         new Set(coldRequests.map((request) => request.requestId)).size,
-      ).toBe(4);
-      expect(coldRequests[3]?.dependencies).toEqual([
-        'proof-coverage',
-        'proof-allowlist',
-        'proof-allowlist-paths',
-      ]);
+      ).toBe(1);
+      expect(coldRequests[0]?.dependencies).toEqual(['proof-coverage']);
       expect(
         reportSpy.mock.calls.map(([report]) => [
           report.requestId,
@@ -2291,13 +2279,16 @@ export default {
       expect(
         (
           await service.requestGovernanceTask(
-            { ...coverageRule('query-11'), allowlistPaths: [] },
+            {
+              ...coverageRule('query-11'),
+              policyDigest: proofPolicy(activeConfig),
+            },
             signal,
           )
         ).kind,
       ).toBe('skip');
 
-      // Adding an unowned file inside regions.source fails immediately.
+      // An unowned TypeScript file in the region fails immediately.
       workspace.write('scripts/extra.ts', 'export const extra = 1;\n');
       const uncovered = await runProof({ pinProviders: true });
       expect(uncovered.isPassed).toBe(false);
@@ -2318,7 +2309,7 @@ export default {
           await service.requestGovernanceTask(
             {
               ...coverageRule('query-12'),
-              allowlistPaths: [workspace.file('scripts/extra.ts')],
+              policyDigest: proofPolicy(activeConfig),
             },
             signal,
           )
@@ -2331,7 +2322,7 @@ export default {
           await service.requestGovernanceTask(
             {
               ...coverageRule('query-13'),
-              allowlistPaths: [workspace.file('scripts/extra.ts')],
+              policyDigest: proofPolicy(activeConfig),
               cache: false,
             },
             signal,
@@ -2346,7 +2337,7 @@ export default {
           await service.requestGovernanceTask(
             {
               ...coverageRule('query-14'),
-              allowlistPaths: [workspace.file('scripts/extra.ts')],
+              policyDigest: proofPolicy(activeConfig),
             },
             signal,
           )
@@ -2354,7 +2345,7 @@ export default {
       ).toBe('execute');
       degradedSpy.mockRestore();
 
-      // Invalid allowlist variants fail on the client: already-covered, missing-file, outside-source-boundary.
+      // Unused exceptions never create a new source requirement.
       rmSync(workspace.file('scripts/extra.ts'));
       for (const [hash, file] of [
         ['proof-h3', 'src/index.ts'],
@@ -2362,15 +2353,9 @@ export default {
         ['proof-h5', 'README.md'],
       ] as const) {
         await rebind(hash, [{ file, reason: 'invalid test' }]);
-        const failed = await runProof({ pinProviders: true });
-        expect(failed.isPassed, file).toBe(false);
-        expect(
-          failed.issues.some(
-            (issue) =>
-              issue.code === LIMINA_CHECK_ISSUE_CODES.proofAllowlistInvalid,
-          ),
-          file,
-        ).toBe(true);
+        const unused = await runProof({ pinProviders: true });
+        expect(unused.isPassed, file).toBe(true);
+        expect(unused.issues).toEqual([]);
       }
       expect(prepareSpy).toHaveBeenCalledTimes(0);
       expect(openFactsSpy).toHaveBeenCalledTimes(0);
@@ -2555,7 +2540,6 @@ export default {
         ['source:routes', undefined],
         ['source:tsconfig-scope', a],
         ['source:tsconfig-scope', b],
-        ['source:tsconfig-overlap', undefined],
         ['source:project-ownership', a],
         ['source:project-ownership', b],
         ['source:import-policy', undefined],
@@ -2564,7 +2548,7 @@ export default {
       ]);
       expect(
         new Set(sourceRequests.map((request) => request.requestId)).size,
-      ).toBe(9);
+      ).toBe(8);
       const clear = () => {
         requestSpy.mockClear();
         readSpy.mockClear();
@@ -2590,7 +2574,7 @@ export default {
       expect(warm.isPassed).toBe(true);
       expect(warm.snapshotIssues).toEqual([]);
       expect(warm.stats?.passed).toBe(cold.stats?.passed);
-      expect(requestSpy).toHaveBeenCalledTimes(9);
+      expect(requestSpy).toHaveBeenCalledTimes(8);
       expect(await executed()).toEqual([]);
       expect(transferred()).toEqual([]);
 
@@ -2649,7 +2633,10 @@ export default {
       //    ignoring transient `.tsbuild` creation/removal inside package directories.
       await rebind('source-h2', { knip: true });
       service.admitCommand(vi.fn());
-      const knipRule = (id: string): RequestGovernanceTask => ({
+      const target = workspace.file('packages/pkg-b');
+      const knipRule = (id: string, owner = target): RequestGovernanceTask => ({
+        target: owner,
+        policyDigest: 'knip-policy',
         cache: true,
         checkId: id,
         requestId: id,
@@ -2657,6 +2644,25 @@ export default {
         subtaskId: 'source:knip',
         dependencies: ['source-knip-plan'],
       });
+      const incomplete = knipRule('incomplete');
+      const pending = await service.requestGovernanceTask(incomplete, signal);
+      expect(pending.kind).toBe('execute');
+      expect(
+        service.reportGovernanceTask({
+          ...incomplete,
+          versions: pending.versions,
+          status: 'ok',
+          summary: { checks: 1, counts: { groups: 0 } },
+        }),
+      ).toBe(false);
+      expect(
+        service.reportGovernanceTask({
+          ...incomplete,
+          versions: pending.versions,
+          status: 'ok',
+          summary: { checks: 1, counts: { groups: 1 } },
+        }),
+      ).toBe(false);
       const knipCold = await service.requestGovernanceTask(
         knipRule('knipCold'),
         signal,
@@ -2665,22 +2671,41 @@ export default {
       if (knipCold.kind !== 'execute') {
         throw new Error('Expected execute reply for cold Knip plan.');
       }
+      expect(knipCold.versions).toMatchObject([
+        { kind: 'source-knip-plan', target },
+      ]);
+      expect(knipCold.dataVersion).toBeTruthy();
+      const otherTarget = workspace.file('packages/pkg-a');
       expect(
-        (knipCold.payload as SourceKnipPlanData).ownerModuleSets,
-      ).toHaveLength(2);
+        service.reportGovernanceTask({
+          ...knipRule('knipCold', otherTarget),
+          versions: knipCold.versions,
+          status: 'ok',
+          summary: { checks: 1, counts: { groups: 1 } },
+        }),
+      ).toBe(false);
       const transientTsbuild = workspace.file('packages/pkg-a/.tsbuild');
       mkdirSync(transientTsbuild, { recursive: true });
       rmSync(transientTsbuild, { force: true, recursive: true });
       expect(
         service.reportGovernanceTask({
           requestId: 'knipCold',
+          target,
           taskId: 'source:check',
           subtaskId: 'source:knip',
           versions: knipCold.versions,
           status: 'ok',
-          summary: { checks: 0 },
+          summary: { checks: 1, counts: { groups: 1 } },
         }),
       ).toBe(true);
+      expect(
+        service.reportGovernanceTask({
+          ...knipRule('knipCold'),
+          versions: knipCold.versions,
+          status: 'ok',
+          summary: { checks: 0, counts: { groups: 1 } },
+        }),
+      ).toBe(false);
       publishCommand(service);
       expect(
         (await service.requestGovernanceTask(knipRule('query-17'), signal))
@@ -2770,6 +2795,64 @@ export default {
       (metrics ?? [])
         .filter((entry) => entry.key === key)
         .reduce((sum, entry) => sum + entry.value, 0);
+
+    it('rediscovers Proof directories after lost events, including a loss before config rebind', async () => {
+      const workspace = createWorkspace({
+        'limina.config.mjs': 'export default {};\n',
+        'package.json': JSON.stringify({ name: 'root', private: true }),
+        'pnpm-workspace.yaml': 'packages:\n  - .\n',
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: tsOptions(),
+          include: ['src/**/*.ts'],
+        }),
+        'src/index.ts': 'export const value = 1;\n',
+        'scripts/README.md': '# Tools\n',
+      });
+      const { service, session } = startService(workspace.root);
+      const signal = new AbortController().signal;
+      manualChanges(session);
+      const bind = async (configHash: string) =>
+        service.bindWorkspace(
+          {
+            config: transferConfig(
+              makeConfig(workspace.root, {
+                cache: undefined,
+                proof: { requireAncestorEntry: configHash === 'second' },
+              }),
+            )!,
+            configHash,
+            rootDir: workspace.root,
+          },
+          signal,
+        );
+      const check = async (label: string, files: number, reused: number) => {
+        const result = await service.requestGovernanceTask(
+          { ...coverageRule(label), profile: true },
+          signal,
+        );
+        expect(result).toMatchObject({ kind: 'execute', payload: { files } });
+        const metric = (suffix: string) =>
+          metricValue(
+            result.telemetry?.metrics,
+            `workspace.descriptor.${suffix}`,
+          );
+        expect(metric('source-candidates-reused')).toBe(reused);
+        expect(metric('source-candidates')).toBe(files - reused);
+      };
+
+      await bind('first');
+      await check('initial', 1, 0);
+      // Even without a notification, an unowned file must change the inventory.
+      workspace.write('scripts/extra.ts', 'export {};');
+      await check('unreported', 2, 1);
+      session.changes.record(undefined, 'unknown');
+      await check('lost', 2, 0);
+      session.changes.record(undefined, 'unknown');
+      await bind('second');
+      await check('lost-before-rebind', 2, 0);
+      await bind('third');
+      await check('policy-only', 2, 2);
+    });
 
     it('reuses prepared snapshots across release and invalidates on upgrade, external drift, force, degraded watcher, and rebind', async () => {
       const workspace = createWorkspace({

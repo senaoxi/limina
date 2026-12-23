@@ -1,9 +1,15 @@
-import { hasModuleSpecifierQueryOrFragment } from '#utils/module-specifier';
-import { normalizeAbsolutePath } from '#utils/path';
+import {
+  hasModuleSpecifierQueryOrFragment,
+  isBarePackageSpecifier,
+} from '#utils/module-specifier';
+import { normalizeAbsolutePath, normalizeSlashes } from '#utils/path';
 import { createRequire } from 'node:module';
 import { ResolverFactory } from 'oxc-resolver';
+import path from 'pathe';
 import ts from 'typescript';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
+import { getPackageRootSpecifier } from '../workspace/package-dependencies';
+import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 import {
   createResolverOptions,
   hasTypeScriptOnlyResolutionOptions,
@@ -19,6 +25,7 @@ export type SupplementalResolvers = Map<string, ResolverFactory>;
 
 export interface SupplementalResolutionRequest {
   readonly resolvers?: SupplementalResolvers;
+  readonly activatedRegions?: WorkspaceRegionPathIndex;
   requestId: string;
   contextId: string;
   importer: string;
@@ -41,10 +48,51 @@ export type SupplementalResolution = {
     }
 );
 
+// Oxc only exposes text for PackagePathNotExported. Accept this one negative
+// lookup only when the request, condition list and both paths agree and the
+// linked directory is the named workspace provider. Malformed manifests,
+// invalid targets and unfamiliar messages remain unavailable.
+function isWorkspaceSubpathMiss(
+  error: string,
+  input: SupplementalResolutionRequest,
+  conditions: readonly string[],
+  regions?: WorkspaceRegionPathIndex,
+): boolean {
+  const { specifier } = input;
+  if (!regions || !isBarePackageSpecifier(specifier)) return false;
+  const name = getPackageRootSpecifier(specifier);
+  if (!specifier.startsWith(`${name}/`)) return false;
+  const subpath = `.${specifier.slice(name.length)}`;
+  const profile = conditions
+    .map((condition) => JSON.stringify(condition))
+    .join(', ');
+  const prefix = `${JSON.stringify(subpath)} is not exported under the conditions [${profile}] from package `;
+  if (!error.startsWith(prefix)) return false;
+  const separator = ' (see exports field in ';
+  const index = error.indexOf(separator, prefix.length);
+  if (index === -1) return false;
+  const directory = normalizeSlashes(error.slice(prefix.length, index));
+  if (
+    !path.isAbsolute(directory) ||
+    normalizeSlashes(error.slice(index + separator.length)) !==
+      `${directory}/package.json)`
+  )
+    return false;
+  const { package: target, canonicalPath } = regions.classifyPath(directory);
+  const importer = regions.findPackageForPath(input.importer);
+  return (
+    importer !== null &&
+    target?.name === name &&
+    regions.classifyPath(target.directory).canonicalPath === canonicalPath &&
+    target.directory !== importer.directory
+  );
+}
+
 /** Fresh factories deliberately do not retain positive or negative lookups across
  * collections. A physical result is not a compiler resolution or load grant. */
 export function discoverSupplementalTarget({
   resolvers,
+  activatedRegions,
   ...input
 }: SupplementalResolutionRequest): SupplementalResolution {
   const api = ts as typeof ts & {
@@ -102,7 +150,13 @@ export function discoverSupplementalTarget({
       ...base,
       state:
         result.error === undefined ||
-        result.error === `Cannot find module '${input.specifier}'`
+        result.error === `Cannot find module '${input.specifier}'` ||
+        isWorkspaceSubpathMiss(
+          result.error,
+          input,
+          conditions,
+          activatedRegions,
+        )
           ? 'unresolved'
           : 'unavailable',
       reason: result.error ?? 'no-physical-target',

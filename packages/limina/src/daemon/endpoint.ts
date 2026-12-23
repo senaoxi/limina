@@ -24,7 +24,7 @@ import path from 'node:path';
 import { resolveInternalProcessEntry } from '../execution/internal-process-entry';
 import { type ExitReason, type IncompatibleTrigger, recordExit } from './exit';
 
-export const protocol = 19;
+export const protocol = 21;
 export const handshakeTimeoutMs = 10_000;
 const isWindows = process.platform === 'win32';
 const ownerFileMode = 0o600;

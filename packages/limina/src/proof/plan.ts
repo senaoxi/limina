@@ -1,129 +1,155 @@
+import type { ResolvedLiminaConfig } from '#config/runner';
 import {
-  readAnalysisFileDigest,
-  readAnalysisInput,
-} from '#utils/analysis-input';
-import { compareCodeUnits } from '#utils/collections';
-import { existsSync } from 'node:fs';
+  isPathInsideDirectory,
+  normalizeAbsolutePath,
+  toPosixPath,
+  toRelativePath,
+} from '#utils/path';
 import path from 'pathe';
-import { peekGovernedSourceConfig } from '../core/build-graph/governed-sources';
-import {
-  computeGraphTopologyDigest,
-  hashGovernanceInput,
-} from '../governance/digests';
-import {
-  canUseVerdictCache,
-  type ProofVerdictCacheData,
-  verdictCacheRevision,
-  type VerdictCacheScope,
-} from '../governance/verdict-cache';
-import type { LiminaPreflightManager } from '../preflight';
-import { collectConfiguredAllowlistEntries } from './allowlist';
-import { collectProofOnDemandExtensions } from './on-demand-coverage';
+import { currentProfile } from '../application/analysis/observability';
+import { LIMINA_CHECK_ISSUE_CODES as C } from '../check-reporting/codes';
+import { compileProofGlob } from '../config/proof-glob';
+import { hashGovernanceInput } from '../governance/digests';
+import type {
+  AncestorInput,
+  CoverageGap,
+  ProofCoverage,
+} from '../governance/proof-inputs';
+import type { ProofVerdictCacheData } from '../governance/verdict-cache';
+import { createProofDiagnosticFinding } from './finding-utilities';
 import type { ProofRunState } from './run-state';
 
-export type ProofPlan =
-  | {
-      readonly mode: 'reuse';
-      readonly revision: string;
-      readonly verdict: ProofVerdictCacheData;
-    }
-  | {
-      readonly mode: 'full';
-      readonly revision: string | undefined;
-      readonly digest?: string;
-    };
+export function proofPolicy(config: ResolvedLiminaConfig): string {
+  return hashGovernanceInput(
+    (config.proof?.allowlist ?? []).map(({ file, glob }) => [file, glob]),
+  );
+}
 
-export function proofCacheScope(
-  preflight: LiminaPreflightManager,
-): VerdictCacheScope {
-  return {
-    config: preflight.config,
-    enabled: canUseVerdictCache({
-      config: preflight.config,
-      force: preflight.isForcedAnalysis,
-      hasCustomMocks: preflight.isUsingCustomProviders,
-    }),
-    namespace: preflight.artifactNamespace,
+function compileAllowlist(config: ResolvedLiminaConfig) {
+  const exact = new Set<string>();
+  const patterns: ((file: string) => boolean)[] = [];
+  const rules = config.proof?.allowlist ?? [];
+  for (const rule of rules) {
+    if (rule.file === undefined) {
+      patterns.push(compileProofGlob(rule.glob));
+    } else {
+      const pathName = rule.file.replaceAll('\\', '/');
+      exact.add(normalizeAbsolutePath(path.resolve(config.rootDir, pathName)));
+    }
+  }
+  return (file: string) => {
+    if (exact.has(file)) return true;
+    const relative = toPosixPath(toRelativePath(config.rootDir, file));
+    return patterns.some((matches) => matches(relative));
   };
 }
 
-function isObservedFilePresent(file: string): boolean {
-  return readAnalysisInput(file, () => existsSync(file), 'file');
-}
-
-// Generated configs are authoritative in the current overlay, including before
-// materialization. A physical copy from a previous build is not an input.
-function configEvidence(state: ProofRunState) {
-  const graph = state.generatedGraph;
-  const paths = new Set([
-    ...state.entryProjectPaths,
-    ...state.graphRoutes.flatMap((route) => route.projectPaths),
-    ...state.ordinaryConfigPaths,
-    ...graph.checkerEntries.values(),
-  ]);
-  for (const configPath of state.ordinaryConfigPaths) {
-    paths.add(path.join(path.dirname(configPath), 'tsconfig.json'));
-  }
-  for (const units of graph.governedSources.values()) {
-    for (const unit of units.values()) {
-      const source = peekGovernedSourceConfig(unit);
-      if (source === undefined) return null;
-      for (const input of source.configClosure) paths.add(input.filePath);
-    }
-  }
-  return [...paths]
-    .filter((file) => !graph.generatedFiles.has(file))
-    .sort(compareCodeUnits)
-    .map((file) => [
-      file,
-      isObservedFilePresent(file) ? readAnalysisFileDigest(file) : null,
-    ]);
-}
-
-export async function qualifyProof(
-  state: ProofRunState,
-  scope: VerdictCacheScope,
-  cached: ProofVerdictCacheData | undefined,
-): Promise<ProofPlan> {
-  const revision = verdictCacheRevision(scope, 'proof');
-  if (!scope.enabled || state.findings.length > 0)
-    return { mode: 'full', revision };
-
-  const sourceFiles = await state.ensureExpectedSourceFiles();
-  state.readView?.observe('expectedSourceFiles', sourceFiles);
-  const workspace = await (
-    state.readView?.queries ?? state.preflight
-  ).ensureWorkspaceValidated();
-  state.readView?.observe('validatedWorkspaceContext', workspace);
-  const configs = configEvidence(state);
-  if (configs === null) return { mode: 'full', revision };
-  const digest = hashGovernanceInput({
-    checkers: state.config.regions?.checkers,
-    configs,
-    entryRoutes: state.entryRoutes,
-    expected: [...sourceFiles].sort(compareCodeUnits),
-    graphRoutes: state.graphRoutes,
-    graphTopologyDigest: computeGraphTopologyDigest(state.generatedGraph),
-    sourceDiscovery: 'explicit-dot-segments',
-    onDemandExtensions: collectProofOnDemandExtensions(
-      state.config,
-      state.generatedGraph,
-    ),
-    outputRoots: [...workspace.outputRoots].sort(compareCodeUnits),
-    packageIdentities: workspace.packageIdentities,
-    proofConfig: state.config.proof,
-    sourceConfig: state.config.regions?.source,
-    allowlistFiles: collectConfiguredAllowlistEntries(state.config).entries.map(
-      ({ filePath }) => [filePath, isObservedFilePresent(filePath)],
-    ),
-    rootDir: state.config.rootDir,
+function missingCoverage({
+  file,
+  packageName,
+  packageManifestPath,
+}: CoverageGap) {
+  return createProofDiagnosticFinding({
+    code: C.proofUncoveredSourceFile,
+    detailLines: [],
+    evidence: [{ label: 'source', value: file }],
+    facts: { kind: 'no-checker-or-allowlist-coverage', sourcePath: file },
+    filePath: file,
+    packageIdentity: { packageName, packageManifestPath },
+    locations: [{ filePath: file, label: 'uncovered source' }],
+    reason: 'No active Checker directly includes this file.',
+    title: 'Source file is not covered by typecheck proof',
+    hint: 'Include this file in a selected project or add a justified file or glob to proof.allowlist.',
   });
-  return cached !== undefined &&
-    revision !== undefined &&
-    cached.digest === digest &&
-    cached.entryProjectCount === state.entryProjectPaths.length &&
-    cached.dtsConfigCount === state.dtsConfigPaths.length &&
-    cached.expectedSourceFileCount === sourceFiles.size
-    ? { mode: 'reuse', revision, verdict: cached }
-    : { mode: 'full', revision, digest };
+}
+
+export function evaluateCoverage(
+  state: ProofRunState,
+  input: ProofCoverage,
+  policy: string,
+  cached?: ProofVerdictCacheData['coverage'],
+): NonNullable<ProofVerdictCacheData['coverage']> {
+  const previous = new Set(cached?.policy === policy ? cached.allowed : []);
+  const allowed: string[] = [];
+  let matches: ReturnType<typeof compileAllowlist> | undefined;
+  let evaluated = 0;
+  for (const gap of input.gaps) {
+    if (!previous.has(gap.file)) {
+      evaluated++;
+      matches ??= compileAllowlist(state.config);
+      if (!matches(gap.file)) {
+        state.findings.push(missingCoverage(gap));
+        continue;
+      }
+    }
+    allowed.push(gap.file);
+  }
+  currentProfile()?.metric(
+    'governance.proof.allowlist.checked',
+    ['invocation'],
+    'calls',
+    evaluated,
+  );
+  return {
+    policy,
+    allowed,
+    digest:
+      allowed.length === input.gaps.length
+        ? hashGovernanceInput([input.files, allowed])
+        : undefined,
+  };
+}
+
+function missingAncestor(facts: AncestorInput) {
+  return createProofDiagnosticFinding({
+    code: C.proofAncestorEntryMissing,
+    facts,
+    detailLines: [],
+    filePath: facts.configPath,
+    title: 'Source Config has no common ancestor entry',
+    reason:
+      'One associated tsconfig.json must contain every direct member under its directory.',
+    evidence: [
+      { label: 'common directory', value: facts.commonDirectory },
+      ...facts.entries.map((value) => ({ label: 'associated entry', value })),
+      ...facts.witnesses.map((value) => ({ label: 'direct member', value })),
+    ],
+    locations: facts.witnesses.map((filePath) => ({
+      filePath,
+      label: 'direct member',
+    })),
+    hint: 'Reference the project from one active tsconfig.json at or above its common directory, or narrow the project inputs.',
+  });
+}
+
+export function evaluateAncestors(
+  state: ProofRunState,
+  inputs: readonly AncestorInput[],
+  cached: ProofVerdictCacheData['ancestors'] = {},
+): Record<string, string> {
+  const next: Record<string, string> = {};
+  let checked = 0;
+  for (const input of inputs) {
+    const digest = hashGovernanceInput([input.commonDirectory, input.entries]);
+    if (cached[input.configPath] !== digest) {
+      checked++;
+      if (
+        input.entries.every(
+          (entry) =>
+            !isPathInsideDirectory(input.commonDirectory, path.dirname(entry)),
+        )
+      ) {
+        state.findings.push(missingAncestor(input));
+        continue;
+      }
+    }
+    next[input.configPath] = digest;
+  }
+  currentProfile()?.metric(
+    'governance.proof.ancestor-entry.checked',
+    ['invocation'],
+    'calls',
+    checked,
+  );
+  return next;
 }

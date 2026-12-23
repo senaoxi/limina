@@ -1,5 +1,6 @@
 import type { WorkspacePackage } from '#core/workspace/actions';
 import { toRelativePath } from '#utils/path';
+import { escapePath } from 'tinyglobby';
 import {
   getPackageOwnerIdentity,
   type PackageOwnerIdentity,
@@ -59,7 +60,7 @@ const maxProjectPatternLength = 1024;
 // disabled. Only plain ASCII siblings can share a bounded brace alternative.
 function createProjectPatterns(workspace: string, files: string[]): string[] {
   if (workspace !== '.' && !/^[\w-]+(?:\/[\w-]+)*$/u.test(workspace)) {
-    return files;
+    return files.map((file) => escapePath(file));
   }
   const patterns: string[] = [];
   let directory = '';
@@ -75,7 +76,7 @@ function createProjectPatterns(workspace: string, files: string[]): string[] {
     const match = literalProjectFile.exec(file);
     if (match === null) {
       flush();
-      patterns.push(file);
+      patterns.push(escapePath(file));
       continue;
     }
     const name = match[2]!;
@@ -131,10 +132,13 @@ function applyOwnerProjectFields(options: {
     options;
 
   if (
-    (configured?.hasEntry ?? false) ||
-    !hasDefinedProperty(userWorkspace, 'entry')
+    configured?.hasEntry ||
+    (!hasDefinedProperty(userWorkspace, 'entry') &&
+      ownerProject.entryFiles.length > 0)
   ) {
-    workspace.entry = ownerProject.entryFiles;
+    workspace.entry = configured?.hasEntry
+      ? ownerProject.entryFiles
+      : ownerProject.entryFiles.map((file) => escapePath(file));
   }
 
   if (
@@ -152,34 +156,15 @@ function applyOwnerProjectFields(options: {
     (!options.hasConfiguredMap && ownerProject.ignoreFiles.length > 0);
   if (isTier1IgnoreFiles) {
     if (ownerProject.ignoreFiles.length > 0) {
-      workspace.ignoreFiles = ownerProject.ignoreFiles;
+      workspace.ignoreFiles = ownerProject.ignoreFiles.map((file) =>
+        escapePath(file),
+      );
     } else {
       delete workspace.ignoreFiles;
     }
   } else if (!hasDefinedProperty(userWorkspace, 'ignoreFiles')) {
     delete workspace.ignoreFiles;
   }
-}
-
-export function createVirtualEntryContent(
-  sourceFiles: readonly string[],
-  entryDirectory: string,
-): string {
-  const imports = sourceFiles
-    .map((sourceFile) => {
-      const relativePath = toRelativePath(entryDirectory, sourceFile);
-      const specifier = relativePath.startsWith('.')
-        ? relativePath
-        : `./${relativePath}`;
-      return `import ${JSON.stringify(specifier)};`;
-    })
-    .sort((left, right) => Number(left > right) - Number(left < right));
-
-  return [
-    '// Generated temporarily by Limina for Knip source analysis.',
-    ...imports,
-    '',
-  ].join('\n');
 }
 
 export function createKnipConfigForSourceAnalysis(options: {
