@@ -17,6 +17,12 @@ import path from 'node:path';
 import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
+import { InputCheckpoint } from '../core/analysis-cache/input-checkpoint';
+import {
+  AnalysisInvalidation,
+  bindInvalidationPages,
+  InvalidationPage,
+} from '../core/analysis-cache/invalidation';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { registerAnalysisRecordScan } from '../core/analysis-cache/record-iteration';
 import { bindResolutionExecutionInputs } from '../core/analysis-cache/resolution-execution-inputs';
@@ -25,6 +31,7 @@ import {
   parseAnalysisSnapshot,
   parseStoredAnalysisSnapshot,
 } from '../core/analysis-cache/snapshot-schema';
+import { emptyRecords } from '../core/analysis-cache/snapshot-shards';
 import { validatedSnapshot } from '../core/analysis-cache/snapshot-validation';
 import { createImportAnalysisContext } from '../core/import-analysis/runner';
 import { projectNativeReferenceFacts } from '../core/project-dependencies/native-reference-facts';
@@ -513,6 +520,71 @@ it('keeps generated checker targets mutable without sharing origin edits or merg
   }
 });
 
+describe('checkpoint guards for unreported inputs', () => {
+  it('detects a nested type manifest change without a type root membership change', () => {
+    const manifest = 'node_modules/@types/probe/package.json';
+    const { file, write } = fixture({ [manifest]: '{"version":"1.0.0"}' });
+    const cache = newCache();
+    const archive = new Date('2020-01-01T00:00:00Z');
+    utimesSync(file(manifest), archive, archive);
+    cache.inputs.observe(file('node_modules/@types'), 'type-packages');
+    const guard = InputCheckpoint.capture(cache, new Map())!;
+    expect(guard.current()).toBe(true);
+    write(manifest, '{"version":"2.0.0"}');
+    utimesSync(file(manifest), archive, archive);
+    expect(guard.current()).toBe(false);
+  });
+
+  it('guards a content input even if a plan owns the same output', () => {
+    const name = 'generated/tsconfig.json';
+    const { file, write } = fixture({ [name]: '{}' });
+    const cache = newCache();
+    cache.inputs.observe(file(name), 'content');
+    const guard = InputCheckpoint.capture(
+      cache,
+      new Map(),
+      new Set([file(name)]),
+    )!;
+    expect(guard.current()).toBe(true);
+    write(name, '{"files":[]}');
+    expect(guard.current()).toBe(false);
+  });
+
+  it('accepts a new lexical parent only while the file probe still misses', () => {
+    const { file, write } = fixture();
+    const cache = newCache();
+    cache.inputs.observe(file('out/sub/package.json'), 'file');
+    const guard = InputCheckpoint.capture(cache, new Map())!;
+    expect(guard.current()).toBe(true);
+    write('out/sub/index.d.ts', 'export {};');
+    expect(guard.current()).toBe(true);
+    write('out/sub/package.json', '{}');
+    expect(guard.current()).toBe(false);
+  });
+
+  it('rejects a newly linked ancestor even if the file probe still misses', () => {
+    const { file } = fixture();
+    const cache = newCache();
+    mkdirSync(file('target'));
+    cache.inputs.observe(file('out/package.json'), 'file');
+    const guard = InputCheckpoint.capture(cache, new Map())!;
+    expect(guard.current()).toBe(true);
+    symlinkSync(file('target'), file('out'), 'junction');
+    expect(guard.current()).toBe(false);
+  });
+
+  it('rejects new directories that were probed directly', () => {
+    const { file } = fixture();
+    const cache = newCache();
+    cache.inputs.observe(file('out/package.json'), 'file');
+    cache.inputs.observe(file('out'), 'directory');
+    const guard = InputCheckpoint.capture(cache, new Map())!;
+    expect(guard.current()).toBe(true);
+    mkdirSync(file('out'));
+    expect(guard.current()).toBe(false);
+  });
+});
+
 describe('bounded compiler context replacement and incremental inputs', () => {
   it('preserves module specifier code units in stored and restored compiler facts', () => {
     const names = [
@@ -729,6 +801,90 @@ describe('bounded compiler context replacement and incremental inputs', () => {
     const replay = collect(project, warm.cache);
     expect(replay.cache.metrics.semanticPrograms).toBe(0);
     expect(replay.facts).toEqual(warm.facts);
+  });
+
+  it('propagates a shared query across pages and keeps runtime-only dependencies local', () => {
+    const f = fixture({
+      'a.ts': 'import "./value";',
+      'value.ts': 'export {};',
+    });
+    const snapshot = parseCache(
+      collect(f.project(['a.ts', 'value.ts'])).cache,
+    )!;
+    const context = Object.values(snapshot.contexts)[0]!;
+    const query = Object.values(snapshot.queries)[0]!;
+    const importer = Object.values(snapshot.importers)[0]!;
+    const input = (inputId: string) => ({
+      inputId,
+      expectedVersion: 'previous',
+    });
+    const writer = emptyRecords();
+    const reader = emptyRecords();
+    const ledger = emptyRecords();
+    writer.contexts.writer = {
+      ...context,
+      environment: {
+        ...context.environment,
+        dependencies: [input('environment')],
+      },
+    };
+    writer.importers.writer = {
+      ...importer,
+      contextId: 'writer',
+      queryIds: ['shared'],
+    };
+    reader.contexts.reader = {
+      ...context,
+      sharedEnvironment: {
+        ...context.sharedEnvironment,
+        dependencies: [input('types')],
+        queryIds: ['shared'],
+      },
+    };
+    reader.importers.reader = {
+      ...importer,
+      contextId: 'reader',
+      queryIds: [],
+    };
+    reader.importers.unrelated = {
+      ...importer,
+      contextId: 'unrelated',
+      queryIds: [],
+    };
+    ledger.queries.shared = {
+      ...query,
+      contextId: 'writer',
+      dependencies: [input('lookup')],
+    };
+    ledger.runtimeQueries.runtime = {
+      ...query,
+      contextId: 'writer',
+      dependencies: [input('runtime')],
+    };
+    // The consumer precedes both the producer and the shared query.
+    // Invalidating pages independently would miss the reader.
+    bindInvalidationPages(
+      snapshot,
+      [reader, writer, ledger].map((page) => new InvalidationPage(page)),
+    );
+    const changed = (id: string) =>
+      new AnalysisInvalidation(snapshot, newCache().inputs, new Set([id]), []);
+    for (const event of ['environment', 'lookup']) {
+      const dirty = changed(event);
+      expect(dirty.resolutionDirty).toEqual(new Set(['shared']));
+      expect(dirty.semanticDirty).toEqual(new Set(['reader', 'writer']));
+      expect(dirty.runtimeResolutionDirty.size).toBe(0);
+    }
+    const types = changed('types');
+    expect(types.semanticDirty).toEqual(new Set(['reader']));
+    expect(types.resolutionDirty.size).toBe(0);
+    const runtime = changed('runtime');
+    expect(runtime.runtimeResolutionDirty).toEqual(new Set(['runtime']));
+    expect(runtime.resolutionDirty.size).toBe(0);
+    expect(runtime.semanticDirty.size).toBe(0);
+    runtime.invalidateContext('writer');
+    expect(runtime.resolutionDirty).toEqual(new Set(['shared']));
+    expect(runtime.semanticDirty).toEqual(new Set(['writer']));
   });
 
   it('invalidates a stored project through transient scans without pinning its rows', () => {

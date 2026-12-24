@@ -235,18 +235,15 @@ export class ProjectBatch {
     return lookup;
   }
 
-  #lookupChange(
+  #hasLookupChange(
     paths: ReadonlySet<string>,
     probes: ReadonlySet<string>,
-  ): 'none' | 'manifest' | 'other' {
-    let hasManifest = false;
+  ): boolean {
     for (const file of probes) {
       this.#counts.lookups++;
-      if (!paths.has(file)) continue;
-      if (!file.endsWith('/package.json')) return 'other';
-      hasManifest = true;
+      if (paths.has(file)) return true;
     }
-    return hasManifest ? 'manifest' : 'none';
+    return false;
   }
 
   async run<T>(execute: () => Promise<T>): Promise<T> {
@@ -361,49 +358,50 @@ export class ProjectBatch {
     const invalidated: string[] = [];
     for (const [config, definition] of this.#definitions) {
       const prior = previous?.projects.get(config);
-      let isFull =
+      let shouldInvalidate =
         !prior ||
         this.#changes.overflow ||
         prior.environment !== definition.environment;
       let isDirty = false;
-      let canRevalidateQueries = false;
-      if (prior && !isFull) {
+      let hasLookup = false;
+      if (prior && !shouldInvalidate) {
         const roots = definition.roots;
         isDirty = roots.size !== prior.roots.size;
         for (const [file, scope] of roots) {
-          if (!prior.roots.has(file) || changed.has(file)) isDirty = true;
-          else if (prior.roots.get(file) !== scope) isFull = true;
+          const priorScope = prior.roots.get(file);
+          if (priorScope === undefined || changed.has(file)) isDirty = true;
+          if (priorScope !== undefined && priorScope !== scope)
+            shouldInvalidate = true;
         }
         for (const file of changed) {
           if (!prior.reads.has(file) || roots.has(file)) continue;
-          if (!prior.roots.has(file)) isFull = true;
+          if (!prior.roots.has(file)) shouldInvalidate = true;
         }
         if (!prior.complete && (isDirty || changed.size > 0 || probes.size > 0))
-          isFull = true;
+          shouldInvalidate = true;
         if (
           directories.length > 0 &&
           (isInsideDirectory(this.#key(config)) ||
             prior.paths.values().some(isInsideDirectory) ||
             prior.reads.values().some(isInsideDirectory))
         )
-          isFull = true;
-        if (!isFull) {
-          const change = this.#lookupChange(prior.paths, probes);
-          isFull = change !== 'none';
-          // A manifest hit schedules the consumer. Unrelated writes in the batch
-          // must not discard its individual Native query receipts.
-          canRevalidateQueries =
-            change === 'manifest' &&
-            definition.native &&
-            prior.complete &&
-            !isDirty;
-        }
+          shouldInvalidate = true;
+        if (!shouldInvalidate)
+          hasLookup = this.#hasLookupChange(prior.paths, probes);
       }
+      // A lookup hit schedules the consumer. For complete Native projects the
+      // same root diff, input versions, target owners and query receipts as a
+      // disk restore decide which importers need another observation.
       this.#actions.set(
         config,
-        isFull ? 'full' : isDirty ? 'incremental' : 'reused',
+        shouldInvalidate || hasLookup
+          ? 'full'
+          : isDirty
+            ? 'incremental'
+            : 'reused',
       );
-      if (isFull && previous && !canRevalidateQueries) invalidated.push(config);
+      if (previous && (shouldInvalidate || (hasLookup && !definition.native)))
+        invalidated.push(config);
     }
     if (invalidated.length > 0) cache?.invalidateSourceConfigs(invalidated);
   }
@@ -468,6 +466,16 @@ export class ProjectBatch {
       });
     }
     return { projects, owners: this.#owners };
+  }
+
+  sourceSummary(affected: ReadonlySet<string>): ProjectBatchSummary {
+    return {
+      ...this.#counts,
+      full: 0,
+      incremental: affected.size,
+      reused: this.#previous!.projects.size - affected.size,
+      removed: 0,
+    };
   }
 
   summary(): ProjectBatchSummary {

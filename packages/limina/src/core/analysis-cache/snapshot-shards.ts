@@ -11,6 +11,7 @@ import type {
   AnalysisSnapshot,
   InputDependency,
 } from './contracts';
+import { requiresPriorBinding } from './physical-entry';
 import { profileSnapshot } from './profile-decisions';
 import {
   type AnalysisBlockKind,
@@ -487,8 +488,39 @@ export function* captureProjectScopes<T>(
     emittedInputs,
     emittedFiles,
   );
+  // A filtered reader can see a global query without the project that
+  // emitted its binding. Keep both halves of every bound read together.
+  if (source.resolveInput)
+    for (const { kind, path } of Object.values(ledger.inputs)) {
+      if (!requiresPriorBinding(kind)) continue;
+      const id = JSON.stringify(['physical', 'binding', path]);
+      const binding = source.resolveInput(id);
+      if (binding) ledger.inputs[id] = binding;
+    }
   const capturedLedger = capture(encodeShard(null, 'ledger', ledger), ledger);
   return [capturedLedger, ...capturedProjects];
+}
+
+// Re-encode only recertified Native scopes. Neither a compiler receipt
+// nor references to the temporary pager can cross a Source checkpoint.
+export function captureSourceUpdate(
+  source: SnapshotScopes,
+  scope: string,
+  previous: AnalysisSnapshot,
+): EncodedBlock | undefined {
+  const rows = source.readScope(scope);
+  // A content edit does not reparse the configuration. Preserve the
+  // validated projection for a later reader that needs project discovery.
+  const config = previous.sourceConfigs[scope];
+  if (config) rows.sourceConfigs = { [scope]: config };
+  const { src } = splitProjectShard(
+    rows,
+    source.resolveInput,
+    source.resolveFile,
+    new Set(),
+    new Set(),
+  );
+  return src && encodeShard(scope, 'src', src);
 }
 
 export function* encodeAnalysisBlocks(

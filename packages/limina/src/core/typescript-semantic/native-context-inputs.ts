@@ -2,6 +2,10 @@ import { isNativeTypeScriptProjectInput } from '#checkers';
 import { readAnalysisInput } from '#utils/analysis-input';
 import { configFileStamp } from '#utils/config-file-stamp';
 import { digestFile } from '#utils/file-digest';
+import {
+  type ResidentAnalysis,
+  residentAnalysis,
+} from '#utils/resident-analysis';
 import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import ts from 'typescript';
@@ -28,6 +32,13 @@ interface CompilerImplementationRecord {
 const compilerImplementations = new WeakMap<
   NativeAnalysisCache,
   CompilerImplementationRecord
+>();
+// A new selected epoch may borrow the last live physical read. It must
+// check the current stamp and register the read (including path bindings)
+// in its own scope. The session itself does not retain the compiler text.
+const residentImplementations = new WeakMap<
+  ResidentAnalysis,
+  WeakRef<CompilerImplementationRecord>
 >();
 const uncachedCompilerImplementation: {
   current?: CompilerImplementationRecord;
@@ -81,12 +92,15 @@ export function nativeContextInputs(
 function compilerImplementation(cache?: NativeAnalysisCache): string {
   const path = require.resolve('typescript');
   const stamp = configFileStamp(path);
+  const resident = cache?.allowResidentReuse ? residentAnalysis() : undefined;
   const prior =
     cache === undefined
       ? uncachedCompilerImplementation.current
-      : compilerImplementations.get(cache);
+      : (compilerImplementations.get(cache) ??
+        (resident && residentImplementations.get(resident)?.deref()));
   if (stamp !== undefined && prior?.path === path && prior.stamp === stamp) {
     prior.observe();
+    if (cache) compilerImplementations.set(cache, prior);
     return prior.fingerprint;
   }
   const input = preparePhysicalTypeScriptContentObservation(path, stamp);
@@ -101,6 +115,7 @@ function compilerImplementation(cache?: NativeAnalysisCache): string {
     };
     if (cache === undefined) uncachedCompilerImplementation.current = record;
     else compilerImplementations.set(cache, record);
+    if (resident) residentImplementations.set(resident, new WeakRef(record));
   }
   return fingerprint;
 }

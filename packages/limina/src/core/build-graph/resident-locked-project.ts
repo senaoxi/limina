@@ -117,6 +117,7 @@ function captureProject(
       const owned = detachResidentData<ProjectRows>(
         { state, proof, collection, indexes, projection },
         true,
+        collection.nativeEvidence?.coverageIndexes,
       );
       if (!owned) return;
       bindReferences(owned.data);

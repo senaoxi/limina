@@ -154,6 +154,7 @@ import {
   captureStamps,
   collectSourceRows,
   isTransientLiminaPath,
+  relocateSourceFacts,
   type SourceDirectory,
   type SourcePreparation,
   statStamp,
@@ -198,6 +199,7 @@ import {
 } from './selected-execution-inputs';
 import type { WorkspaceSession } from './session';
 import { type LiveFactSet, SnapshotFacts } from './snapshot-facts';
+import { SourceCheckpoint } from './source-checkpoint';
 
 export interface ComputedSnapshot {
   // Set only after this snapshot's single complete plan was installed.
@@ -263,6 +265,7 @@ type CachedPrepareResponseTemplate = Omit<
 >;
 
 interface CachedAnalysisSnapshot {
+  sourceCheckpoint?: SourceCheckpoint;
   readonly batch?: true;
   readonly changeVersion: number;
   readonly configHash: string;
@@ -606,6 +609,7 @@ type ProofBaseline = Pick<
 >;
 
 interface CachedGovernanceData {
+  readonly sourceCheckpoint?: SourceCheckpoint;
   readonly proofMembership?: ProofMembership;
   readonly proofDirectories?: DirectoryReplay['previous'];
   readonly commitId?: number;
@@ -1315,11 +1319,199 @@ export class DaemonComputeService {
     );
   }
 
+  // At most the last complete batch may lend Source-only data. A build
+  // batch can lend its Source inputs without lending a build receipt.
+  #sourceBatch(): CachedAnalysisSnapshot | undefined {
+    return this.#preparedSnapshotCache
+      .values()
+      .find((entry) => entry.sourceCheckpoint !== undefined);
+  }
+
+  async #advanceSource(
+    binding: PrewarmBinding,
+    signal: AbortSignal,
+    attempt: BatchAttempt,
+    onExpansion: (metrics: readonly DaemonProfileMetricEntry[]) => void,
+  ): Promise<boolean> {
+    if (
+      binding.capabilities.length !== 1 ||
+      binding.capabilities[0] !== 'source:check' ||
+      !this.#projects ||
+      this.#liveHandles.size > 0 ||
+      !attempt.changes.contentOnly ||
+      attempt.changes.files.length === 0 ||
+      this.#session.isDegraded
+    )
+      return false;
+    const cached = this.#sourceBatch();
+    const previous = this.#latestData.get('source-projects-manifest');
+    const checkpoint = previous?.sourceCheckpoint;
+    if (
+      !cached ||
+      !previous ||
+      !checkpoint ||
+      cached.sourceCheckpoint !== checkpoint ||
+      checkpoint.version !== previous.changeVersion ||
+      checkpoint.version !== this.#prewarm.status().consumedThrough ||
+      cached.configHash !== this.#boundConfigHash ||
+      !this.#isCachedSnapshotConfigEligible(
+        cached.snapshot.config,
+        false,
+        binding.configBuffer,
+      ) ||
+      (previous.usedCallerEnvironment &&
+        missingCallerEnvironment.getStore() !== undefined) ||
+      readPhysicalRevision(cached.snapshot.storePath) !== cached.storeRevision
+    )
+      return false;
+    const directory = previous.payload as SourceDirectory;
+    if (
+      directory.manifest.projects.some(
+        ({ target }) =>
+          !previous.inputs?.has(governanceKey('source-project-facts', target)),
+      )
+    )
+      return false;
+    const batch = new ProjectBatch(this.#projects, attempt.changes);
+    const generation = this.#session.cache.generation;
+    const observer =
+      this.#command?.phase === 'waiting' && this.#command.profile
+        ? new AnalysisObserver('daemon.prepare', performance.now())
+        : undefined;
+    observer?.setRoot(this.#root);
+    const run = () =>
+      this.#session.cache.runBatch(
+        async (): Promise<(() => void) | undefined> => {
+          const update = await batch.run(() =>
+            checkpoint.advance(
+              cached.snapshot,
+              attempt.changes,
+              previous.stamps,
+              signal,
+            ),
+          );
+          if (!update) return undefined;
+          // Publish relocated diagnostics and their new rule versions with
+          // the same journal commit. Leave every existing read untouched.
+          const inputs =
+            update.moves.size > 0 ? new Map(previous.inputs) : previous.inputs!;
+          const publish: (() => void)[] = [];
+          for (const [target, moves] of update.moves) {
+            const project = directory.byTarget.get(target);
+            if (!project) return undefined;
+            const key = governanceKey('source-project-facts', target);
+            const input = inputs.get(key);
+            const cachedFacts = this.#sourceProjectFactsCache.get(
+              project.configPath,
+            );
+            if (
+              !input ||
+              !cachedFacts ||
+              cachedFacts.commitId !== input.commitId
+            )
+              return undefined;
+            const facts = relocateSourceFacts(cachedFacts, moves);
+            if (!facts) return undefined;
+            // Package reads depend on the owner, specifier, mode and target.
+            // The reassociated occurrence changed only its source position.
+            const dataVersion = sourceFactsVersion(
+              facts.digest,
+              cachedFacts.packageVersion,
+            );
+            publish.push(() => {
+              const commitId = ++this.#lastCommitId;
+              this.#sourceProjectFactsCache.set(project.configPath, {
+                ...cachedFacts,
+                ...facts,
+                commitId,
+              });
+              inputs.set(key, {
+                ...input,
+                commitId,
+                dataVersion,
+                payload: facts.imports,
+              });
+            });
+          }
+          return () => {
+            signal.throwIfAborted();
+            if (
+              this.#session.cache.generation !== generation ||
+              !this.#session.hasCurrentSourceChanges(attempt.changes.files) ||
+              this.#session.discoveryChanged() ||
+              this.#latestData.get('source-projects-manifest') !== previous ||
+              this.#sourceBatch() !== cached ||
+              !this.#canUseStampFastPath() ||
+              readPhysicalRevision(cached.snapshot.storePath) !==
+                cached.storeRevision
+            )
+              throw new AnalysisInputDriftError(this.#root);
+            const summary = batch.sourceSummary(update.affected);
+            observer?.metric(
+              'snapshot.source-projects-reused',
+              ['invocation'],
+              'calls',
+              summary.reused,
+            );
+            const telemetry =
+              observer && captureDaemonProfileTelemetry(observer);
+            // No await or observer callback between journal admission and publication.
+            // Do not roll the original graph, providers or build receipts forward.
+            attempt.commit(summary);
+            update.commit();
+            this.#session.commitSourceChanges(attempt.changes.files);
+            cached.sourceCheckpoint = update.checkpoint;
+            for (const apply of publish) apply();
+            this.#latestData.set('source-projects-manifest', {
+              ...previous,
+              inputs,
+              sourceCheckpoint: update.checkpoint,
+              changeVersion: update.checkpoint.version,
+              stamps: update.directory,
+              payload: {
+                ...directory,
+                manifest: {
+                  ...directory.manifest,
+                  graphVersion: ++this.#lastCommitId,
+                },
+              },
+            });
+            this.#missedChange = undefined;
+            if (this.#command?.phase === 'waiting')
+              this.#command.batchTelemetry = telemetry;
+          };
+        },
+        'source:delta',
+      );
+    if (!observer) return run();
+    const isCommitted = await runWithProfile(observer, run);
+    if (!isCommitted) {
+      // Preserve work done by a declined probe. Only the expanded pass can
+      // contribute admission decisions to the command's final result.
+      observer.metric('snapshot.source-expanded', ['invocation'], 'calls', 1);
+      onExpansion(captureDaemonProfileTelemetry(observer).metrics);
+    }
+    return isCommitted;
+  }
+
   async #runBatch(
     binding: PrewarmBinding,
     signal: AbortSignal,
     attempt: BatchAttempt,
   ): Promise<void> {
+    let probe: readonly DaemonProfileMetricEntry[] | undefined;
+    try {
+      if (
+        await this.#advanceSource(binding, signal, attempt, (metrics) => {
+          probe = metrics;
+        })
+      )
+        return;
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!(error instanceof AnalysisInputDriftError)) throw error;
+      // No staged read survived drift. Retry through complete admission.
+    }
     this.#workspaceAdmitted = false;
     const batch = new ProjectBatch(this.#projects, attempt.changes);
     const watches = this.#session.beginBatch(attempt.changes.overflow);
@@ -1367,6 +1559,20 @@ export class DaemonComputeService {
               )
             : undefined;
           const next = batch.finish(controller?.cache, snapshot.graph);
+          const checkpoint =
+            stamps &&
+            snapshot.graph.purpose !== 'producer-build' &&
+            snapshot.capabilities.includes('source:check')
+              ? SourceCheckpoint.capture(
+                  snapshot,
+                  next,
+                  stamps,
+                  this.#session.membershipDirectories(),
+                  snapshot.graph.purpose === 'complete'
+                    ? collectOwnedArtifactPaths(snapshot)
+                    : undefined,
+                )
+              : undefined;
           this.#session.observeLookups(
             next.projects.values().map((project) => project.paths),
             nativeCompilerPathPolicy().key,
@@ -1393,8 +1599,13 @@ export class DaemonComputeService {
             if (boundary.regions) this.#setRegions(boundary.regions);
             watches.commit();
             publish?.();
+            for (const entry of this.#preparedSnapshotCache.values())
+              entry.sourceCheckpoint =
+                entry.snapshot === snapshot ? checkpoint : undefined;
             if (this.#command?.phase === 'waiting')
-              this.#command.batchTelemetry = snapshot.telemetry;
+              this.#command.batchTelemetry = probe
+                ? mergeProfileTelemetry(snapshot.telemetry, probe)
+                : snapshot.telemetry;
           };
         }),
       );
@@ -2239,7 +2450,10 @@ export class DaemonComputeService {
       (!existing.usedCallerEnvironment ||
         missingCallerEnvironment.getStore() === undefined) &&
       !this.#hasDerivedHandleMismatch(existing, snapshotId) &&
-      areStampsCurrent(existing.stamps)
+      (existing.sourceCheckpoint &&
+      existing.changeVersion === this.#session.changes.version
+        ? this.#currentStamps(existing.stamps)
+        : areStampsCurrent(existing.stamps))
     );
   }
 
@@ -2297,6 +2511,22 @@ export class DaemonComputeService {
           existing.inputs?.has(governanceKey('source-project-facts', target)),
         )
       ) {
+        // A complete batch can qualify an existing detached directory. Bind
+        // that exact directory to its new reader only after admission above.
+        const batch = this.#sourceBatch();
+        const checkpoint = batch?.sourceCheckpoint;
+        if (
+          checkpoint &&
+          checkpoint !== existing.sourceCheckpoint &&
+          checkpoint.version === existing.changeVersion &&
+          checkpoint.version === this.#session.changes.version &&
+          (!snapshotId ||
+            this.#liveHandles.get(snapshotId)?.snapshot === batch.snapshot)
+        ) {
+          const entry = { ...existing, sourceCheckpoint: checkpoint };
+          this.#latestData.set(dataKind, entry);
+          return { entry };
+        }
         return { entry: existing };
       }
     }
@@ -2746,10 +2976,15 @@ export class DaemonComputeService {
           workspacePathIndex,
         }),
       );
+      const source = this.#sourceBatch();
       const entry = this.#publishInputs(
         dataKind,
         makeEntry({
           changeVersion,
+          sourceCheckpoint:
+            source?.snapshot === activeSnapshot
+              ? source.sourceCheckpoint
+              : undefined,
           payload: built.directory,
           stamps: built.stamps,
         }),
@@ -3029,12 +3264,22 @@ export class DaemonComputeService {
       this.#session.observeWorkspace(this.#root, clientInputs);
       const state = this.#prewarm.status();
       if (state.bound && !state.pending && !state.active) {
+        const isSourceOnly =
+          analysis.subscriptionCapabilities.length === 1 &&
+          analysis.subscriptionCapabilities[0] === 'source:check';
         const cached =
-          (analysis.subscriptionCapabilities.length === 1 &&
-          analysis.subscriptionCapabilities[0] === 'source:check'
-            ? this.#preparedSnapshotCache.get('source')
+          (isSourceOnly
+            ? (this.#sourceBatch() ?? this.#preparedSnapshotCache.get('source'))
             : undefined) ?? this.#selectPreparedCacheCandidate('auto');
-        if (cached && !this.#currentStamps(cached.stamps))
+        const checkpoint = isSourceOnly ? cached?.sourceCheckpoint : undefined;
+        if (
+          cached &&
+          !(checkpoint
+            ? checkpoint.current((file) =>
+                this.#session.matchesOrdinarySource(file),
+              )
+            : this.#currentStamps(cached.stamps))
+        )
           this.#session.recordChange(undefined, 'unknown');
       }
       try {
@@ -4209,6 +4454,10 @@ export class DaemonComputeService {
       }, 'publication');
       for (const entry of this.#preparedSnapshotCache.values()) {
         if (entry.snapshot !== handle.snapshot) continue;
+        if (entry.sourceCheckpoint)
+          entry.snapshot.preflight
+            .getAnalysisCache()
+            ?.observePublishedSnapshot(staged);
         entry.publishedStoreRevision = publishedRevision;
         entry.storeRevision = publishedRevision;
       }

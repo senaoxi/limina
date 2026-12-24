@@ -9,8 +9,10 @@ import { lstatSync, readdirSync, statSync } from 'node:fs';
 import path from 'pathe';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
+import type { SourceImportMove } from '../core/analysis-cache/source-impact';
 import { prepareSourceProjectEntries } from '../core/facts/source-projects';
 import { createUnitByProjectPath } from '../core/project-dependencies/project-alignment';
+import { nativeFingerprint } from '../core/typescript-semantic/native-file-identity';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import { getPackageOwnerIdentity } from '../core/workspace/owner-identity';
 import type { WorkspaceRegionPathIndex } from '../core/workspace/validated-context';
@@ -83,6 +85,35 @@ const lockfileNames = [
 export interface CachedSourceProjectFacts {
   readonly digest: string;
   readonly imports: readonly SourceImportInput[];
+}
+
+// The projected fact order can differ from source order (dependencies precede
+// observations). Join by the complete, old occurrence, including its ordinal.
+// Any unmatched or duplicated position requires a normal collection.
+export function relocateSourceFacts(
+  previous: CachedSourceProjectFacts,
+  moves: readonly SourceImportMove[],
+): CachedSourceProjectFacts | undefined {
+  const moved = new Map(
+    moves.map((move) => [nativeFingerprint(move.previous), move.current]),
+  );
+  if (moved.size !== moves.length) return undefined;
+  const imports: SourceImportInput[] = [];
+  const seen = new Set<string>();
+  for (const row of previous.imports) {
+    const key = nativeFingerprint(row.importRecord);
+    const current = moved.get(key);
+    if (!current) {
+      imports.push(row);
+      continue;
+    }
+    if (seen.has(key)) return undefined;
+    seen.add(key);
+    imports.push({ ...row, importRecord: current });
+  }
+  return seen.size === moved.size
+    ? { imports, digest: sourceImportDigest(imports) }
+    : undefined;
 }
 
 export function isTransientLiminaPath(normalized: string): boolean {
@@ -240,11 +271,11 @@ function isDirectoryStampCurrent(
 
 export function areStampsCurrent(
   stamps: Map<string, string>,
-  excluded?: ReadonlySet<string>,
+  verified?: ReadonlyMap<string, string>,
   hasSameContent?: (file: string) => boolean,
 ): boolean {
   for (const [file, expected] of stamps) {
-    if (excluded?.has(file)) continue;
+    if (verified?.get(file) === expected) continue;
     if (expected.startsWith('d:')) {
       if (!isDirectoryStampCurrent(file, expected, stamps)) return false;
       continue;

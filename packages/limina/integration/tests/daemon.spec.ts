@@ -10,6 +10,7 @@ import {
   rmSync,
   statSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -18,8 +19,10 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { afterEach, expect, it } from 'vitest';
+import { analysisBlockPath } from '../../src/__tests__/helpers/analysis-snapshot';
 import { removeTemporaryDirectory } from '../../src/__tests__/helpers/fixture-files';
 import { createFixturePathResolver } from '../../src/__tests__/helpers/path';
+import type { AnalysisSnapshotIndex } from '../../src/core/analysis-cache/snapshot-shards';
 import { endpoint, newToken, readOwner } from '../../src/daemon/endpoint';
 import { type Message, messages, send } from '../../src/daemon/protocol';
 import {
@@ -1030,6 +1033,209 @@ function governanceRun(
       profileMetric(profile, `governance.${domain}.${metric}`);
   };
 }
+
+it.each([false, true])(
+  'keeps current import locations through body edits and expands a changed request (daemon %s)',
+  async (isDaemonEnabled) => {
+    const workspace = fixture();
+    const { file } = workspace;
+    writeFileSync(file('limina.config.mjs'), 'export default {};');
+    const run = governanceRun(workspace, isDaemonEnabled);
+    const check = async (
+      label: string,
+      body: string,
+      line: number,
+      name = 'fixture-runtime',
+    ) => {
+      writeFileSync(
+        file('src', 'index.ts'),
+        `${body}\nexport const load = () => import('${name}');\n`,
+      );
+      const diagnostic = expect.arrayContaining([
+        expect.stringContaining(`src/index.ts:${line} (kind: dynamic)`),
+        expect.stringContaining(`imported specifier: ${name}`),
+      ]);
+      const issue = {
+        code: 'LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED',
+        evidence: expect.arrayContaining([
+          expect.objectContaining({ lines: diagnostic }),
+        ]),
+      };
+      await run(label, 'source', issue);
+      return readAnalysisProfile(file('.limina', 'profiles', label));
+    };
+    const first = await check('first', 'const n = 1;', 2);
+    expect(
+      profileMetric(first, 'native.module-resolution.calls'),
+    ).toBeGreaterThan(0);
+    const longer = await check('longer', 'const n = 123;', 2);
+    const moved = await check('moved', 'const n = 4;\n\n', 4);
+    const back = await check('restored', 'const n = 1;', 2);
+    for (const profile of [longer, moved, back]) {
+      expect(profileMetric(profile, 'native.module-resolution.calls')).toBe(0);
+      expect(profileMetric(profile, 'program-roots')).toBe(1);
+      if (!isDaemonEnabled) continue;
+      expect(profileMetric(profile, 'snapshot.source-projects-observed')).toBe(
+        1,
+      );
+      expect(profileMetric(profile, 'snapshot.source-expanded')).toBe(0);
+    }
+    const other = await check('other', 'const n = 0;\n', 3, 'new-runtime');
+    expect(
+      profileMetric(other, 'native.module-resolution.calls'),
+    ).toBeGreaterThan(0);
+    if (isDaemonEnabled)
+      expect(profileMetric(other, 'snapshot.source-expanded')).toBe(1);
+  },
+);
+
+it('retires the changed output context when Source advances a published build', async () => {
+  const workspace = verdictWorkspace();
+  const { file, root } = workspace;
+  for (const packageName of ['pkg-a', 'pkg-b']) {
+    const config = file('packages', packageName, 'tsconfig.json');
+    const parsed = JSON.parse(readFileSync(config, 'utf8'));
+    parsed.compilerOptions.noEmit = false;
+    parsed.liminaOptions = { outputs: { rootDir: './src', outDir: './lib' } };
+    writeFileSync(config, JSON.stringify(parsed));
+  }
+  const build = async (label: string) => {
+    const output = file('.limina', 'profiles', label);
+    const result = await runLimina({
+      cwd: root,
+      args: ['check', '--profile-output', output],
+      env: { ...environment, LIMINA_DAEMON_PREWARM: 'false' },
+      fixtureName: 'daemon-output',
+    });
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    return readAnalysisProfile(output);
+  };
+  const initial = await build('initial');
+  const run = governanceRun(workspace, true);
+  await run('unchanged', 'source');
+  const local = file('packages', 'pkg-a', 'src', 'local.ts');
+  writeFileSync(local, 'export const local = 2;\n');
+  await run('body', 'source');
+  const body = await readAnalysisProfile(file('.limina', 'profiles', 'body'));
+  expect(profileMetric(body, 'snapshot.source-projects-observed')).toBe(1);
+  const next = await build('build');
+  expect(profileMetric(next, 'snapshot.session-candidate')).toBe(1);
+  expect(next.decisions).not.toContainEqual(
+    expect.objectContaining({ layer: 'analysis-snapshot', outcome: 'corrupt' }),
+  );
+  expect(profileMetric(next, 'program-roots')).toBeLessThan(
+    profileMetric(initial, 'program-roots'),
+  );
+  const declarations = file('.limina', 'dts');
+  const outputs = readdirSync(declarations, {
+    encoding: 'utf8',
+    recursive: true,
+  })
+    .filter((entry) => path.basename(entry) === 'local.d.ts')
+    .map((entry) => readFileSync(path.join(declarations, entry), 'utf8'));
+  expect(outputs).toContainEqual(expect.stringContaining('local = 2'));
+});
+
+it('rejects a backdated rewrite of an unselected parent block after a bounded Source edit', async () => {
+  const workspace = verdictWorkspace();
+  const { file, root } = workspace;
+  const writer = await runLimina({
+    cwd: root,
+    args: ['check', '--force'],
+    env: { ...environment, LIMINA_DAEMON: 'false' },
+    fixtureName: 'daemon-parent',
+  });
+  expect(writer.code, writer.stdout + writer.stderr).toBe(0);
+  const directory = file('.limina', 'cache', 'analysis-v2');
+  const [name] = readdirSync(directory);
+  const index = path.join(directory, name!, 'index.liminainfo');
+  const original = readFileSync(index, 'utf8');
+  const { storage } = JSON.parse(original) as AnalysisSnapshotIndex;
+  const unrelated = storage.blocks.find(
+    (block) =>
+      block.kind === 'src' &&
+      block.scope === file('packages', 'pkg-b', 'tsconfig.json'),
+  );
+  expect(unrelated).toBeDefined();
+  const run = governanceRun(workspace, true);
+  await run('open', 'source');
+  const local = file('packages', 'pkg-a', 'src', 'local.ts');
+  const edit = async (label: string, value: number) => {
+    writeFileSync(local, `export const local = ${value};\n`);
+    await run(label, 'source');
+    return readAnalysisProfile(file('.limina', 'profiles', label));
+  };
+  const advanced = await edit('healthy', 2);
+  expect(profileMetric(advanced, 'snapshot.source-projects-reused')).toBe(1);
+  const block = analysisBlockPath(index, unrelated!);
+  const stamp = statSync(block);
+  const bytes = readFileSync(block);
+  bytes[0] = bytes[0]! ^ 1;
+  writeFileSync(block, bytes);
+  utimesSync(block, stamp.atime, stamp.mtime);
+  const repaired = await edit('corrupt', 3);
+  expect(profileMetric(repaired, 'snapshot.source-projects-reused')).toBe(0);
+  expect(profileMetric(repaired, 'program-roots')).toBeGreaterThan(1);
+  expect(readFileSync(index, 'utf8')).toBe(original);
+});
+
+it.each([false, true])(
+  'advances successive Source edits without replaying earlier roots and still checks new requests (daemon %s)',
+  async (isDaemonEnabled) => {
+    const workspace = verdictWorkspace();
+    const { file } = workspace;
+    const run = governanceRun(workspace, isDaemonEnabled);
+    const source = (name: string) => file('packages', 'pkg-a', 'src', name);
+    const profile = (label: string) =>
+      readAnalysisProfile(file('.limina', 'profiles', label));
+    await run('initial', 'source');
+    const initial = await profile('initial');
+    expect(profileMetric(initial, 'governance.source.projects')).toBe(2);
+    expect(
+      profileMetric(initial, 'native.module-resolution.calls'),
+    ).toBeGreaterThan(0);
+    // Both edits survive. After A then B, observing A a second time would
+    // reveal a stale candidate, even if the verdict happened to be correct.
+    for (const name of ['local.ts', 'index.ts']) {
+      const input = source(name);
+      const text = readFileSync(input, 'utf8');
+      writeFileSync(input, text.replace('= 1;', '= 7;'));
+      const metric = await run(name, 'source');
+      const after = await profile(name);
+      expect(profileMetric(after, 'program-roots')).toBe(1);
+      expect(profileMetric(after, 'native.module-resolution.calls')).toBe(0);
+      expect(metric('dirty-import-files')).toBe(0);
+      if (!isDaemonEnabled) continue;
+      expect(profileMetric(after, 'snapshot.source-projects-observed')).toBe(1);
+      expect(profileMetric(after, 'snapshot.source-projects-reused')).toBe(1);
+      expect(profileMetric(after, 'graph.locked-projects.prepared')).toBe(0);
+      expect(profileMetric(after, 'source-config.live-parse.calls')).toBe(0);
+    }
+    const reader = source('reader.ts');
+    const original = readFileSync(reader, 'utf8');
+    writeFileSync(reader, `${original}import 'unlisted-package';\n`);
+    const changed = await run('unauthorized', 'source', {
+      code: 'LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED',
+      locations: expect.arrayContaining([
+        expect.objectContaining({ filePath: 'packages/pkg-a/src/reader.ts' }),
+      ]),
+    });
+    expect(changed('authority.checked')).toBe(1);
+    const expanded = await profile('unauthorized');
+    expect(profileMetric(expanded, 'program-roots')).toBe(1);
+    expect(
+      profileMetric(expanded, 'native.module-resolution.calls'),
+    ).toBeGreaterThan(0);
+    // Equal-size bytes at an earlier mtime can also change birthtime on
+    // some filesystems. The new decision must hold across either path.
+    const old = statSync(reader);
+    const replacement = `${original}/* clean import */\n`.padEnd(old.size, ' ');
+    expect(Buffer.byteLength(replacement)).toBe(old.size);
+    writeFileSync(reader, replacement);
+    utimesSync(reader, old.atime, old.mtimeMs / 1000 - 1);
+    await run('repaired', 'source');
+  },
+);
 
 function linkedVerdictWorkspace() {
   const workspace = verdictWorkspace();

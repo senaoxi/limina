@@ -164,6 +164,36 @@ it('recovers only after a successful committed watch scan without retriggering t
   ]);
 });
 
+it('keeps ancestor lookup hints out of membership checks until explicitly subscribed', () => {
+  const { file, session } = fixture();
+  session.observeWorkspace(file('project'));
+  const ancestor = file();
+  const base = file('base.json');
+  const candidate = file('candidate.ts');
+  session.cache.run(() => session.cache.retain('outside', true, 1, [base]));
+  session.observeLookups([new Set([candidate])], (value) => value);
+  const handle = handles.get(ancestor)!;
+  const version = session.changes.version;
+  const generation = session.cache.generation;
+  writeFileSync(file('report.json'), '{}');
+  handle.notify('rename', 'report.json');
+  handle.notify('change', 'report.json');
+  expect(session.changes.version).toBe(version);
+  expect(session.cache.generation).toBe(generation);
+  expect(session.watchedDirectories()).toContain(ancestor);
+  expect(session.membershipDirectories()).not.toContain(ancestor);
+  expect(session.membershipDirectories()).toContain(file('project'));
+  writeFileSync(base, '{}');
+  handle.notify('rename', 'base.json');
+  writeFileSync(candidate, 'export {}');
+  handle.notify('rename', 'candidate.ts');
+  expect(session.changes.since(version).files).toEqual([base, candidate]);
+  session.observePaths([file('active.json')]);
+  expect(session.membershipDirectories()).toContain(ancestor);
+  handle.notify('change', 'active.json');
+  expect(session.changes.since(version).files).toContain(file('active.json'));
+});
+
 it('releases only new optional cache watches when a draft is superseded', async () => {
   const { file, session } = fixture();
   const retain = (name: string) =>
