@@ -1,16 +1,23 @@
-import { normalizeAbsolutePath } from '#utils/path';
+import {
+  isPathInsideDirectory,
+  normalizeAbsolutePath,
+  normalizedParentDirectory,
+} from '#utils/path';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { type FSWatcher, lstatSync, realpathSync, watch } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import path from 'pathe';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
+import {
+  RegionWatches,
+  type WatchBindings,
+  type WatchRequest,
+  type WatchTree,
+} from './region-watches';
 
-interface Subscription {
-  readonly watcher: FSWatcher;
-  readonly identity: string;
-}
+export type WatchEvent = 'create' | 'update' | 'delete';
 
 interface WatchEvents {
-  change(directory: string, name: string, event: 'change' | 'rename'): void;
+  change(directory: string, name: string, event: WatchEvent): void;
   lost(directory: string): void;
   unknown(): void;
 }
@@ -29,33 +36,59 @@ function readDirectory(directory: string) {
   };
 }
 
-// One non-recursive handle per physical directory. A handle is its own
-// generation token. Retire ownership before close, including on rollback.
+// Remember directory identities independently of the physical subscriptions.
+// One Parcel stream can report changes for many admitted directories.
 export class DirectoryWatches {
-  #live = new Map<string, Subscription>();
-  #parked?: Map<string, Subscription>;
+  readonly #live = new Map<string, string>();
   readonly #events: WatchEvents;
+  readonly #regions: RegionWatches;
   // Avoid retaining the subscribing client's socket, preflight or caches.
   readonly #inSession = AsyncLocalStorage.snapshot();
-  #releaseErrors = 0;
 
   constructor(events: WatchEvents) {
     this.#events = events;
+    this.#regions = new RegionWatches((root, file, type) => {
+      if (!isPathInsideDirectory(file, root)) return;
+      if (file === root) {
+        if (type === 'delete' || !this.isCurrent(root)) events.lost(root);
+        return;
+      }
+      const directory = normalizedParentDirectory(file);
+      if (!this.has(directory) && !this.has(file)) return;
+      events.change(directory, path.basename(file), type);
+    }, events.lost);
   }
 
-  #close(item: Subscription): void {
-    try {
-      item.watcher.close();
-    } catch {
-      this.#releaseErrors++;
-    }
+  async open(
+    request: WatchRequest,
+    isActive: () => boolean,
+  ): Promise<WatchTree> {
+    const { root } = request;
+    const identity = this.#live.get(root);
+    if (!identity || !isActive()) throw new AnalysisInputDriftError(root);
+    const existing = this.#regions.find(request, identity);
+    if (existing) return existing;
+    const before = readDirectory(root);
+    if (before?.identity !== identity) throw new AnalysisInputDriftError(root);
+    const tree = await this.#inSession(() =>
+      this.#regions.install(request, identity, isActive),
+    );
+    this.check(root, before.stamp);
+    return tree;
+  }
+
+  get regionCount(): number {
+    return this.#regions.count('region');
+  }
+  get anchorCount(): number {
+    return this.#regions.count('anchor');
   }
 
   get size(): number {
     return this.#live.size;
   }
   get releaseErrors(): number {
-    return this.#releaseErrors;
+    return this.#regions.releaseErrors;
   }
   directories(): MapIterator<string> {
     return this.#live.keys();
@@ -67,10 +100,7 @@ export class DirectoryWatches {
   isCurrent(directory: string): boolean {
     const live = this.#live.get(directory);
     try {
-      return (
-        live !== undefined &&
-        readDirectory(directory)?.identity === live.identity
-      );
+      return live !== undefined && readDirectory(directory)?.identity === live;
     } catch {
       return false;
     }
@@ -90,7 +120,7 @@ export class DirectoryWatches {
   check(directory: string, stamp: string): void {
     const live = this.#live.get(directory);
     const current = readDirectory(directory);
-    if (!live || !current || live.identity !== current.identity) {
+    if (!live || !current || live !== current.identity) {
       if (live) this.#events.lost(directory);
       throw new AnalysisInputDriftError(directory);
     }
@@ -100,104 +130,45 @@ export class DirectoryWatches {
   install(directory: string, stamp?: string): void {
     const existing = this.#live.get(directory);
     if (existing) {
-      if (stamp && !stamp.startsWith(`${existing.identity}:`)) {
+      if (stamp && !stamp.startsWith(`${existing}:`)) {
         this.#events.lost(directory);
         throw new AnalysisInputDriftError(directory);
       }
       return;
     }
-    const before = readDirectory(directory);
-    if (!before || (stamp && before.stamp !== stamp))
-      throw new AnalysisInputDriftError(directory);
-    // A fresh binding can reclaim an old physical handle only after
-    // validation selected the directory and its identity still matches.
-    const parked = this.#parked?.get(directory);
-    if (parked) {
-      this.#parked!.delete(directory);
-      if (parked.identity === before.identity) {
-        this.#live.set(directory, parked);
-        return;
-      }
-      this.#close(parked);
-    }
-    const watcher = this.#inSession(() =>
-      watch(
-        directory,
-        { persistent: false, recursive: false },
-        (event, name) => {
-          if (this.#live.get(directory)?.watcher !== watcher) return;
-          // Directory removal can be reported as a change to its own name,
-          // including on a handle which still follows the original inode.
-          if (
-            (!name || name === path.basename(directory)) &&
-            !this.isCurrent(directory)
-          ) {
-            this.#events.lost(directory);
-            return;
-          }
-          if (
-            !name ||
-            name === '.' ||
-            name === '..' ||
-            path.basename(name) !== name
-          ) {
-            this.#events.unknown();
-            return;
-          }
-          this.#events.change(directory, name, event);
-        },
-      ),
-    );
-    this.#live.set(directory, { watcher, identity: before.identity });
-    try {
-      watcher.once('error', () => {
-        if (this.#live.get(directory)?.watcher === watcher)
-          this.#events.lost(directory);
-        else if (this.#parked?.get(directory)?.watcher === watcher) {
-          this.#parked.delete(directory);
-          this.#close({ watcher, identity: before.identity });
-        }
-      });
-      const after = readDirectory(directory);
-      if (!after || after.stamp !== before.stamp)
-        throw new AnalysisInputDriftError(directory);
-    } catch (error) {
-      this.release(directory);
-      throw error;
-    }
+    const identity =
+      stamp?.split(':', 2).join(':') ?? readDirectory(directory)?.identity;
+    if (!identity) throw new AnalysisInputDriftError(directory);
+    this.#live.set(directory, identity);
   }
 
   release(directory: string): void {
-    const item = this.#live.get(directory);
-    if (!item) return;
     this.#live.delete(directory);
-    this.#close(item);
   }
 
-  // Moving the map retires callbacks synchronously. A large workspace
-  // need not close and reopen every matching handle on a forced refresh.
-  park(): void {
-    this.releaseParked();
-    this.#parked = this.#live;
-    this.#live = new Map();
+  releaseSubtree(directory: string): void {
+    if (this.#regions.releaseSubtree(directory)) this.#events.unknown();
   }
 
-  releaseParked(): void {
-    if (!this.#parked) return;
-    const retired = this.#parked;
-    this.#parked = undefined;
-    for (const entry of retired.values()) this.#close(entry);
+  canReuse(regions: ReadonlyMap<string, WatchTree>): boolean {
+    return this.#regions.canReuse(regions);
   }
 
-  retain(required: ReadonlySet<string>): void {
-    this.releaseParked();
+  retainTrees(trees: WatchBindings): void {
+    // If an inotify replacement has retired the old tree, discarding the
+    // candidate cannot restore coverage. Keep fast reuse blocked.
+    if (!this.#regions.retain(trees)) this.#events.unknown();
+  }
+
+  retain(required: ReadonlySet<string>, trees: WatchBindings): void {
+    this.retainTrees(trees);
     for (const directory of this.#live.keys()) {
       if (!required.has(directory)) this.release(directory);
     }
   }
 
   close(): void {
-    this.releaseParked();
-    for (const directory of this.#live.keys()) this.release(directory);
+    this.#regions.retain();
+    this.#live.clear();
   }
 }

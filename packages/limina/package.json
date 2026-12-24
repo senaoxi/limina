@@ -57,6 +57,7 @@
     "clean": "del-cli dist .tsbuild .smoke coverage"
   },
   "dependencies": {
+    "@parcel/watcher": "catalog:prod",
     "picomatch": "catalog:prod",
     "tinyglobby": "catalog:prod",
     "oxc-resolver": "catalog:prod"

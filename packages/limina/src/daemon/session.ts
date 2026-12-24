@@ -11,7 +11,7 @@ import {
   WorkspaceWatchScope,
 } from '../core/workspace/validated-context';
 import { ChangeJournal, type WorkspaceChangeKind } from './change-journal';
-import { DirectoryWatches } from './directory-watches';
+import { DirectoryWatches, type WatchEvent } from './directory-watches';
 import { type SourceIdentity, WatchInputs } from './watch-inputs';
 
 type Invalidate = (file: string | undefined) => void;
@@ -59,6 +59,7 @@ export class WorkspaceSession {
     change: (directory, name, event) => this.#notify(directory, name, event),
     lost: (directory) => this.#lost(directory),
     unknown: () => {
+      if (this.#failure) return;
       if (!this.#unknown || this.#draftVersion === this.changes.version)
         this.recordChange(undefined, 'unknown');
     },
@@ -90,6 +91,7 @@ export class WorkspaceSession {
 
   #lost(directory: string): void {
     if (this.#closed) return;
+    this.#watches.releaseSubtree(directory);
     const prefix = `${directory}/`;
     const scope = this.#current.scope;
     for (const child of this.#watches.directories()) {
@@ -98,8 +100,8 @@ export class WorkspaceSession {
       }
 
       this.#detached.add(scope?.directories.get(child)?.logical ?? child);
-      this.#current.required.delete(child);
-      this.#draft?.required.delete(child);
+      this.#current.forget(child);
+      this.#draft?.forget(child);
       this.#watches.release(child);
     }
     this.#detached.add(scope?.directories.get(directory)?.logical ?? directory);
@@ -140,42 +142,47 @@ export class WorkspaceSession {
     this.#onInvalidate?.(file);
   }
 
-  #notify(directory: string, name: string, event: 'change' | 'rename'): void {
+  #notify(directory: string, name: string, event: WatchEvent): void {
     const file = path.join(directory, name);
     if (isIgnoredWatchPath(file)) return;
     const targets = new Set<string>();
     const members = new Set<string>();
     const lost = new Set<string>();
     for (const plan of [this.#current, this.#draft]) {
-      if (!plan || plan.ignores(file)) continue;
+      if (!plan) continue;
+      const parent = plan.scope?.directories.get(directory)?.logical;
+      const logical =
+        parent && parent !== directory ? path.join(parent, name) : file;
+      const role = plan.scope?.classifyEvent(file, logical);
+      if (role === 'ignored') continue;
       const matches = plan.targets(file) ?? [];
       for (const target of matches) {
         const physical = plan.linkedRoots.get(target);
         if (physical) lost.add(physical);
         else targets.add(target);
       }
-      const parent = plan.scope?.directories.get(directory)?.logical;
-      if (parent) {
-        const logical = path.join(parent, name);
-        if (!plan.ignores(file, logical)) members.add(logical);
-      }
-      if (!parent && plan.contains(file)) targets.add(file);
+      if (parent && role === 'member') members.add(logical);
+      else if (plan.contains(file)) targets.add(file);
     }
     for (const root of lost) this.#lost(root);
-    if (event === 'rename' && this.#watches.has(file)) {
+    if (this.#watches.has(file)) {
       if (!this.#watches.isCurrent(file)) this.#lost(file);
       return;
     }
     if (members.size === 0 && targets.size === 0) return;
     let kind: WorkspaceChangeKind = 'updated';
-    if (event === 'rename') {
+    if (event !== 'update') {
       try {
-        const entry = lstatSync(file, { throwIfNoEntry: false });
-        kind = entry?.isDirectory()
-          ? 'directory'
-          : entry
-            ? 'created'
-            : 'deleted';
+        const entry = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+        if (entry?.isDirectory()) {
+          kind = 'directory';
+          if (
+            event === 'create' &&
+            process.platform === 'linux' &&
+            members.size > 0
+          )
+            this.#current.noteArrival(file, entry);
+        } else kind = entry ? 'created' : 'deleted';
       } catch {
         this.recordChange(undefined, 'unknown');
         return;
@@ -213,24 +220,29 @@ export class WorkspaceSession {
     try {
       operation();
     } catch (error) {
-      if (error instanceof AnalysisInputDriftError) throw error;
-      // A synchronous setup failure belongs to its caller. Publishing a
-      // synthetic edit here would abort the command and hide the OS error.
-      this.#failure = new Error(
-        `Daemon watcher coverage is incomplete. Restore directory access or available handles and run limina check --force. ${String(
-          error,
-        )}`,
-        { cause: error },
-      );
-      this.cache.clear();
-      throw this.#failure;
+      this.#failRegistration(error);
     }
   }
 
-  #clear(shouldKeepHandles = false): void {
-    if (shouldKeepHandles && !this.isDegraded && !this.#draft)
-      this.#watches.park();
-    else this.#watches.close();
+  #failRegistration(error: unknown): never {
+    if (error instanceof AnalysisInputDriftError) throw error;
+    // A setup failure belongs to its caller. Publishing a
+    // synthetic edit here would abort the command and hide the OS error.
+    const recovery =
+      error instanceof Error && error.message.includes('@parcel/watcher')
+        ? 'Reinstall Limina with the @parcel/watcher platform binary and restart the daemon.'
+        : 'Restore directory access or available handles and run limina check --force.';
+    this.#failure = new Error(
+      `Daemon watcher coverage is incomplete. ${recovery} ${String(error)}`,
+      { cause: error },
+    );
+    this.cache.clear();
+    throw this.#failure;
+  }
+
+  #clear(): void {
+    // Forced rebinds must also refresh Parcel's native directory inventory.
+    this.#watches.close();
     for (const timer of this.#missing.values()) clearTimeout(timer);
     this.#missing.clear();
     this.#draft = undefined;
@@ -254,11 +266,9 @@ export class WorkspaceSession {
     if (this.#closed) throw new Error('Workspace session closed.');
   }
 
-  observeWorkspace(root: string, clientInputs: Iterable<string> = []): void {
+  bindWorkspaceInputs(root: string, clientInputs: Iterable<string> = []): void {
     if (this.#closed) return;
     this.#clientInputs = new Set(clientInputs);
-    if (this.#root === root) return;
-    this.observePaths([path.join(root, 'knip.json')]);
     this.#root = root;
   }
 
@@ -269,37 +279,43 @@ export class WorkspaceSession {
     );
   }
 
-  observeRegions(
+  async observeRegions(
     context: ValidatedWorkspaceContext,
     index: WorkspaceRegionPathIndex,
-  ): void {
+  ): Promise<void> {
     this.assertAvailable();
-    if (this.#draft) {
-      this.#install(() =>
-        this.#writing.install(
+    const draft = this.#draft;
+    if (draft) {
+      try {
+        await draft.install(
           new WorkspaceWatchScope(context, index),
-          this.#current.scope,
-        ),
-      );
+          this.#current,
+          () => this.#draft === draft,
+        );
+      } catch (error) {
+        if (this.#draft !== draft) throw error;
+        this.#failRegistration(error);
+      }
       return;
     }
     // A standalone preparation can be the first operation after binding.
-    // Keep its previous subscriptions live until every new handle is usable.
+    // Stage subscriptions and directory identities before committing coverage.
     const batch = this.beginBatch();
     try {
-      this.observeRegions(context, index);
+      await this.observeRegions(context, index);
       batch.commit();
     } finally {
       batch.discard();
     }
   }
 
-  observeLookups(
+  async observeLookups(
     paths: Iterable<ReadonlySet<string>>,
     key: (file: string) => string,
-  ): void {
-    if (!this.#closed)
-      this.#install(() => this.#writing.observeLookups(paths, key));
+  ): Promise<void> {
+    if (this.#closed) return;
+    this.#install(() => this.#writing.observeLookups(paths, key));
+    await this.flushWatches();
   }
 
   beginBatch(shouldRefresh = false): {
@@ -318,7 +334,7 @@ export class WorkspaceSession {
       if (this.#draft !== draft) return;
       this.#draft = undefined;
       this.#draftVersion = undefined;
-      this.#watches.retain(this.#current.required);
+      this.#watches.retain(this.#current.required, this.#current.trees);
     };
     const root = this.#root;
     try {
@@ -503,6 +519,19 @@ export class WorkspaceSession {
     });
   }
 
+  async flushWatches(): Promise<void> {
+    const plan = this.#writing;
+    if (!plan.hasPending) return;
+    try {
+      await plan.flush(() => !this.#closed && this.#writing === plan);
+      if (plan === this.#current && !this.#draft)
+        this.#watches.retainTrees(plan.trees);
+    } catch (error) {
+      if (plan !== this.#writing) throw error;
+      this.#failRegistration(error);
+    }
+  }
+
   /**
   Watch local `tsconfig` `extends` closure entries (including symlinked local
   workspace config packages) while skipping external packages whose `realpath`
@@ -568,12 +597,7 @@ export class WorkspaceSession {
   }
 
   membershipDirectories(): readonly string[] {
-    return (
-      this.#writing.scope?.directories
-        .values()
-        .map(({ logical }) => logical)
-        .toArray() ?? []
-    );
+    return this.#writing.scope?.plan.membershipDirectories ?? [];
   }
 
   observeSources(files: Iterable<string>): void {
@@ -621,13 +645,9 @@ export class WorkspaceSession {
     );
   }
 
-  finishRebind(): void {
-    this.#watches.releaseParked();
-  }
-
-  resetForConfigChange(shouldKeepHandles = false): void {
+  resetForConfigChange(): void {
     if (this.#closed) return;
-    this.#clear(shouldKeepHandles);
+    this.#clear();
     this.changes.record(undefined, 'unknown');
   }
 
@@ -643,6 +663,8 @@ export class WorkspaceSession {
       journal: this.changes.status(),
       watch: {
         directories: this.#watches.size,
+        regionSubscriptions: this.#watches.regionCount,
+        anchorSubscriptions: this.#watches.anchorCount,
         degraded: this.isDegraded,
         limited: Boolean(this.#failure),
         missingRoots: this.#missing.size,

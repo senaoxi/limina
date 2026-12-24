@@ -1,34 +1,52 @@
 // Run the built server with an explicit delivery barrier for one file. No
 // preload flags or test switches are needed in either production process.
 import fs from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import process from 'node:process';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 
-const watch = fs.watch;
 const directory = path.join(process.argv[2], 'scripts');
+const target = path.join(directory, 'extra.ts');
 const barrier = {};
-fs.watch = (root, options, callback) => {
-  if (typeof callback !== 'function' || path.resolve(root) !== directory)
-    return watch(root, options, callback);
-  const handle = watch(root, options, (event, name) => {
-    if (name !== 'extra.ts') callback(event, name);
-  });
-  const release = () => callback('rename', 'extra.ts');
-  barrier.deliver = release;
-  handle.once('close', () => {
-    if (barrier.deliver === release) barrier.deliver = undefined;
-  });
-  return handle;
+// Install the barrier before the server imports the native CJS wrapper.
+// Forward unrelated events and gate only the target in the Parcel stream.
+const parcel = createRequire(process.argv[5])('@parcel/watcher');
+const subscribe = parcel.subscribe;
+parcel.subscribe = async (root, callback, options) => {
+  if (path.resolve(root) !== path.dirname(directory))
+    return subscribe(root, callback, options);
+  const subscription = await subscribe(
+    root,
+    (error, events) => {
+      if (error) {
+        callback(error, events);
+        return;
+      }
+      const forwarded = events.filter((event) => event.path !== target);
+      if (forwarded.length > 0) callback(null, forwarded);
+    },
+    options,
+  );
+  const release = () =>
+    callback(null, [
+      { path: target, type: fs.existsSync(target) ? 'create' : 'delete' },
+    ]);
+  barrier.native = release;
+  return {
+    unsubscribe() {
+      if (barrier.native === release) barrier.native = undefined;
+      return subscription.unsubscribe();
+    },
+  };
 };
-syncBuiltinESMExports();
 
 const control = createInterface({ input: process.stdin });
 control.on('line', (action) => {
-  if (action === 'release') barrier.deliver?.();
-  process.stdout.write(barrier.deliver ? 'ready\n' : 'missing\n');
+  const deliver = barrier.native;
+  if (action === 'release') deliver?.();
+  process.stdout.write(deliver ? 'ready\n' : 'missing\n');
 });
 
 await import(pathToFileURL(process.argv[5]).href);

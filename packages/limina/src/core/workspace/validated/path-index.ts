@@ -13,6 +13,7 @@ import type {
   WorkspaceIndexMetricsRecorder,
   WorkspacePathClassification,
 } from './types';
+import { buildRegionWatchPlan, type RegionWatchPlan } from './watch-plan';
 
 interface WorkspaceMetricMeasurement {
   count?: number;
@@ -140,6 +141,23 @@ export class WorkspaceRegionPathIndex {
       name: 'workspace-directory-index-entry',
       provider: 'workspace-path-index',
     });
+  }
+
+  buildWatchPlan(
+    outputs: readonly string[],
+    active: ReadonlyMap<string, string>,
+    membershipDirectories: readonly string[],
+  ): RegionWatchPlan {
+    // insertOutputs has already projected every output for this trie.
+    const paths = new Set(outputs);
+    for (const output of outputs)
+      paths.add(this.#canonicalProjectedPath(output));
+    return buildRegionWatchPlan(
+      this.#state.root,
+      active,
+      paths,
+      membershipDirectories,
+    );
   }
 
   // Watch events may describe a different binding at a previously cached
