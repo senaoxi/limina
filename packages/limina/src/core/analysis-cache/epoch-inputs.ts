@@ -1341,9 +1341,19 @@ export class EpochInputs {
   }
   select(paths: ReadonlySet<string>): EpochInputs {
     const selected = new EpochInputs(this.#physicalInputs);
-    for (const value of this.#reads.values())
-      if (value.input.workspaceTopology || paths.has(value.input.path))
-        selected.#setRead(value.input.key, value);
+    for (const value of this.#reads.values()) {
+      const { input } = value;
+      if (paths.size > 0 && typeof input.workspaceTopology === 'function') {
+        // Retain the original proof. Never share a narrower execution
+        // reader with a different target or a full publication replay.
+        const read = input.workspaceTopology(paths);
+        selected.#setRead(input.key, {
+          ...value,
+          input: { ...input, read, replayReader: read },
+        });
+      } else if (input.workspaceTopology || paths.has(input.path))
+        selected.#setRead(input.key, value);
+    }
     return selected;
   }
   selectRecords(records: readonly DiscoveryRecord[]): EpochInputs | undefined {

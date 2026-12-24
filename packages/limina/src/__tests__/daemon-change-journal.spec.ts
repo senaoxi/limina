@@ -31,16 +31,16 @@ it('coalesces repeated paths and requires full qualification after loss or overf
   });
 });
 
-it('invalidates new inputs and observed managed files without scheduling unrelated output', () => {
+it('invalidates exact inputs without scheduling ignored managed files', () => {
   const temporary = mkdtempSync(path.join(tmpdir(), 'limina-journal-'));
   const root = realpathSync.native(temporary);
   const file = createFixturePathResolver(root);
   const session = new WorkspaceSession();
   try {
     const manifest = file('.limina', 'manifest.json');
-    const config = file('.limina', 'inputs.json');
+    const config = file('inputs.json');
     const added = file('new.ts');
-    session.observePaths([config]);
+    session.observePaths([config, added, manifest]);
     const generation = session.cache.generation;
     session.recordChange(manifest, 'created');
     session.recordChange(file('.tsbuild'), 'unknown');
@@ -55,9 +55,9 @@ it('invalidates new inputs and observed managed files without scheduling unrelat
     session.recordChange(added, 'deleted');
     session.recordChange(added, 'created');
     expect(session.changes.status()).toMatchObject({
-      created: 2,
+      created: 1,
       deleted: 1,
-      updated: 1,
+      updated: 2,
     });
     expect(session.changes.since(started).files).toEqual([config, added]);
     const last = session.changes.version;

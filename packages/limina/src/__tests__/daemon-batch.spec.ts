@@ -34,7 +34,10 @@ function scheduler(
     queue,
     session,
     start: () => queue.activate(binding, new AbortController().signal),
-    edit: (file = 'input.ts') => session.recordChange(file),
+    edit: (file = 'input.ts') => {
+      session.observePaths([file]);
+      session.recordChange(file);
+    },
   };
 }
 

@@ -5,7 +5,9 @@ import {
   findPackageForSpecifier,
   type ImporterInfo,
   type PackageOwner,
+  readSelectedWorkspacePackages,
   type WorkspacePackage,
+  type WorkspaceSelection,
 } from '#core/workspace/actions';
 import path from 'pathe';
 import { AnalysisInputDriftError } from './analysis-cache/contracts';
@@ -66,6 +68,7 @@ export interface WorkspaceValidatedHandoff {
 
 export interface WorkspaceCoreDependencies {
   readonly handoff?: WorkspaceValidatedHandoff;
+  readonly selection?: WorkspaceSelection;
   readonly runWithInputs?: <T>(operation: () => T) => T;
   readonly collectRawWorkspacePackages?: (
     config: ResolvedLiminaInputs,
@@ -111,8 +114,12 @@ export class WorkspaceCore {
     dependencies: WorkspaceCoreDependencies = {},
   ) {
     this.#handoff = dependencies.handoff;
+    const selection = dependencies.selection;
     this.#collectRawWorkspacePackages =
-      dependencies.collectRawWorkspacePackages ?? collectRawWorkspacePackages;
+      dependencies.collectRawWorkspacePackages ??
+      (selection
+        ? async () => readSelectedWorkspacePackages(selection)
+        : collectRawWorkspacePackages);
     this.#runWithInputs = inputRunner(dependencies);
     this.#config = config;
     this.#metrics = metrics;

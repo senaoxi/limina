@@ -36,6 +36,8 @@ Hyperfine 仅用于基准测试，来自上游 Rust 项目（MIT OR Apache-2.0�
 
 评估 Daemon 重构时，另做两版常驻服务的配对测试。固定项目版本，分别在等价的全新安装上运行。先核对命令结果、所选项目图和常驻进程身份，再比较耗时。分开记录冷启动、产物落盘后的首次重跑、稳定热运行、单个叶项目编辑和共享策略变更。三客户端突发、违规和中止命令各自单独统计。准入排队时间与进程总耗时分列。
 
+单独核对[目录订阅](../../../packages/limina/src/daemon/directory-watches.ts)开销。固定激活包和有效输入，分别在根包启用、排除时扩大无关目录，统计实际注册的目录、精确输入的父目录、释放耗时、进入 JavaScript 的事件、日志、预热和真正重算的项目。分开记录初次绑定、同配置强制重查和进程退出。增加域内空目录可以增加句柄数，健康的重复读取不能因此逐个复核目录或重新展开 workspace 通配符。另记创建新成功回执、执行 Checker 或发布缓存所需的校验。用[可控通知](../../../packages/limina/integration/helpers/controlled-daemon.mjs)延迟交付，对照检查前后的退出码和问题记录。触发 `--force` 后的结果应与独立冷分析一致。
+
 另行开启性能报告解释各阶段耗时。按治理点和项目统计[治理请求](../../../packages/limina/src/daemon/compute-client.ts)与跳过次数。用 `governance.source.facts` 区分新采集、采用后台事实和签名匹配。重新采集的签名仍可能与上次相同。对照 `daemon.prepare.reused`、项目准备次数、Checker 实际执行和构建输入校验耗时。每个治理点命中只省去它自己的工作。[IPC 指标](../../../packages/limina/src/daemon/compute-client.ts)在 `daemon.ipc.<message>` 下记录字节数、帧数和客户端编解码与往返耗时。另记在途请求峰值和取数批次。往返耗时包含服务端工作，多条请求可能重叠。后台 CPU、抢占和 RSS 分别记录。仅凭预计算完成次数无法判断下一条命令节省了多少工作。
 
 ### Vue 增量引用图

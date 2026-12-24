@@ -9,7 +9,10 @@ import {
   collectUserTsconfigGraph,
   validateUserTsconfigGraph,
 } from '#core/tsconfig/actions';
-import { isNamedWorkspacePackage } from '#core/workspace/actions';
+import {
+  isNamedWorkspacePackage,
+  type WorkspaceSelection,
+} from '#core/workspace/actions';
 import { analysisHash } from '#utils/analysis-hash';
 import { compareCodeUnits } from '#utils/collections';
 import { withCheckFileDigests } from '#utils/file-digest';
@@ -76,9 +79,10 @@ import { findPackageImportMatch } from '../core/packages/authority';
 import { expandPackageImportTargets } from '../core/packages/import-targets';
 import { nativeCompilerPathPolicy } from '../core/typescript-semantic/compiler-path-key';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
-import type {
-  DirectoryReplay,
-  WorkspaceRegionPathIndex,
+import {
+  bindWorkspaceSelection,
+  type DirectoryReplay,
+  type WorkspaceRegionPathIndex,
 } from '../core/workspace/validated-context';
 import { collectDependencyGraph } from '../dependency-graph/runner';
 import {
@@ -1018,6 +1022,7 @@ export class DaemonComputeService {
   #missedChange?: string;
   #workspaceAdmitted = false;
   #draftBoundary?: {
+    selection?: WorkspaceSelection;
     regions?: WorkspaceRegionPathIndex;
     validation?: CachedHardBoundary;
   };
@@ -1025,6 +1030,8 @@ export class DaemonComputeService {
   readonly #taskMemo = new Map<string, GovernanceTaskMemoEntry>();
   #command: ActiveCommand | undefined;
   #regions: WorkspaceRegionPathIndex | undefined;
+  #selection?: WorkspaceSelection;
+  #directoryListings?: DirectoryReplay['previous'];
   readonly #lastExport = new Map<string, FileMetadataStamp>();
   #lastCommitId = 0;
   readonly #reads = new Map<GovernanceProjection, RuleRead>();
@@ -1200,12 +1207,9 @@ export class DaemonComputeService {
   ): Promise<{ stamps?: Map<string, string>; publish?(): void }> {
     const configHash = this.#boundConfigHash;
     if (
-      configHash === undefined ||
-      !this.#isCachedSnapshotConfigEligible(
-        snapshot.config,
-        false,
-        configBuffer,
-      )
+      !isQualifiedConfigHash(configHash) ||
+      snapshot.config.cache === false ||
+      !this.#boundConfigBuffer?.equals(configBuffer)
     )
       return {};
     const producerBaseline =
@@ -1365,13 +1369,7 @@ export class DaemonComputeService {
     )
       return false;
     const directory = previous.payload as SourceDirectory;
-    if (
-      directory.manifest.projects.some(
-        ({ target }) =>
-          !previous.inputs?.has(governanceKey('source-project-facts', target)),
-      )
-    )
-      return false;
+    if (directory.loaded !== directory.byTarget.size) return false;
     const batch = new ProjectBatch(this.#projects, attempt.changes);
     const generation = this.#session.cache.generation;
     const observer =
@@ -1438,7 +1436,7 @@ export class DaemonComputeService {
             if (
               this.#session.cache.generation !== generation ||
               !this.#session.hasCurrentSourceChanges(attempt.changes.files) ||
-              this.#session.discoveryChanged() ||
+              !this.#session.covers(attempt.changes.version) ||
               this.#latestData.get('source-projects-manifest') !== previous ||
               this.#sourceBatch() !== cached ||
               !this.#canUseStampFastPath() ||
@@ -1515,7 +1513,13 @@ export class DaemonComputeService {
     this.#workspaceAdmitted = false;
     const batch = new ProjectBatch(this.#projects, attempt.changes);
     const watches = this.#session.beginBatch(attempt.changes.overflow);
+    const directoryReplay: DirectoryReplay = {
+      previous: attempt.changes.overflow ? undefined : this.#directoryListings,
+      coveredDirectory: this.#session.listingReuse(attempt.changes),
+      current: new Map(),
+    };
     const boundary: {
+      selection?: WorkspaceSelection;
       regions?: WorkspaceRegionPathIndex;
       validation?: CachedHardBoundary;
     } = {};
@@ -1529,6 +1533,7 @@ export class DaemonComputeService {
             config: receiveConfig(binding.configBuffer),
             force: false,
             prewarm: true,
+            replay: directoryReplay,
             profile:
               this.#command?.phase === 'waiting' &&
               this.#command.profile === true,
@@ -1571,6 +1576,9 @@ export class DaemonComputeService {
                   snapshot.graph.purpose === 'complete'
                     ? collectOwnedArtifactPaths(snapshot)
                     : undefined,
+                  attempt.changes.overflow
+                    ? undefined
+                    : this.#sourceBatch()?.sourceCheckpoint,
                 )
               : undefined;
           this.#session.observeLookups(
@@ -1586,18 +1594,16 @@ export class DaemonComputeService {
           signal.throwIfAborted();
           return () => {
             // No await between the last journal check and the whole-version swap.
-            if (
-              this.#session.discoveryChanged() ||
-              (stamps && !this.#currentStamps(stamps))
-            )
+            if (stamps && !this.#currentStamps(stamps))
               throw new AnalysisInputDriftError(this.#root);
-            attempt.commit(batch.summary());
+            watches.commit(() => attempt.commit(batch.summary()));
             this.#projects = next;
             if (runtimeQueries) this.#runtimeQueries = runtimeQueries;
             this.#missedChange = undefined;
             this.#hardBoundaryCache = boundary.validation;
+            if (boundary.selection) this.#selection = boundary.selection;
             if (boundary.regions) this.#setRegions(boundary.regions);
-            watches.commit();
+            this.#directoryListings = directoryReplay.current;
             publish?.();
             for (const entry of this.#preparedSnapshotCache.values())
               entry.sourceCheckpoint =
@@ -1632,6 +1638,7 @@ export class DaemonComputeService {
 
   async #computePreparedSnapshot(options: {
     prewarm?: boolean;
+    replay?: DirectoryReplay;
     detached?: boolean;
     owner?: ResidentOwner;
     capabilities: readonly GovernanceCapabilityId[];
@@ -1703,6 +1710,7 @@ export class DaemonComputeService {
                           : 'read-only'),
                     config,
                     forceAnalysisCache: force,
+                    workspaceSelection: force ? undefined : this.#selection,
                     sourceOnly: options.purpose === 'source',
                     sourceQueries: options.capabilities.includes('source:check')
                       ? (this.#sourceQueries ?? this.#runtimeQueries)
@@ -1726,16 +1734,10 @@ export class DaemonComputeService {
                   if (options.prewarm)
                     preflight.assertExecutionConfigurationStable();
                   const workspaceContext =
-                    await preflight.ensureWorkspaceValidated();
+                    await preflight.ensureWorkspaceValidated(options.replay);
                   if (options.prewarm)
                     await setImmediate(undefined, { signal });
                   signal.throwIfAborted();
-                  this.#session.observePaths([
-                    ...workspaceContext.descriptorCandidates.map(
-                      (entry) => entry.path,
-                    ),
-                    ...workspaceContext.sourceConfigPaths,
-                  ]);
                   await this.#ensureHardBoundaryAdmitted(config, signal, {
                     pathIndex: await preflight.ensureWorkspacePathIndex(),
                     workspaceContext,
@@ -1785,7 +1787,7 @@ export class DaemonComputeService {
                       }
                     }
                   }
-                  this.#session.observeSources(this.#root, observedSourceFiles);
+                  this.#session.observeSources(observedSourceFiles);
 
                   const [
                     workspacePackages,
@@ -2027,6 +2029,7 @@ export class DaemonComputeService {
     cached: CachedAnalysisSnapshot,
     options: {
       readonly canPublish: boolean;
+      readonly readOnly?: boolean;
       readonly capabilities: readonly GovernanceCapabilityId[];
       readonly configHash: string;
       readonly usedCallerEnvironment: boolean;
@@ -2045,6 +2048,15 @@ export class DaemonComputeService {
     ) {
       return false;
     }
+    // Only an existing, read-only answer can cross the notification window.
+    // Constructing a new projection must not stamp old graph data with new bytes.
+    if (
+      options.readOnly &&
+      !options.canPublish &&
+      !options.capabilities.includes('checker:build') &&
+      this.#session.covers(cached.changeVersion)
+    )
+      return true;
     const currentStoreRevision = readPhysicalRevision(
       cached.snapshot.storePath,
     );
@@ -2293,6 +2305,17 @@ export class DaemonComputeService {
     return false;
   }
 
+  #observeRegions(
+    context: ComputedSnapshot['workspaceContext'],
+    index: WorkspaceRegionPathIndex,
+  ): void {
+    if (!this.#session.hasCurrentRegions)
+      this.#session.observeRegions(context, index);
+    const selection = bindWorkspaceSelection(context);
+    if (this.#draftBoundary) this.#draftBoundary.selection = selection;
+    else this.#selection = selection;
+  }
+
   async #ensureHardBoundaryAdmitted(
     config: ResolvedLiminaConfig,
     signal: AbortSignal,
@@ -2306,12 +2329,8 @@ export class DaemonComputeService {
     signal.throwIfAborted();
     const configHash = this.#boundConfigHash;
     const draft = this.#draftBoundary;
-    if (existing) {
-      if (draft) draft.regions = existing.pathIndex;
-      else this.#setRegions(existing.pathIndex);
-    }
     const canCache =
-      !this.#session.isDegraded &&
+      (draft !== undefined || !this.#session.isDegraded) &&
       isQualifiedConfigHash(configHash) &&
       this.#boundConfig?.configPath === config.configPath;
     const cached = this.#hardBoundaryCache;
@@ -2321,8 +2340,9 @@ export class DaemonComputeService {
       cached !== undefined &&
       cached.configHash === configHash &&
       cached.configPath === config.configPath &&
-      this.#areChangesCoveredByStamps(cached.changeVersion, cached.stamps) &&
-      areStampsCurrent(cached.stamps)
+      (this.#session.covers(cached.changeVersion) ||
+        (this.#areChangesCoveredByStamps(cached.changeVersion, cached.stamps) &&
+          areStampsCurrent(cached.stamps)))
     ) {
       if (cached.issues !== undefined) {
         throw new LiminaStructuredError(
@@ -2340,22 +2360,21 @@ export class DaemonComputeService {
       if (workspaceContext === undefined || pathIndex === undefined) {
         ownedPreflight = new LiminaPreflightManager({
           analysisCache: false,
+          workspaceSelection: this.#selection,
           config,
           signal,
         });
         workspaceContext = await ownedPreflight.ensureWorkspaceValidated();
         pathIndex = await ownedPreflight.ensureWorkspacePathIndex();
-        this.#setRegions(pathIndex);
       }
       const rawObserved: string[] = [
         ...workspaceContext.descriptorCandidates.map((entry) => entry.path),
         ...workspaceContext.sourceConfigPaths,
       ];
       if (config.configPath.length > 0) rawObserved.push(config.configPath);
-      this.#session.observePaths([
-        ...workspaceContext.descriptorCandidates.map((entry) => entry.path),
-        ...workspaceContext.sourceConfigPaths,
-      ]);
+      this.#observeRegions(workspaceContext, pathIndex);
+      if (draft) draft.regions = pathIndex;
+      else this.#setRegions(pathIndex);
       let entryConfigPaths: readonly string[] = [];
       if (workspaceContext.sourceConfigPaths.length > 0) {
         try {
@@ -2428,8 +2447,7 @@ export class DaemonComputeService {
   #directoryHistory(
     baseline: ProofBaseline | undefined,
   ): DirectoryReplay['previous'] {
-    if (!baseline?.proofDirectories || this.#session.isDegraded)
-      return undefined;
+    if (!baseline?.proofDirectories) return undefined;
     return this.#session.changes.batchSince(baseline.changeVersion).overflow
       ? undefined
       : baseline.proofDirectories;
@@ -2438,6 +2456,7 @@ export class DaemonComputeService {
   #isCachedGovernanceDataReusable(
     existing: CachedGovernanceData | undefined,
     snapshotId: string | undefined,
+    purpose: 'read' | 'receipt' = 'read',
   ): existing is CachedGovernanceData {
     return (
       existing !== undefined &&
@@ -2450,10 +2469,16 @@ export class DaemonComputeService {
       (!existing.usedCallerEnvironment ||
         missingCallerEnvironment.getStore() === undefined) &&
       !this.#hasDerivedHandleMismatch(existing, snapshotId) &&
-      (existing.sourceCheckpoint &&
-      existing.changeVersion === this.#session.changes.version
-        ? this.#currentStamps(existing.stamps)
-        : areStampsCurrent(existing.stamps))
+      ((purpose === 'read' &&
+        (this.#session.covers(existing.changeVersion) ||
+          (existing.proofMembership !== undefined &&
+            this.#session.coversMembership(
+              existing.changeVersion,
+              existing.stamps,
+              statStamp,
+            )))) ||
+        (areStampsCurrent(existing.stamps) &&
+          (!existing.sourceCheckpoint || existing.sourceCheckpoint.current())))
     );
   }
 
@@ -2502,15 +2527,19 @@ export class DaemonComputeService {
       options?.isCacheEnabled !== false &&
       this.#isCachedGovernanceDataReusable(existing, snapshotId)
     ) {
-      if (dataKind !== 'source-projects-manifest') return { entry: existing };
+      if (dataKind !== 'source-projects-manifest') {
+        // A prior version passed its complete stamp check above. Carry the
+        // read through that journal position once, not on every later query.
+        const version = this.#session.changes.version;
+        if (existing.changeVersion === version) return { entry: existing };
+        const entry = { ...existing, changeVersion: version };
+        this.#latestData.set(dataKind, entry);
+        return { entry };
+      }
       // Only a fully populated directory can serve future commands without
       // a live provider. A partial read never certifies the missing projects.
-      const { manifest } = existing.payload as SourceDirectory;
-      if (
-        manifest.projects.every(({ target }) =>
-          existing.inputs?.has(governanceKey('source-project-facts', target)),
-        )
-      ) {
+      const directory = existing.payload as SourceDirectory;
+      if (directory.loaded === directory.byTarget.size) {
         // A complete batch can qualify an existing detached directory. Bind
         // that exact directory to its new reader only after admission above.
         const batch = this.#sourceBatch();
@@ -2548,6 +2577,7 @@ export class DaemonComputeService {
         snapshot?.preflight ??
         new LiminaPreflightManager({
           analysisCache: false,
+          workspaceSelection: this.#selection,
           config,
           signal,
           subscriptionPlan: planCapabilitySubscriptions(['proof:check']),
@@ -2559,13 +2589,24 @@ export class DaemonComputeService {
           ? new AnalysisObserver('daemon.proof', performance.now())
           : undefined;
         observer?.setRoot(config.rootDir);
+        const canRetainListings =
+          options?.isCacheEnabled !== false &&
+          isQualifiedConfigHash(this.#boundConfigHash);
         const canReuseConfigReads =
-          options?.isCacheEnabled !== false && this.#canUseStampFastPath();
+          canRetainListings && !this.#session.isDegraded;
         const baseline = existing ?? this.#proofBaseline;
+        // A local fault revokes the affected subscription, not the other
+        // listings. An unknown gap drops all previous names, but even that
+        // recovery must leave a fresh inventory for the next edit.
         const replay: DirectoryReplay | undefined =
-          !snapshot && canReuseConfigReads
+          !snapshot && canRetainListings
             ? {
                 previous: this.#directoryHistory(baseline),
+                coveredDirectory:
+                  existing &&
+                  this.#session.listingReuse(
+                    this.#session.batchChanges(existing.changeVersion),
+                  ),
                 current: new Map(),
               }
             : undefined;
@@ -3130,7 +3171,6 @@ export class DaemonComputeService {
               signal,
               targetPaths: new Set(missing.keys()),
               cache: this.#sourceProjectFactsCache,
-              root: this.#root,
               snapshotFacts: this.#facts,
               snapshotId: read.snapshotId ?? read.checkId,
             }),
@@ -3150,7 +3190,10 @@ export class DaemonComputeService {
     this.#checkDirectory(read, directory.manifest.graphVersion);
     if (missing.keys().some((path) => !rows.has(path)))
       throw new Error('Incomplete source project facts.');
-    for (const file of observed) {
+    // Resource resolution runs lazily, after the project batch. Preserve
+    // its exact positive and negative probes independently of the importer.
+    this.#session.observeLookups([observed], nativeCompilerPathPolicy().key);
+    for (const file of addObservedParentDirectories(observed, this.#root)) {
       if (!entry.stamps.has(file)) entry.stamps.set(file, statStamp(file));
     }
     for (const [path, target] of missing) {
@@ -3181,6 +3224,7 @@ export class DaemonComputeService {
         payload: row.imports,
       });
     }
+    directory.loaded += missing.size;
     // The next receipt must cover the additional physical inputs just read.
     read.validatedAt = undefined;
     return metrics;
@@ -3216,7 +3260,8 @@ export class DaemonComputeService {
         file,
         path.join(this.#root, LIMINA_ARTIFACT_DIR_NAME),
       ) ||
-      !this.#regions?.isInsideSourceRegion(file)
+      (!this.#regions?.isInsideSourceRegion(file) &&
+        !this.#session.isObservedInput(file))
     )
       return;
     // Directory watchers may deliver a previous command's write after the
@@ -3241,6 +3286,20 @@ export class DaemonComputeService {
     const analysis = request.analysis;
     if (this.#command?.phase === 'waiting')
       this.#command.profile = analysis?.profile;
+    const modules = getBoundConfigModuleSnapshot(config);
+    const clientInputs = new Set([config.configPath]);
+    const files = modules?.files ?? [];
+    const dependencies = modules?.dependencies ?? [];
+    for (const file of files) {
+      clientInputs.add(file.path);
+      if (file.logicalPath) clientInputs.add(file.logicalPath);
+    }
+    for (const file of dependencies) {
+      clientInputs.add(file.path);
+      clientInputs.add(file.resolvedPath);
+    }
+    this.#session.observeWorkspace(this.#root, clientInputs);
+    this.#session.assertAvailable();
     if (
       analysis &&
       !analysis.force &&
@@ -3249,39 +3308,6 @@ export class DaemonComputeService {
       effectiveConfigVersion(config) !== undefined &&
       analysis.subscriptionCapabilities.length > 0
     ) {
-      const modules = getBoundConfigModuleSnapshot(config);
-      const clientInputs = new Set([config.configPath]);
-      const files = modules?.files ?? [];
-      const dependencies = modules?.dependencies ?? [];
-      for (const file of files) {
-        clientInputs.add(file.path);
-        if (file.logicalPath) clientInputs.add(file.logicalPath);
-      }
-      for (const file of dependencies) {
-        clientInputs.add(file.path);
-        clientInputs.add(file.resolvedPath);
-      }
-      this.#session.observeWorkspace(this.#root, clientInputs);
-      const state = this.#prewarm.status();
-      if (state.bound && !state.pending && !state.active) {
-        const isSourceOnly =
-          analysis.subscriptionCapabilities.length === 1 &&
-          analysis.subscriptionCapabilities[0] === 'source:check';
-        const cached =
-          (isSourceOnly
-            ? (this.#sourceBatch() ?? this.#preparedSnapshotCache.get('source'))
-            : undefined) ?? this.#selectPreparedCacheCandidate('auto');
-        const checkpoint = isSourceOnly ? cached?.sourceCheckpoint : undefined;
-        if (
-          cached &&
-          !(checkpoint
-            ? checkpoint.current((file) =>
-                this.#session.matchesOrdinarySource(file),
-              )
-            : this.#currentStamps(cached.stamps))
-        )
-          this.#session.recordChange(undefined, 'unknown');
-      }
       try {
         await this.#prewarm.activate(
           {
@@ -3306,9 +3332,7 @@ export class DaemonComputeService {
         // the normal failure record. Never retry the failed preparation.
         this.#command.failure = { workspace: !this.#workspaceAdmitted, error };
       }
-    } else if (analysis === undefined) {
-      this.#session.observeWorkspace(this.#root, [config.configPath]);
-    } else if (this.#prewarm.status().active || analysis.force) {
+    } else if (analysis && (this.#prewarm.status().active || analysis.force)) {
       await this.#prewarm.reset(true);
     }
     signal.throwIfAborted();
@@ -3345,11 +3369,15 @@ export class DaemonComputeService {
   beginFinish(): boolean {
     const command = this.#command;
     if (command?.phase !== 'running') return false;
+    // A synchronous registration error may still publish its diagnostic.
+    // No success receipt can cross a gap known at the cutoff.
+    if (this.#session.isDegraded) command.pending.clear();
     command.phase = 'finishing';
     return true;
   }
 
   endCommand(isPublished: boolean, exportPaths?: readonly string[]): void {
+    this.#session.finishRebind();
     const command = this.#command;
     this.#command = undefined;
     this.#releaseRuleReads();
@@ -3391,7 +3419,15 @@ export class DaemonComputeService {
   }
 
   onWorkspaceInvalidated(file: string | undefined): void {
-    if (file !== undefined) this.#observeRegionChange(file);
+    // A failed exact-input handle may live outside the source region. Its
+    // directory is not itself a file role, but coverage is already broken.
+    if (file !== undefined && !this.#session.isDegraded)
+      this.#observeRegionChange(file);
+    else if (this.#command?.phase === 'running') {
+      this.#command.phase = 'aborted';
+      this.#command.pending.clear();
+      this.#command.notify([]);
+    }
     this.#derivedGraphFastPath.stopIdleWarm();
     this.#prewarm.invalidate();
   }
@@ -3399,6 +3435,8 @@ export class DaemonComputeService {
   close(): void {
     this.endCommand(false);
     this.#regions = undefined;
+    this.#selection = undefined;
+    this.#directoryListings = undefined;
     this.#lastExport.clear();
     this.#prewarm.close();
     this.#derivedGraphFastPath.clear();
@@ -3514,7 +3552,10 @@ export class DaemonComputeService {
     )
       throw new Error('Another client already bound this daemon.');
     this.#releaseRuleReads();
-    if (this.#boundConfigHash === request.configHash) {
+    if (
+      this.#boundConfigHash === request.configHash &&
+      !request.analysis?.force
+    ) {
       this.#monitor?.refreshConfigClosure();
       await this.#awaitBinding(request, signal);
       return {
@@ -3558,11 +3599,16 @@ export class DaemonComputeService {
     this.#runtimeQueries = undefined;
     this.#clearSnapshotCaches();
     this.#regions = undefined;
+    this.#selection = undefined;
+    this.#directoryListings = undefined;
     this.#lastExport.clear();
     if (isReset) {
       this.#command?.issued.clear();
       this.#command?.pending.clear();
-      this.#session.resetForConfigChange();
+      this.#session.resetForConfigChange(
+        this.#boundConfigHash === request.configHash &&
+          isQualifiedConfigHash(request.configHash),
+      );
       this.#configResets++;
     }
     // The synchronous reset records a synthetic unknown change. Reject
@@ -3863,7 +3909,9 @@ export class DaemonComputeService {
     )
       return false;
     if (read.validatedAt === undefined) {
-      if (!this.#isCachedGovernanceDataReusable(entry, read.snapshotId))
+      if (
+        !this.#isCachedGovernanceDataReusable(entry, read.snapshotId, 'receipt')
+      )
         return false;
       read.validatedAt = this.#session.changes.version;
     }
@@ -3934,6 +3982,9 @@ export class DaemonComputeService {
                 const generation = this.#session.cache.generation;
                 const preflight = new LiminaPreflightManager({
                   analysisCache: config.cache !== false && 'read-only',
+                  workspaceSelection: request.force
+                    ? undefined
+                    : this.#selection,
                   config,
                   signal,
                   subscriptionPlan: planCapabilitySubscriptions([
@@ -3942,13 +3993,9 @@ export class DaemonComputeService {
                 });
                 try {
                   const workspace = await preflight.ensureWorkspaceValidated();
-                  this.#setRegions(await preflight.ensureWorkspacePathIndex());
-                  this.#session.observePaths([
-                    ...workspace.descriptorCandidates.map(
-                      (entry) => entry.path,
-                    ),
-                    ...workspace.sourceConfigPaths,
-                  ]);
+                  const index = await preflight.ensureWorkspacePathIndex();
+                  this.#observeRegions(workspace, index);
+                  this.#setRegions(index);
                   const dependencyGraph = await collectDependencyGraph(config, {
                     providers: preflight.providers,
                     view,
@@ -3995,6 +4042,7 @@ export class DaemonComputeService {
         isProducerExclusive &&
         (await this.#isCachedSnapshotReusable(candidate, {
           canPublish: request.canPublish,
+          readOnly: true,
           capabilities: subscriptionPlan.capabilities,
           configHash,
           usedCallerEnvironment: candidate.snapshot.usedCallerEnvironment,

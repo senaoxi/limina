@@ -488,7 +488,7 @@ describe('derived-graph fast path and P0 prewarm', () => {
       residentPrograms: 1,
     });
 
-    // 3. Touch-only edit (identical text, updated mtime) hits fast path.
+    // 3. Identical bytes do not even need the graph accelerator.
     const futureTime = new Date(Date.now() + 5000);
     utimesSync(localFile, futureTime, futureTime);
     recordChange(localFile);
@@ -496,7 +496,8 @@ describe('derived-graph fast path and P0 prewarm', () => {
     expect(touched.kind).toBe('skip');
     expect(
       sumMetric(touched.telemetry?.metrics, 'daemon.derived-graph.fast-path'),
-    ).toBe(1);
+    ).toBe(0);
+    expect(service.status().derivedGraphFastPath.hits).toBe(1);
 
     // 4. Atomic-rename body-only save (tmp file + directory mtime update) hits.
     const temporaryFile = file('packages', 'a', 'src', 'local.ts.tmp');
@@ -520,7 +521,7 @@ describe('derived-graph fast path and P0 prewarm', () => {
     expect(
       sumMetric(atomic.telemetry?.metrics, 'daemon.derived-graph.fast-path'),
     ).toBe(1);
-    expect(service.status().derivedGraphFastPath.hits).toBe(3);
+    expect(service.status().derivedGraphFastPath.hits).toBe(2);
 
     // 5. Fast path must NEVER poison source:check, proof:check, prepare(), or --force.
     const sourceManifest = await service.readGovernanceData(
@@ -799,21 +800,31 @@ describe('derived-graph fast path and P0 prewarm', () => {
     recordChange(localFile);
     await runGraphTask();
 
-    // 11. ChangeJournal overflow fails closed.
-    await assertFastPathMiss(() => {
-      writeFileSync(
-        localFile,
-        [
-          'export const value: number = 2;',
-          'export function compute() {',
-          '  return 2;',
-          '}',
-          'export function touch(): void {}',
-          '',
-        ].join('\n'),
-      );
-      recordChange(undefined);
-    });
+    // 11. Known loss blocks even probing the accelerator. Only a new
+    // complete preparation can restore coverage.
+    const beforeLoss = service.status().derivedGraphFastPath;
+    writeFileSync(
+      localFile,
+      [
+        'export const value: number = 2;',
+        'export function compute() {',
+        '  return 2;',
+        '}',
+        'export function touch(): void {}',
+        '',
+      ].join('\n'),
+    );
+    recordChange(undefined);
+    expect(session.isDegraded).toBe(true);
+    const recovered = await runGraphTask();
+    expect(
+      sumMetric(recovered.telemetry?.metrics, 'daemon.derived-graph.fast-path'),
+    ).toBe(0);
+    expect(service.status().derivedGraphFastPath.hits).toBe(beforeLoss.hits);
+    expect(service.status().derivedGraphFastPath.misses).toBe(
+      beforeLoss.misses,
+    );
+    expect(session.isDegraded).toBe(false);
 
     // 12. Degraded watcher fails closed without invoking the fast path.
     const degradedSpy = vi

@@ -202,8 +202,13 @@ function observeFixtureWrites(
   const record = manualChanges(session);
   const write = workspace.write;
   vi.spyOn(workspace, 'write').mockImplementation((name, content) => {
+    // A non-recursive subscription first receives the new directory name
+    // on its nearest existing parent, even if it moved in with files.
+    let first = workspace.file(name);
+    while (!existsSync(path.dirname(first))) first = path.dirname(first);
     const file = write(name, content);
-    record(file);
+    if (first === file) record(file);
+    else record(first, 'directory');
     return file;
   });
 }
@@ -1682,11 +1687,12 @@ export default {
       service.endCommand(false);
     });
 
-    it('counts edits observed before the first region index and leaves managed outputs and external evidence in the journal', async () => {
+    it('counts exact inputs before the first region index and rejects managed outputs and installed paths', async () => {
       const { service, session, signal, workspace } = await graphPair();
       const record = manualChanges(session);
       const notify = vi.fn();
       service.admitCommand(notify);
+      session.observePaths([workspace.file('a/index.ts')]);
       record(workspace.file('a/index.ts'));
       await service.validateWorkspace(signal);
       expect(notify.mock.calls).toEqual([[['a/index.ts']]]);
@@ -1703,7 +1709,7 @@ export default {
       record(output);
       record(external);
       expect(notify).toHaveBeenCalledTimes(1);
-      expect(session.changes.since(start).files).toEqual([output, external]);
+      expect(session.changes.since(start).files).toEqual([]);
       record(workspace.file('a/input.d.ts'));
       expect(notify).toHaveBeenLastCalledWith(['a/input.d.ts']);
       service.endCommand(false);
@@ -1732,31 +1738,33 @@ export default {
       service.endCommand(false);
     });
 
-    it.each(['reports/dag/export.json', 'reports/dag/source.ts'])(
-      'ignores delayed export and mkdir events but stops on an edit to %s',
-      async (edited) => {
-        const { service, session, signal, workspace } = await graphPair();
-        const record = manualChanges(session);
-        const notify = vi.fn();
-        service.admitCommand(notify);
-        await service.validateWorkspace(signal);
-        expect(service.beginFinish()).toBe(true);
-        const directory = workspace.file('reports');
-        const output = workspace.write('reports/dag/export.json', '{}');
-        service.endCommand(true, [output, directory]);
+    it('ignores unrelated export JSON and delayed directory events, then stops on a source edit', async () => {
+      const edited = 'reports/dag/source.ts';
+      const { service, session, signal, workspace } = await graphPair();
+      const record = manualChanges(session);
+      const notify = vi.fn();
+      service.admitCommand(notify);
+      await service.validateWorkspace(signal);
+      expect(service.beginFinish()).toBe(true);
+      const directory = workspace.file('reports');
+      const output = workspace.write('reports/dag/export.json', '{}');
+      service.endCommand(true, [output, directory]);
+      // A completed structural refresh installs the new source directory.
+      record(directory, 'directory');
+      await service.validateWorkspace(signal);
 
-        service.admitCommand(notify);
-        const start = session.changes.version;
-        record(directory, 'unknown');
-        record(output);
-        expect(session.changes.since(start).files).toEqual([directory, output]);
-        expect(notify).not.toHaveBeenCalled();
-        record(workspace.write(edited, '/* user edit */'));
-        expect(notify.mock.calls).toEqual([[[edited]]]);
-        expect(service.beginFinish()).toBe(false);
-        service.endCommand(false);
-      },
-    );
+      service.admitCommand(notify);
+      const start = session.changes.version;
+      record(directory, 'unknown');
+      record(output);
+      record(workspace.write('reports/dag/export.json', '{"updated":true}'));
+      expect(session.changes.since(start).files).toEqual([directory]);
+      expect(notify).not.toHaveBeenCalled();
+      record(workspace.write(edited, '/* user edit */'));
+      expect(notify.mock.calls).toEqual([[[edited]]]);
+      expect(service.beginFinish()).toBe(false);
+      service.endCommand(false);
+    });
 
     it.each(['missing-approval', 'disconnect', 'failed-publication'] as const)(
       'never settles an unpublished success on %s',
@@ -2929,7 +2937,7 @@ export default {
       });
       const { service, session } = startService(workspace.root);
       const signal = new AbortController().signal;
-      manualChanges(session);
+      const record = manualChanges(session);
       const bind = async (configHash: string) =>
         service.bindWorkspace(
           {
@@ -2961,16 +2969,31 @@ export default {
 
       await bind('first');
       await check('initial', 1, 0);
-      // Even without a notification, an unowned file must change the inventory.
+      // The last complete inventory is reusable until delivery. An explicit
+      // history gap must rediscover the unowned file, including after rebind.
       workspace.write('scripts/extra.ts', 'export {};');
-      await check('unreported', 2, 1);
-      session.changes.record(undefined, 'unknown');
+      const delayed = await service.requestGovernanceTask(
+        { ...coverageRule('unreported'), profile: true },
+        signal,
+      );
+      expect(delayed).toMatchObject({ kind: 'execute', payload: { files: 1 } });
+      expect(
+        metricValue(
+          delayed.telemetry?.metrics,
+          'workspace.descriptor.directories',
+        ),
+      ).toBe(0);
+      record(undefined, 'unknown');
       await check('lost', 2, 0);
+      // Recovery must also seed the next inventory. A subsequent local
+      // addition should leave the other directory's names reusable.
+      record(workspace.write('scripts/more.ts', 'export {};'), 'created');
+      await check('after-recovery', 3, 1);
       session.changes.record(undefined, 'unknown');
       await bind('second');
-      await check('lost-before-rebind', 2, 0);
+      await check('lost-before-rebind', 3, 0);
       await bind('third');
-      await check('policy-only', 2, 2);
+      await check('policy-only', 3, 3);
     });
 
     it('reuses prepared snapshots across release and invalidates on upgrade, external drift, force, degraded watcher, and rebind', async () => {

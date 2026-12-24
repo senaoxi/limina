@@ -46,7 +46,9 @@ export interface AnalysisRead {
   /**
   This topology observation applies to every checker launch using the graph.
   */
-  workspaceTopology?: boolean;
+  workspaceTopology?:
+    | true
+    | ((paths: ReadonlySet<string>) => AnalysisRead['read']);
   virtual?: true;
   /**
   A replayed probe with no descriptor that only qualifies the path.

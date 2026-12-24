@@ -7,6 +7,7 @@ import type {
   GeneratedTsconfigGraphResult,
   PreparedTsconfigGraph,
 } from '#core/build-graph/runner';
+import type { WorkspaceSelection } from '#core/workspace/actions';
 import type { AnalysisMetricsRecorder } from '../application/analysis/analysis-run';
 import type { AnalysisBlockReadFilter } from '../core/analysis-cache/snapshot-shards';
 import type { LiminaPreflightManager } from './manager';
@@ -16,6 +17,7 @@ export interface LiminaPreflightManagerOptions {
   analysisCache?: boolean | 'read-only' | 'batch' | 'detached';
   cacheBlockReadFilter?: AnalysisBlockReadFilter;
   sourceQueries?: SourceQuerySeed;
+  workspaceSelection?: WorkspaceSelection;
   sourceOnly?: boolean;
   forceAnalysisCache?: boolean;
   config: ResolvedLiminaConfig;

@@ -114,6 +114,8 @@ Knip 公开契约用 `source.knip.root` 配置已经激活的治理根包，用 
 
 [Governance trie](../../../packages/limina/src/core/workspace/validated/governance-trie.ts) 将 canonical package roots 编成 activation，将 stable boundary roots 按原 lexical owner attribution 编成 owner-scoped cuts。virtual root 保留 absolute root/drive，因而 config root 外的 activated package 也可以命中。DFS 先选 activation，再应用 cuts，将有效 owner 与具体 boundary 直接保存在节点上；查询沿完整 path segments 取最长匹配，不需要为源码目录或每个 node_modules 建节点。
 
+构建索引前，[配置与边界文件筛选](../../../packages/limina/src/core/workspace/validated/descriptors/stability.ts)也按所属工作区判断。如果 B 截断 A 的管辖范围，而 B 内有独立激活的 C，就要保留 C 的源码配置、包边界和输出声明。否则 C 的源码进入了 Proof，所属项目却不可见，输出目录也会被当成源码候选。[工作区校验测试](../../../packages/limina/src/__tests__/workspace-validation.spec.ts)覆盖根包启用与排除两种情况，并按字面匹配 `dist[beta]` 路径。
+
 同一份路径分类单独记录命中的输出根。其所有后代都禁止[直接归属源码项目](../../../packages/limina/src/core/build-graph/source-package-scope.ts)，即使更深层的包能重新取得包归属。保留包身份和输出声明来源，供导入解析与诊断使用。清空包归属会把合法的产物导入误报为越界。
 
 例如 A activation → B cut(A) → C activation → D cut(C)，四个子树分别得到 A、boundary B、C、boundary D。DFS 仍保留最近 activated identity 的归因：如果 B 后还有更深的 cut(A)，诊断必须返回更深 boundary，不能因 B 已将有效 owner 置空而漏掉它。沿分支保存并回退 owner cuts 也覆盖 symlink 把某 cut 的 canonical root 投影到 owner activation 上方的情况。归因身份不等于当前治理权限；boundary 仍使该 owner 的分类返回 null。
