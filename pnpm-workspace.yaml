@@ -68,7 +68,7 @@ catalogs:
     rolldown: ^1.2.9
     rolldown-plugin-dts: ^0.28.6
     rollup-plugin-license: ^3.7.1
-    semver: ^7.8.5
+    semver: ^7.8.6
     ssri: ^13.0.1
     string-width: ^8.2.2
     tsx: ^4.23.15
@@ -126,6 +126,8 @@ catalogs:
     ajv: 8.20.0
     brace-expansion: 5.0.12
     cross-spawn: 7.1.2
+    css-select: 7.0.0
+    css-what: 8.1.0
     devalue: 5.9.3
     fast-uri: 3.1.9
     glob: 14.0.6
@@ -165,7 +167,9 @@ minimumReleaseAgeStrict: true
 nodeVersion: 22.22.3
 
 overrides:
+  '@vercel/fun>semver@7.5.4': catalog:dev
   '@vercel/nft>glob@^13.0.0': catalog:security-patches
+  '@vercel/redwood>semver@6.3.1': 6.3.2
   '@vercel/static-config>ajv': catalog:security-patches
   ajv@^8.0.0>fast-uri: catalog:security-patches
   astro@^7.0.0>devalue: catalog:security-patches
@@ -187,6 +191,8 @@ overrides:
   picomatch@^2.0.0: 2.3.2
   picomatch@^4.0.0: 4.0.5
   rollup-plugin-license>moment: catalog:security-patches
+  svgo@4.1.0>css-select: catalog:security-patches
+  svgo@4.1.0>css-what: catalog:security-patches
   undici: catalog:security-patches
   zod: catalog:dev
   undici-types: ^6.24.0

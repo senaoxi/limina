@@ -24,7 +24,7 @@
 
 Workspace 为请求 glob 13 的 `@vercel/nft` 固定 `glob` 14.0.6，并通过 `security-patches` 将 `minimatch` 10 与 11 请求覆盖到 `11.0.11`，同时保留面向 minimatch 11 的 `brace-expansion` 5.0.12 覆盖（`@ts-morph/common` 保留不受影响的 `minimatch` 3.1.5）。随着锁文件中不再存在受影响的 minimatch 10 或 11 版本，已移除 `GHSA-g3hv-75wg-m249` 审计排除项；`11.0.11` 同时修复 `GHSA-c859-jr93-m5j4` 与 `GHSA-3924-r96c-gp9w`。当受影响的消费者（`eslint`、`@eslint/config-array`、`@typescript-eslint/typescript-estree`、`@vercel/python-analysis`、`glob`）无需覆盖即可解析到已修复版本时，移除对应的覆盖。[Glob 公告](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4) · [Minimatch globparts 公告](https://github.com/advisories/GHSA-g3hv-75wg-m249) · [Minimatch escape 公告](https://github.com/advisories/GHSA-c859-jr93-m5j4) · [Minimatch 缓存键公告](https://github.com/advisories/GHSA-3924-r96c-gp9w)
 
-Workspace 审计排除两条 Astro 公告。Checker 兼容性测试使用 Astro 7.0.0 和 7.3.3，私有 Astro 示例也使用 7.3.3。两条公告分别涉及动态标签渲染和 Node adapter 的图片端点。Limina 运行 Checker 时从消费者项目解析 Astro。Workspace 中 Astro 的使用方式或解析版本变化时，由依赖维护者复审这些排除项。Workspace 只解析到包含相应修复的版本后，移除对应条目。[动态标签公告](https://github.com/advisories/GHSA-mh32-jxcr-mh9f) · [图片端点公告](https://github.com/advisories/GHSA-r3h5-4585-7x3w)
+[工作区审计策略](../../../pnpm-workspace.yaml)排除了九条 Astro 公告和七条 Svelte 公告。在当前依赖图中，七条 Astro 公告只影响 7.0.0 兼容性夹具。[动态标签](https://github.com/advisories/GHSA-mh32-jxcr-mh9f)和[图片端点](https://github.com/advisories/GHSA-r3h5-4585-7x3w)两条公告也影响 Checker 测试和私有示例使用的 Astro 7.3.3。七条 Svelte 公告均命中 4.0.0 兼容性夹具。版本或用途变化时，依赖维护者应逐条复审排除项，并在受影响版本全部移除后删除对应条目。即使审计通过，`metadata.vulnerabilities` 仍会统计已排除的告警。
 
 2026-10-01，registry 审计针对 Astro 宿主依赖返回了六项 devalue advisory。`astro@^7.0.0>devalue` override 从该 catalog 选择 [5.9.3 安全补丁](https://github.com/sveltejs/devalue/releases/tag/v5.9.3)，满足两个已安装 Astro 版本声明的 `^5.8.1` 范围。Astro 7.0.0、7.3.2 和独立兼容性夹具工作区保留各自版本与边界。所选补丁使用 MIT 许可证，未被 deprecated，发布于 2026-09-18。冻结安装和本地全类别审计通过，在相同 18 个排除项下返回零项 advisory；未增加策略例外。
 
@@ -44,7 +44,13 @@ docs 隐私审查从远程 main `8f8892f6a491adc2933bee1e438d19d166ad064b` 开�
 
 [工作区](../../../pnpm-workspace.yaml)分别升级两条开发工具链以修复 [GHSA-p4f5-76q4-ffq7](https://github.com/advisories/GHSA-p4f5-76q4-ffq7)。Vite 5 没有修复版本。仅将 VitePress 1.6.4 请求的 Vite 5 覆盖为 6.4.6，符合 `@vitejs/plugin-vue` 5.2.4 对 Vite 6 的 peer 范围。两个语言版本的配置均以 JSON 导入属性加载外部 Limina 清单。由此可以移除 Vite 5 补丁、信任例外和九条 Vite／esbuild 审计豁免。升级 VitePress 时应重新评估该覆盖。开发 catalog 要求 Vite ^8.3.7，测试和示例锁定 8.4.4。
 
-两个 Vite 版本均为提供来源证明的 npm 构建，采用 MIT 许可，支持工作区的 Node 版本。文档使用 esbuild 0.25.12，Vite 8 使用 Rolldown 1.5.0 及其平台绑定，并可选安装 Windows 进程时间辅助包。锁文件跨平台净增五个包版本。安装脚本授权、发布的 CLI 依赖和公共类型保持不变。本地冻结安装、`pnpm run docs:build` 和 `pnpm audit --audit-level high` 均通过。css-what 和 semver 仍有六条中等严重性公告记录。
+两个 Vite 版本均为提供来源证明的 npm 构建，采用 MIT 许可，支持工作区的 Node 版本。文档使用 esbuild 0.25.12，Vite 8 使用 Rolldown 1.5.0 及其平台绑定，并可选安装 Windows 进程时间辅助包。锁文件跨平台净增五个包版本。安装脚本授权、发布的 CLI 依赖和公共类型保持不变。本地冻结安装、`pnpm run docs:build` 和 `pnpm audit --audit-level high` 均通过。
+
+[工作区](../../../pnpm-workspace.yaml)在三个主版本内分别修复了 [semver 范围解析问题](https://github.com/advisories/GHSA-rfgr-cjwv-66j6)。dev catalog 将打包进产品的版本范围提高到 `^7.8.6`。只有 `@vercel/fun` 指定的 7.5.4 和 `@vercel/redwood` 指定的 6.3.1 需要覆盖，分别解析到 7.8.6 和 6.3.2。旧版清单读取工具的版本范围已允许 5.7.3。
+
+Astro 使用的 SVGO 4.1.0 要求旧版选择器依赖。仅为该版本的 SVGO 覆盖 `css-select` 至 7.0.0、[`css-what` 至 8.1.0](https://github.com/advisories/GHSA-4x64-245j-54h4)。新版选择器引擎直接允许 [`domutils` 4.1.2](https://github.com/advisories/GHSA-42h4-gpjh-8xhf)。两个 Astro 版本均通过 ESM 加载 SVGO。CommonJS 调用方依赖 Node 默认启用的 `require()` 加载 ESM 能力。Vercel 或 SVGO 的父包能自行解析到修复版本后，逐项移除对应覆盖。
+
+2026-12-24，[锁文件](../../../pnpm-lock.yaml)还在现有版本范围内选用了 `http-cache-semantics` 4.3.0、`es-toolkit` 1.54.0 和 Axios 1.23.0。将 `hast-util-from-html` 更新至 2.1.0 后，rehype 和 jsdom 可以共用 `parse5` 8.1.1。新解析的 17 个包版本均采用 MIT、ISC 或 BSD-2-Clause 许可，未增加安装钩子。本地冻结安装、`pnpm audit signatures` 和 `pnpm audit --json` 均通过。原有 16 条排除项保持不变，审计报告的另 16 条告警已消除。用 `pnpm run build` 重新构建后，两个产品的 `dist` 文件总大小各增加 16,553 字节，Limina 增加 0.29%，migrate 增加 0.53%。
 
 ## CI 与制品
 
