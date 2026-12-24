@@ -111,6 +111,21 @@ async function readSelection(
   }
 }
 
+export async function readAutoInputEntries(
+  config: ResolvedLiminaInputs,
+  sourceConfigPaths: readonly string[],
+  packageRootForPath: (path: string) => string | undefined,
+  diagnostics: InputTopologyDiagnostic[] = [],
+): Promise<string[]> {
+  return readSelection(
+    config,
+    sourceConfigPaths,
+    createAutoEntrySelectionOptions(config),
+    diagnostics,
+    packageRootForPath,
+  );
+}
+
 export async function readNamedInputEntries(
   config: ResolvedLiminaInputs,
   sourceConfigPaths: readonly string[],
@@ -287,12 +302,11 @@ async function readTopology(
     result.diagnostics,
   );
   const activatedRegions = new WorkspaceRegionPathIndex(result.workspace!);
-  const auto = await readSelection(
+  const auto = await readAutoInputEntries(
     config,
     result.configPaths,
-    createAutoEntrySelectionOptions(config),
-    result.diagnostics,
     (configPath) => activatedRegions.findPackageForPath(configPath)?.directory,
+    result.diagnostics,
   );
   const entries = new Set([...named.keys(), ...auto]);
   result.entries = [...entries].sort(compareCodeUnits);

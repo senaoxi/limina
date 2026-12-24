@@ -22,7 +22,7 @@
 
 ### 共享职责聚合化
 
-`regions.scope` 控制包参与、嵌套边界和精确项目排除。`regions.checkers` 选择入口及检查器归属。跳过自动发现的入口不会截断已经选中的引用闭包。
+`regions.scope` 选择工作区包，并按嵌套的包清单划定边界。`regions.checkers` 选择入口。`auto.exclude` 只关闭自动入口，具名检查器或可达的解决方案仍可选中该项目。再增加一套 tsconfig 排除规则，会让两套规则在项目是否可达、能否[声明输出目录](./system-model.md#dot-segments)上产生冲突。
 
 [必须覆盖的文件](../../../docs/zh/config/source-boundary.md)由独立清单决定。用同一份选择器同时缩小预期文件集与实际项目输入会掩盖遗漏。顶层 `source` 管辖实际直接输入。只有必须覆盖且尚未覆盖的文件才能使用 [Proof 例外](../../../docs/zh/config/proof-allowlist.md)。
 

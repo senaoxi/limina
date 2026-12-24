@@ -22,7 +22,7 @@ Scope matters as much as feature names. [Package options](../../packages/limina/
 
 ### Group shared responsibilities
 
-`regions.scope` controls package participation, nested boundaries and exact project exclusions. `regions.checkers` selects entries and checker ownership. Skipping an automatic entry does not truncate an already selected reference closure.
+`regions.scope` selects workspace packages and sets boundaries at nested package manifests. `regions.checkers` selects entry points. `auto.exclude` disables one route into a project. A named checker or a reachable solution can still select it. A second tsconfig exclusion would give conflicting answers about reachability and which projects can [declare output directories](./system-model.md#dot-segments).
 
 [Required coverage](../../docs/en/config/source-boundary.md) is an independent inventory. Applying the same selectors to expected files and actual project inputs can hide omissions. Top-level `source` governs actual direct inputs. Only uncovered required files can consume [Proof exceptions](../../docs/en/config/proof-allowlist.md).
 

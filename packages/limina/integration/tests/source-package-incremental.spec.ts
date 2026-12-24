@@ -63,6 +63,54 @@ async function directCompilerFailure(prepared: PreparedFixture) {
 }
 
 describe('source package incremental checking', () => {
+  it('rechecks a consumer when only an imported output declaration changes', async () => {
+    const prepared = await fixture();
+    try {
+      const { path: locate } = prepared;
+      const manifest = locate('repo/packages/lib/package.json');
+      const library = await readJson<Record<string, unknown>>(manifest);
+      await writeFile(
+        manifest,
+        JSON.stringify({
+          ...library,
+          exports: { '.': './product/index.d.ts' },
+        }),
+      );
+      for (const name of ['app', 'lib']) {
+        const config = locate(`repo/packages/${name}/tsconfig.json`);
+        const text = await readFile(config, 'utf8');
+        const parsed = ts.parseConfigFileTextToJson(config, text).config;
+        await writeFile(
+          config,
+          JSON.stringify({
+            ...parsed,
+            liminaOptions: {
+              outputs: { rootDir: './src', outDir: './product' },
+            },
+          }),
+        );
+      }
+      await mkdir(locate('repo/packages/lib/product'));
+      const declaration = locate('repo/packages/lib/product/index.d.ts');
+      const valid = 'export declare const label: string;\n';
+      await writeFile(declaration, valid);
+      await withTscWatch(
+        prepared,
+        ['build', 'packages/app/tsconfig.json'],
+        async (waitForCycle) => {
+          await waitForCycle(/Found 0 errors/u);
+          await writeFile(declaration, 'export declare const label: number;\n');
+          const failure = await waitForCycle(/error TS2322/u);
+          expect(failure).toContain('Found 1 error.');
+          await writeFile(declaration, valid);
+          await waitForCycle(/Found 0 errors/u);
+        },
+      );
+    } finally {
+      await prepared.cleanup();
+    }
+  });
+
   it('adds and drops a watched declaration reference when the app changes its imports', async () => {
     const prepared = await fixture();
     try {

@@ -17,7 +17,9 @@ Coverage requires a checker entry that reaches a source config with the file as 
 
 ## Hidden directories and outputs {#dot-segments}
 
-A hidden directory participates when the governance tree admits a config through it. For example, a selected solution may reference `docs/.vitepress/tsconfig.json`. Proof can then find a missed `docs/.vitepress/theme/panel.ts`. Selecting that config does not open every nested hidden directory. Dependency trees, managed outputs, recognized output roots and VitePress cache and distribution directories stay outside the inventory.
+A hidden directory participates when the governance tree admits a config through it. For example, a selected solution may reference `docs/.vitepress/tsconfig.json`. Proof can then find a missed `docs/.vitepress/theme/panel.ts`. Selecting that config does not open every nested hidden directory. Proof skips dependency trees, managed outputs and VitePress cache and distribution directories.
+
+Proof skips files under [active output directories](./regions.md#output-directories), including handwritten files placed there. If a project directly selects one of those files, Limina reports a [source boundary violation](../troubleshooting.md#output-directory). A Proof exception cannot fix that conflict.
 
 ## Additional compiler inputs
 

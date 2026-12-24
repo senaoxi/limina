@@ -6,10 +6,7 @@ import type { CheckerConfigMode, PipelineStep } from './pipeline-checker-types';
 import type { ReleaseConfig } from './release-types';
 import type { SourceCheckConfig } from './source-types';
 
-export type RegionExcludeKind =
-  | 'package-scope'
-  | 'workspace-package'
-  | 'tsconfig';
+export type RegionExcludeKind = 'package-scope' | 'workspace-package';
 
 export interface RegionExcludeConfig {
   include: string[];
@@ -31,7 +28,7 @@ export interface CacheOptions {
 
 export interface RegionsConfig {
   /**
-  Select workspace packages, nested package boundaries and project configs.
+  Select workspace packages and nested package boundaries.
   */
   scope?: RegionScopeConfig;
   /**

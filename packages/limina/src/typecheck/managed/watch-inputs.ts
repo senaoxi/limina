@@ -10,8 +10,14 @@ import {
 import { lstatSync, watch } from 'node:fs';
 import path from 'pathe';
 import ts from 'typescript';
+import {
+  getObservedGraphInputPaths,
+  getRemoteGraphExecutionInputData,
+} from '../../core/analysis-cache/execution-inputs';
 import { extractFileDependencyFacts } from '../../core/typescript-semantic/file-dependency-facts';
+import { createOutputMatcher } from '../../core/workspace/validated/descriptors/stability';
 import type { LiminaPreflightManager } from '../../preflight';
+import { isDeclarationInputFile } from '../output/plan';
 
 function inputVersion(file: string): string | undefined {
   const stamp = liveConfigFileStamp(file);
@@ -46,10 +52,27 @@ function requestSignature(
   ]);
 }
 
+function* observedInputs(
+  graph: GeneratedTsconfigGraphResult,
+): Iterable<string> {
+  const local = getObservedGraphInputPaths(graph);
+  if (local) yield* local;
+  const remote = getRemoteGraphExecutionInputData(graph);
+  if (remote) {
+    for (const paths of remote.bySourceConfig.values()) yield* paths;
+  }
+}
+
+function declarationVersion(file: string): string | undefined {
+  const text = ts.sys.readFile(file);
+  return text === undefined ? undefined : analysisHash(text);
+}
+
 export class ManagedWatchInputs {
   readonly #members = new Map<string, string | undefined>();
   readonly #edited = new Set<string>();
-  #outputs: readonly string[] = [];
+  #isOutput = createOutputMatcher([]);
+  readonly #declarations = new Map<string, string | undefined>();
   #requiresReplan = false;
 
   #directoryChanged(file: string): boolean {
@@ -78,9 +101,15 @@ export class ManagedWatchInputs {
         )
           return;
         const file = normalizeAbsolutePath(path.join(root, name));
-        if (this.#outputs.some((output) => isPathInsideDirectory(file, output)))
-          return;
-        if (this.#members.has(file)) this.#edited.add(file);
+        if (this.#isOutput(file)) {
+          // Re-emitting identical declarations must not restart the producer.
+          if (
+            !this.#declarations.has(file) ||
+            this.#declarations.get(file) === declarationVersion(file)
+          )
+            return;
+          this.#edited.add(file);
+        } else if (this.#members.has(file)) this.#edited.add(file);
         else if (
           isNativeTypeScriptProjectInput(file) ||
           /\.(?:astro|jsonc|svelte|vue|ya?ml)$/iu.test(file) ||
@@ -98,7 +127,18 @@ export class ManagedWatchInputs {
     graph: GeneratedTsconfigGraphResult,
     outputRoots: readonly string[],
   ): void {
-    this.#outputs = outputRoots;
+    this.#isOutput = createOutputMatcher(outputRoots);
+    this.#declarations.clear();
+    if (outputRoots.length > 0) {
+      for (const file of observedInputs(graph)) {
+        if (
+          isDeclarationInputFile(file) &&
+          this.#isOutput(file) &&
+          !this.#declarations.has(file)
+        )
+          this.#declarations.set(file, declarationVersion(file));
+      }
+    }
     this.#members.clear();
     for (const units of graph.governedSources.values()) {
       for (const unit of units.values()) {
@@ -119,22 +159,30 @@ export class ManagedWatchInputs {
   }
 
   captureStartup(): () => boolean {
+    const declarations = new Map(this.#declarations);
     const versions = new Map(
       this.#members.keys().map((file) => [file, inputVersion(file)] as const),
     );
     return () => {
-      const hasDrift = versions
-        .entries()
-        .some(([file, version]) => inputVersion(file) !== version);
+      const hasDrift =
+        versions
+          .entries()
+          .some(([file, version]) => inputVersion(file) !== version) ||
+        declarations
+          .entries()
+          .some(([file, version]) => declarationVersion(file) !== version);
       versions.clear();
+      declarations.clear();
       return hasDrift;
     };
   }
 
-  takeChange(): 'incremental' | 'replan' | 'removed' {
+  takeChange(): 'incremental' | 'replan' | 'removed' | 'declaration' {
     let requiresReplan = this.#requiresReplan;
     this.#requiresReplan = false;
     try {
+      if (this.#edited.keys().some((file) => this.#declarations.has(file)))
+        return 'declaration';
       for (const file of this.#edited) {
         if (!ts.sys.fileExists(file)) return 'removed';
         const signature = this.#members.get(file);

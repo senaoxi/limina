@@ -3,6 +3,7 @@ import type { InputTopologyResult } from 'limina/internal/core/build-graph/input
 import { formatErrorMessage } from 'limina/internal/logger';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { isolationConflict } from './automatic-isolation';
 import { missingTopologyMembers } from './output-adoption';
 import { resolveMigrationProcessEntry } from './process-entry';
 import {
@@ -22,6 +23,7 @@ export interface MigrationVerificationLocator {
 }
 interface VerificationOptions extends RunMigrationOptions {
   verificationSource?: MigrationConfigSource;
+  excludedConfigs: readonly string[];
   rootBinding?: string;
 }
 export interface MigrationDiskVerification {
@@ -146,6 +148,13 @@ export async function verifyMigrationFromDisk(
     result.diagnostics = result.topologies.flatMap((topology) =>
       topologyDiagnostics(expected, topology),
     );
+    for (const actual of result.topologies) {
+      const conflict = await isolationConflict(
+        options.excludedConfigs,
+        new Set([...actual.entries, ...actual.sources, ...actual.solutions]),
+      );
+      if (conflict) result.diagnostics.push(`${actual.command}: ${conflict}`);
+    }
     result.consumable =
       result.topologies.length === 2 && result.diagnostics.length === 0;
   } catch (error) {

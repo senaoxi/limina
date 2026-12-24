@@ -125,7 +125,7 @@ export default defineConfig({
 
 例如，包用 `typesVersions` 给不同版本提供不同声明时，TypeScript 6.0 和 7.0 可能走不同分支。切换后请运行 `pnpm exec limina checker build`，比较实际诊断和项目需要的输出。如果要用同一套 TypeScript 规则分析和构建，保留 `tsc`。
 
-### 跳过一个自动发现的入口
+### 跳过一个自动发现的入口 {#skip-auto-entry}
 
 如果只想从自动发现的入口中排除 `packages/playground/tsconfig.json`，则可以单独使用 `exclude`：
 
@@ -141,7 +141,7 @@ export default defineConfig({
 });
 ```
 
-路径和模式相对 `config.rootDir`。这里只排除自动发现的入口。具名检查器仍能选中它，其他已选入口也可以通过项目引用到达它。
+`auto.exclude` 中的路径和模式相对于 `config.rootDir`。具名检查器仍能选中这个入口，已选的聚合配置也可以通过 `references` 引用它。这两种情况下，源码项目的[输出声明](./regions.md#output-directories)仍然生效。
 
 如果没有入口覆盖这个示例项目，请选择合适的入口，或用 [`proof.allowlist`](./proof-allowlist.md) 说明有意保留的缺口。
 

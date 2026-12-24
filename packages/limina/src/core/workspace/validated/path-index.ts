@@ -151,6 +151,7 @@ export class WorkspaceRegionPathIndex {
     }
     const classification = classifyGovernancePath({
       canonicalPath: this.#canonicalProjectedPath(normalizedFilePath),
+      compilerPath: this.#state.hasOutputs ? normalizedFilePath : undefined,
       metrics: this.#metrics,
       root: this.#state.root,
     });
@@ -204,11 +205,11 @@ export class WorkspaceRegionPathIndex {
   }
 
   isSourceConfigPath(filePath: string): boolean {
+    const location = this.classifyPath(filePath);
     return (
-      this.isInsideActivatedRegion(filePath) &&
-      this.#state.sourceConfigIdentities.has(
-        this.#canonicalProjectedPath(filePath),
-      )
+      location.package !== null &&
+      location.output === undefined &&
+      this.#state.sourceConfigIdentities.has(location.canonicalPath)
     );
   }
 }

@@ -99,6 +99,11 @@ it('published CLI rejects hiding outputs, persists isolation, prepares the real 
     }
     await git(['init']);
     await commit();
+    const preview = await cli(['migration', '--dry-run']);
+    expect(preview.stdout).toContain(
+      'regions.checkers.auto.exclude += "packages/app/bad/tsconfig.json"',
+    );
+    expect((await git(['status', '--porcelain'])).stdout).toBe('');
     const migration = await cli(['migration']);
     expect(migration.code, migration.stdout + migration.stderr).toBe(0);
     expect(migration.stdout).toContain(

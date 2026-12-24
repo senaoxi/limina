@@ -319,6 +319,41 @@ function expectDifferentialClassifications(
 }
 
 describe('workspace canonical directory indexes', () => {
+  it('keeps package identity while excluding both compiler and physical output paths from direct ownership', async () => {
+    const fixture = await createFixture();
+    const owner = fixture.package('.', 'root');
+    const output = fixture.path('product');
+    await mkdir(output);
+    await mkdir(fixture.path('src'));
+    await createDirectorySymlink(output, fixture.path('from-source'));
+    await createDirectorySymlink(
+      fixture.path('src'),
+      fixture.path('product/from-output'),
+    );
+    const index = new WorkspaceRegionPathIndex({
+      ...fixture.context({ packages: [owner] }),
+      outputRoots: [output, fixture.path('product/nested/types')],
+    });
+    for (const file of fixture.paths(
+      'product/unseen.ts',
+      'product/nested/manual.ts',
+      'from-source/unseen.ts',
+      'product/from-output/unseen.ts',
+    )) {
+      expect(index.classifyPath(file)).toMatchObject({
+        package: owner,
+        output: { rootDir: output },
+      });
+      expect(index.isInsideSourceRegion(file)).toBe(true);
+    }
+    expect(
+      index.classifyPath(fixture.path('product/nested/types/a.d.ts')).output
+        ?.rootDir,
+    ).toBe(fixture.path('product/nested/types'));
+    for (const file of fixture.paths('product-2/unseen.ts', 'src/unseen.ts'))
+      expect(index.classifyPath(file).output).toBeUndefined();
+  });
+
   it('matches the old linear package and boundary selection oracle', async () => {
     const fixture = await createFixture();
     const rootPackage = fixture.package('.', 'root');

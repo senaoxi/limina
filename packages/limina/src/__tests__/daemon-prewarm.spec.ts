@@ -21,6 +21,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import { receiveConfig } from '../config/transfer';
 import { ProjectBatch } from '../core/analysis-cache/project-batch';
+import { nativeCompilerPathPolicy } from '../core/typescript-semantic/compiler-path-key';
 import { DaemonComputeService } from '../daemon/compute-service';
 import { endpoint } from '../daemon/endpoint';
 import { captureStamps } from '../daemon/governance-data';
@@ -316,6 +317,78 @@ it('reuses a bound graph after a timestamp-only source save and detects missing 
   record(source);
   await bindGraph(fixture);
   expect(service.status().prewarm.attempts).toBe(2);
+});
+
+it('refreshes the importer when only an output declaration changes and keeps the artifact edge', async () => {
+  const fixture = await createServiceFixture({ chain: true });
+  const { configBuffer, file, service, session } = fixture;
+  const record = session.recordChange.bind(session);
+  vi.spyOn(session, 'recordChange').mockImplementation(() => {});
+  const manifest = file('packages/b/package.json');
+  const config = file('packages/b/tsconfig.json');
+  writeFileSync(file('packages/b/src/index.ts'), 'export const value = 1;');
+  const originalManifest = JSON.parse(readFileSync(manifest, 'utf8'));
+  const originalConfig = JSON.parse(readFileSync(config, 'utf8'));
+  writeFileSync(
+    manifest,
+    JSON.stringify({
+      ...originalManifest,
+      exports: { '.': './product/index.d.ts' },
+    }),
+  );
+  writeFileSync(
+    config,
+    JSON.stringify({
+      ...originalConfig,
+      liminaOptions: { outputs: { outDir: './product' } },
+    }),
+  );
+  mkdirSync(file('packages/b/product'));
+  const declaration = file('packages/b/product/index.d.ts');
+  const first = file('packages/b/product/first.d.ts');
+  const second = file('packages/b/product/second.d.ts');
+  for (const target of [first, second])
+    writeFileSync(target, 'export declare const value: number;');
+  writeFileSync(declaration, "export { value } from './first.js';");
+  const finish = vi.spyOn(ProjectBatch.prototype, 'finish');
+  const key = nativeCompilerPathPolicy().key;
+  const check = async (selected: string, other: string) => {
+    finish.mockClear();
+    await bindGraph(fixture);
+    const result = finish.mock.results.at(-1);
+    if (result?.type !== 'return') throw new Error('Missing project batch.');
+    const consumer = result.value.projects.get(
+      file('packages/a/tsconfig.json'),
+    );
+    expect(result.value.owners.has(key(declaration))).toBe(false);
+    expect(consumer?.paths.has(key(selected))).toBe(true);
+    expect(consumer?.paths.has(key(other))).toBe(false);
+    const { dependencyGraph } = await service.prepare(
+      {
+        canPublish: false,
+        config: configBuffer,
+        force: false,
+        profile: false,
+        purpose: 'complete',
+        needGraphExport: { view: 'artifact' },
+        subscriptionCapabilities: ['dependency-graph'],
+      },
+      new AbortController().signal,
+    );
+    expect(dependencyGraph?.edges).toMatchObject([
+      {
+        from: 'pkg:@impact/a',
+        to: 'pkg:@impact/b',
+        kind: 'artifact',
+        evidence: [{ resolvedPath: 'packages/b/product/index.d.ts' }],
+      },
+    ]);
+  };
+
+  await check(first, second);
+  writeFileSync(declaration, "export { value } from './second.js';");
+  record(declaration);
+  await check(second, first);
 });
 
 it.each(['project', 'validation'] as const)(

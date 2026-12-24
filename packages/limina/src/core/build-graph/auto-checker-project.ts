@@ -5,21 +5,12 @@ import {
 } from '#checkers';
 import type { CheckerName, ResolvedLiminaInputs } from '#config/runner';
 import { isLiminaSolutionConfig, readJsonConfig } from '#core/tsconfig/actions';
-import { createExtraFileExtensions } from '../../checker/extensions';
-import { parseTypeScriptCommandLine } from '../../checker/project-base';
+import { discoveryExtensions } from '../checkers/solution-inputs';
 import { capabilityDiscoveryExtensions } from './generated/file-extensions';
 
 type ParsedCheckerProject = ReturnType<
   typeof parseCheckerProjectConfigForContext
 >;
-
-const discoveryExtensions = {
-  'vue-tsc': ['.vue'],
-  'svelte-check': ['.svelte'],
-  astro: ['.astro'],
-  tsc: [],
-  tsgo: [],
-} as const satisfies Record<CheckerName, readonly string[]>;
 
 function parseNeutralProject(options: {
   checkerName?: CheckerName;
@@ -60,34 +51,6 @@ function parseNeutralProject(options: {
     });
   }
   return { parsed };
-}
-
-export function readSolutionRoleFileNames(options: {
-  checkerName?: CheckerName;
-  config: ResolvedLiminaInputs;
-  configPath: string;
-}): readonly string[] {
-  const extensions =
-    options.checkerName === undefined
-      ? []
-      : [...discoveryExtensions[options.checkerName]];
-  const parse = (extensions: string[]) =>
-    parseTypeScriptCommandLine({
-      roleOnly: true,
-      extraFileExtensions: createExtraFileExtensions(extensions),
-      parseOptions: {
-        allowNoInputDiagnostics: true,
-        configPath: options.configPath,
-        projectRootDir: options.config.rootDir,
-        virtualFiles: options.config.virtualFiles,
-      },
-    });
-  const { parsed, configuredVueExtensions } = parse(extensions);
-  return parsed.fileNames.length > 0 ||
-    options.checkerName !== 'vue-tsc' ||
-    configuredVueExtensions.length === 0
-    ? parsed.fileNames
-    : parse([...extensions, ...configuredVueExtensions]).parsed.fileNames;
 }
 
 function parseRoleProjectInputs(options: {

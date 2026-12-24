@@ -50,6 +50,11 @@ import type {
 } from '../daemon/protocol';
 import { WorkspaceSession } from '../daemon/session';
 import type { LiminaCheckRunTaskStats } from '../execution/run-recorder';
+import {
+  type KnipMemberPages,
+  knownKnipMembers,
+  readKnipMembers,
+} from '../governance/knip-members';
 import { isRunGraphCheckImpl } from '../graph-check/runner';
 import { GraphLogger } from '../logger';
 import { createWorkspaceValidationTask } from '../pipeline/execution-tasks';
@@ -988,7 +993,7 @@ export default {
       expect(service.status().taskMemoSize).toBe(0);
     });
 
-    async function graphPair(options: { cache?: false } = {}) {
+    async function graphPair(overrides: Partial<ResolvedLiminaConfig> = {}) {
       const workspace = createWorkspace({
         'package.json': JSON.stringify({ name: 'root', private: true }),
         'pnpm-workspace.yaml': 'packages:\n  - .\n',
@@ -1009,8 +1014,9 @@ export default {
       });
       const config = transferConfig(
         makeConfig(workspace.root, {
-          cache: options.cache,
+          cache: undefined,
           regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+          ...overrides,
         }),
       )!;
       const { service, session } = startService(workspace.root);
@@ -1027,6 +1033,119 @@ export default {
       } as const;
       return { config, request, service, session, signal, workspace };
     }
+
+    it('updates resident Proof coverage when a solution stops reaching an auto-excluded output producer', async () => {
+      const { service, session, signal, workspace } = await graphPair({
+        regions: { checkers: { auto: { exclude: ['b/tsconfig.json'] } } },
+      });
+      observeFixtureWrites(session, workspace);
+      workspace.write(
+        'b/tsconfig.json',
+        JSON.stringify({
+          compilerOptions: tsOptions(),
+          files: ['index.ts'],
+          liminaOptions: { outputs: { outDir: '../product' } },
+        }),
+      );
+      workspace.write('product/free.ts', 'export const free = 1;\n');
+      const solution = readFileSync(workspace.file('tsconfig.json'), 'utf8');
+      const coverage = (id: string) =>
+        service.requestGovernanceTask(coverageRule(id), signal);
+      const covered = { kind: 'execute', payload: { files: 2, gaps: [] } };
+      expect(await coverage('initial')).toMatchObject(covered);
+
+      workspace.write(
+        'tsconfig.json',
+        JSON.stringify({
+          files: [],
+          references: [{ path: './a' }],
+        }),
+      );
+      expect(await coverage('dropped')).toMatchObject({
+        kind: 'execute',
+        payload: {
+          files: 3,
+          gaps: [
+            { file: workspace.file('b/index.ts') },
+            { file: workspace.file('product/free.ts') },
+          ],
+        },
+      });
+
+      workspace.write('tsconfig.json', solution);
+      expect(await coverage('restored')).toMatchObject(covered);
+    });
+
+    it('rejects conflicting output ownership before dropping a member from a warm Knip plan', async () => {
+      const { service, session, signal, workspace } = await graphPair({
+        source: { knip: true },
+      });
+      observeFixtureWrites(session, workspace);
+      const leaf = { compilerOptions: tsOptions(), files: ['index.ts'] };
+      workspace.write('product/manual.ts', 'export const manual = 1;\n');
+      workspace.write(
+        'a/tsconfig.json',
+        JSON.stringify({
+          ...leaf,
+          files: ['index.ts', '../product/manual.ts'],
+        }),
+      );
+      const members = async (checkId: string, previous?: KnipMemberPages) => {
+        service.admitCommand(vi.fn());
+        const { payload: manifest } = await service.readGovernanceData(
+          { checkId, kind: 'source-projects-manifest', cache: true },
+          signal,
+        );
+        if (!('projects' in manifest))
+          throw new Error('Missing Source directory.');
+        const { payload } = await service.readGovernanceData(
+          {
+            checkId,
+            kind: 'source-knip-plan',
+            graphVersion: manifest.graphVersion,
+            knownMembers: knownKnipMembers(previous),
+          },
+          signal,
+        );
+        if (!('ownerModuleSets' in payload))
+          throw new Error('Missing Knip plan.');
+        const result = readKnipMembers(payload.ownerModuleSets, previous);
+        publishCommand(service);
+        return result;
+      };
+      const initial = await members('initial');
+      const owned = [
+        workspace.file('a/index.ts'),
+        workspace.file('b/index.ts'),
+      ];
+      expect(initial.modules).toMatchObject([
+        { files: [...owned, workspace.file('product/manual.ts')] },
+      ]);
+      expect((await members('warm', initial.pages)).changed).toBe(false);
+
+      workspace.write(
+        'b/tsconfig.json',
+        JSON.stringify({
+          ...leaf,
+          liminaOptions: { outputs: { outDir: '../product' } },
+        }),
+      );
+      await expect(members('conflict', initial.pages)).rejects.toMatchObject({
+        issues: [
+          {
+            code: LIMINA_CHECK_ISSUE_CODES.graphSourcePackageScopeMismatch,
+            reason: expect.stringContaining('output directory'),
+          },
+        ],
+      });
+      service.endCommand(false);
+
+      workspace.write('a/tsconfig.json', JSON.stringify(leaf));
+      expect(await members('fixed', initial.pages)).toMatchObject({
+        changed: true,
+        modules: [{ files: owned }],
+      });
+    });
 
     it.each([false, true])(
       'never attaches fresh stamps to a stale prepared graph without watcher notification (force %s)',

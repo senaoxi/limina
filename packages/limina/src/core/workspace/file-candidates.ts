@@ -15,10 +15,6 @@ import {
   findSourceInventory,
 } from './validated/source-inventory';
 
-export interface WorkspaceRegionFilePathIndex {
-  isInsideActivatedRegion(filePath: string): boolean;
-}
-
 export interface ActivatedPackageCandidateSelection {
   readonly dot?: boolean;
   readonly ignoreForPackage?: (packageDirectory: string) => readonly string[];
@@ -81,14 +77,17 @@ function remapCanonicalPackagePath(
 async function collectPackageCandidates(
   normalizedRoots: readonly string[],
   packageDirectory: string,
-  pathIndex: WorkspaceRegionFilePathIndex,
+  pathIndex: WorkspaceRegionPathIndex,
   selection: ActivatedPackageCandidateSelection,
   stamps: ValidatedWorkspaceContext['descriptorStamps'],
 ): Promise<string[]> {
   const normalizedPackage = normalizeAbsolutePath(packageDirectory);
-  const isSelectedCandidate = (filePath: string): boolean =>
-    selection.matches(filePath, normalizedPackage) &&
-    pathIndex.isInsideActivatedRegion(filePath);
+  const isSelectedCandidate = (filePath: string): boolean => {
+    if (!selection.matches(filePath, normalizedPackage)) return false;
+    // The cheap lexical ignores cannot see an alias of an output directory.
+    const location = pathIndex.classifyPath(filePath);
+    return location.package !== null && location.output === undefined;
+  };
   const select = (files: readonly string[]) =>
     uniqueCodeUnitSortedStrings(
       files.map(normalizeAbsolutePath).filter(isSelectedCandidate),
@@ -165,9 +164,7 @@ async function collectPackageCandidates(
 export async function collectActivatedPackageFileCandidates(
   context: ValidatedWorkspaceContext,
   selection: ActivatedPackageCandidateSelection,
-  pathIndex: WorkspaceRegionFilePathIndex = new WorkspaceRegionPathIndex(
-    context,
-  ),
+  pathIndex: WorkspaceRegionPathIndex = new WorkspaceRegionPathIndex(context),
 ): Promise<string[]> {
   const normalizedRoots = normalizeStructuralRoots(context);
   const candidates = (

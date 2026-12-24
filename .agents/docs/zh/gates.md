@@ -14,6 +14,8 @@
 
 `build:tools` 独立于 Limina 产品，先编译门禁包，再编译构建工具。构建工具通过门禁包导出消费许可证守卫；门禁包不依赖构建工具或任一产品。该包不属于公开发布组，也不进入已发布产品清单。提交与隐私入口使用 Node 原生 TypeScript 支持，依赖安装后无需生成的 `dist` 文件即可运行。发布／ESLint 导出使用编译产物。
 
+两个私有工具都通过独立的 `tsconfig.bootstrap.json` 构建。这些配置不在选中的源码图中，其 TypeScript 输出设置不能让 Proof 跳过 `dist`。请在[根配置](../../../limina.config.ts)的 `package.entries` 中登记两个目录并保留 `checks: []`。这样能标明产物位置，同时避免安排发布检查或给工具源码增加第二个直接管辖者。
+
 门禁包的 TypeScript scope 与根／构建工具中的 typed consumer 使用同一个 build checker。集中模块后，这些 scope 之间形成声明关系；同一个内部声明 component 必须具有同一个 checker owner。修改 checker 路由时保持这一关系，不绕过 graph validation。
 
 ## ESLint 结构策略

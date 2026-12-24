@@ -27,6 +27,8 @@ In this example, `packages/ui/tsconfig.json` directly includes the source under 
 }
 ```
 
+Once this project is selected, Limina treats `dist` as an [output directory](./config/regions.md#output-directories) before you run the build. Keep handwritten declarations in the source tree. Narrow any `include` pattern that also picks up files in `dist`.
+
 Both directories are relative to the config declaring them. Check that the files to emit are under `src`. If building `ui` requires a reference to another project managed by Limina, that project needs `outputs` too. Check for files you want to keep in the output directory before writing to it.
 
 ```sh

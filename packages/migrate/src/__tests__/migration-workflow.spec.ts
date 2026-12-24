@@ -1,6 +1,7 @@
 import { createLiminaArtifactNamespace } from 'limina/internal/domain/artifacts/namespace';
 import { execFile } from 'node:child_process';
 import {
+  link,
   lstat,
   mkdir,
   mkdtemp,
@@ -149,7 +150,7 @@ it('discovers without evaluating configuration and rejects selection or root dri
   });
 });
 
-it('previews final patches, normalizes checker-excluded sources and performs no writes', async () => {
+it('previews an auto-only exclusion and leaves unreachable sources and all files untouched', async () => {
   const f = await fixture({
     'limina.config.mjs':
       "export default {regions:{checkers:{auto:{exclude:['excluded/**']}}}};",
@@ -166,11 +167,7 @@ it('previews final patches, normalizes checker-excluded sources and performs no 
     createLiminaArtifactNamespace({ rootDir: f.rootDir, generation: 0 }),
   );
   expect(new Set(plan.groups.flat().map((item) => item.configPath))).toEqual(
-    new Set([
-      f.path('excluded/tsconfig.json'),
-      f.path('limina.config.mjs'),
-      f.path('tsconfig.json'),
-    ]),
+    new Set([f.path('limina.config.mjs'), f.path('tsconfig.json')]),
   );
   expect(plan.records.filter((record) => record.kind === 'isolated')).toEqual([
     expect.objectContaining({ configPath: f.path('bad/tsconfig.json') }),
@@ -186,6 +183,7 @@ it('previews final patches, normalizes checker-excluded sources and performs no 
 });
 
 it.each([
+  '{broken',
   '{"$schema":"a","$schema":"b","files":["index.ts"]}',
   '{"files":[],"references":[]}',
 ])(
@@ -196,6 +194,13 @@ it.each([
       discoverMigrationScope({ cwd: f.rootDir }),
     );
     const before = await snapshot(f.rootDir);
+    const plan = await createFrozenMigrationPlan(
+      config,
+      createLiminaArtifactNamespace({ rootDir: f.rootDir, generation: 0 }),
+    );
+    expect(plan.groups.flat().map((item) => item.configPath)).not.toContain(
+      f.path('limina.config.mjs'),
+    );
     expect(await runMigration(config, { dryRun: true })).toMatchObject({
       outcome: 'preview',
       previewComplete: false,
@@ -238,13 +243,65 @@ it.each([false, true])(
       expect(await readFile(f.path('bad/tsconfig.json'), 'utf8')).toBe(
         '{broken',
       );
-      expect(await readFile(f.path('limina.config.mjs'), 'utf8')).toContain(
-        'exclude',
+      const reloaded = await loadMigrationScope(
+        discoverMigrationScope({ cwd: f.rootDir }),
       );
+      expect(reloaded.regions).toEqual({
+        checkers: { auto: { exclude: ['bad/tsconfig.json'] } },
+      });
       expect(result.modifiedFiles).toContain(f.path('limina.config.mjs'));
     } else
       await expect(lstat(f.path('limina.config.mjs'))).rejects.toMatchObject({
         code: 'ENOENT',
       });
+  },
+);
+
+it.each([
+  {
+    label: 'a named Checker',
+    checkers: { tsc: { include: ['bad/tsconfig.json'] } },
+    expected: /named Checker/u,
+  },
+  {
+    label: 'a negative pattern restoring the entry',
+    checkers: { auto: { exclude: ['bad/**', '!bad/tsconfig.json'] } },
+    expected: /existing patterns/u,
+  },
+  {
+    label: 'a hardlink under another entry',
+    hardlink: true,
+    checkers: {},
+    expected: /aliases/u,
+  },
+])(
+  'keeps the original config when isolation conflicts with $label',
+  async ({ checkers, expected, hardlink }) => {
+    const f = await fixture({
+      'limina.config.mjs': `export default ${json({ regions: { checkers } })};`,
+      'bad/tsconfig.json': '{broken',
+    });
+    if (hardlink) {
+      await mkdir(f.path('other'));
+      await link(f.path('bad/tsconfig.json'), f.path('other/tsconfig.json'));
+    }
+    const config = await loadMigrationScope(
+      discoverMigrationScope({ cwd: f.rootDir }),
+    );
+    const plan = await createFrozenMigrationPlan(
+      config,
+      createLiminaArtifactNamespace({ rootDir: f.rootDir, generation: 0 }),
+    );
+    expect(plan.incomplete).toBe(true);
+    expect(plan.records).toContainEqual(
+      expect.objectContaining({
+        configPath: f.path('bad/tsconfig.json'),
+        kind: 'isolation-blocked',
+        message: expect.stringMatching(expected),
+      }),
+    );
+    expect(plan.groups.flat().map((item) => item.configPath)).toEqual([
+      f.path('tsconfig.json'),
+    ]);
   },
 );

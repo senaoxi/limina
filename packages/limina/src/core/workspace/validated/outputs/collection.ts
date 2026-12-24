@@ -3,33 +3,22 @@ import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import { LiminaStructuredError } from '../../../../check-reporting/errors';
 import type { LiminaCheckIssue } from '../../../../check-reporting/snapshot';
-import { outsideOutputs } from '../descriptors/stability';
-import {
-  createRegionDescriptorSelector,
-  type RegionDescriptorSelector,
-} from '../descriptors/tsconfig-discovery';
 import { createWorkspaceIssue, displayWorkspacePath } from '../shared';
-import {
-  createReadableTsconfigCandidate,
-  type WorkspaceDescriptorCandidate,
-  type WorkspaceTsconfigOutputRootRead,
-} from '../types';
-import { readWorkspaceTsconfigOutputRoot } from './read';
+import type { WorkspaceTsconfigOutputRootRead } from '../types';
 import { validateOutputRoot } from './validation';
 
-export interface WorkspaceOutputDeclarations {
+export interface PackageOutputDeclarations {
   declaredPackageOutputs: Map<string, string>;
-  explicitOutputs: Map<string, string>;
   packageOutputs: Set<string>;
 }
 
-interface OutputCollectionState extends WorkspaceOutputDeclarations {
+interface OutputCollectionState extends PackageOutputDeclarations {
   activatedPackageRoots: readonly string[];
   config: ResolvedLiminaInputs;
   issues: LiminaCheckIssue[];
 }
 
-function throwOutputIssues(issues: readonly LiminaCheckIssue[]): void {
+export function throwOutputIssues(issues: readonly LiminaCheckIssue[]): void {
   if (issues.length === 0) return;
   throw new LiminaStructuredError('Workspace output validation failed.', [
     ...issues,
@@ -116,125 +105,84 @@ async function collectPackageOutputs(
   throwOutputIssues(state.issues);
 }
 
-function addInvalidTsconfigOutputIssue(options: {
-  candidatePath: string;
-  config: ResolvedLiminaInputs;
-  issues: LiminaCheckIssue[];
-  reason: string;
-}): void {
-  options.issues.push(
-    createWorkspaceIssue({
-      code: 'LIMINA_WORKSPACE_OUTPUT_ROOT_INVALID',
-      config: options.config,
-      evidence: [
-        `declaration: ${displayWorkspacePath(options.config.rootDir, options.candidatePath)}`,
-      ],
-      filePath: options.candidatePath,
-      fix: 'Use a non-empty source-config-relative output path.',
-      reason: options.reason,
-      title: 'Workspace output root is structurally unsafe',
-    }),
-  );
-}
-
-async function collectResolvedTsconfigOutput(options: {
-  candidatePath: string;
-  outputRoot: string;
-  state: OutputCollectionState;
-}): Promise<void> {
-  const issue = await validateOutputRoot({
-    activatedPackageRoots: options.state.activatedPackageRoots,
-    config: options.state.config,
-    declaredAt: options.candidatePath,
-    outputRoot: options.outputRoot,
-  });
-  if (issue !== null) {
-    options.state.issues.push(issue);
-    return;
-  }
-  options.state.explicitOutputs.set(options.candidatePath, options.outputRoot);
-}
-
-async function handleTsconfigOutput(options: {
-  candidatePath: string;
-  output: WorkspaceTsconfigOutputRootRead;
-  state: OutputCollectionState;
-}): Promise<void> {
-  if (options.output.kind === 'absent') return;
-  if (options.output.kind === 'invalid') {
-    addInvalidTsconfigOutputIssue({
-      candidatePath: options.candidatePath,
-      config: options.state.config,
-      issues: options.state.issues,
-      reason: options.output.reason,
-    });
-    return;
-  }
-  await collectResolvedTsconfigOutput({
-    candidatePath: options.candidatePath,
-    outputRoot: options.output.outputRoot,
-    state: options.state,
-  });
-}
-
-async function collectTsconfigOutput(options: {
-  candidate: ReturnType<typeof createReadableTsconfigCandidate>;
-  state: OutputCollectionState;
-}): Promise<void> {
-  await handleTsconfigOutput({
-    candidatePath: options.candidate.path,
-    output: readWorkspaceTsconfigOutputRoot(
-      options.state.config,
-      options.candidate,
-    ),
-    state: options.state,
-  });
-}
-
-async function collectTsconfigOutputs(
-  descriptors: readonly WorkspaceDescriptorCandidate[],
-  state: OutputCollectionState,
-): Promise<void> {
-  const candidates = descriptors
-    .filter((descriptor) => descriptor.kind === 'tsconfig')
-    .map((descriptor) =>
-      createReadableTsconfigCandidate({
-        ownerDirectory: descriptor.ownerDirectory,
-        path: descriptor.path,
-      }),
-    );
-  for (const candidate of candidates) {
-    await collectTsconfigOutput({ candidate, state });
-  }
-  throwOutputIssues(state.issues);
-}
-
-export async function collectOutputDeclarations(options: {
+export async function collectPackageOutputDeclarations(options: {
   activatedPackageRoots: readonly string[];
   config: ResolvedLiminaInputs;
-  universe: readonly WorkspaceDescriptorCandidate[];
-}): Promise<
-  WorkspaceOutputDeclarations & { selectDescriptors: RegionDescriptorSelector }
-> {
+}): Promise<PackageOutputDeclarations> {
   const state: OutputCollectionState = {
-    activatedPackageRoots: options.activatedPackageRoots,
-    config: options.config,
+    ...options,
     declaredPackageOutputs: new Map(),
-    explicitOutputs: new Map(),
     issues: [],
     packageOutputs: new Set(),
   };
   await collectPackageOutputs(state);
-  const outside = outsideOutputs(options.universe, state.packageOutputs);
-  const selectDescriptors = createRegionDescriptorSelector(
-    options.config,
-    outside,
-  );
-  await collectTsconfigOutputs(selectDescriptors(outside), state);
   return {
-    selectDescriptors,
     declaredPackageOutputs: state.declaredPackageOutputs,
-    explicitOutputs: state.explicitOutputs,
     packageOutputs: state.packageOutputs,
+  };
+}
+
+type DeclaredOutput = Exclude<
+  WorkspaceTsconfigOutputRootRead,
+  { kind: 'absent' }
+>;
+
+async function validateSourceOutput(
+  config: ResolvedLiminaInputs,
+  activatedPackageRoots: readonly string[],
+  file: string,
+  output: DeclaredOutput,
+): Promise<string | LiminaCheckIssue> {
+  if (output.kind === 'invalid') {
+    return createWorkspaceIssue({
+      code: 'LIMINA_WORKSPACE_OUTPUT_ROOT_INVALID',
+      config,
+      evidence: [`declaration: ${displayWorkspacePath(config.rootDir, file)}`],
+      filePath: file,
+      fix: 'Use a non-empty source-config-relative output path.',
+      reason: output.reason,
+      title: 'Workspace output root is structurally unsafe',
+    });
+  }
+  const issue = await validateOutputRoot({
+    activatedPackageRoots,
+    config,
+    declaredAt: file,
+    outputRoot: output.outputRoot,
+  });
+  return issue ?? output.outputRoot;
+}
+
+// A declaration may disappear when another output hides its last entry.
+// Cache validation per snapshot, but publish only the stable round's issues.
+export function createSourceOutputValidator(
+  config: ResolvedLiminaInputs,
+  activatedPackageRoots: readonly string[],
+): (
+  declarations: ReadonlyMap<string, WorkspaceTsconfigOutputRootRead>,
+) => Promise<{
+  explicitOutputs: Map<string, string>;
+  issues: LiminaCheckIssue[];
+}> {
+  const checked = new Map<string, string | LiminaCheckIssue>();
+  return async (declarations) => {
+    const issues: LiminaCheckIssue[] = [];
+    const explicitOutputs = new Map<string, string>();
+    for (const [file, output] of declarations) {
+      if (output.kind === 'absent') continue;
+      let result = checked.get(file);
+      if (result === undefined) {
+        result = await validateSourceOutput(
+          config,
+          activatedPackageRoots,
+          file,
+          output,
+        );
+        checked.set(file, result);
+      }
+      if (typeof result === 'string') explicitOutputs.set(file, result);
+      else issues.push(result);
+    }
+    return { explicitOutputs, issues };
   };
 }

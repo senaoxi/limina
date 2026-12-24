@@ -1,10 +1,9 @@
-import type { RegionExcludeConfig } from 'limina/internal/config/runner';
 import ts from 'typescript';
 import { MigrationInputError } from './declarations';
 
 function unsupportedConfigEdit(): never {
   throw new MigrationInputError(
-    'Cannot persist exact tsconfig exclusions: the exported config or regions.scope.exclude is not a uniquely editable static object/array. The original module is preserved; input adoption remains incomplete.',
+    'Cannot persist exact tsconfig exclusions: the exported config or regions.checkers.auto.exclude is not a uniquely editable static object/array. The original module is preserved; input adoption remains incomplete.',
   );
 }
 
@@ -221,7 +220,8 @@ class StaticConfigSyntax {
     );
     const matches = properties.filter(
       (item) =>
-        item.name.getText(this.source).replaceAll(/^['"]|['"]$/gu, '') === name,
+        (ts.isIdentifier(item.name) || ts.isStringLiteral(item.name)) &&
+        item.name.text === name,
     );
     return matches.length > 1 ? unsupportedConfigEdit() : matches[0];
   }
@@ -241,41 +241,28 @@ class StaticConfigSyntax {
   }
 }
 
-function editScope(
-  syntax: StaticConfigSyntax,
-  scope: ts.ObjectLiteralExpression,
-  entries: string,
-): string {
-  const property = syntax.property(scope, 'exclude');
-  return property
-    ? editExclusions(syntax, syntax.resolve(property.initializer), entries)
-    : syntax.insert(scope, `exclude: [${entries}]`);
-}
-
-function editRegions(
-  syntax: StaticConfigSyntax,
-  regions: ts.ObjectLiteralExpression,
-  entries: string,
-): string {
-  const property = syntax.property(regions, 'scope');
-  return property
-    ? editScope(
-        syntax,
-        syntax.object(syntax.resolve(property.initializer)),
-        entries,
-      )
-    : syntax.insert(regions, `scope: { exclude: [${entries}] }`);
-}
-
-function editExclusions(
-  syntax: StaticConfigSyntax,
-  expression: ts.Expression,
-  entries: string,
-): string {
-  if (!ts.isArrayLiteralExpression(expression)) return unsupportedConfigEdit();
-  return expression.elements.some(ts.isSpreadElement)
-    ? unsupportedConfigEdit()
-    : syntax.insert(expression, entries);
+function appendExclusions(syntax: StaticConfigSyntax, entries: string): string {
+  let object = syntax.root();
+  const fields = ['regions', 'checkers', 'auto', 'exclude'];
+  for (const [index, field] of fields.entries()) {
+    const property = syntax.property(object, field);
+    if (!property) {
+      const value = fields
+        .slice(index + 1)
+        .reduceRight((inner, key) => `{ ${key}: ${inner} }`, `[${entries}]`);
+      return syntax.insert(object, `${field}: ${value}`);
+    }
+    const expression = syntax.resolve(property.initializer);
+    if (field === 'exclude') {
+      if (!ts.isArrayLiteralExpression(expression))
+        return unsupportedConfigEdit();
+      return expression.elements.every(ts.isStringLiteralLike)
+        ? syntax.insert(expression, entries)
+        : unsupportedConfigEdit();
+    }
+    object = syntax.object(expression);
+  }
+  return unsupportedConfigEdit();
 }
 
 /**
@@ -284,20 +271,12 @@ Edits source syntax; the evaluated module is never serialized.
 export function addStaticConfigExclusions(
   fileName: string,
   text: string,
-  additions: readonly RegionExcludeConfig[],
+  additions: readonly string[],
 ): string {
   if (additions.length === 0) return text;
   const syntax = new StaticConfigSyntax(fileName, text);
-  const root = syntax.root();
-  const entries = additions
-    .map((entry) => JSON.stringify(entry, null, 2))
-    .join(',\n');
-  const property = syntax.property(root, 'regions');
-  return property
-    ? editRegions(
-        syntax,
-        syntax.object(syntax.resolve(property.initializer)),
-        entries,
-      )
-    : syntax.insert(root, `regions: { scope: { exclude: [${entries}] } }`);
+  return appendExclusions(
+    syntax,
+    additions.map((entry) => JSON.stringify(entry)).join(',\n'),
+  );
 }

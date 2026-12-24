@@ -185,6 +185,51 @@ describe('Checker coverage and entry ancestry', () => {
     );
   });
 
+  it.each([
+    [{ files: ['../product/manual.ts'] }, 'product/manual.ts'],
+    [{ include: ['../product/**/*.ts'] }, 'product/manual.ts'],
+    [{ files: ['../alias/manual.ts'] }, 'alias/manual.ts'],
+  ])(
+    'rejects direct inputs inside a sibling project output directory (%o)',
+    async (roots, file) => {
+      await fixture(
+        {
+          'producer/tsconfig.json': stringifyConfig({
+            compilerOptions,
+            files: ['index.ts'],
+            liminaOptions: { outputs: { outDir: '../product' } },
+          }),
+          'producer/index.ts': code,
+          'tools/tsconfig.json': stringifyConfig({ compilerOptions, ...roots }),
+          'product/manual.ts': code,
+        },
+        async (root) => {
+          const resolve = createFixturePathResolver(root);
+          await symlink(resolve('product'), resolve('alias'), 'junction');
+          await expect(run(root)).rejects.toMatchObject({
+            issues: [
+              expect.objectContaining({
+                code: codes.graphSourcePackageScopeMismatch,
+                fix: expect.stringContaining('files'),
+                detailLines: expect.arrayContaining([
+                  '  config: tools/tsconfig.json',
+                  `  file: ${file}`,
+                  '  output directory: product',
+                  '  declared by: producer/tsconfig.json',
+                ]),
+              }),
+            ],
+          });
+          await writeFiles(root, {
+            'tools/tsconfig.json': project(['src/*.ts']),
+            'tools/src/tool.ts': code,
+          });
+          expect(await run(root)).toMatchObject({ passed: true, count: 3 });
+        },
+      );
+    },
+  );
+
   it('discovers unselected files next to a reachable hidden config and respects cache cuts', async () => {
     await fixture(
       {

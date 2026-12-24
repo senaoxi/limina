@@ -3,7 +3,10 @@ import {
   isDefaultTsconfigPath,
   readOutputOptions,
 } from 'limina/internal/core/build-graph/generated/config-readers';
-import { readNamedInputEntries } from 'limina/internal/core/build-graph/input-topology';
+import {
+  readAutoInputEntries,
+  readNamedInputEntries,
+} from 'limina/internal/core/build-graph/input-topology';
 import {
   collectReferencePathInfosFromConfigObject,
   resolveReferencePath,
@@ -11,12 +14,14 @@ import {
 } from 'limina/internal/core/tsconfig/actions';
 import { collectRawWorkspacePackages } from 'limina/internal/core/workspace/actions';
 import { collectWorkspaceInputSnapshot } from 'limina/internal/core/workspace/validated-context';
+import { createConfigAliasGuard } from 'limina/internal/core/workspace/validated/descriptors/stability';
 import { validateOutputRoot } from 'limina/internal/core/workspace/validated/outputs/validation';
 import { formatErrorMessage } from 'limina/internal/logger';
 import { isPlainRecord } from 'limina/internal/utils/values';
 import { readFile } from 'node:fs/promises';
 import { stripVTControlCharacters } from 'node:util';
 import path from 'pathe';
+import { protectReferencedAliases } from './automatic-isolation';
 import { MigrationInputError, normalizeDeclarations } from './declarations';
 import { isExpectedInputFailure } from './discovery';
 import {
@@ -37,7 +42,7 @@ async function capture(
     state.snapshot.set(file, await readFile(file, 'utf8'));
   } catch (error) {
     if (!isExpectedInputFailure(error)) throw error;
-    state.isolated.set(file, stripVTControlCharacters(error.message));
+    state.failedInputs.set(file, stripVTControlCharacters(error.message));
   }
 }
 
@@ -50,7 +55,7 @@ function isReadableMigrationText(
     return true;
   } catch (error) {
     if (error instanceof MigrationJsoncParseError) {
-      state.isolated.set(target.configPath, error.message);
+      state.failedInputs.set(target.configPath, error.message);
       return false;
     }
     state.blockedTargets.add(target.configPath);
@@ -109,7 +114,7 @@ async function parseTarget(
     );
   } catch (error) {
     if (!isExpectedInputFailure(error)) throw error;
-    state.isolated.set(file, stripVTControlCharacters(error.message));
+    state.failedInputs.set(file, stripVTControlCharacters(error.message));
   }
 }
 
@@ -142,7 +147,7 @@ function isolateDeclaration(
     preserveFailedSolution(options.state, file, error);
     return;
   }
-  options.state.isolated.set(file, stripVTControlCharacters(error.message));
+  options.state.failedInputs.set(file, stripVTControlCharacters(error.message));
   options.state.objects.delete(file);
   options.validTargets.delete(file);
 }
@@ -219,6 +224,23 @@ async function captureDiscoveryInputs(
     state.discoveryInputs.set(input, await readFile(input, 'utf8'));
 }
 
+// The descriptor walker intentionally skips links. Compare unlisted references
+// only within an activated package, without reading a target as an input.
+function unlistedReferences(
+  state: MigrationPlanningState,
+  workspace: Awaited<ReturnType<typeof collectWorkspaceInputSnapshot>>,
+): string[] {
+  const visited = new Set(state.paths);
+  const inRegion = createConfigAliasGuard({
+    activatedPackageRoots: workspace.activatedPackageRoots,
+    boundaries: workspace.islands.boundaries,
+  });
+  return state.referencedBy
+    .keys()
+    .filter((file) => !visited.has(file) && inRegion(file))
+    .toArray();
+}
+
 async function inventoryDeclarations(
   state: MigrationPlanningState,
 ): Promise<void> {
@@ -239,6 +261,8 @@ async function inventoryDeclarations(
   };
   await captureDiscoveryInputs(state, workspace);
   for (const file of state.objects.keys()) await normalizeTarget(options, file);
+  if (state.failedInputs.size > 0)
+    await protectReferencedAliases(state, unlistedReferences(state, workspace));
   const sourceFiles = state.objects
     .keys()
     .filter((file) => !state.targets.get(file)!.isTypeScriptSolution)
@@ -280,7 +304,7 @@ async function visitEntryClosure(options: {
     if (!options.regionConfigs.has(file) || options.visited.has(file)) continue;
     options.visited.add(file);
     await capture(options.state, file);
-    if (options.state.isolated.has(file)) continue;
+    if (options.state.failedInputs.has(file)) continue;
     await parseTarget(options.state, file, checkerName);
     const target = options.state.targets.get(file);
     if (!target) continue;
@@ -310,6 +334,12 @@ async function visitEntryClosure(options: {
       ),
     ];
     for (const [resolvedPath, nextChecker] of nextTargets.toReversed()) {
+      if (resolvedPath !== file) {
+        const parents =
+          options.state.referencedBy.get(resolvedPath) ?? new Set<string>();
+        parents.add(file);
+        options.state.referencedBy.set(resolvedPath, parents);
+      }
       if (
         !options.regionConfigs.has(resolvedPath) ||
         options.visited.has(resolvedPath) ||
@@ -321,11 +351,26 @@ async function visitEntryClosure(options: {
   }
 }
 
-export async function inventory(state: MigrationPlanningState): Promise<void> {
+export interface MigrationEntries {
+  owners: ReadonlyMap<string, string>;
+  named: ReadonlyMap<string, CheckerName>;
+  automatic: readonly string[];
+}
+
+export async function inventory(
+  state: MigrationPlanningState,
+  owners: ReadonlyMap<string, string>,
+): Promise<MigrationEntries> {
   await captureConfig(state);
-  const regionConfigs = new Set(state.paths);
-  const named = await readNamedInputEntries(state.config, state.paths);
-  const defaultEntries = state.paths.filter(isDefaultTsconfigPath);
+  const paths = owners
+    .keys()
+    .toArray()
+    .sort((a, b) => Number(a > b) - Number(a < b));
+  const regionConfigs = new Set(paths);
+  const named = await readNamedInputEntries(state.config, paths);
+  const automatic = await readAutoInputEntries(state.config, paths, (file) =>
+    owners.get(file),
+  );
   const visited = new Set<string>();
   // Named entries establish the parse context for their solution members.
   await visitEntryClosure({
@@ -337,7 +382,7 @@ export async function inventory(state: MigrationPlanningState): Promise<void> {
   });
   await visitEntryClosure({
     regionConfigs,
-    seeds: defaultEntries
+    seeds: automatic
       .filter((file) => !visited.has(file))
       .map((file) => [file, undefined]),
     state,
@@ -347,6 +392,7 @@ export async function inventory(state: MigrationPlanningState): Promise<void> {
     (left, right) => Number(left > right) - Number(left < right),
   );
   await inventoryDeclarations(state);
+  return { owners, named, automatic };
 }
 
 async function captureConfig(state: MigrationPlanningState): Promise<void> {

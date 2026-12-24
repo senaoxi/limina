@@ -4,12 +4,12 @@
 
 如果所有工作区成员都应该参加，一般可以省略 `regions.scope`。要排除某些内容时，先确定你希望保留什么。
 
-| 目的                                           | 使用哪个设置                                                            |
-| ---------------------------------------------- | ----------------------------------------------------------------------- |
-| 一个工作区包由另一套流程负责                   | 用 `regions.scope.exclude` 的 `workspace-package` 规则排除该包。        |
-| 外层包不应进入有自己清单的子目录               | 默认会在嵌套清单处停下。需要明确排除时用 `package-scope`。              |
-| 隔离一份有问题的 TypeScript 配置，保留包和源码 | 用 `tsconfig` 规则指定确切文件，并处理其他配置中指向它的引用。          |
-| 查看覆盖要求或调整入口发现                     | 见[必须覆盖的文件](./source-boundary.md)和[检查器配置](./checkers.md)。 |
+| 目的                             | 使用哪个设置                                                            |
+| -------------------------------- | ----------------------------------------------------------------------- |
+| 一个工作区包由另一套流程负责     | 用 `regions.scope.exclude` 的 `workspace-package` 规则排除该包。        |
+| 外层包不应进入有自己清单的子目录 | 默认会在嵌套清单处停下。需要明确排除时用 `package-scope`。              |
+| 跳过一个自动入口，保留包和源码   | 使用 [`regions.checkers.auto.exclude`](./checkers.md#skip-auto-entry)。 |
+| 查看覆盖要求或调整入口发现       | 见[必须覆盖的文件](./source-boundary.md)和[检查器配置](./checkers.md)。 |
 
 例如，当前工作区包含 `packages/playground`，但这个包由另一套检查流程负责，可以按包目录排除它：
 
@@ -42,7 +42,7 @@ interface RegionScopeConfig {
 }
 
 interface RegionExcludeConfig {
-  kind: 'workspace-package' | 'package-scope' | 'tsconfig';
+  kind: 'workspace-package' | 'package-scope';
   include: string[];
   reason: string;
 }
@@ -54,7 +54,7 @@ interface RegionExcludeConfig {
 
 Limina 从每个激活包的根目录开始查找。工作区将 `.tools` 选为独立包时，Limina 会发现 `.tools/tsconfig.json`，也会从这个包根查找源码。普通包内部的 `.tools`、`.cache` 等点目录默认跳过。单独的 `.` 仍表示当前目录。
 
-如果要检查点目录里的项目，可以用[具名检查器](./checkers.md)选中它的 `tsconfig.json`，也可以从已选中的解决方案配置通过 `references` 引用它。Limina 会沿引用继续查找，同目录下无关的配置仍不参与。嵌套工作区和包边界、精确配置排除及输出根依然有效。
+如果要检查点目录里的项目，可以用[具名检查器](./checkers.md)选中它的 `tsconfig.json`，也可以从已选中的解决方案配置通过 `references` 引用它。Limina 会沿引用继续查找，同目录下无关的配置仍不参与。嵌套工作区、包作用域和输出目录的边界依然有效。
 
 例如，未被选中的 `.cache/tsconfig.json` 即使把 `liminaOptions.outputs.outDir` 声明为 `../generated`，也无法让 `generated/` 中的源码消失。如果引入隐藏配置的解决方案本身落入输出目录，Limina 会重新判断隐藏配置是否仍然可达，再决定是否保留它声明的输出。
 
@@ -77,32 +77,6 @@ Limina 从每个激活包的根目录开始查找。工作区将 `.tools` 选为
 规则只与同 `kind` 的候选匹配。因此，同一个目录即使同时是激活包和嵌套包作用域，这两种身份也不会合并。
 
 每条包类型规则都必须至少命中一个同 `kind` 的候选。`workspace-package` 规则会在激活与重叠检查前，使用完整的原始包候选集合验证；`package-scope` 规则则在嵌套描述文件与输出可见性稳定后验证。描述文件路径、`node_modules`、`.git`、`.limina`、明确配置的输出目录等固定发现忽略项，以及只属于其他 `kind` 的路径，都不能让规则通过匹配验证。同一个候选也不能被多条规则命中；应让模式互不重叠，而不是依赖数组顺序。
-
-### 精确 `tsconfig` 排除
-
-`kind: 'tsconfig'` 接受相对于配置根的精确 `tsconfig.json` 或 `tsconfig.*.json` 文件路径，允许 `../`，不接受目录或通配选择器。它只移除匹配的配置文件，不改变包的激活状态和源码文件治理权限。被排除的文件不存在时不会报错，因此删除隔离的坏文件不会让排除规则失效。包类型的候选命中和重叠规则不应用于该类型。
-
-Limina 先判断一份配置是否被精确排除，再读取其余配置中的 `outputs`。因此，被排除配置中声明的输出目录也不会因为这份声明被排除在源码发现之外。
-
-```js
-import { defineConfig } from 'limina';
-
-export default defineConfig({
-  regions: {
-    scope: {
-      exclude: [
-        {
-          kind: 'tsconfig',
-          include: ['packages/app/tools/tsconfig.json'],
-          reason: '该配置无法解析；指向它的成员引用已被修剪。',
-        },
-      ],
-    },
-  },
-});
-```
-
-示例不会排除 `packages/app`、兄弟配置或 `tools` 内的源码文件。保留下来的聚合配置引用若仍指向被排除文件，依然是输入问题。持久化及动态配置限制见[迁移](../cli.md#limina-migration)。
 
 ### 排除后为什么还有报错
 
@@ -184,7 +158,7 @@ packages/app/vendor/pkg/              不属于当前区域
 
 被扩展的包作用域不会成为新的源码归属方。它的源码继续使用外层工作区包的清单和依赖声明。不过，这个嵌套清单仍然决定最近的包作用域，供相对导入边界检查和 `package.json#imports` 解析使用。
 
-## 怎样设置输出路径才不会漏掉源码？
+## 怎样设置输出路径才不会漏掉源码？ {#output-directories}
 
 例如，`packages/app/tsconfig.json` 中的 `liminaOptions.outputs.outDir: "dist"` 和工作区根配置中的 `package.entries[].outDir: "packages/app/dist"` 可以指向同一个目录。填写路径前，先看是从哪里开始算的。
 
@@ -194,9 +168,15 @@ packages/app/vendor/pkg/              不属于当前区域
 - 问题记录中的路径相对于 `config.rootDir`，必要时保留 `../`；
 - Limina 自己使用的生成配置、内部声明和缓存放在 `.limina` 下。外部包在这里使用 `external/<stable-id>/...` 这样的路径，以免 `../` 把文件写到目录外。交付给使用者的文件则写到你指定的输出目录。
 
-**给产物留一个专用目录。** 例如，可以用 `packages/app/dist`、`packages/app/generated` 或 `../shared/dist`。别把 `outDir` 指向项目根或包根。Limina 会把输出目录从源码发现范围中移除，如果把包根当成输出，连源码和配置都可能一起消失。
+**给产物留一个专用目录。** 例如，`packages/app/tools/tsconfig.json` 可以把产物写到 `../generated`，目录可以位于 `tools` 外。请把源码放在 `packages/app/generated` 之外，并确保各项目的 `files` 和 `include` 都不会选中里面的文件。
 
-Limina 还会检查以下几种情况。
+即使尚未构建，Limina 也会根据两类声明识别输出目录。
 
-- 输出目录不能等于或包含 `config.rootDir`、任何仍然启用的包根，也不能包含 `.limina` 或位于其中。检查会同时考虑配置中的路径和解析符号链接后的实际路径。排除父包后，仍启用的子包继续受保护。
-- `package.entries` 声明的输出目录始终按输出处理。某份 `tsconfig` 声明的输出，只有在 Limina 还能找到这份配置、且配置不在上述包输出内时才生效。如果输出目录会隐藏声明它的配置，或者两份配置的输出互相隐藏对方，就会报错。
+- `package.entries[].outDir` 独立生效，不受检查器入口选择影响。
+- 源码配置通过自动发现、具名检查器或已选聚合配置的引用纳入检查时，它声明的 `liminaOptions.outputs` 才生效。单独设置 TypeScript 的 `compilerOptions.outDir` 不会在 Limina 中登记输出目录。
+
+例如，跳过 `tools/tsconfig.json` 这个自动入口后，已选的聚合配置仍能引用它。当所有入口都无法到达这个项目时，它的输出声明就失效了。如果没有其他声明覆盖 `generated`，[Proof](./source-boundary.md#dot-segments) 会重新在其中查找需要覆盖的文件。
+
+输出目录中的嵌套 `package.json` 也不能让文件重新参与源码发现。源码配置直接选中产物目录里的文件时，Limina 会[报告越界](../troubleshooting.md#output-directory)。使用方仍可通过包的公开入口导入这里生成的声明。
+
+输出目录不能等于或包含 `config.rootDir`、任何激活包的根目录，也不能与 `.limina` 重叠。Limina 会同时检查配置中的路径和解析符号链接后的实际路径。排除父包后，仍然激活的子包继续受保护。输出目录隐藏了声明它的配置，或两份配置的输出目录互相隐藏对方时，Limina 会报告冲突。

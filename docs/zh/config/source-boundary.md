@@ -17,7 +17,9 @@
 
 ## 点目录和输出目录 {#dot-segments}
 
-当治理树通过某个点目录接纳了配置，Proof 就能检查该目录里的文件。例如，已选中的解决方案引用了 `docs/.vitepress/tsconfig.json`，Proof 就能找到漏掉的 `docs/.vitepress/theme/panel.ts`。更深层的点目录仍须单独满足准入条件。依赖树、托管产物、已识别的输出目录和 VitePress 缓存及构建目录不参与清点。
+当治理树通过某个点目录接纳了配置，Proof 就能检查该目录里的文件。例如，已选中的解决方案引用了 `docs/.vitepress/tsconfig.json`，Proof 就能找到漏掉的 `docs/.vitepress/theme/panel.ts`。更深层的点目录仍须单独满足准入条件。依赖树、托管产物和 VitePress 缓存及构建目录不参与清点。
+
+[生效的输出目录](./regions.md#output-directories)下的文件都不计入 Proof，放在其中的手写文件也一样。若某个项目直接选中这些文件，Limina 会报告[源码越界](../troubleshooting.md#output-directory)。添加 Proof 例外无法解决这种冲突。
 
 ## 编译器扩展管辖的文件
 

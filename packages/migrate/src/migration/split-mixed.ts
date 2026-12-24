@@ -47,7 +47,7 @@ function collectDirectoryEntryNames(
   for (const existing of [
     ...state.objects.keys(),
     ...state.createdConfigs.keys(),
-    ...state.isolated.keys(),
+    ...state.failedInputs.keys(),
   ]) {
     if (path.dirname(existing) === directory) {
       used.add(path.basename(existing).toLowerCase());

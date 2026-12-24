@@ -40,7 +40,9 @@ const sourcePackageScopeIssue: SpecializedIssueFactory = ({ config, lines }) =>
     code: LIMINA_CHECK_ISSUE_CODES.graphSourcePackageScopeMismatch,
     detailLines: lines,
     filePath: findGeneratedGraphProblemLineValue(lines, ['config']),
-    fix: 'Give the root a source leaf in its own active package scope and narrow the original leaf to its own roots.',
+    fix: findGeneratedGraphProblemLineValue(lines, ['output directory'])
+      ? 'Narrow files or include to exclude outputs, or move the source file outside the output directory.'
+      : 'Give the root a source leaf in its own active package scope and narrow the original leaf to its own roots.',
     reason: findGeneratedGraphProblemLineValue(lines, ['reason']),
     rootDir: config.rootDir,
     task: 'graph:prepare',
@@ -74,6 +76,10 @@ const SPECIALIZED_ISSUE_FACTORIES: ReadonlyMap<
   ],
   [
     'Source project owns files outside activated workspace package regions',
+    sourcePackageScopeIssue,
+  ],
+  [
+    'Source project owns a file inside an output directory',
     sourcePackageScopeIssue,
   ],
   [

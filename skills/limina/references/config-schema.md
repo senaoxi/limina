@@ -85,19 +85,21 @@ when its framework inputs require it.
 
 Named selectors may select only default `tsconfig.json` entries. A named leaf
 such as `tsconfig.lib.json` must be reachable from one. A nested solution must
-also use the default name. `exclude` removes direct entries, not valid references
-reached from another selected entry. Proof can still report files that lose coverage.
+also use the default name. `regions.checkers.auto.exclude` skips automatic
+discovery only. A named checker or a selected solution can still reach the
+project. Proof can still report files that lose coverage.
 Do not explicitly assign every shared TypeScript leaf: connected build projects
 may need one compatible declaration checker; contradictory fixed owners fail.
 
 ## Boundaries and exceptions
 
 - `regions.scope.exclude` entries require `kind`, `include`, and `reason`.
-  Kinds are `package-scope`, `workspace-package`, and `tsconfig`. Check the actual
-  owner cut before adding one; a glob cannot activate an otherwise foreign region.
+  Use `workspace-package` for a workspace member or `package-scope` for a nested
+  package boundary. A glob cannot activate an otherwise foreign region.
 - Proof inventories TypeScript implementations and declarations plus the main
   component suffixes of named or inferred framework checkers. It includes
-  hidden directories admitted by the governance tree. Extended inputs such as
+  admitted hidden directories and skips declared output directories. Directly
+  selecting output files as source is an error. Extended inputs such as
   `allowJs` members still follow Source policy and region boundaries.
 - `graph.rules` is an array of centralized rule objects
   `{ from, allow?, deny? }` governing TypeScript project references. `from`
