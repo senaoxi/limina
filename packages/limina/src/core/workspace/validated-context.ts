@@ -21,7 +21,5 @@ export type {
   WorkspacePathClassification,
   WorkspaceTsconfigOutputRootRead,
 } from './validated/types';
-export {
-  WorkspaceWatchScope,
-  isIgnoredWatchPath,
-} from './validated/watch-scope';
+export { ignoredWatchNames, isIgnoredWatchPath } from './validated/watch-plan';
+export { WorkspaceWatchScope } from './validated/watch-scope';

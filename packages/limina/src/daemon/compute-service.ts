@@ -1581,7 +1581,7 @@ export class DaemonComputeService {
                     : this.#sourceBatch()?.sourceCheckpoint,
                 )
               : undefined;
-          this.#session.observeLookups(
+          await this.#session.observeLookups(
             next.projects.values().map((project) => project.paths),
             nativeCompilerPathPolicy().key,
           );
@@ -1631,8 +1631,11 @@ export class DaemonComputeService {
       throw error;
     } finally {
       this.#draftBoundary = undefined;
-      watches.discard();
-      if (held) this.#releasePreflight(held);
+      try {
+        watches.discard();
+      } finally {
+        if (held) this.#releasePreflight(held);
+      }
     }
   }
 
@@ -1787,6 +1790,7 @@ export class DaemonComputeService {
                       }
                     }
                   }
+                  await this.#session.flushWatches();
                   this.#session.observeSources(observedSourceFiles);
 
                   const [
@@ -2305,12 +2309,12 @@ export class DaemonComputeService {
     return false;
   }
 
-  #observeRegions(
+  async #observeRegions(
     context: ComputedSnapshot['workspaceContext'],
     index: WorkspaceRegionPathIndex,
-  ): void {
+  ): Promise<void> {
     if (!this.#session.hasCurrentRegions)
-      this.#session.observeRegions(context, index);
+      await this.#session.observeRegions(context, index);
     const selection = bindWorkspaceSelection(context);
     if (this.#draftBoundary) this.#draftBoundary.selection = selection;
     else this.#selection = selection;
@@ -2372,7 +2376,7 @@ export class DaemonComputeService {
         ...workspaceContext.sourceConfigPaths,
       ];
       if (config.configPath.length > 0) rawObserved.push(config.configPath);
-      this.#observeRegions(workspaceContext, pathIndex);
+      await this.#observeRegions(workspaceContext, pathIndex);
       if (draft) draft.regions = pathIndex;
       else this.#setRegions(pathIndex);
       let entryConfigPaths: readonly string[] = [];
@@ -2407,6 +2411,7 @@ export class DaemonComputeService {
         for (const file of node.unresolvedExtends) rawObserved.push(file);
         for (const edge of node.references) rawObserved.push(edge.resolvedPath);
       }
+      await this.#session.flushWatches();
       const filtered = new Set<string>();
       for (const rawPath of rawObserved) {
         const normalized = normalizeAbsolutePath(rawPath);
@@ -3192,7 +3197,10 @@ export class DaemonComputeService {
       throw new Error('Incomplete source project facts.');
     // Resource resolution runs lazily, after the project batch. Preserve
     // its exact positive and negative probes independently of the importer.
-    this.#session.observeLookups([observed], nativeCompilerPathPolicy().key);
+    await this.#session.observeLookups(
+      [observed],
+      nativeCompilerPathPolicy().key,
+    );
     for (const file of addObservedParentDirectories(observed, this.#root)) {
       if (!entry.stamps.has(file)) entry.stamps.set(file, statStamp(file));
     }
@@ -3298,7 +3306,7 @@ export class DaemonComputeService {
       clientInputs.add(file.path);
       clientInputs.add(file.resolvedPath);
     }
-    this.#session.observeWorkspace(this.#root, clientInputs);
+    this.#session.bindWorkspaceInputs(this.#root, clientInputs);
     this.#session.assertAvailable();
     if (
       analysis &&
@@ -3369,7 +3377,7 @@ export class DaemonComputeService {
   beginFinish(): boolean {
     const command = this.#command;
     if (command?.phase !== 'running') return false;
-    // A synchronous registration error may still publish its diagnostic.
+    // A registration error may still publish its diagnostic.
     // No success receipt can cross a gap known at the cutoff.
     if (this.#session.isDegraded) command.pending.clear();
     command.phase = 'finishing';
@@ -3377,7 +3385,6 @@ export class DaemonComputeService {
   }
 
   endCommand(isPublished: boolean, exportPaths?: readonly string[]): void {
-    this.#session.finishRebind();
     const command = this.#command;
     this.#command = undefined;
     this.#releaseRuleReads();
@@ -3605,10 +3612,7 @@ export class DaemonComputeService {
     if (isReset) {
       this.#command?.issued.clear();
       this.#command?.pending.clear();
-      this.#session.resetForConfigChange(
-        this.#boundConfigHash === request.configHash &&
-          isQualifiedConfigHash(request.configHash),
-      );
+      this.#session.resetForConfigChange();
       this.#configResets++;
     }
     // The synchronous reset records a synthetic unknown change. Reject
@@ -3994,7 +3998,7 @@ export class DaemonComputeService {
                 try {
                   const workspace = await preflight.ensureWorkspaceValidated();
                   const index = await preflight.ensureWorkspacePathIndex();
-                  this.#observeRegions(workspace, index);
+                  await this.#observeRegions(workspace, index);
                   this.#setRegions(index);
                   const dependencyGraph = await collectDependencyGraph(config, {
                     providers: preflight.providers,

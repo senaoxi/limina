@@ -6,6 +6,7 @@ packages:
   - '!**/dist'
 
 allowBuilds:
+  '@parcel/watcher': false
   esbuild: true
 auditConfig:
   ignoreGhsas:
@@ -118,6 +119,7 @@ catalogs:
     typescript-eslint: ^8.71.0
     yaml-eslint-parser: ^2.1.0
   prod:
+    '@parcel/watcher': 2.6.0
     oxc-resolver: ^11.24.2
     picomatch: ^4.0.5
     tinyglobby: ^0.2.17

@@ -4,15 +4,7 @@ import { tsconfigNamePattern } from '../../tsconfig/config-paths';
 import type { WorkspaceRegionPathIndex } from './path-index';
 import { findSourceInventory, isSourceCandidate } from './source-inventory';
 import type { ValidatedWorkspaceContext } from './types';
-
-const ignore =
-  process.platform === 'linux'
-    ? /(?:^|\/)(?:node_modules|\.git|\.limina|\.tsbuild)(?:\/|$)/u
-    : /(?:^|\/)(?:node_modules|\.git|\.limina|\.tsbuild)(?:\/|$)/iu;
-
-export function isIgnoredWatchPath(file: string): boolean {
-  return ignore.test(file);
-}
+import { isIgnoredWatchPath, type RegionWatchPlan } from './watch-plan';
 
 export interface RegionDirectory {
   readonly logical: string;
@@ -33,6 +25,8 @@ export class WorkspaceWatchScope {
   >();
   readonly descriptors: Set<string> = new Set<string>();
   readonly roots: Map<string, string> = new Map<string, string>();
+  readonly plan: RegionWatchPlan;
+
   constructor(
     context: ValidatedWorkspaceContext,
     index: WorkspaceRegionPathIndex,
@@ -64,11 +58,10 @@ export class WorkspaceWatchScope {
           root === canonicalDirectory
             ? logical
             : path.join(canonicalDirectory, path.relative(root, logical));
-        if (
-          this.ignores(directory, logical) ||
-          index.classifyPhysicalPath(directory, logical).package === null
-        )
+        if (isIgnoredWatchPath(directory) || isIgnoredWatchPath(logical))
           continue;
+        const location = index.classifyPhysicalPath(directory, logical);
+        if (location.output || location.package === null) continue;
         if (logical !== directory) this.#aliases.set(logical, directory);
         this.directories.set(directory, {
           logical,
@@ -76,6 +69,14 @@ export class WorkspaceWatchScope {
         });
       }
     }
+    this.plan = index.buildWatchPlan(
+      context.outputRoots,
+      this.roots,
+      this.directories
+        .values()
+        .map(({ logical }) => logical)
+        .toArray(),
+    );
     for (const candidate of context.descriptorCandidates) {
       // A member's own workspace declaration selects packages only at bind.
       // Inside the member it can instead introduce a local structural cut.
@@ -93,12 +94,24 @@ export class WorkspaceWatchScope {
     }
   }
 
-  ignores(physical: string, logical: string = physical): boolean {
-    return (
-      isIgnoredWatchPath(logical) ||
+  // An active parent can have a child at a package cut. Use the physical
+  // event path even when the entry has already disappeared from disk.
+  classifyEvent(
+    physical: string,
+    logical: string,
+  ): 'ignored' | 'member' | 'outside' {
+    if (
       isIgnoredWatchPath(physical) ||
-      this.#index.classifyPhysicalPath(physical, logical).output !== undefined
-    );
+      (logical !== physical && isIgnoredWatchPath(logical))
+    )
+      return 'ignored';
+    const location = this.#index.classifyPhysicalPath(physical, logical);
+    if (location.output) return 'ignored';
+    return location.package ? 'member' : 'outside';
+  }
+
+  ignores(physical: string, logical: string = physical): boolean {
+    return this.classifyEvent(physical, logical) === 'ignored';
   }
 
   // Exact resolution probes may be outside a region. Do not turn the

@@ -141,7 +141,9 @@ function findActiveBoundary(
     : (activeCuts.get(identity.canonicalDirectory) ?? null);
 }
 
-function childNodes(node: GovernanceTrieNode): Iterable<GovernanceTrieNode> {
+export function childNodes(
+  node: GovernanceTrieNode,
+): Iterable<GovernanceTrieNode> {
   if (node.children instanceof Map) return node.children.values();
   return node.children === undefined ? [] : [node.children];
 }

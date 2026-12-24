@@ -1,13 +1,15 @@
 import { normalizeAbsolutePath, normalizedParentDirectory } from '#utils/path';
 import { optionalLstat, pathLinkBindings } from '#utils/path-binding';
 import { canonicalProjectedPathSync } from '#utils/physical-file-identity';
-import { lstatSync, realpathSync } from 'node:fs';
+import { type BigIntStats, lstatSync, realpathSync } from 'node:fs';
 import path from 'pathe';
+import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import {
   isIgnoredWatchPath,
   type WorkspaceWatchScope,
 } from '../core/workspace/validated-context';
 import type { DirectoryWatches } from './directory-watches';
+import type { WatchBindings } from './region-watches';
 
 export interface SourceIdentity {
   readonly binding: string;
@@ -24,11 +26,15 @@ function isMissing(error: unknown): boolean {
 export class WatchInputs {
   readonly #anchors = new Map<string, Set<string>>();
   readonly #lookupAnchors = new Map<string, Set<string>>();
+  #arrivals?: Map<string, string>;
   readonly #opening = new Map<string, string>();
   #memberKeys?: Set<string>;
   readonly #watches: DirectoryWatches;
   readonly #lookupPaths = new Set<string>();
   #lookupKey?: (file: string) => string;
+  readonly #anchorNames = new Map<string, Set<string>>();
+  readonly #pending = new Set<string>();
+  readonly trees: WatchBindings = { regions: new Map(), anchors: new Map() };
   readonly required: Set<string> = new Set<string>();
   readonly observed: Set<string> = new Set<string>();
   readonly sources: Set<string> = new Set<string>();
@@ -78,7 +84,14 @@ export class WatchInputs {
       const name = path.join(directory, path.basename(child));
       if (this.ignores(name, child)) return false;
       this.#subscribe(directory);
-      // Keep the real directory spelling for fs.watch. A compiler probe
+      const names = this.#anchorNames.get(directory) ?? new Set<string>();
+      const basename = path.basename(child);
+      if (!names.has(basename)) {
+        names.add(basename);
+        this.#anchorNames.set(directory, names);
+        this.#pending.add(directory);
+      }
+      // Keep the real directory spelling for Parcel. A compiler probe
       // can use a different case policy, even for its first missing name.
       const anchors = key ? this.#lookupAnchors : this.#anchors;
       const id = key ? key(name) : name;
@@ -113,14 +126,29 @@ export class WatchInputs {
       );
       if (this.ignores(current)) return;
     }
-    // The activated directory already has a direct subscription. Only
+    // The active region already covers its physical directory. Only
     // explicit file inputs need the destination's parent as well.
     if (current !== file && !this.linkedRoots.has(target))
       this.#anchorName(current, target, key);
   }
 
-  install(scope: WorkspaceWatchScope, previous?: WorkspaceWatchScope): void {
+  // Parcel has attached inotify to this exact directory before delivering
+  // create. Never infer that a populated directory's descendants are covered.
+  noteArrival(file: string, entry: BigIntStats): void {
+    // Bound pending proofs like the journal. Missing evidence only triggers
+    // a conservative refresh, never a limit on subscription coverage.
+    this.#arrivals ??= new Map();
+    if (entry.ino && this.#arrivals.size < 4096)
+      this.#arrivals.set(file, `${entry.dev}:${entry.ino}:`);
+  }
+
+  async install(
+    scope: WorkspaceWatchScope,
+    previous: WatchInputs,
+    isActive: () => boolean,
+  ): Promise<void> {
     this.scope = scope;
+    const reopen = new Set<string>();
     for (const [directory, { stamp, logical }] of scope.directories) {
       // The same physical handle may have covered only one filename, or
       // served a different logical binding, when this listing was captured.
@@ -128,12 +156,63 @@ export class WatchInputs {
         stamp &&
         (this.shouldRefresh ||
           !this.#watches.has(directory) ||
-          previous?.directories.get(directory)?.logical !== logical)
+          previous.scope?.directories.get(directory)?.logical !== logical)
       )
         this.#opening.set(directory, stamp);
+      // Inotify registers only the first directory in a moved-in tree.
+      // Rebuild that region once when new descendants are admitted.
+      if (
+        process.platform === 'linux' &&
+        previous.scope &&
+        !this.#watches.has(directory)
+      ) {
+        const arrival = previous.#arrivals?.get(directory);
+        if (!arrival || !stamp?.startsWith(arrival) || this.shouldRefresh) {
+          const root = scope.plan.rootFor(directory);
+          if (root && previous.trees.regions.has(root)) reopen.add(root);
+        }
+      }
       this.#subscribe(directory, stamp);
     }
+    if (
+      scope.plan.planKey === previous.scope?.plan.planKey &&
+      !this.shouldRefresh &&
+      reopen.size === 0 &&
+      previous.trees.regions.size === scope.plan.roots.length &&
+      this.#watches.canReuse(previous.trees.regions)
+    ) {
+      this.trees.regions = previous.trees.regions;
+    } else {
+      await Promise.all(
+        scope.plan.roots.map(async ({ rootDir: root, ignores }) => {
+          const tree = await this.#watches.open(
+            {
+              root,
+              kind: 'region',
+              names: new Set(ignores),
+              shouldReopen: reopen.has(root),
+            },
+            isActive,
+          );
+          this.trees.regions.set(root, tree);
+        }),
+      );
+    }
+    if (!isActive())
+      throw new AnalysisInputDriftError(scope.roots.keys().next().value ?? '');
     for (const [physical, logical] of scope.roots) {
+      // A re-entering package can lose an unowned ancestor. Keep those
+      // identities for moves only, without admitting their files or adding
+      // a subscription below the first owner.
+      const top = scope.plan.rootFor(physical);
+      if (top && top !== physical) {
+        for (
+          let parent = normalizedParentDirectory(physical);
+          parent !== top && !this.required.has(parent);
+          parent = normalizedParentDirectory(parent)
+        )
+          this.#subscribe(parent);
+      }
       // Observe a linked activation at the link name as well as the real
       // source tree. It can be retargeted without a change to that tree.
       if (physical === logical) {
@@ -144,9 +223,41 @@ export class WatchInputs {
       this.#anchor(logical, logical);
     }
     for (const file of scope.descriptors) this.observe(file);
+    await this.flush(isActive);
+  }
+
+  forget(directory: string): void {
+    this.#arrivals?.delete(directory);
+    this.trees.regions.delete(directory);
+    this.trees.anchors.delete(directory);
+    this.required.delete(directory);
+  }
+
+  get hasPending(): boolean {
+    return this.#pending.size > 0;
+  }
+
+  async flush(isActive: () => boolean): Promise<void> {
+    for (const directory of this.#pending) {
+      // Even a cut's descriptor is covered by the top-level stream.
+      if (!this.scope?.plan.rootFor(directory)) {
+        const tree = await this.#watches.open(
+          {
+            root: directory,
+            kind: 'anchor',
+            names: this.#anchorNames.get(directory)!,
+          },
+          isActive,
+        );
+        this.trees.anchors.set(directory, tree);
+      }
+      this.#pending.delete(directory);
+    }
   }
 
   verify(): void {
+    const pending = this.#pending.values().next().value;
+    if (pending) throw new AnalysisInputDriftError(pending);
     for (const [logical, physical] of this.linkedRoots)
       this.#watches.checkRoot(logical, physical);
     for (const [directory, stamp] of this.#opening)

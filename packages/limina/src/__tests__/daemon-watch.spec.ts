@@ -1,4 +1,10 @@
 import { transferConfig } from '#config/transfer';
+import type {
+  AsyncSubscription,
+  EventType,
+  subscribe,
+  SubscribeCallback,
+} from '@parcel/watcher';
 import {
   lstatSync,
   mkdirSync,
@@ -20,37 +26,61 @@ import { DaemonComputeService } from '../daemon/compute-service';
 import { WorkspaceSession } from '../daemon/session';
 import { coverageRule } from './helpers/daemon-governance';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
-import { createFixturePathResolver } from './helpers/path';
+import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
-// Drive the OS callbacks deterministically, including a late event on a
-// retired handle. Directory enumeration and replacement use the real disk.
-type Notify = (event: 'change' | 'rename', name: string | null) => void;
-interface Handle {
-  notify: Notify;
-  fail?: () => void;
-}
-const handles = new Map<string, Handle>();
+// Drive the public Parcel callback deterministically. Directory identities,
+// admission, event routing and subscription lifetimes use production code.
+const native: { subscribe?: typeof subscribe; anchor?: typeof subscribe } = {};
+const streams = new Map<string, Set<SubscribeCallback>>();
+const releases = new Set<Promise<void>>();
 const registering = vi.fn<(directory: string) => void>();
-vi.mock('node:fs', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('node:fs')>()),
-  watch(directory: string, options: { recursive?: boolean }, notify: Notify) {
-    expect(options.recursive).not.toBe(true);
+vi.mock('@parcel/watcher', () => ({
+  subscribe: (async (directory, notify, options) => {
     registering(directory);
-    const handle: Handle = { notify };
-    expect(handles.has(directory)).toBe(false);
-    handles.set(directory, handle);
+    const register =
+      path.basename(directory) === 'project' ? native.subscribe : native.anchor;
+    const subscription = await register?.(directory, notify, options);
+    const callbacks = streams.get(directory) ?? new Set<SubscribeCallback>();
+    streams.set(directory, callbacks);
+    callbacks.add(notify);
     return {
-      close: () => handles.delete(directory),
-      once(_event: 'error', fail: () => void) {
-        handle.fail = fail;
+      async unsubscribe() {
+        callbacks.delete(notify);
+        if (callbacks.size === 0) streams.delete(directory);
+        if (!subscription) return;
+        const release = subscription.unsubscribe();
+        releases.add(release);
+        await release;
+        releases.delete(release);
       },
     };
-  },
+  }) satisfies typeof subscribe,
 }));
 
-async function fixture() {
+function stream(file: string): SubscribeCallback {
+  let root = file;
+  for (;;) {
+    const callbacks = streams.get(root);
+    if (callbacks) return Array.from(callbacks).at(-1)!;
+    const parent = toPortablePath(path.dirname(root));
+    if (parent === root) throw new Error(`No subscription for ${file}`);
+    root = parent;
+  }
+}
+
+function emit(
+  file: string,
+  type: EventType = 'update',
+  send = stream(file),
+): void {
+  send(null, [{ path: file, type }]);
+}
+
+async function fixture(
+  setup?: (file: ReturnType<typeof createFixturePathResolver>) => void,
+) {
   const temporary = mkdtempSync(path.join(tmpdir(), 'limina-watch-'));
-  const root = realpathSync.native(temporary);
+  const root = toPortablePath(realpathSync.native(temporary));
   const file = createFixturePathResolver(root);
   const project = file('project');
   const sourceDirectory = file('project', 'src');
@@ -60,13 +90,17 @@ async function fixture() {
   writeFileSync(file('pnpm-workspace.yaml'), 'packages: [project]');
   writeFileSync(file('project', 'package.json'), '{"name":"project"}');
   writeFileSync(source, 'export {}');
+  setup?.(file);
   const session = new WorkspaceSession();
-  onTestFinished(() => {
+  onTestFinished(async () => {
+    delete native.subscribe;
+    delete native.anchor;
     session.close();
     vi.useRealTimers();
+    await vi.waitFor(() => expect(streams.size).toBe(0));
+    await Promise.all(releases);
     rmSync(root, { recursive: true, force: true });
     registering.mockReset();
-    expect(handles.size).toBe(0);
   });
   const config = withFixtureGovernanceRoot({
     configPath: file('limina.config.ts'),
@@ -96,10 +130,10 @@ async function fixture() {
   };
   const refresh = async () => {
     const install = await prepare();
-    install();
+    await install();
     session.observeSources([source]);
   };
-  session.observeWorkspace(root, [config.configPath]);
+  session.bindWorkspaceInputs(root, [config.configPath]);
   await refresh();
   return {
     config,
@@ -117,10 +151,10 @@ async function fixture() {
 it('does not discover workspaces or accept unrelated files while binding', async () => {
   const { root, session, file } = await fixture();
   mkdirSync(file('packages', 'unselected', 'src'), { recursive: true });
-  session.observeWorkspace(root, [file('limina.config.ts')]);
-  expect(handles.has(file('packages'))).toBe(false);
+  session.bindWorkspaceInputs(root, [file('limina.config.ts')]);
+  expect(session.watchedDirectories()).not.toContain(file('packages'));
   const previous = session.changes.version;
-  const handle = handles.get(root)!;
+  const handle = stream(root);
   for (const name of [
     'example.ts',
     'report.json',
@@ -128,26 +162,57 @@ it('does not discover workspaces or accept unrelated files while binding', async
     'pnpm-workspace.yaml',
     'tsconfig.json',
   ])
-    handle.notify('change', name);
+    emit(path.join(root, name), 'update', handle);
   expect(session.changes.version).toBe(previous);
-  handle.notify('change', 'knip.json');
+  emit(path.join(root, 'knip.json'), 'update', handle);
   expect(session.changes.since(previous).files).toEqual([file('knip.json')]);
 });
 
 it('retries the root input after a missed creation during its first registration', async () => {
-  const { file, root, session } = await fixture();
+  const { file, root, session, refresh } = await fixture();
   session.resetForConfigChange();
-  registering.mockImplementationOnce(() => {
+  session.bindWorkspaceInputs(root);
+  native.anchor = vi.fn(async () => {
     writeFileSync(file('knip.json'), '{}');
+    delete native.anchor;
+    return { unsubscribe: async () => {} };
   });
-  expect(() => session.observeWorkspace(root)).toThrow(
-    'Analysis input changed',
-  );
-  expect(handles.has(root)).toBe(false);
-  session.observeWorkspace(root);
+  await expect(refresh()).rejects.toThrow('Analysis input changed');
+  expect(session.watchedDirectories()).not.toContain(root);
+  await refresh();
   const before = session.changes.version;
-  handles.get(root)!.notify('change', 'knip.json');
+  emit(path.join(root, 'knip.json'));
   expect(session.changes.since(before).files).toEqual([file('knip.json')]);
+});
+
+it('waits for admission before subscribing and drops the rejected first plan', async () => {
+  const { config, file, session, root } = await fixture();
+  session.resetForConfigChange();
+  session.bindWorkspaceInputs(root);
+  const context = await collectValidatedWorkspaceContext({
+    config: { ...config, regions: undefined },
+    rawPackages: [
+      { directory: root, manifest: { name: 'root' }, name: 'root' },
+    ],
+  });
+  const version = session.changes.version;
+  registering.mockClear();
+  expect(streams.size).toBe(0);
+  const draft = session.beginBatch();
+  await session.observeRegions(context, new WorkspaceRegionPathIndex(context));
+  expect(registering).toHaveBeenCalledExactlyOnceWith(root);
+  const rejected = stream(root);
+  draft.discard();
+  expect(session.status().watch).toMatchObject({
+    regionSubscriptions: 0,
+    anchorSubscriptions: 0,
+    degraded: false,
+  });
+  emit(file('knip.json'), 'create', rejected);
+  expect(session.changes.version).toBe(version);
+  await session.observeRegions(context, new WorkspaceRegionPathIndex(context));
+  emit(file('knip.json'), 'create');
+  expect(session.changes.since(version).files).toEqual([file('knip.json')]);
 });
 
 it('reconciles the registration window and observes the first delayed file in an empty directory', async () => {
@@ -155,27 +220,51 @@ it('reconciles the registration window and observes the first delayed file in an
   const empty = file('project', 'src', 'empty');
   const nested = file('project', 'src', 'empty', 'nested');
   mkdirSync(nested, { recursive: true });
-  handles.get(sourceDirectory)!.notify('rename', 'empty');
+  emit(path.join(sourceDirectory, 'empty'), 'create');
   expect(session.batchChanges(0)).toMatchObject({
     directories: [empty],
     overflow: false,
   });
   // The old projection cannot authorize a new subtree.
-  expect(handles.has(empty)).toBe(false);
+  expect(session.watchedDirectories()).not.toContain(empty);
   const install = await prepare();
-  registering.mockImplementationOnce((directory) => {
-    expect(directory).toBe(empty);
-    writeFileSync(path.join(empty, 'early.ts'), '');
-  });
-  expect(install).toThrow('Analysis input changed');
-  expect(handles.has(empty)).toBe(false);
+  // The directory changed after discovery but before its admission.
+  writeFileSync(path.join(empty, 'early.ts'), '');
+  await expect(install()).rejects.toThrow('Analysis input changed');
+  expect(session.watchedDirectories()).not.toContain(empty);
   await refresh();
   const before = session.changes.version;
   writeFileSync(path.join(nested, 'later.ts'), '');
-  handles.get(nested)!.notify('rename', 'later.ts');
+  emit(path.join(nested, 'later.ts'), 'create');
   expect(session.changes.since(before).files).toEqual([
     file('project', 'src', 'empty', 'nested', 'later.ts'),
   ]);
+});
+
+it('reuses the region for a delivered leaf and reopens for unobserved inotify descendants', async () => {
+  const { project, session, refresh, file } = await fixture();
+  const original = stream(project);
+  const leaf = file('project', 'src', 'new');
+  mkdirSync(leaf);
+  emit(leaf, 'create');
+  await refresh();
+  expect(stream(project)).toBe(original);
+  const before = session.changes.version;
+  const child = file('project', 'src', 'new', 'first.ts');
+  emit(child, 'create');
+  expect(session.changes.since(before).files).toEqual([child]);
+
+  const incoming = file('incoming');
+  const destination = file('project', 'src', 'moved');
+  mkdirSync(file('incoming', 'deep'), { recursive: true });
+  renameSync(incoming, destination);
+  emit(destination, 'create');
+  await refresh();
+  expect(stream(project) === original).toBe(process.platform !== 'linux');
+  const next = session.changes.version;
+  const deep = file('project', 'src', 'moved', 'deep', 'first.ts');
+  emit(deep, 'create');
+  expect(session.changes.since(next).files).toEqual([deep]);
 });
 
 it('releases moved descendants and rejects late events after a same-name replacement', async () => {
@@ -184,40 +273,43 @@ it('releases moved descendants and rejects late events after a same-name replace
   writeFileSync(file('incoming', 'deep', 'entry.ts'), '');
   const target = file('project', 'src', 'moved');
   renameSync(file('incoming'), target);
-  handles.get(sourceDirectory)!.notify('rename', 'moved');
+  emit(path.join(sourceDirectory, 'moved'), 'create');
   expect(session.batchChanges(0).directories).toEqual([target]);
   await refresh();
-  expect(handles.has(file('project', 'src', 'moved', 'deep'))).toBe(true);
-  const retired = handles.get(target)!;
+  expect(session.watchedDirectories()).toContain(
+    file('project', 'src', 'moved', 'deep'),
+  );
+  const retired = stream(target);
   renameSync(target, file('outgoing'));
   mkdirSync(target);
-  handles.get(sourceDirectory)!.notify('rename', 'moved');
-  expect(handles.has(target)).toBe(false);
-  expect(handles.has(file('project', 'src', 'moved', 'deep'))).toBe(false);
-  await refresh();
+  emit(path.join(sourceDirectory, 'moved'), 'create');
+  expect(session.watchedDirectories()).not.toContain(target);
+  expect(session.watchedDirectories()).not.toContain(
+    file('project', 'src', 'moved', 'deep'),
+  );
   const version = session.changes.version;
-  retired.notify('change', 'ghost.ts');
-  retired.fail!();
+  emit(path.join(target, 'ghost.ts'), 'update', retired);
   expect(session.changes.version).toBe(version);
+  await refresh();
   writeFileSync(path.join(target, 'replacement.ts'), 'export {}');
-  handles.get(target)!.notify('change', 'replacement.ts');
+  emit(path.join(target, 'replacement.ts'));
   expect(session.changes.since(version).files).toEqual([
     file('project', 'src', 'moved', 'replacement.ts'),
   ]);
   rmSync(target, { recursive: true });
-  handles.get(sourceDirectory)!.notify('rename', 'moved');
-  expect(handles.has(target)).toBe(false);
+  emit(path.join(sourceDirectory, 'moved'), 'create');
+  expect(session.watchedDirectories()).not.toContain(target);
 });
 
 it('recovers only the missing root even when its parent has no discovery subscription', async () => {
   const { file, session, sourceDirectory, project, refresh, source } =
     await fixture();
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  const old = handles.get(project)!;
+  const old = stream(project);
   renameSync(project, file('retired'));
-  old.notify('change', 'project');
+  emit(project, 'delete', old);
   expect(session.isDegraded).toBe(true);
-  expect(handles.has(sourceDirectory)).toBe(false);
+  expect(session.watchedDirectories()).not.toContain(sourceDirectory);
   expect(() => session.beginBatch()).toThrow(
     'Missing active workspace directory',
   );
@@ -233,9 +325,9 @@ it('recovers only the missing root even when its parent has no discovery subscri
   await refresh();
   const ready = session.changes.version;
   expect(session.covers(ready)).toBe(true);
-  old.notify('rename', 'ghost.ts');
+  emit(path.join(project, 'ghost.ts'), 'create', old);
   writeFileSync(source, 'export const n = 1;');
-  handles.get(sourceDirectory)!.notify('change', 'index.ts');
+  emit(path.join(sourceDirectory, 'index.ts'));
   expect(session.changes.since(ready).files).toEqual([source]);
 });
 
@@ -246,13 +338,14 @@ it('filters both ignored trees and unrelated names on shared handles before evic
   const external = file('external', 'policy.txt');
   for (const name of ['.git', '.limina', '.tsbuild', 'node_modules']) {
     mkdirSync(file('project', 'src', name));
-    handles.get(sourceDirectory)!.notify('rename', name);
+    emit(path.join(sourceDirectory, name), 'create');
   }
   symlinkSync(file('external'), file('project', 'src', 'link'), 'junction');
-  handles.get(sourceDirectory)!.notify('rename', 'link');
+  emit(path.join(sourceDirectory, 'link'), 'create');
   await refresh();
   session.observePaths([external]);
-  handles.get(file('external'))!.notify('rename', 'child');
+  await session.flushWatches();
+  emit(path.join(file('external'), 'child'), 'create');
   for (const name of [
     'report.yaml',
     'config.yml',
@@ -260,16 +353,16 @@ it('filters both ignored trees and unrelated names on shared handles before evic
     'knip.json',
     'report.json',
   ]) {
-    handles.get(sourceDirectory)!.notify('rename', name);
-    handles.get(sourceDirectory)!.notify('change', name);
+    emit(path.join(sourceDirectory, name), 'create');
+    emit(path.join(sourceDirectory, name));
   }
-  handles.get(project)!.notify('change', 'pnpm-workspace.yaml');
-  expect(new Set(handles.keys())).toEqual(
+  emit(path.join(project, 'pnpm-workspace.yaml'));
+  expect(new Set(session.watchedDirectories())).toEqual(
     new Set([root, project, sourceDirectory, file('external')]),
   );
   expect(session.changes.version).toBe(0);
   expect(session.cache.generation).toBe(0);
-  handles.get(file('external'))!.notify('change', 'policy.txt');
+  emit(path.join(file('external'), 'policy.txt'));
   expect(session.changes.since(0).files).toEqual([external]);
 });
 
@@ -278,7 +371,7 @@ it('observes new JavaScript project members for ancestor checks', async () => {
   const scripts = ['tool.js', 'app.jsx', 'entry.mjs', 'index.cjs'];
   for (const name of scripts) {
     writeFileSync(file('project', 'src', name), 'export {};');
-    handles.get(sourceDirectory)!.notify('rename', name);
+    emit(path.join(sourceDirectory, name), 'create');
   }
   expect(session.changes.since(0).files).toEqual(
     scripts.map((name) => file('project', 'src', name)),
@@ -297,48 +390,49 @@ it('qualifies only edited bindings on a Proof-only read and rejects an atomic re
     [file('unrelated.ts'), 'b:1:2'],
   ]);
   binding.mockClear();
-  const handle = handles.get(sourceDirectory)!;
+  const handle = stream(sourceDirectory);
   writeFileSync(source, 'export const edited = 1;');
-  handle.notify('change', 'index.ts');
+  emit(path.join(sourceDirectory, 'index.ts'), 'update', handle);
   expect(session.coversMembership(0, stamps, binding)).toBe(true);
   expect(binding).toHaveBeenCalledExactlyOnceWith(source, stamps.get(source));
   const replacement = file('replacement.ts');
   writeFileSync(replacement, 'export const edited = 1;');
   renameSync(replacement, source);
-  handle.notify('rename', 'index.ts');
+  emit(path.join(sourceDirectory, 'index.ts'), 'create', handle);
   expect(session.coversMembership(0, stamps, binding)).toBe(false);
 });
 
-it('keeps healthy listings during a local outage and refreshes the affected identities', async () => {
-  const { file, session, source, sourceDirectory, refresh, prepare } =
+it('refreshes changed directory identities and preserves healthy listings while coverage permits it', async () => {
+  const { file, session, source, sourceDirectory, project, refresh, prepare } =
     await fixture();
   const sibling = file('project', 'healthy');
   mkdirSync(sibling);
   await refresh();
-  const retained = handles.get(sibling)!;
-  handles.get(sourceDirectory)!.fail!();
+  renameSync(sourceDirectory, file('retired'));
+  mkdirSync(sourceDirectory);
+  emit(sourceDirectory, 'delete', stream(project));
   const changes = session.batchChanges(0);
-  expect(changes.overflow).toBe(false);
+  expect(changes.overflow).toBe(process.platform === 'linux');
   const reuse = session.listingReuse(changes);
-  expect(reuse?.(sibling)).toBe(sibling);
+  if (process.platform !== 'linux') expect(reuse?.(sibling)).toBe(sibling);
   expect(reuse?.(sourceDirectory)).toBeUndefined();
   expect(session.isDegraded).toBe(true);
   writeFileSync(source, 'export const changedDuringGap = true;');
   const install = await prepare();
   const batch = session.beginBatch();
-  install();
+  await install();
   session.observeSources([source]);
   batch.commit();
   expect(session.matchesOrdinarySource(source)).toBe(true);
-  expect(handles.get(sibling)).toBe(retained);
+  expect(session.watchedDirectories()).toContain(sibling);
   expect(session.isDegraded).toBe(false);
   const version = session.changes.version;
   writeFileSync(source, 'export const changedDuringGap = false;');
-  handles.get(sourceDirectory)!.notify('change', 'index.ts');
+  emit(source);
   expect(session.changes.since(version).files).toEqual([source]);
 });
 
-it('retains healthy Proof listings while recovering one failed subscription', async () => {
+it('refreshes Proof membership after a missed edit during a region stream outage', async () => {
   const { config, file, project, root, session, sourceDirectory } =
     await fixture();
   const sibling = file('project', 'test');
@@ -366,96 +460,98 @@ it('retains healthy Proof listings while recovering one failed subscription', as
       signal,
     );
   expect(await check('initial')).toMatchObject({ payload: { files: 2 } });
-  const good = handles.get(sibling);
-  expect(good).toBeDefined();
-  const lost = handles.get(sourceDirectory)!;
-  lost.fail!();
+  const lost = stream(project);
+  lost(new Error('lost stream'), []);
   expect(session.isDegraded).toBe(true);
   writeFileSync(path.join(project, 'src', 'missed.ts'), 'export {};');
   const restored = await check('repair');
   expect(restored).toMatchObject({ payload: { files: 3 } });
-  expect(restored.telemetry?.metrics).toContainEqual(
-    expect.objectContaining({
-      key: 'workspace.descriptor.source-candidates-reused',
-      value: 1,
-    }),
-  );
   expect(session.isDegraded).toBe(false);
-  expect(handles.get(sibling)).toBe(good);
-  expect(handles.get(sourceDirectory)).toBeDefined();
-  expect(handles.get(sourceDirectory)).not.toBe(lost);
+  expect(session.watchedDirectories()).toContain(sibling);
+  expect(session.watchedDirectories()).toContain(sourceDirectory);
+  expect(stream(project)).not.toBe(lost);
 });
 
-it('coalesces missing names and restores healthy coverage only on a successful generation', async () => {
-  const { session, sourceDirectory, prepare, file } = await fixture();
-  const previous = handles.get(sourceDirectory)!;
-  previous.notify('rename', null);
-  previous.notify('rename', null);
-  expect(session.changes.since(0)).toMatchObject({
-    version: 1,
-    overflow: true,
-  });
-  previous.fail!();
+it('coalesces late stream errors and restores coverage only on a successful generation', async () => {
+  const { session, sourceDirectory, prepare, file, project } = await fixture();
+  const previous = stream(project);
+  previous(new Error('stream failed'), []);
+  const afterFailure = session.changes.version;
+  expect(afterFailure).toBeGreaterThan(0);
+  previous(new Error('late failure'), []);
+  expect(session.changes.version).toBe(afterFailure);
   expect(session.isDegraded).toBe(true);
   const install = await prepare();
   const cancelled = session.beginBatch(true);
-  install();
-  const abandoned = handles.get(sourceDirectory)!;
+  await install();
+  const abandoned = stream(project);
   cancelled.discard();
-  expect(handles.has(sourceDirectory)).toBe(false);
+  expect(session.watchedDirectories()).not.toContain(sourceDirectory);
   expect(session.isDegraded).toBe(true);
   const draft = session.beginBatch(true);
-  install();
+  await install();
   draft.commit();
   expect(session.isDegraded).toBe(false);
   const before = session.changes.version;
-  abandoned.notify('change', 'stale.ts');
-  handles.get(sourceDirectory)!.notify('rename', 'new.ts');
+  emit(file('project', 'src', 'stale.ts'), 'create', abandoned);
+  emit(file('project', 'src', 'new.ts'), 'create');
   expect(session.changes.since(before).files).toEqual([
     file('project', 'src', 'new.ts'),
   ]);
 });
 
 it('surfaces registration failure without synthesizing a file edit or retrying the root on every request', async () => {
-  const { session, root } = await fixture();
+  const { session, root, prepare, refresh } = await fixture();
   session.resetForConfigChange();
+  session.bindWorkspaceInputs(root);
+  const install = await prepare();
   const version = session.changes.version;
   registering.mockClear().mockImplementation(() => {
     throw new Error('ENOSPC');
   });
   for (let attempt = 0; attempt < 2; attempt++) {
-    expect(() => session.observeWorkspace(root)).toThrow(
+    await expect(install()).rejects.toThrow(
       /coverage is incomplete.*--force.*ENOSPC/u,
     );
     expect(session.changes.version).toBe(version);
     expect(session.isDegraded).toBe(true);
   }
   expect(registering).toHaveBeenCalledOnce();
-  expect(handles.size).toBe(0);
+  expect(streams.size).toBe(0);
   registering.mockReset();
   session.resetForConfigChange();
-  session.observeWorkspace(root);
-  expect(handles.has(root)).toBe(true);
+  session.bindWorkspaceInputs(root);
+  await refresh();
+  expect(session.watchedDirectories()).toContain(root);
 });
 
 it('rolls back partial registration, reports the gap once and recovers on a fresh binding', async () => {
   const { session, sourceDirectory, root, file, prepare, refresh } =
     await fixture();
-  const before = new Set(handles.keys());
-  const first = file('project', 'src', 'first');
-  const second = file('project', 'src', 'second');
+  const before = new Set(streams.keys());
+  const first = file('first');
+  const second = file('second');
   mkdirSync(first);
   mkdirSync(second);
   registering.mockImplementation((directory) => {
     if (directory === second)
       throw Object.assign(new Error('exhausted'), { code: 'EMFILE' });
   });
-  const install = await prepare();
+  const draft = session.beginBatch();
+  await (
+    await prepare()
+  )();
+  session.observePaths([
+    file('first', 'base.json'),
+    file('second', 'base.json'),
+  ]);
+  const install = () => session.flushWatches();
   const version = session.changes.version;
-  expect(install).toThrow('watcher coverage is incomplete');
+  await expect(install()).rejects.toThrow('watcher coverage is incomplete');
   expect(session.changes.version).toBe(version);
   expect(registering).toHaveBeenCalledWith(first);
-  expect(new Set(handles.keys())).toEqual(before);
+  draft.discard();
+  expect(new Set(streams.keys())).toEqual(before);
   const failed = session.changes.version;
   expect(session.status().watch).toMatchObject({
     degraded: true,
@@ -467,14 +563,16 @@ it('rolls back partial registration, reports the gap once and recovers on a fres
   expect(session.changes.version).toBe(failed);
   registering.mockReset();
   session.resetForConfigChange();
-  session.observeWorkspace(root);
+  session.bindWorkspaceInputs(root);
   await refresh();
   const recovered = session.changes.version;
-  expect(handles.has(sourceDirectory)).toBe(true);
-  writeFileSync(path.join(second, 'new.ts'), 'export {}');
-  handles.get(second)!.notify('rename', 'new.ts');
+  expect(session.watchedDirectories()).toContain(sourceDirectory);
+  session.observePaths([file('second', 'base.json')]);
+  await session.flushWatches();
+  writeFileSync(file('second', 'base.json'), '{}');
+  emit(file('second', 'base.json'), 'create');
   expect(session.changes.since(recovered).files).toEqual([
-    file('project', 'src', 'second', 'new.ts'),
+    file('second', 'base.json'),
   ]);
 });
 
@@ -486,30 +584,33 @@ it('keeps exact lookups and optional aliases out of membership, and discards dra
   session.cache.run(() =>
     session.cache.retain('history', true, 1, [file('stale.json')]),
   );
-  session.observeLookups([new Set([base, candidate])], key);
-  const handle = handles.get(root)!;
+  await session.observeLookups([new Set([base, candidate])], key);
+  const handle = stream(root);
   writeFileSync(file('report.json'), '{}');
-  handle.notify('rename', 'report.json');
-  handle.notify('change', 'stale.json');
+  emit(path.join(root, 'report.json'), 'create', handle);
+  emit(path.join(root, 'stale.json'), 'update', handle);
   expect(session.changes.version).toBe(0);
   expect(session.cache.generation).toBe(0);
   expect(session.membershipDirectories()).not.toContain(root);
   expect(session.membershipDirectories()).toContain(sourceDirectory);
   writeFileSync(base, '{}');
-  handle.notify('rename', 'base.json');
+  emit(path.join(root, 'base.json'), 'create', handle);
   writeFileSync(candidate, 'export {}');
-  handle.notify('rename', 'candidate.ts');
+  emit(path.join(root, 'candidate.ts'), 'create', handle);
   expect(session.changes.since(0).files).toEqual([base, candidate]);
   mkdirSync(file('outside'));
   const install = await prepare();
   const draft = session.beginBatch();
-  install();
-  session.observeLookups([new Set([file('outside', 'negative.custom')])], key);
-  expect(handles.has(file('outside'))).toBe(true);
+  await install();
+  await session.observeLookups(
+    [new Set([file('outside', 'negative.custom')])],
+    key,
+  );
+  expect(streams.has(file('outside'))).toBe(true);
   draft.discard();
-  expect(handles.has(file('outside'))).toBe(false);
+  expect(streams.has(file('outside'))).toBe(false);
   const version = session.changes.version;
-  handle.notify('change', 'candidate.ts');
+  emit(path.join(root, 'candidate.ts'), 'update', handle);
   expect(session.changes.since(version).files).toEqual([candidate]);
 });
 
@@ -518,14 +619,14 @@ it('matches a missing probe by compiler casing without folding its physical subs
   const directory = file('Shared');
   mkdirSync(directory);
   const candidate = file('Shared', 'Missing', 'entry.css');
-  session.observeLookups([new Set([candidate])], (value) =>
+  await session.observeLookups([new Set([candidate])], (value) =>
     value.toLowerCase(),
   );
-  const handle = handles.get(directory)!;
-  handle.notify('rename', 'irrelevant');
+  const handle = stream(directory);
+  emit(path.join(directory, 'irrelevant'), 'create', handle);
   expect(session.changes.version).toBe(0);
   mkdirSync(file('Shared', 'missing'));
-  handle.notify('rename', 'missing');
+  emit(path.join(directory, 'missing'), 'create', handle);
   expect(session.changes.since(0).files).toEqual([candidate]);
   expect(session.membershipDirectories()).not.toContain(directory);
 });
@@ -538,16 +639,18 @@ it('covers empty member directories beyond the old optional limit without pollin
   const empty = file('project', '512');
   const version = session.changes.version;
   const installed = registering.mock.calls.length;
-  session.observeWorkspace(root);
-  session.observeWorkspace(root);
+  session.bindWorkspaceInputs(root);
+  session.bindWorkspaceInputs(root);
   expect(registering.mock.calls).toHaveLength(installed);
   expect(session.status().watch).toMatchObject({
     directories: 516,
+    regionSubscriptions: 1,
+    anchorSubscriptions: 1,
     limited: false,
     degraded: false,
   });
   writeFileSync(file('project', '512', 'tsconfig.json'), '{}');
-  handles.get(empty)!.notify('rename', 'tsconfig.json');
+  emit(path.join(empty, 'tsconfig.json'), 'create');
   expect(session.batchChanges(version)).toMatchObject({
     files: [file('project', '512', 'tsconfig.json')],
     overflow: false,
@@ -561,11 +664,9 @@ it('rejects a directory replaced by a link between discovery and registration', 
   mkdirSync(file('external'));
   writeFileSync(file('external', 'outside.ts'), '');
   const install = await prepare();
-  registering.mockImplementationOnce(() => {
-    renameSync(target, file('moved'));
-    symlinkSync(file('external'), target, 'junction');
-  });
-  expect(install).toThrow('Analysis input changed');
+  renameSync(target, file('moved'));
+  symlinkSync(file('external'), target, 'junction');
+  await expect(install()).rejects.toThrow('Analysis input changed');
   await refresh();
   expect(session.watchedDirectories()).not.toContain(target);
   expect(session.watchedDirectories()).not.toContain(file('external'));
@@ -578,11 +679,11 @@ it('retires a subtree when its ancestor becomes a file, even if the child remova
   mkdirSync(deep, { recursive: true });
   writeFileSync(path.join(deep, 'index.ts'), '');
   await refresh();
-  expect(handles.has(deep)).toBe(true);
+  expect(session.watchedDirectories()).toContain(deep);
   renameSync(parent, file('moved'));
   writeFileSync(parent, '');
-  handles.get(sourceDirectory)!.notify('rename', 'tree');
-  expect(handles.has(deep)).toBe(false);
+  emit(path.join(sourceDirectory, 'tree'), 'create');
+  expect(session.watchedDirectories()).not.toContain(deep);
   expect(session.batchChanges(0).directories).toContain(parent);
   await refresh();
   expect(session.membershipDirectories()).not.toContain(parent);
@@ -596,21 +697,21 @@ it('keeps vacated but eligible directories and tracks creation and deletion of a
   mkdirSync(child, { recursive: true });
   await refresh();
   session.observeSources([]);
-  expect(handles.has(child)).toBe(true);
+  expect(session.watchedDirectories()).toContain(child);
   writeFileSync(manifest, '{"name":"nested"}');
-  handles.get(directory)!.notify('rename', 'package.json');
+  emit(path.join(directory, 'package.json'), 'create');
   expect(session.changes.since(0).files).toEqual([manifest]);
   await refresh();
-  expect(handles.has(child)).toBe(false);
+  expect(session.watchedDirectories()).not.toContain(child);
   expect(session.membershipDirectories()).not.toContain(directory);
   const version = session.changes.version;
-  handles.get(directory)!.notify('change', 'foreign.ts');
+  emit(path.join(directory, 'foreign.ts'));
   rmSync(manifest);
-  handles.get(directory)!.notify('rename', 'package.json');
+  emit(path.join(directory, 'package.json'), 'create');
   expect(session.changes.since(version).files).toEqual([manifest]);
   await refresh();
   writeFileSync(path.join(child, 'new.ts'), 'export {}');
-  handles.get(child)!.notify('rename', 'new.ts');
+  emit(path.join(child, 'new.ts'), 'create');
   expect(session.changes.since(version).files).toContain(
     file('project', 'fixtures', 'deep', 'new.ts'),
   );
@@ -622,25 +723,25 @@ it('filters identical saves without hiding replacements, declaration edits or a 
   const declaration = file('project', 'src', 'api.d.ts');
   writeFileSync(declaration, 'export {}');
   session.observeSources([source, declaration]);
-  const handle = handles.get(sourceDirectory)!;
+  const handle = stream(sourceDirectory);
   const before = session.changes.version;
   writeFileSync(source, 'export {}');
-  handle.notify('change', 'index.ts');
+  emit(path.join(sourceDirectory, 'index.ts'), 'update', handle);
   expect(session.changes.version).toBe(before);
   writeFileSync(source, 'export const n = 1');
-  handle.notify('change', 'index.ts');
-  handle.notify('change', 'index.ts');
+  emit(path.join(sourceDirectory, 'index.ts'), 'update', handle);
+  emit(path.join(sourceDirectory, 'index.ts'), 'update', handle);
   expect(session.changes.version).toBe(before + 1);
   expect(session.batchChanges(before).contentOnly).toBe(true);
   writeFileSync(source, 'export {}');
-  handle.notify('change', 'index.ts');
+  emit(path.join(sourceDirectory, 'index.ts'), 'update', handle);
   expect(session.changes.version).toBe(before + 2);
-  handle.notify('change', 'api.d.ts');
+  emit(path.join(sourceDirectory, 'api.d.ts'), 'update', handle);
   expect(session.batchChanges(before).contentOnly).toBe(false);
   const replaced = session.changes.version;
   writeFileSync(file('other.ts'), 'export {}');
   renameSync(file('other.ts'), source);
-  handle.notify('rename', 'index.ts');
+  emit(path.join(sourceDirectory, 'index.ts'), 'create', handle);
   expect(session.batchChanges(replaced)).toMatchObject({
     files: [source],
     contentOnly: false,
@@ -653,70 +754,76 @@ it('switches extends roles only on commit and promotes a newly created parent of
   const old = file('project', 'tsconfig.json');
   const next = file('project', 'tsconfig.other.json');
   session.observeExtendedConfigs(old, [], [base]);
+  await session.flushWatches();
   const install = await prepare();
   const draft = session.beginBatch();
-  install();
+  await install();
   session.observeExtendedConfigs(next, [], [base]);
+  await session.flushWatches();
   expect(session.getExtendedDependents(base)).toEqual([old]);
   draft.discard();
   expect(session.getExtendedDependents(base)).toEqual([old]);
   mkdirSync(path.dirname(base), { recursive: true });
-  handles.get(root)!.notify('rename', 'future');
+  emit(path.join(root, 'future'), 'create');
   expect(session.changes.since(0).files).toEqual([base, old]);
   const accepted = session.beginBatch();
-  install();
+  await install();
   session.observeExtendedConfigs(next, [], [base]);
+  await session.flushWatches();
   accepted.commit();
   expect(session.getExtendedDependents(base)).toEqual([next]);
   const before = session.changes.version;
   writeFileSync(base, '{}');
-  handles.get(file('future', 'nested'))!.notify('rename', 'base.json');
+  emit(path.join(file('future', 'nested'), 'base.json'), 'create');
   expect(session.changes.since(before).files).toEqual([base, next]);
 });
 
 it('keeps the source role of client inputs and ignores a client-only version change', async () => {
   const { root, session, source, sourceDirectory, file } = await fixture();
-  session.observeWorkspace(root, [source, file('project', 'src', 'client.ts')]);
-  const handle = handles.get(sourceDirectory)!;
-  handle.notify('change', 'client.ts');
+  session.bindWorkspaceInputs(root, [
+    source,
+    file('project', 'src', 'client.ts'),
+  ]);
+  const handle = stream(sourceDirectory);
+  emit(path.join(sourceDirectory, 'client.ts'), 'update', handle);
   expect(session.changes.version).toBe(0);
   writeFileSync(source, 'export const n = 1');
-  handle.notify('change', 'index.ts');
+  emit(path.join(sourceDirectory, 'index.ts'), 'update', handle);
   expect(session.changes.since(0).files).toEqual([source]);
 });
 
 it('keeps lookup events scoped to the active plan and draft, then ignores late callbacks after close', async () => {
   const { file, root, session, sourceDirectory, prepare } = await fixture();
   const install = await prepare();
-  const handle = handles.get(sourceDirectory)!;
+  const handle = stream(sourceDirectory);
   const candidate = file('project', 'src', 'component.custom');
   const key = (name: string) => name;
   const draft = session.beginBatch();
-  install();
-  session.observeLookups([new Set([candidate])], key);
+  await install();
+  await session.observeLookups([new Set([candidate])], key);
   draft.discard();
-  handle.notify('change', 'component.custom');
+  emit(path.join(sourceDirectory, 'component.custom'), 'update', handle);
   expect(session.changes.version).toBe(0);
   const next = session.beginBatch();
-  install();
-  session.observeLookups([new Set([candidate])], key);
+  await install();
+  await session.observeLookups([new Set([candidate])], key);
   next.commit();
-  handle.notify('change', 'component.custom');
+  emit(path.join(sourceDirectory, 'component.custom'), 'update', handle);
   expect(session.batchChanges(0)).toMatchObject({
     files: [candidate],
     contentOnly: false,
   });
-  install();
-  handle.notify('change', 'component.custom');
+  await install();
+  emit(path.join(sourceDirectory, 'component.custom'), 'update', handle);
   expect(session.changes.version).toBe(1);
   const closing = session.beginBatch();
   session.close();
   closing.commit();
-  handle.notify('change', 'another.ts');
-  handle.fail!();
+  emit(path.join(sourceDirectory, 'another.ts'), 'update', handle);
+  handle(new Error('closed'), []);
   session.close();
-  session.observeWorkspace(root);
-  expect(handles.size).toBe(0);
+  session.bindWorkspaceInputs(root);
+  expect(streams.size).toBe(0);
   expect(session.changes.version).toBe(1);
 });
 
@@ -725,26 +832,29 @@ it('checks a new listing again at commit and rejects changes during registration
   const folder = file('project', 'src', 'future');
   mkdirSync(folder);
   session.observePaths([file('project', 'src', 'future', 'exact.json')]);
-  const exact = handles.get(folder);
+  await session.flushWatches();
+  const exact = stream(folder);
   const install = await prepare();
   const stale = session.beginBatch();
-  install();
+  await install();
   writeFileSync(file('project', 'src', 'future', 'missed.ts'), 'export {}');
   expect(() => stale.commit()).toThrow('Analysis input changed');
   stale.discard();
-  expect(handles.get(folder)).toBe(exact);
+  expect(stream(folder)).toBe(exact);
   expect(session.membershipDirectories()).not.toContain(folder);
   const updated = await prepare();
   const interrupted = session.beginBatch();
-  updated();
-  handles.get(sourceDirectory)!.notify('rename', 'arrived.ts');
+  await updated();
+  emit(path.join(sourceDirectory, 'arrived.ts'), 'create');
   expect(() => interrupted.commit()).toThrow('Analysis input changed');
   interrupted.discard();
   expect(session.membershipDirectories()).not.toContain(folder);
-  (await prepare())();
+  await (
+    await prepare()
+  )();
   expect(session.membershipDirectories()).toContain(folder);
   const ready = session.changes.version;
-  handles.get(folder)!.notify('change', 'missed.ts');
+  emit(path.join(folder, 'missed.ts'));
   expect(session.changes.since(ready).files).toEqual([
     file('project', 'src', 'future', 'missed.ts'),
   ]);
@@ -752,21 +862,23 @@ it('checks a new listing again at commit and rejects changes during registration
 
 it('keeps the previous coverage when final analysis admission rejects the draft', async () => {
   const { file, session, sourceDirectory, prepare } = await fixture();
-  const original = handles.get(sourceDirectory);
+  const original = stream(sourceDirectory);
   const sibling = file('project', 'temporary');
   mkdirSync(sibling);
   const install = await prepare();
   const draft = session.beginBatch();
-  install();
-  expect(handles.has(sibling)).toBe(true);
+  await install();
+  expect(session.watchedDirectories()).toContain(sibling);
   expect(() =>
     draft.commit(() => {
       throw new Error('cancelled analysis');
     }),
   ).toThrow('cancelled analysis');
   draft.discard();
-  expect(handles.has(sibling)).toBe(false);
-  expect(handles.get(sourceDirectory)).toBe(original);
+  expect(session.watchedDirectories()).not.toContain(sibling);
+  if (process.platform !== 'linux')
+    expect(stream(sourceDirectory)).toBe(original);
+  expect(session.watchedDirectories()).toContain(sourceDirectory);
   expect(session.membershipDirectories()).not.toContain(sibling);
 });
 
@@ -774,10 +886,10 @@ it('rejects retargeting of a linked activation inside the registration window', 
   const { file, project, session, prepare, refresh, source } = await fixture();
   renameSync(project, file('old-physical'));
   symlinkSync(file('old-physical'), project, 'junction');
-  handles.get(project)!.notify('rename', 'project');
+  emit(project, 'delete');
   const install = await prepare();
   const draft = session.beginBatch();
-  install();
+  await install();
   mkdirSync(file('new-physical', 'src'), { recursive: true });
   writeFileSync(file('new-physical', 'package.json'), '{"name":"project"}');
   rmSync(project);
@@ -786,11 +898,11 @@ it('rejects retargeting of a linked activation inside the registration window', 
   expect(() => draft.commit(admit)).toThrow('Analysis input changed');
   expect(admit).not.toHaveBeenCalled();
   draft.discard();
-  expect(handles.has(file('old-physical'))).toBe(false);
+  expect(session.watchedDirectories()).not.toContain(file('old-physical'));
   await refresh();
   const start = session.changes.version;
   writeFileSync(source, 'export const active = true;');
-  handles.get(file('new-physical', 'src'))!.notify('rename', 'index.ts');
+  emit(path.join(file('new-physical', 'src'), 'index.ts'), 'create');
   expect(session.changes.since(start).files).toEqual([source]);
 });
 
@@ -798,12 +910,12 @@ it('routes new names in a linked activation and retires the physical handle on r
   const { file, project, root, session, refresh, source } = await fixture();
   renameSync(project, file('first'));
   symlinkSync(file('first'), project, 'junction');
-  handles.get(project)!.notify('rename', 'project');
+  emit(project, 'delete');
   await refresh();
-  const first = handles.get(file('first', 'src'))!;
+  const first = stream(file('first'));
   const ready = session.changes.version;
   writeFileSync(file('first', 'src', 'addition.ts'), 'export {}');
-  first.notify('rename', 'addition.ts');
+  emit(file('first', 'src', 'addition.ts'), 'create', first);
   expect(session.changes.since(ready).files).toEqual([
     file('project', 'src', 'addition.ts'),
   ]);
@@ -812,14 +924,14 @@ it('routes new names in a linked activation and retires the physical handle on r
   writeFileSync(file('second', 'src', 'index.ts'), 'export {}');
   rmSync(project);
   symlinkSync(file('second'), project, 'junction');
-  handles.get(root)!.notify('rename', 'project');
-  expect(handles.has(file('first', 'src'))).toBe(false);
+  emit(path.join(root, 'project'), 'create');
+  expect(session.watchedDirectories()).not.toContain(file('first', 'src'));
   expect(session.isDegraded).toBe(true);
   await refresh();
   const version = session.changes.version;
-  first.notify('change', 'ghost.ts');
+  emit(file('first', 'src', 'ghost.ts'), 'update', first);
   writeFileSync(source, 'export const value = 3;');
-  handles.get(file('second', 'src'))!.notify('change', 'index.ts');
+  emit(path.join(file('second', 'src'), 'index.ts'));
   expect(session.changes.since(version).files).toEqual([source]);
 });
 
@@ -836,24 +948,26 @@ it('tracks each link of an external extends chain, including a dangling target',
   symlinkSync(original, bridge, 'junction');
   symlinkSync(bridge, file('alias'), 'junction');
   session.observeExtendedConfigs(config, [base]);
-  const handle = handles.get(file('links'))!;
+  await session.flushWatches();
+  const handle = stream(file('links'));
   expect(handle).toBeDefined();
-  handle.notify('change', 'unrelated.json');
+  emit(path.join(file('links'), 'unrelated.json'), 'update', handle);
   expect(session.changes.version).toBe(0);
   renameSync(bridge, file('previous'));
   symlinkSync(pending, bridge, 'junction');
-  handle.notify('rename', 'middle');
+  emit(path.join(file('links'), 'middle'), 'create', handle);
   expect(session.changes.since(0).files).toEqual([base, config]);
   const install = await prepare();
   const next = session.beginBatch();
-  install();
+  await install();
   session.observeExtendedConfigs(config, [], [base]);
+  await session.flushWatches();
   next.commit();
-  expect(handles.has(original)).toBe(false);
+  expect(session.watchedDirectories()).not.toContain(original);
   const before = session.changes.version;
   mkdirSync(pending);
   writeFileSync(file('policies', 'next', 'base.json'), '{}');
-  handles.get(file('policies'))!.notify('rename', 'next');
+  emit(path.join(file('policies'), 'next'), 'create');
   expect(session.changes.since(before).files).toEqual([base, config]);
   expect(session.membershipDirectories()).not.toContain(file('policies'));
 });
@@ -865,45 +979,356 @@ it('preserves missing extends candidates when the resolved graph contributes ano
   const resolved = file('resolved.json');
   writeFileSync(resolved, '{}');
   session.observeExtendedConfigs(config, [], [missing]);
+  await session.flushWatches();
   session.observeExtendedConfigs(config, [resolved]);
+  await session.flushWatches();
   expect(session.getExtendedDependents(missing)).toEqual([config]);
   const before = session.changes.version;
   writeFileSync(missing, '{}');
-  handles.get(root)!.notify('rename', 'future.json');
+  emit(path.join(root, 'future.json'), 'create');
   expect(session.changes.since(before).files).toEqual([missing, config]);
 });
 
-it('reclaims only validated identities on a forced rebind and releases unclaimed handles on cancellation', async () => {
-  const { session, file, root, project, source, sourceDirectory, refresh } =
+it('retires old streams immediately and watches the replacement directory on a forced rebind', async () => {
+  const { session, sourceDirectory, source, root, file, refresh, project } =
     await fixture();
-  const original = handles.get(sourceDirectory)!;
-  const unchanged = handles.get(project)!;
-  const originalRoot = handles.get(root)!;
-  session.resetForConfigChange(true);
+  const original = stream(project);
+  const originalRoot = stream(root);
+  session.resetForConfigChange();
   const reset = session.changes.version;
-  original.notify('rename', 'ignored.ts');
-  originalRoot.notify('change', 'knip.json');
+  emit(source, 'update', original);
+  emit(file('knip.json'), 'update', originalRoot);
   expect(session.changes.version).toBe(reset);
   renameSync(sourceDirectory, file('old'));
   mkdirSync(sourceDirectory);
   writeFileSync(source, 'export const fresh = 1;');
-  session.observeWorkspace(root);
+  session.bindWorkspaceInputs(root);
+  expect(streams.size).toBe(0);
   await refresh();
-  expect(handles.get(root)).toBe(originalRoot);
-  expect(handles.get(project)).toBe(unchanged);
-  expect(handles.get(sourceDirectory)).not.toBe(original);
-  original.notify('rename', 'late.ts');
+  expect(stream(project)).not.toBe(original);
+  emit(file('project', 'src', 'late.ts'), 'create', original);
   writeFileSync(source, 'export const fresh = 2;');
-  handles.get(sourceDirectory)!.notify('change', 'index.ts');
+  emit(source);
   expect(session.changes.since(reset).files).toEqual([source]);
-  session.resetForConfigChange(true);
-  session.observeWorkspace(root);
-  session.finishRebind();
-  expect(handles.keys().toArray()).toEqual([root]);
-  await refresh();
+});
+
+it('stops at the first active owner and gates re-entry, sibling and boundary inputs', async () => {
+  const { config, root, project, file, session } = await fixture();
+  const excluded = file('project', 'legacy');
+  const child = file('project', 'legacy', 'child');
+  const sibling = file('sibling');
+  const local = file('project', 'local');
+  const manifest = file('project', 'local', 'package.json');
+  for (const folder of [excluded, child, sibling, local]) {
+    mkdirSync(path.join(folder, 'src'), { recursive: true });
+    writeFileSync(
+      path.join(folder, 'package.json'),
+      JSON.stringify({ name: path.basename(folder) }),
+    );
+  }
+  const rawPackages = [root, project, excluded, child, sibling].map(
+    (directory) => {
+      const name = path.basename(directory);
+      return { directory, name, manifest: { name } };
+    },
+  );
+  const install = async (exclude: string[]) => {
+    const context = await collectValidatedWorkspaceContext({
+      config: {
+        ...config,
+        regions: {
+          scope: {
+            exclude: [
+              { kind: 'workspace-package', include: exclude, reason: 'test' },
+            ],
+          },
+        },
+      },
+      rawPackages,
+    });
+    await session.observeRegions(
+      context,
+      new WorkspaceRegionPathIndex(context),
+    );
+  };
+  const cut = 'project/legacy';
+  await install(['.', cut]);
+  expect(session.status().watch).toMatchObject({
+    regionSubscriptions: 2,
+    anchorSubscriptions: 1,
+  });
+  expect(new Set(streams.keys())).toEqual(new Set([root, project, sibling]));
+  expect(stream(child)).toBe(stream(project));
+  expect(session.membershipDirectories()).toContain(
+    file('project', 'legacy', 'child', 'src'),
+  );
+  expect(session.membershipDirectories()).not.toContain(
+    file('project', 'legacy', 'src'),
+  );
   const version = session.changes.version;
-  handles.get(sourceDirectory)!.notify('rename', 'restored.ts');
+  const generation = session.cache.generation;
+  emit(path.join(excluded, 'src', 'ignored.ts'));
+  emit(path.join(local, 'src', 'ignored.ts'));
+  expect(session.changes.version).toBe(version);
+  expect(session.cache.generation).toBe(generation);
+  const source = file('project', 'legacy', 'child', 'src', 'valid.ts');
+  emit(source, 'create');
+  rmSync(manifest);
+  emit(manifest, 'delete');
+  expect(new Set(session.changes.since(version).files)).toEqual(
+    new Set([manifest, source]),
+  );
+
+  await install([cut]);
+  expect(session.status().watch).toMatchObject({
+    regionSubscriptions: 1,
+    anchorSubscriptions: 0,
+  });
+  expect(streams.keys().toArray()).toEqual([root]);
+  const registered = registering.mock.calls.length;
+  const original = stream(root);
+  await install([cut]);
+  expect(registering.mock.calls).toHaveLength(registered);
+  expect(stream(root)).toBe(original);
+  const next = session.changes.version;
+  emit(source);
+  emit(path.join(excluded, 'src', 'ignored.ts'));
+  expect(session.changes.since(next).files).toEqual([source]);
+});
+
+it('replaces the stream when literal outputs change and retires its old callback', async () => {
+  const output = (directory: string) =>
+    JSON.stringify({
+      liminaOptions: { outputs: { outDir: directory } },
+      include: ['src'],
+    });
+  const { project, session, file, refresh } = await fixture((at) => {
+    mkdirSync(at('project', 'dist[beta]'));
+    mkdirSync(at('project', 'distb'));
+    writeFileSync(at('project', 'tsconfig.json'), output('./dist[beta]'));
+  });
+  const old = stream(project);
+  const before = session.changes.version;
+  const literal = file('project', 'dist[beta]', 'value.ts');
+  const similar = file('project', 'distb', 'value.ts');
+  emit(literal);
+  emit(similar);
+  expect(session.changes.since(before).files).toEqual([similar]);
+
+  const config = file('project', 'tsconfig.json');
+  writeFileSync(config, output('./distb'));
+  emit(config);
+  await refresh();
+  const current = stream(project);
+  expect(current).not.toBe(old);
+  expect(streams.get(project)?.has(old)).toBe(false);
+  const after = session.changes.version;
+  emit(literal, 'update', old);
+  emit(similar, 'update', current);
+  expect(session.changes.version).toBe(after);
+  emit(literal, 'update', current);
+  expect(session.changes.since(after).files).toEqual([literal]);
+});
+
+it('keeps a linked activation outside an active root on its own physical branch', async () => {
+  const { config, root, project, session, file } = await fixture();
+  const temporary = mkdtempSync(path.join(tmpdir(), 'limina-external-'));
+  const external = toPortablePath(realpathSync.native(temporary));
+  onTestFinished(() => rmSync(external, { recursive: true, force: true }));
+  mkdirSync(path.join(external, 'src'));
+  writeFileSync(path.join(external, 'package.json'), '{"name":"shared"}');
+  const link = file('shared');
+  symlinkSync(external, link, 'junction');
+  const context = await collectValidatedWorkspaceContext({
+    config: { ...config, regions: undefined },
+    rawPackages: [
+      { directory: root, name: 'root', manifest: { name: 'root' } },
+      { directory: project, name: 'project', manifest: { name: 'project' } },
+      { directory: link, name: 'shared', manifest: { name: 'shared' } },
+    ],
+  });
+  await session.observeRegions(context, new WorkspaceRegionPathIndex(context));
+  expect(session.status().watch).toMatchObject({
+    regionSubscriptions: 2,
+    anchorSubscriptions: 0,
+  });
+  expect(new Set(streams.keys())).toEqual(new Set([root, external]));
+  expect(stream(project)).toBe(stream(root));
+  const version = session.changes.version;
+  emit(path.join(external, 'src', 'changed.ts'), 'create', stream(external));
   expect(session.changes.since(version).files).toEqual([
-    file('project', 'src', 'restored.ts'),
+    file('shared', 'src', 'changed.ts'),
   ]);
+});
+
+it('prunes literal outputs and nested installs before native events enter the session', async () => {
+  const watcher =
+    await vi.importActual<typeof import('@parcel/watcher')>('@parcel/watcher');
+  const delivered = new Set<string>();
+  native.subscribe = (directory, notify, options) =>
+    watcher.subscribe(
+      directory,
+      (error, events) => {
+        if (!error)
+          for (const event of events) delivered.add(toPortablePath(event.path));
+        notify(error, events);
+      },
+      options,
+    );
+  native.anchor = native.subscribe;
+  const { session, file, root } = await fixture((at) => {
+    mkdirSync(at('unrelated'));
+    writeFileSync(
+      at('project', 'tsconfig.json'),
+      JSON.stringify({
+        liminaOptions: { outputs: { outDir: './dist[beta]' } },
+        include: ['src'],
+      }),
+    );
+    for (const name of [
+      'dist[beta]',
+      'distb',
+      'src/node_modules/ignored',
+      'nested/child',
+    ])
+      mkdirSync(at('project', name), { recursive: true });
+    writeFileSync(at('project', 'nested', 'package.json'), '{"name":"local"}');
+  });
+  expect(session.status().watch).toMatchObject({
+    regionSubscriptions: 1,
+    degraded: false,
+  });
+  expect(session.watchedDirectories()).toContain(root);
+  const policy = file('policy[beta].json');
+  const knip = file('knip.json');
+  session.observePaths([policy]);
+  await session.flushWatches();
+  expect(session.status().watch).toMatchObject({ anchorSubscriptions: 1 });
+  // FSEvents can still deliver a fixture creation after subscribe resolves.
+  // Establish a delivery boundary on this stream before testing the gate.
+  const ready = file('project', 'ready.txt');
+  writeFileSync(ready, '');
+  await vi.waitFor(() => expect(delivered.has(ready)).toBe(true), {
+    timeout: 5000,
+  });
+  const gated = file('project', 'nested', 'child', 'ignore.ts');
+  const ignored = ['dist[beta]', 'src/node_modules/ignored'].map((name) =>
+    file('project', name, 'ignore.ts'),
+  );
+  ignored.push(file('policyb.json'), file('unrelated', 'knip.json'));
+  const version = session.changes.version;
+  for (const name of [...ignored, gated]) writeFileSync(name, 'export {};');
+  const control = file('project', 'distb', 'keep.ts');
+  writeFileSync(control, 'export {};');
+  writeFileSync(knip, '{}');
+  writeFileSync(policy, '{}');
+  const expected = new Set([control, knip, policy]);
+  await vi.waitFor(
+    () => {
+      expect(delivered.has(gated)).toBe(true);
+      expect(new Set(session.changes.since(version).files)).toEqual(expected);
+    },
+    { timeout: 5000 },
+  );
+  expect(delivered.has(knip)).toBe(true);
+  expect(delivered.has(policy)).toBe(true);
+  expect(delivered.has(control)).toBe(true);
+  for (const name of ignored) expect(delivered.has(name)).toBe(false);
+});
+
+it('retires a failed native stream, rejects its late callbacks and keeps the next registration live', async () => {
+  const callbacks: SubscribeCallback[] = [];
+  const unsubscribe = vi.fn(async () => {});
+  native.subscribe = async (_directory, callback) => {
+    callbacks.push(callback);
+    return { unsubscribe };
+  };
+  const { session, sourceDirectory, refresh, file } = await fixture();
+  await refresh();
+  expect(callbacks).toHaveLength(1);
+  callbacks[0]!(new Error('stream lost'), []);
+  expect(session.isDegraded).toBe(true);
+  expect(session.watchedDirectories()).not.toContain(sourceDirectory);
+  expect(unsubscribe).toHaveBeenCalledTimes(
+    process.platform === 'darwin' ? 0 : 1,
+  );
+  const versionBeforeRefresh = session.changes.version;
+  callbacks[0]!(null, [
+    { path: file('project', 'src', 'discard.ts'), type: 'create' },
+  ]);
+  expect(session.changes.version).toBe(versionBeforeRefresh);
+  await refresh();
+  expect(unsubscribe).toHaveBeenCalledOnce();
+  expect(session.isDegraded).toBe(false);
+  const version = session.changes.version;
+  const late = file('project', 'src', 'late.ts');
+  callbacks[0]!(null, [{ path: late, type: 'create' }]);
+  expect(session.changes.version).toBe(version);
+  writeFileSync(late, 'export {}');
+  callbacks[1]!(null, [{ path: late, type: 'create' }]);
+  expect(session.changes.since(version).files).toEqual([late]);
+});
+
+it('closes a native subscription that finishes opening after the session closes', async () => {
+  const { session, prepare } = await fixture();
+  const install = await prepare();
+  session.resetForConfigChange();
+  const opening = Promise.withResolvers<AsyncSubscription>();
+  const started = Promise.withResolvers<void>();
+  const unsubscribe = vi.fn(async () => {});
+  native.subscribe = () => {
+    started.resolve();
+    return opening.promise;
+  };
+  const installing = install();
+  await started.promise;
+  session.close();
+  opening.resolve({ unsubscribe });
+  await expect(installing).rejects.toThrow('Analysis input changed');
+  expect(unsubscribe).toHaveBeenCalledOnce();
+  expect(session.watchedDirectories()).toEqual([]);
+});
+
+it('blocks reuse after native registration fails without widening the watch', async () => {
+  const { session, prepare, root } = await fixture();
+  const install = await prepare();
+  session.resetForConfigChange();
+  session.bindWorkspaceInputs(root);
+  native.subscribe = async () => {
+    throw new Error('unavailable stream');
+  };
+  await expect(install()).rejects.toThrow('unavailable stream');
+  expect(session.status().watch).toMatchObject({
+    limited: true,
+    degraded: true,
+    regionSubscriptions: 0,
+  });
+  expect(session.watchedDirectories()).toEqual([]);
+  expect(() => session.beginBatch()).toThrow('watcher coverage is incomplete');
+});
+
+it('retires inotify coverage when a watched subtree moves into an installation', async () => {
+  const callbacks: SubscribeCallback[] = [];
+  const unsubscribe = vi.fn(async () => {});
+  native.subscribe = async (_directory, callback) => {
+    callbacks.push(callback);
+    return { unsubscribe };
+  };
+  const { session, file, sourceDirectory, refresh } = await fixture();
+  mkdirSync(file('project', 'node_modules'));
+  renameSync(sourceDirectory, file('project', 'node_modules', 'installed'));
+  const before = session.changes.version;
+  callbacks[0]!(null, [{ type: 'delete', path: sourceDirectory }]);
+  expect(session.watchedDirectories()).not.toContain(sourceDirectory);
+  expect(session.isDegraded).toBe(true);
+  const shouldReset = process.platform === 'linux';
+  expect(session.batchChanges(before).overflow).toBe(shouldReset);
+  expect(unsubscribe).toHaveBeenCalledTimes(shouldReset ? 1 : 0);
+  await refresh();
+  expect(session.isDegraded).toBe(false);
+  const version = session.changes.version;
+  const control = file('project', 'active.ts');
+  writeFileSync(control, 'export {};');
+  callbacks.at(-1)!(null, [{ type: 'create', path: control }]);
+  expect(session.changes.since(version).files).toEqual([control]);
 });
