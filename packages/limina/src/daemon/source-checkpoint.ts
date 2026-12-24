@@ -30,6 +30,7 @@ export class SourceCheckpoint {
     observed: Map<string, string>,
     directories: readonly string[],
     ownedArtifacts?: ReadonlySet<string>,
+    previous?: SourceCheckpoint,
   ): SourceCheckpoint | undefined {
     const cache = snapshot.preflight.getAnalysisCache()?.cache;
     if (
@@ -42,8 +43,20 @@ export class SourceCheckpoint {
     )
       return undefined;
     const stamps = new Map(observed);
-    for (const file of directories)
-      if (!stamps.has(file)) stamps.set(file, statStamp(file));
+    for (const file of directories) {
+      if (stamps.has(file)) continue;
+      // The validated listing already has this directory's identity and
+      // timestamps. Reuse its prior digest only for that exact listing.
+      const prior = previous && previous.#stamps.get(file);
+      const listing = snapshot.workspaceContext.descriptorStamps?.get(file);
+      const [id, times] = prior?.split('|', 2) ?? [];
+      stamps.set(
+        file,
+        listing && id && times && `${id}:${times}` === `d:${listing}`
+          ? prior!
+          : statStamp(file, prior),
+      );
+    }
     const inputs = InputCheckpoint.capture(cache, stamps, ownedArtifacts);
     return inputs
       ? new SourceCheckpoint(
@@ -72,11 +85,9 @@ export class SourceCheckpoint {
     this.#stamps = stamps;
   }
 
-  current(hasSameContent?: (file: string) => boolean): boolean {
-    return (
-      areStampsCurrent(this.#stamps, undefined, hasSameContent) &&
-      this.#inputs.current()
-    );
+  // Only a new receipt needs all of the original physical evidence.
+  current(): boolean {
+    return areStampsCurrent(this.#stamps) && this.#inputs.current();
   }
 
   async advance(
@@ -154,8 +165,11 @@ export class SourceCheckpoint {
     if (
       !profileSnapshot(
         'snapshot.source-publication',
-        // Reuse only identical proofs checked in this synchronous turn.
-        () => next.current() && areStampsCurrent(nextDirectory, stamps),
+        // This advances only a read-only projection. The selected epoch
+        // qualified its reads. Recheck the changed bindings, then the
+        // session checks their bytes and journal immediately before commit.
+        () =>
+          changes.files.every((file) => statStamp(file) === stamps.get(file)),
       )
     )
       throw new AnalysisInputDriftError(snapshot.config.rootDir);
@@ -163,7 +177,7 @@ export class SourceCheckpoint {
       'snapshot.source-checkpoint.paths',
       ['invocation'],
       'calls',
-      this.#inputs.size + stamps.size,
+      changes.files.length,
     );
     return {
       checkpoint: next,

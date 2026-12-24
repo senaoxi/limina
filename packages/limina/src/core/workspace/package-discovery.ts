@@ -105,6 +105,25 @@ function mergeWorkspacePackages(
   return byDirectory.values().toArray().sort(compareWorkspacePackages);
 }
 
+export interface WorkspaceSelection {
+  readonly packages: readonly WorkspacePackage[];
+  readonly active: ReadonlySet<string>;
+}
+
+// Selection is stable for one daemon binding. Active package manifests
+// remain analysis inputs, including dependency and package name changes.
+export function readSelectedWorkspacePackages(
+  selection: WorkspaceSelection,
+): WorkspacePackage[] {
+  return mergeWorkspacePackages(
+    selection.packages.map((package_) =>
+      selection.active.has(package_.directory)
+        ? createWorkspacePackage(path.join(package_.directory, 'package.json'))
+        : package_,
+    ),
+  );
+}
+
 export async function collectRawWorkspacePackages(
   config: ResolvedLiminaInputs,
 ): Promise<WorkspacePackage[]> {

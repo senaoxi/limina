@@ -20,6 +20,8 @@ interface StampedListing {
 }
 
 export interface DirectoryReplay {
+  // Available only to a healthy daemon generation for covered directories.
+  readonly coveredDirectory?: (directory: string) => string | undefined;
   readonly previous?: ReadonlyMap<string, StampedListing>;
   readonly current: Map<string, StampedListing>;
 }
@@ -27,6 +29,7 @@ export interface DirectoryReplay {
 export interface PackageIslandCollection {
   descriptorStamps: Map<string, string | undefined>;
   sourceCandidates: string[];
+  sourceDirectories: string[];
   boundaries: PackageScopeRegionBoundary[];
   descriptors: WorkspaceDescriptorCandidate[];
   extendedScopes: ExtendedPackageScope[];

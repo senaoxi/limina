@@ -270,7 +270,7 @@ function bindGraph({
   );
 }
 
-it('reuses a bound graph after a timestamp-only source save and detects missing notifications', async () => {
+it('reuses the last bound graph until a real edit is delivered and deduplicates timestamp-only saves', async () => {
   const fixture = await createServiceFixture();
   const { configBuffer, session, service, file } = fixture;
   const source = file('src', 'index.ts');
@@ -281,8 +281,7 @@ it('reuses a bound graph after a timestamp-only source save and detects missing 
     lastBatch: { full: 1, status: 'committed' },
   });
   const record = session.recordChange.bind(session);
-  // Suppress platform watcher delivery. The first edit supplies a real event,
-  // the second has to be found by the foreground qualification itself.
+  // Hold platform delivery until after the next foreground request.
   vi.spyOn(session, 'recordChange').mockImplementation((path, kind) => {
     if (path !== source) record(path, kind);
   });
@@ -311,15 +310,21 @@ it('reuses a bound graph after a timestamp-only source save and detects missing 
   writeFileSync(source, 'export const value: number = 2;\n');
   await bindGraph(fixture);
   expect(service.status().prewarm).toMatchObject({
-    completed: 2,
-    lastBatch: { overflow: true, full: 1 },
+    completed: 1,
+    attempts: 1,
+    pending: false,
   });
   record(source);
   await bindGraph(fixture);
-  expect(service.status().prewarm.attempts).toBe(2);
+  expect(service.status().prewarm).toMatchObject({
+    completed: 2,
+    attempts: 2,
+    pending: false,
+    lastBatch: { overflow: false, files: 1, status: 'committed' },
+  });
 });
 
-it('refreshes the importer when only an output declaration changes and keeps the artifact edge', async () => {
+it('does not watch output declarations and refreshes their artifact edges on explicit recovery', async () => {
   const fixture = await createServiceFixture({ chain: true });
   const { configBuffer, file, service, session } = fixture;
   const record = session.recordChange.bind(session);
@@ -387,7 +392,14 @@ it('refreshes the importer when only an output declaration changes and keeps the
 
   await check(first, second);
   writeFileSync(declaration, "export { value } from './second.js';");
+  const before = session.changes.version;
   record(declaration);
+  expect(session.changes.version).toBe(before);
+  expect(session.watchedDirectories()).not.toContain(
+    file('packages/b/product'),
+  );
+  // A known journal gap must still re-qualify every consumed declaration.
+  record(undefined, 'unknown');
   await check(second, first);
 });
 

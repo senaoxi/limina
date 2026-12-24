@@ -11,12 +11,13 @@ import type { IslandWalkContext } from './types';
 async function isCrossesChildPackageBoundary(
   context: IslandWalkContext,
   directory: string,
+  physical?: string,
 ): Promise<boolean> {
   return (
     context.childRoots.has(normalizeAbsolutePath(directory)) ||
     (context.canonicalChildRoots.size > 0 &&
       context.canonicalChildRoots.has(
-        normalizeAbsolutePath(await realpath(directory)),
+        physical ?? normalizeAbsolutePath(await realpath(directory)),
       ))
   );
 }
@@ -61,9 +62,16 @@ export async function walkPackageIsland(
   directory: string,
   isOwnerRoot: boolean,
 ): Promise<void> {
-  if (!isOwnerRoot && (await isCrossesChildPackageBoundary(context, directory)))
+  const previous = context.replay?.previous?.get(directory);
+  const covered = previous && context.replay?.coveredDirectory?.(directory);
+  // A listing is shared across the walk. A child package's own listing
+  // never authorizes a parent to cross its lexical or physical cut.
+  if (
+    !isOwnerRoot &&
+    (await isCrossesChildPackageBoundary(context, directory, covered))
+  )
     return;
-  const stamp = descriptorStamp(directory);
+  const stamp = covered ? previous.stamp : descriptorStamp(directory);
   context.result.descriptorStamps.set(directory, stamp);
   const read = await readDirectoryListing(directory, stamp, context.replay);
   if (read === null) return;
@@ -81,6 +89,9 @@ export async function walkPackageIsland(
     })
   )
     return;
+  // A completed listing without a package cut owns future members, even
+  // when it contains no source or config yet. Outputs are projected later.
+  context.result.sourceDirectories.push(directory);
   currentProfile()?.metric(
     read.reused
       ? 'workspace.descriptor.source-candidates-reused'

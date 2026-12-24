@@ -83,7 +83,7 @@ export class ResidentAnalysis {
   readonly #byPath = new Map<string, Set<string>>();
   readonly #workingSets = new Map<Owner, Map<string, symbol>>();
   readonly #active = new Map<Owner, WorkingSet>();
-  readonly #observe: (file: string) => void;
+  readonly #observe?: (file: string) => void;
   #generation = 0;
   #bytes = 0;
   #indexBytes = 0;
@@ -95,7 +95,7 @@ export class ResidentAnalysis {
   #hits = 0;
   #misses = 0;
   #invalidations = 0;
-  constructor(observe: (file: string) => void) {
+  constructor(observe?: (file: string) => void) {
     this.#observe = observe;
   }
   #remove(key: string, shouldKeepPaths = false): void {
@@ -161,7 +161,7 @@ export class ResidentAnalysis {
       const records = this.#byPath.get(file) ?? new Set();
       records.add(key);
       this.#byPath.set(file, records);
-      if (!isObserved) this.#observe(file);
+      if (!isObserved) this.#observe?.(file);
     }
   }
   // A preparation and its dependent projections share one working set.
@@ -364,7 +364,8 @@ export class ResidentAnalysis {
     request.work?.keys.set(key, entry.id);
     if (request.staged) {
       request.staged.set(key, entry);
-      if (paths !== existing) for (const file of paths) this.#observe(file);
+      if (paths !== existing && this.#observe)
+        for (const file of paths) this.#observe(file);
       return;
     }
     this.#install(key, entry);

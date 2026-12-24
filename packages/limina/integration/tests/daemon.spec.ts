@@ -18,6 +18,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it } from 'vitest';
 import { analysisBlockPath } from '../../src/__tests__/helpers/analysis-snapshot';
 import { removeTemporaryDirectory } from '../../src/__tests__/helpers/fixture-files';
@@ -395,6 +396,83 @@ it('checks every revision in one server, with fresh config and independent issue
     expect(profileMetric(steady, 'daemon.prepare.reused')).toBe(1);
   } finally {
     rmSync(steadyProfiles, { recursive: true, force: true });
+  }
+});
+
+it('uses one known verdict for the check exit code and saved issues until delivery in either direction', async () => {
+  const { root, file, run, status } = fixture();
+  mkdirSync(file('scripts'));
+  const helper = fileURLToPath(
+    new URL('../helpers/controlled-daemon.mjs', import.meta.url),
+  );
+  const server = fileURLToPath(
+    new URL('../../dist/daemon-process.js', import.meta.url),
+  );
+  const child = spawn(process.execPath, [helper, root, '', '', server], {
+    cwd: root,
+    env: { ...process.env, ...environment },
+    stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+  });
+  const exit = once(child, 'exit');
+  const lines = createInterface({ input: child.stdout! })[
+    Symbol.asyncIterator
+  ]();
+  const control = async (action: 'probe' | 'release') => {
+    child.stdin!.write(`${action}\n`);
+    expect((await lines.next()).value).toBe('ready');
+  };
+  const check = async (expected: number, ...flags: string[]) => {
+    const result = await runLimina({
+      cwd: root,
+      env: environment,
+      args: ['check', ...flags],
+      fixtureName: 'daemon-known-verdict',
+    });
+    const text = result.stdout + result.stderr;
+    expect(result.code, text).toBe(expected);
+    const report = JSON.parse(
+      await run('check', '--issues', '--format', 'json'),
+    );
+    expect(report.run.result).toBe(expected ? 'failed' : 'passed');
+    if (expected) {
+      expect(text).toContain('LIMINA_PROOF_UNCOVERED_SOURCE_FILE');
+      expect(report.issues).toMatchObject([
+        { code: 'LIMINA_PROOF_UNCOVERED_SOURCE_FILE' },
+      ]);
+    } else {
+      expect(text).not.toContain('LIMINA_PROOF_UNCOVERED_SOURCE_FILE');
+      expect(report.issues).toEqual([]);
+    }
+  };
+  try {
+    expect((await Promise.race([once(child, 'message'), exit]))[0]).toBe(
+      'ready',
+    );
+    await check(0);
+    await control('probe');
+    const before = await status();
+    expect(before.pid).toBe(child.pid);
+    const extra = file('scripts', 'extra.ts');
+    writeFileSync(extra, 'export const extra = 1;');
+    await check(0);
+    expect((await status()).prewarm.attempts).toBe(before.prewarm.attempts);
+    await control('release');
+    await check(1);
+    rmSync(extra);
+    await check(1);
+    await control('release');
+    await check(0);
+    writeFileSync(extra, 'export const extra = 2;');
+    await check(1, '--force');
+    expect((await status()).pid).toBe(child.pid);
+  } finally {
+    child.stdin!.end();
+    try {
+      await run('daemon', 'stop');
+    } finally {
+      if (child.exitCode === null && !child.signalCode) child.kill();
+      await exit;
+    }
   }
 });
 
@@ -986,6 +1064,76 @@ function verdictWorkspace(names = ['pkg-a', 'pkg-b']) {
 
   return { root, file };
 }
+
+it.each([false, true])(
+  'keeps package selection fixed until force or a declared lockfile changes (declared %s)',
+  async (declared) => {
+    const { root, file } = verdictWorkspace(['pkg-a']);
+    const config = {
+      source: { knip: false },
+      regions: {
+        scope: {
+          exclude: [
+            {
+              kind: 'workspace-package',
+              include: ['.'],
+              reason: 'Govern packages only.',
+            },
+          ],
+        },
+      },
+      ...(declared && { cache: { dependencies: ['./package-lock.json'] } }),
+    };
+    writeFileSync(
+      file('limina.config.mjs'),
+      `export default ${JSON.stringify(config)}`,
+    );
+    const status = async () =>
+      JSON.parse(await execute(root, ['daemon', 'status', '--json']));
+    const check = async (isMissing: boolean, shouldForce = false) => {
+      const result = await runLimina({
+        cwd: root,
+        args: shouldForce ? ['check', '--force'] : ['check'],
+        env: environment,
+        fixtureName: 'daemon-stable-members',
+      });
+      const output = result.stdout + result.stderr;
+      expect(result.code, output).toBe(isMissing ? 1 : 0);
+      if (isMissing)
+        expect(output).toContain('LIMINA_PROOF_UNCOVERED_SOURCE_FILE');
+    };
+    await check(false);
+    const before = await status();
+    mkdirSync(file('packages', 'new'));
+    writeFileSync(
+      file('packages', 'new', 'package.json'),
+      '{"name":"@verdict/new"}',
+    );
+    writeFileSync(
+      file('packages', 'new', 'extra.ts'),
+      'export const extra = 1;',
+    );
+    await check(false);
+    expect(await status()).toMatchObject({
+      pid: before.pid,
+      journal: { version: before.journal.version },
+      prewarm: { attempts: before.prewarm.attempts },
+    });
+    // A real structural change in the selected package cannot rediscover siblings.
+    writeFileSync(
+      file('packages', 'pkg-a', 'src', 'more.ts'),
+      'export const more = true;',
+    );
+    await check(false);
+    writeFileSync(
+      file('package-lock.json'),
+      '{"lockfileVersion":3,"packages":{"":{},"packages/new":{}}}',
+    );
+    await check(declared);
+    await check(true, true);
+    expect((await status()).pid).toBe(before.pid);
+  },
+);
 
 function governanceRun(
   { root, file }: ReturnType<typeof verdictWorkspace>,

@@ -142,6 +142,20 @@ export class WorkspaceRegionPathIndex {
     });
   }
 
+  // Watch events may describe a different binding at a previously cached
+  // path. The caller supplies a fresh physical projection or the retired one.
+  classifyPhysicalPath(
+    canonicalPath: string,
+    compilerPath: string = canonicalPath,
+  ): WorkspacePathClassification {
+    return classifyGovernancePath({
+      canonicalPath,
+      compilerPath: this.#state.hasOutputs ? compilerPath : undefined,
+      metrics: this.#metrics,
+      root: this.#state.root,
+    });
+  }
+
   classifyPath(filePath: string): WorkspacePathClassification {
     const normalizedFilePath = normalizeAbsolutePath(filePath);
     const cached = this.#classificationCache.get(normalizedFilePath);
@@ -149,12 +163,10 @@ export class WorkspaceRegionPathIndex {
       this.#recordClassification('hit', cached);
       return cached;
     }
-    const classification = classifyGovernancePath({
-      canonicalPath: this.#canonicalProjectedPath(normalizedFilePath),
-      compilerPath: this.#state.hasOutputs ? normalizedFilePath : undefined,
-      metrics: this.#metrics,
-      root: this.#state.root,
-    });
+    const classification = this.classifyPhysicalPath(
+      this.#canonicalProjectedPath(normalizedFilePath),
+      normalizedFilePath,
+    );
     this.#classificationCache.set(normalizedFilePath, classification);
     this.#recordClassification('miss', classification);
     return classification;

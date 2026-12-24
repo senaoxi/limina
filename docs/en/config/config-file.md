@@ -151,7 +151,7 @@ This reanalyzes the inputs. If changing an external rules file didn't update a r
 
 ::: details Which changes affect reuse?
 
-Persistent analysis works without a lockfile. Each run rediscovers configs and aggregators. Manifest identity, modification and change times, and package boundaries can invalidate the associated projects. Limina also tracks local type directories and the manifests and links of installed type packages. Where the impact can be determined, ordinary TypeScript projects can reanalyze just the affected entries. A checker can still load the unchanged files they use.
+Persistent analysis works without a lockfile. An independent run rediscovers configs and aggregators. The daemon uses its latest complete analysis and acts on delivered changes. Manifest identity, modification and change times, and package boundaries can invalidate the associated projects. Limina also tracks local type directories and the manifests and links of installed type packages. Where the impact can be determined, ordinary TypeScript projects can reanalyze just the affected entries. A checker can still load the unchanged files they use.
 
 For previously observed source whose path still refers to the same file, Limina can reuse the content identity when the modification time is no later than the last saved analysis. Edits that preserve or roll back timestamps may escape that content check. That's when `--force` is useful.
 
@@ -198,6 +198,12 @@ Once you use this config, a few details matter for the next check.
 - When the modification time changes, Limina recomputes the content hash. Touching a file without changing its contents can still allow reuse. Changed contents invalidate the analysis even if the returned config is unchanged. If an edit restored the original timestamp, run `pnpm exec limina check --force` to avoid reusing an old hash.
 
 If a script generates `rules.json`, let it finish before starting Limina. After evaluating the config, Limina records file contents and checks again before using the analysis and saving the cache. A change in contents or file bindings during those checks stops the command. Completed checker runs and writes are not replayed. This mechanism cannot catch every change between the config's own read and registration of the dependency.
+
+### When should I list a lockfile?
+
+During a daemon session, installing dependencies or adding a package under a workspace glob does not by itself guarantee a refresh. Limina does not subscribe to `node_modules`, watch for future members or look for a lockfile in a parent workspace to invalidate analysis. This is separate from identifying the package manager when the workspace is first selected.
+
+If the Limina config sits beside the pnpm workspace files, you can opt in to both signals with `cache: { dependencies: ['./pnpm-lock.yaml', './pnpm-workspace.yaml'] }`. A change to either file's effective version makes the next invocation rebind the configuration and discover members again. Use the actual relative paths for a nested config. A new package can match an existing glob without changing either file. In that case run `pnpm exec limina check --force`. This refreshes Limina's analysis and leaves each Checker's own incremental cache under its control.
 
 ### Which external files should I list myself?
 

@@ -25,6 +25,7 @@ function createIslandResult(): PackageIslandCollection {
     extendedScopes: [],
     descriptorStamps: new Map(),
     sourceCandidates: [],
+    sourceDirectories: [],
     workspaceBoundaries: [],
   };
 }

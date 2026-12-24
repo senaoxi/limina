@@ -367,15 +367,16 @@ export async function dispatch(options: {
       const bound = await client.bindWorkspace({
         deferPreparationFailure:
           command.name === 'check' || command.name === 'source',
-        analysis: requiresGraph
-          ? {
-              force: session.force,
-              profile: session.profile,
-              subscriptionCapabilities:
-                capabilities?.capabilities ??
-                commandCapabilitiesForPrepare(command),
-            }
-          : undefined,
+        analysis:
+          requiresGraph || session.force
+            ? {
+                force: session.force,
+                profile: session.profile,
+                subscriptionCapabilities:
+                  capabilities?.capabilities ??
+                  commandCapabilitiesForPrepare(command),
+              }
+            : undefined,
         config: data,
         configHash: transfer.configHash,
         regions: config.regions,

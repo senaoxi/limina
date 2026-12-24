@@ -9,6 +9,7 @@ export {
   classifyPathWithinContext,
   isPathInsideValidatedPackage,
 } from './validated/path-index';
+export { bindWorkspaceSelection } from './validated/source-inventory';
 export type {
   ReadableWorkspaceTsconfigCandidate,
   ValidatedWorkspaceContext,
@@ -20,3 +21,7 @@ export type {
   WorkspacePathClassification,
   WorkspaceTsconfigOutputRootRead,
 } from './validated/types';
+export {
+  WorkspaceWatchScope,
+  isIgnoredWatchPath,
+} from './validated/watch-scope';

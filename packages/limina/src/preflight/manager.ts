@@ -594,10 +594,10 @@ export class LiminaPreflightManager {
           analysisCache,
           producerHandoff: options.producerHandoff?.providerHandoff,
           subscriptionPlan: this.#subscriptionPlan,
-          workspace:
-            options.producerHandoff?.workspaceHandoff === undefined
-              ? undefined
-              : { handoff: options.producerHandoff.workspaceHandoff },
+          workspace: {
+            handoff: options.producerHandoff?.workspaceHandoff,
+            selection: this.#initialOptions.workspaceSelection,
+          },
         },
       ),
     );

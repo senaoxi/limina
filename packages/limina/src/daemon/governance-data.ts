@@ -74,13 +74,6 @@ const ignoredStampDirectories = new Set([
   '.tsbuild',
   'node_modules',
 ]);
-const lockfileNames = [
-  'pnpm-lock.yaml',
-  'package-lock.json',
-  'yarn.lock',
-  'bun.lock',
-  'bun.lockb',
-] as const;
 
 export interface CachedSourceProjectFacts {
   readonly digest: string;
@@ -403,6 +396,7 @@ export async function buildProofCoverageEntry(options: {
 }
 
 export interface SourceDirectory {
+  loaded: number;
   readonly manifest: SourceProjectsManifestData;
   readonly byTarget: ReadonlyMap<string, SourceProjectManifestEntry>;
 }
@@ -560,7 +554,7 @@ export async function buildSourceDirectory(options: {
     projects: byTarget.values().toArray(),
   };
   return {
-    directory: { manifest, byTarget },
+    directory: { manifest, byTarget, loaded: 0 },
     preparation: {
       snapshot,
       entries,
@@ -586,21 +580,13 @@ export async function collectSourceRows(options: {
   readonly snapshotFacts: SnapshotFacts;
   readonly snapshotId: string;
   readonly signal: AbortSignal;
-  readonly root: string;
 }): Promise<{
   rows: Map<string, CachedSourceProjectFacts>;
   metrics: FactMetrics;
   observed: Set<string>;
 }> {
-  const {
-    preparation,
-    targetPaths,
-    cache,
-    snapshotFacts,
-    snapshotId,
-    signal,
-    root,
-  } = options;
+  const { preparation, targetPaths, cache, snapshotFacts, snapshotId, signal } =
+    options;
   const { snapshot, entries, inputs } = preparation;
   const known = new Map<string, string>();
   for (const path of targetPaths) {
@@ -650,7 +636,7 @@ export async function collectSourceRows(options: {
   return {
     rows,
     metrics: live.manifest.metrics,
-    observed: addObservedParentDirectories(observed, root),
+    observed,
   };
 }
 
@@ -752,11 +738,6 @@ export async function buildSourceKnipPlanEntry(options: {
     addFilteredPath(
       observed,
       path.join(workspacePackage.directory, 'package.json'),
-    );
-  for (const lockfile of lockfileNames)
-    addFilteredPath(
-      observed,
-      path.join(workspaceContext.workspaceRootDir, lockfile),
     );
 
   return {

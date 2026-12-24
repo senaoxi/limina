@@ -52,6 +52,7 @@ async function collectWorkspaceIslands(options: {
       owner.directory,
       islands[index]!,
     ]),
+    options.replay,
   );
   return {
     boundaries: [

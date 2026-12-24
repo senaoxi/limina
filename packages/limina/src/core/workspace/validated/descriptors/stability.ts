@@ -54,12 +54,15 @@ function indexRoots(roots: Iterable<string>): RootsByPath {
 function isDescriptorInsideRoots(
   roots: RootsByPath,
   target: string,
-  exemptRoot?: string,
+  candidate?: WorkspaceDescriptorCandidate,
 ): boolean {
-  // Keep the original spellings for the exact package-root exemption. The
-  // shared predicate also decides drive roots and drive-like POSIX filenames.
+  // A package cut only hides descriptors of its own island. A deeper
+  // activation has its own configs and output roots. Outputs, in contrast,
+  // apply across all islands and have no candidate exemption.
   const isContainingRoot = (root: string) =>
-    root !== exemptRoot && isInsideOrEqual(root, target);
+    root !== candidate?.rootDir &&
+    isInsideOrEqual(root, target) &&
+    (!candidate || isInsideOrEqual(candidate.ownerDirectory, root));
   const normalized = containmentKey(target);
   if (driveRoot.test(normalized)) {
     return roots.values().some((group) => group.some(isContainingRoot));
@@ -106,8 +109,7 @@ function classifyVisibleDescriptors(options: {
       .map((boundary) => boundary.rootDir),
   );
   return options.candidates.filter(
-    (candidate) =>
-      !isDescriptorInsideRoots(roots, candidate.path, candidate.rootDir),
+    (candidate) => !isDescriptorInsideRoots(roots, candidate.path, candidate),
   );
 }
 

@@ -57,6 +57,7 @@ export function resolveProviders(options: {
         {
           analysisCache: options.analysisCache,
           subscriptionPlan: options.managerOptions.subscriptionPlan,
+          workspace: { selection: options.managerOptions.workspaceSelection },
         },
       )
     : options.managerOptions.providers;

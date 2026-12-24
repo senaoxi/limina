@@ -5,7 +5,10 @@ import { LiminaStructuredError } from '../../../../check-reporting/errors';
 import type { LiminaCheckIssue } from '../../../../check-reporting/snapshot';
 import { createWorkspaceIssue, displayWorkspacePath } from '../shared';
 import type { WorkspaceTsconfigOutputRootRead } from '../types';
-import { validateOutputRoot } from './validation';
+import {
+  createOutputRootValidator,
+  type OutputRootValidator,
+} from './validation';
 
 export interface PackageOutputDeclarations {
   declaredPackageOutputs: Map<string, string>;
@@ -13,7 +16,7 @@ export interface PackageOutputDeclarations {
 }
 
 interface OutputCollectionState extends PackageOutputDeclarations {
-  activatedPackageRoots: readonly string[];
+  validate: OutputRootValidator;
   config: ResolvedLiminaInputs;
   issues: LiminaCheckIssue[];
 }
@@ -51,12 +54,10 @@ async function collectRelativePackageOutput(options: {
   const outputRoot = normalizeAbsolutePath(
     path.resolve(options.state.config.rootDir, options.outDir),
   );
-  const issue = await validateOutputRoot({
-    activatedPackageRoots: options.state.activatedPackageRoots,
-    config: options.state.config,
-    declaredAt: configContextPath(options.state.config),
+  const issue = await options.state.validate(
+    configContextPath(options.state.config),
     outputRoot,
-  });
+  );
   if (issue !== null) {
     options.state.issues.push({
       ...issue,
@@ -110,7 +111,11 @@ export async function collectPackageOutputDeclarations(options: {
   config: ResolvedLiminaInputs;
 }): Promise<PackageOutputDeclarations> {
   const state: OutputCollectionState = {
-    ...options,
+    config: options.config,
+    validate: createOutputRootValidator(
+      options.config,
+      options.activatedPackageRoots,
+    ),
     declaredPackageOutputs: new Map(),
     issues: [],
     packageOutputs: new Set(),
@@ -129,7 +134,7 @@ type DeclaredOutput = Exclude<
 
 async function validateSourceOutput(
   config: ResolvedLiminaInputs,
-  activatedPackageRoots: readonly string[],
+  validate: OutputRootValidator,
   file: string,
   output: DeclaredOutput,
 ): Promise<string | LiminaCheckIssue> {
@@ -144,12 +149,7 @@ async function validateSourceOutput(
       title: 'Workspace output root is structurally unsafe',
     });
   }
-  const issue = await validateOutputRoot({
-    activatedPackageRoots,
-    config,
-    declaredAt: file,
-    outputRoot: output.outputRoot,
-  });
+  const issue = await validate(file, output.outputRoot);
   return issue ?? output.outputRoot;
 }
 
@@ -165,6 +165,7 @@ export function createSourceOutputValidator(
   issues: LiminaCheckIssue[];
 }> {
   const checked = new Map<string, string | LiminaCheckIssue>();
+  const validate = createOutputRootValidator(config, activatedPackageRoots);
   return async (declarations) => {
     const issues: LiminaCheckIssue[] = [];
     const explicitOutputs = new Map<string, string>();
@@ -172,12 +173,7 @@ export function createSourceOutputValidator(
       if (output.kind === 'absent') continue;
       let result = checked.get(file);
       if (result === undefined) {
-        result = await validateSourceOutput(
-          config,
-          activatedPackageRoots,
-          file,
-          output,
-        );
+        result = await validateSourceOutput(config, validate, file, output);
         checked.set(file, result);
       }
       if (typeof result === 'string') explicitOutputs.set(file, result);
