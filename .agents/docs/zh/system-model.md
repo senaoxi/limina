@@ -31,7 +31,11 @@ Source config 是唯一执行归属单位。嵌套 solution 的 DFS 收集所有
 
 <a id="dot-segments"></a>
 
-[区域发现](../../../packages/limina/src/core/workspace/validated/descriptors/tsconfig-discovery.ts)保留点目录内的包和工作区结构边界。[正向发现模式](../../../packages/limina/src/core/discovery-patterns.ts)要求每个隐藏路径段的首字符都由字面量点匹配，允许前置 `*` 匹配空串。隐藏配置只有被具名规则有效选中，或从仍可见的入口经声明的引用路径到达，才可以声明输出。每轮扣除输出根后都要重新计算可达性，避免失效引用继续遮蔽源码。解决方案角色和引用合法性仍由图解析器校验。[工作区测试](../../../packages/limina/src/__tests__/workspace-validation.spec.ts)覆盖输出和引用规则。
+[区域发现](../../../packages/limina/src/core/workspace/validated/descriptors/tsconfig-discovery.ts)保留点目录内的包和工作区结构边界。[正向发现模式](../../../packages/limina/src/core/discovery-patterns.ts)要求每个隐藏路径段的首字符都由字面量点匹配，允许前置 `*` 匹配空串。自动发现跳过隐藏入口，具名检查器或可达的解决方案仍可选中它们。
+
+[工作区校验](../../../packages/limina/src/core/workspace/validated/create.ts)从实际选中的自动入口和具名入口出发。只有显式声明 `references` 且没有直接源码根文件的默认 `tsconfig.json` 才能作为解决方案继续纳入成员。源码项目中的普通引用、`extends` 加载和磁盘上的候选配置都不授予这种权限。只有实际纳入的 Source Config 能通过 `liminaOptions.outputs` 声明输出目录。包的 `entries[].outDir` 独立生效。仅有原生 `compilerOptions.outDir` 不构成 Limina 输出声明。
+
+每次输出根发生变化，都要从候选集[重新计算可见性](../../../packages/limina/src/core/workspace/validated/descriptors/stability.ts)和可达性。通往产物项目的最后一条路径消失后，它的声明不能继续遮蔽文件。项目遮蔽自身配置等循环必须报错。[工作区测试](../../../packages/limina/src/__tests__/workspace-validation.spec.ts)覆盖输出和引用规则。
 
 检查器入口选择与 leaf 可达性是两件事。`checker.include` 选择默认 `tsconfig.json` 入口；命名终端配置通过其有效 references 闭包进入。嵌套 solution 同样要求默认文件名。直接选择命名 leaf 不能修复缺失的提供者引用。[CLI 选择测试](../../../packages/limina/integration/tests/named-leaf-selection.spec.ts)覆盖直接选择器拒绝、默认嵌套/直接引用成功，以及命名中间 solution 拒绝。
 
@@ -102,7 +106,7 @@ Knip 公开契约用 `source.knip.root` 配置已经激活的治理根包，用 
 
 中小型项目的开发者和编程智能体需要低成本地反复运行检查。[持久化缓存复用](./semantics.md#持久化-importer-有效性)借鉴 TypeScript 增量构建的取舍，优先使用足以支撑当前判断且获取成本低的证据。为少见场景增加每次运行都要承担的工作前，先衡量常见项目的开销，并指出缺少这项检查会导致哪种误判。把额外检查限定在受影响的输入上。
 
-[WorkspaceRegionPathIndex](../../../packages/limina/src/core/workspace/validated/path-index.ts) 只消费最终 `ValidatedWorkspaceContext`。validation 负责确认 activated package identities、stable boundaries 与 source configs；[索引构建器](../../../packages/limina/src/core/workspace/validated/path-index-build.ts) 不重新扫描 manifest/workspace、不重新解释 exclusions 或 extended scopes。否则一次查询就可能重新赋予 validation 已经排除的 authority。
+[WorkspaceRegionPathIndex](../../../packages/limina/src/core/workspace/validated/path-index.ts) 只消费最终 `ValidatedWorkspaceContext`。校验阶段确定激活包身份、稳定边界、源码配置和输出根；[索引构建器](../../../packages/limina/src/core/workspace/validated/path-index-build.ts) 不重新扫描 manifest/workspace、不重新解释 exclusions 或 extended scopes。否则一次查询就可能重新赋予 validation 已经排除的 authority。
 
 运行时 activated-package 与 boundary authority 只能来自这层 trie-backed index，直接查询或通过 [WorkspaceLookupIndex](../../../packages/limina/src/core/workspace/lookup/workspace-index.ts)。它的 package/owner lookup 只选择 classification 返回的精确目录，不回退到最近的 containing package 或 owner。即使文件物理上仍位于 activated 祖先下，boundary 结果也必须保持 null ownership。内部 export 不得以兼容 alias 保留 package-array 或 owner-array classifier。
 
@@ -110,11 +114,13 @@ Knip 公开契约用 `source.knip.root` 配置已经激活的治理根包，用 
 
 [Governance trie](../../../packages/limina/src/core/workspace/validated/governance-trie.ts) 将 canonical package roots 编成 activation，将 stable boundary roots 按原 lexical owner attribution 编成 owner-scoped cuts。virtual root 保留 absolute root/drive，因而 config root 外的 activated package 也可以命中。DFS 先选 activation，再应用 cuts，将有效 owner 与具体 boundary 直接保存在节点上；查询沿完整 path segments 取最长匹配，不需要为源码目录或每个 node_modules 建节点。
 
+同一份路径分类单独记录命中的输出根。其所有后代都禁止[直接归属源码项目](../../../packages/limina/src/core/build-graph/source-package-scope.ts)，即使更深层的包能重新取得包归属。保留包身份和输出声明来源，供导入解析与诊断使用。清空包归属会把合法的产物导入误报为越界。
+
 例如 A activation → B cut(A) → C activation → D cut(C)，四个子树分别得到 A、boundary B、C、boundary D。DFS 仍保留最近 activated identity 的归因：如果 B 后还有更深的 cut(A)，诊断必须返回更深 boundary，不能因 B 已将有效 owner 置空而漏掉它。沿分支保存并回退 owner cuts 也覆盖 symlink 把某 cut 的 canonical root 投影到 owner activation 上方的情况。归因身份不等于当前治理权限；boundary 仍使该 owner 的分类返回 null。
 
 节点只保存一个路径段；只有多个 child 才分配 Map，单 child 直接连接，owner/boundary 内联保存。这样减少稀疏链的保留对象，而不引入 radix compression 或另一套查询后端。activation/cut 事件表与 DFS 归因栈仅在构建期存在。200–300 包、少量边界、较深源码目录是性能评估的代表模型；密集边界仍需独立压力检查，不能用访问次数或其中一个样本概括所有运行成本。
 
-lexical exact cache 仍位于 canonicalization 之前；未命中才使用原 canonicalProjectedPathSync 和 instance canonical cache。source config 继续独立保存 canonical Set，并先要求文件位于 activated region；trie 不参与 importer 的 lexical matching。`workspace-path-trie-segment-visit` 计量尝试的段查找（含第一个缺失段），不再以 ancestor visit 命名。公开 classification 字段、具体 boundary 对象和负结果缓存保持不变。
+lexical exact cache 仍位于 canonicalization 之前；未命中才使用原 canonicalProjectedPathSync 和 instance canonical cache。source config 继续独立保存 canonical Set，并先要求文件位于 activated region；trie 不参与 importer 的 lexical matching。`workspace-path-trie-segment-visit` 计量尝试的段查找（含第一个缺失段），不再以 ancestor visit 命名。缓存保留具体边界对象和负查询结果。
 
 其他 path algorithm 各有独立职责：builder 在发布 trie 前归因 boundary cuts；candidate glob ignores 先剪枝枚举，再由 index 最终检查 membership；importer matching 保留 lexical 语义；project ownership 与已知 package 的 artifact/config grouping 仍是局部关系。[Package-scope lookup](../../../packages/limina/src/core/workspace/lookup/package-scope.ts) 先从 trie 获得 activated package，再搜索 manifest。在向上遍历祖先前，它利用查询路径和已选包根的 canonical path，将查询转换到该包保留的 lexical directory 下。因此，搜索路径与停止根使用同一种路径写法，即使 alias 直接指向包内子目录，或查询带有尚不存在的尾部路径，也能成立。无名称的 activated root 会让 named-scope lookup 返回 null，不能借用包外祖先的名称。返回的 manifest 路径保留 exact package-path map 使用的包身份。这一转换发生在 trie 准入之后，不会选择另一个 owner；未激活的路径仍被拒绝，独立的 node_modules lookup 保留 lexical search。[Package-scope guards](../../../packages/limina/src/__tests__/workspace-package-scope.spec.ts) 覆盖 alias 双向查询、查询与缓存顺序、nested scopes、boundary 拒绝及 resolved-target facade。
 
@@ -231,7 +237,7 @@ executor 区分 passed、failed、disabled、blocked、skipped 等 task outcome�
 
 发布端检查只覆盖配置的输出 entries。Limina 负责 manifest 声明一致性（包括本地协议和混合 exports 根键）；可选 publint 负责 packed target 存在性及发布质量；可选 ATTW 负责 runtime/type 兼容性；boundary 与 release 保留既有契约。禁用或无法使用 publint 时，目标存在性未检查。所有这些检查均不从工作区使用情况推断公开 API 设计，package checks 也不扩展 ATTW entrypoints。这一划分界定各项检查的职责边界，不表示覆盖所有可能的声明或类型缺陷。
 
-导出的依赖边优先依据实际源码归属，而不是目录拼写。只有位于工作区已验证输出根内的目标才归为 artifact 边；这些根与工作区路径索引使用相同的规范路径。导出器不把 `dist` 视为证据，也不从产物归因推断 compiler relation。[图投影测试](../../../packages/limina/src/__tests__/dependency-graph.spec.ts) 覆盖自定义/嵌套输出、`dist` 内源码、未声明的输出候选项以及三个视图。
+导入已校验输出根下的文件仍可形成 `artifact` 边。导出器使用与工作区查询相同的规范路径。未声明为输出的 `dist` 目录可以存放普通源码。仅凭产物归属不能推断编译器关系。[图投影测试](../../../packages/limina/src/__tests__/dependency-graph.spec.ts) 覆盖自定义/嵌套输出、`dist` 内源码、未声明的输出候选项以及三个视图。
 
 Release 内容策略按 importer/dependency 边求值。[依赖遍历](../../../packages/limina/src/package-check/release/workspace/dependencies.ts)只用包级访问记录限制递归；原始 registry metadata 可以复用，但前一个 importer 的 baseline/ignore 结论不能授权另一条边。[策略回归测试](../../../packages/limina/src/__tests__/release-workspace-policy.spec.ts)覆盖菱形、顺序反转、直接与传递依赖重叠及环。
 

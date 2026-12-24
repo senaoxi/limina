@@ -11,7 +11,8 @@ export interface MigrationPlanningState {
   discoveryInputs: Map<string, string>;
   targets: Map<string, MigrationTarget>;
   objects: Map<string, JsonObject>;
-  isolated: Map<string, string>;
+  failedInputs: Map<string, string>;
+  referencedBy: Map<string, Set<string>>;
   blockedTargets: Set<string>;
   createdConfigs: Map<string, { fromConfigPath: string }>;
   records: MigrationRecord[];
@@ -20,17 +21,17 @@ export interface MigrationPlanningState {
 
 export function createPlanningState(
   config: ResolvedLiminaInputs,
-  paths: string[],
 ): MigrationPlanningState {
   return {
     config,
     candidateConfig: config,
-    paths,
+    paths: [],
     snapshot: new Map(),
     discoveryInputs: new Map(),
     targets: new Map(),
     objects: new Map(),
-    isolated: new Map(),
+    failedInputs: new Map(),
+    referencedBy: new Map(),
     blockedTargets: new Set(),
     createdConfigs: new Map(),
     records: [],

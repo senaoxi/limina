@@ -1,6 +1,5 @@
 import { MigrationLogger } from 'limina/internal/logger';
 import path from 'pathe';
-import type { MigrationRecord } from './declarations';
 import type { FrozenMigrationPlan } from './planner';
 import type { RunMigrationOptions } from './types';
 
@@ -9,6 +8,7 @@ const blockingKinds = new Set([
   'normalization-blocked',
   'ambiguous-input',
   'exclusions-not-persisted',
+  'isolation-blocked',
 ]);
 
 function summarizeWritePlan(plan: FrozenMigrationPlan) {
@@ -16,7 +16,6 @@ function summarizeWritePlan(plan: FrozenMigrationPlan) {
   const isolated = new Set<string>();
   const blocked = new Set<string>();
   const unavailableSources = new Set<string>();
-  let firstBlocker: MigrationRecord | undefined;
   for (const record of plan.records) {
     const { configPath, kind } = record;
     if (kind === 'exclusions-planned') {
@@ -26,7 +25,6 @@ function summarizeWritePlan(plan: FrozenMigrationPlan) {
       unavailableSources.add(configPath);
     } else if (blockingKinds.has(kind)) {
       blocked.add(configPath);
-      firstBlocker ??= record;
       if (kind !== 'exclusions-not-persisted')
         unavailableSources.add(configPath);
     }
@@ -60,7 +58,6 @@ function summarizeWritePlan(plan: FrozenMigrationPlan) {
     ),
     blocked: blocked.size,
     isolated: isolated.size,
-    firstBlocker,
   };
 }
 
@@ -87,11 +84,17 @@ export function showWritePlan(
     ...previewNotice(options.dryRun),
   ];
   writePlanOutput(options, `${lines.join('\n')}\n`);
-  const blocker = summary.firstBlocker;
-  if (blocker && options.dryRun)
-    showWriteDecisions(options, [
-      `blocked: ${path.relative(rootDirectory, blocker.configPath)} — ${blocker.message ?? blocker.kind}`,
-    ]);
+  const decisions = plan.records.flatMap((record) => {
+    const file = path.relative(rootDirectory, record.configPath);
+    if (record.kind === 'isolated')
+      return [
+        `regions.checkers.auto.exclude += ${JSON.stringify(record.details)} — ${file}: ${record.message}`,
+      ];
+    return blockingKinds.has(record.kind)
+      ? [`blocked: ${file} — ${record.message}`]
+      : [];
+  });
+  showWriteDecisions(options, decisions);
 }
 function writePlanOutput(options: RunMigrationOptions, output: string): void {
   if (options.flow) options.flow.writeOutput(output);

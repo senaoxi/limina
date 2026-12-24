@@ -102,6 +102,46 @@ it('restores clean proof phase counts and rechecks uncovered files', async () =>
   });
 });
 
+it('rechecks output coverage when a solution drops and restores the only producer entry', async () => {
+  await withTemporaryDirectory('limina-proof-outputs-', async (root) => {
+    const file = createFixturePathResolver(root);
+    const solution = (hasProducer: boolean) =>
+      stringifyConfig({
+        files: [],
+        references: [
+          { path: './tsconfig.app.json' },
+          ...(hasProducer ? [{ path: './producer' }] : []),
+        ],
+      });
+    await createProject(root);
+    await writeFiles(root, {
+      'limina.config.mjs':
+        "export default { regions: { checkers: { auto: { exclude: ['producer/tsconfig.json'] } } } };\n",
+      'tsconfig.json': solution(true),
+      'tsconfig.app.json': stringifyConfig(project),
+      'producer/tsconfig.json': stringifyConfig({
+        ...project,
+        liminaOptions: { outputs: { outDir: '../product' } },
+      }),
+      'producer/src/index.ts': 'export const value = 1;\n',
+      'product/free.ts': 'export const free = 1;\n',
+    });
+    expect(await runProof(root)).toMatchObject({ passed: true, hit: 0 });
+    expect(await runProof(root)).toMatchObject({ passed: true, hit: 1 });
+
+    await writeFiles(root, { 'tsconfig.json': solution(false) });
+    const dropped = await runProof(root);
+    expect(dropped).toMatchObject({ passed: false, hit: 0 });
+    expect(dropped.findings.map((finding) => finding.filePath)).toEqual([
+      file('producer/src/index.ts'),
+      file('product/free.ts'),
+    ]);
+
+    await writeFiles(root, { 'tsconfig.json': solution(true) });
+    expect(await runProof(root)).toMatchObject({ passed: true, findings: [] });
+  });
+});
+
 it('invalidates coverage evidence if an inherited config changes after qualification', async () => {
   await withTemporaryDirectory('limina-proof-extends-', async (root) => {
     await createProject(root);

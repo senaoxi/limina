@@ -4,7 +4,7 @@ import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import { currentProfile } from '../../../application/analysis/observability';
-import { observeAsyncWork, observeWork } from '../../analysis-profile';
+import { observeAsyncWork } from '../../analysis-profile';
 import type { WorkspacePackage } from '../actions';
 import type { ExtendedPackageScope, WorkspaceRegionBoundary } from '../regions';
 import { collectPackageIslands } from './descriptors/island';
@@ -13,12 +13,11 @@ import type { DirectoryReplay } from './descriptors/types';
 import {
   applyWorkspacePackageExclusions,
   compileExclusionRules,
-  excludeTsconfigDescriptors,
   validatePackageScopeExclusions,
   validateWorkspacePackageExclusions,
 } from './exclusions';
 import { createValidatedOutputAuthorities } from './outputs/authorities';
-import { collectOutputDeclarations } from './outputs/collection';
+import { collectPackageOutputDeclarations } from './outputs/collection';
 import {
   assertNoSameRootOverlap,
   collectPackageIdentities,
@@ -212,30 +211,22 @@ export async function collectValidatedWorkspaceContextFromSnapshot(options: {
   const { islands, packageIdentities, packages, activatedPackageRoots, rules } =
     options.inputSnapshot;
   const governanceRoot = options.config.governanceRoot;
-  const universe = excludeTsconfigDescriptors({
+  const universe = appendVirtualTsconfigDescriptors({
+    candidates: islands.universe,
     config: options.config,
-    candidates: appendVirtualTsconfigDescriptors({
-      candidates: islands.universe,
-      config: options.config,
-    }),
   });
-  const declarations = await collectOutputDeclarations({
+  const declarations = await collectPackageOutputDeclarations({
     activatedPackageRoots,
     config: options.config,
-    universe,
   });
-  const packageBoundaries = islands.boundaries.filter(
-    (boundary) => boundary.kind === 'package-scope',
-  );
-  const stable = observeWork(
+  const stable = await observeAsyncWork(
     currentProfile(),
     'workspace-region-projection',
     () =>
       resolveStableDescriptors({
-        selectDescriptors: declarations.selectDescriptors,
+        activatedPackageRoots,
+        boundaries: islands.boundaries,
         config: options.config,
-        explicitOutputs: declarations.explicitOutputs,
-        packageBoundaries,
         packageOutputs: declarations.packageOutputs,
         universe,
       }),
@@ -255,8 +246,10 @@ export async function collectValidatedWorkspaceContextFromSnapshot(options: {
   const authorities = await createValidatedOutputAuthorities({
     activatedPackageRoots,
     config: options.config,
-    declarations,
-    stableSourceConfigPaths: new Set(sourceConfigPaths),
+    declarations: new Map([
+      ...declarations.declaredPackageOutputs,
+      ...stable.explicitOutputs,
+    ]),
   });
   return {
     boundaries: filterStableBoundaries({

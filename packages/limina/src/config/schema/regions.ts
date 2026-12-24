@@ -10,11 +10,7 @@ import {
 
 const regionScopeKeys = new Set(['exclude', 'extendNestedPackageScopes']);
 const regionEntryKeys = new Set(['include', 'kind', 'reason']);
-const regionExcludeKinds = [
-  'workspace-package',
-  'package-scope',
-  'tsconfig',
-] as const;
+const regionExcludeKinds = ['workspace-package', 'package-scope'] as const;
 type RegionExcludeKind = (typeof regionExcludeKinds)[number];
 
 function isRegionExcludeKind(value: unknown): value is RegionExcludeKind {
@@ -113,7 +109,6 @@ function validateRegionEntry(options: {
   };
   validateRegionKind(entryOptions);
   validateRegionIncludes(entryOptions);
-  validateExactTsconfigSelectors(entryOptions);
   validateRegionReason(entryOptions);
 }
 
@@ -176,37 +171,4 @@ export function validateRegionScopeConfig(
   });
   validateNestedPackageScopeFlag(value.extendNestedPackageScopes, context);
   validateRegionExclusions(value.exclude, context);
-}
-
-function isInvalidExactTsconfigPath(value: unknown): boolean {
-  return (
-    typeof value === 'string' &&
-    (/[*?{}]/u.test(value) ||
-      !/(?:^|[\\/])tsconfig(?:\.[^.\\/]+)*\.json$/u.test(value))
-  );
-}
-function validateExactTsconfigSelectors(options: {
-  ctx: ConfigValidationContext;
-  path: PropertyKey[];
-  value: Record<string, unknown>;
-}): void {
-  if (
-    options.value.kind !== 'tsconfig' ||
-    !Array.isArray(options.value.include)
-  )
-    return;
-  addExactSelectorIssues(options, options.value.include);
-}
-function addExactSelectorIssues(
-  options: { ctx: ConfigValidationContext; path: PropertyKey[] },
-  values: unknown[],
-): void {
-  for (const [index, value] of values.entries()) {
-    if (isInvalidExactTsconfigPath(value))
-      addConfigIssue(
-        options.ctx,
-        [...options.path, 'include', index],
-        'tsconfig exclusions require exact tsconfig.json or tsconfig.*.json file paths, not directory or glob selectors.',
-      );
-  }
 }

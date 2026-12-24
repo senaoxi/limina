@@ -1,45 +1,10 @@
-import { getActiveCheckers, type ResolvedLiminaInputs } from '#config/runner';
+import type { ResolvedLiminaInputs } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
 import {
-  createAutoEntrySelectionOptions,
-  createCheckerEntrySelectionOptions,
-  resolveCheckerEntrySelection,
+  assertValidEntryPaths,
+  selectWorkspaceEntries,
 } from '../checkers/entry-selection';
 import type { ResolvedCheckerEntrySelection } from './types';
-
-async function collectNamedSelections(options: {
-  config: ResolvedLiminaInputs;
-  sourceConfigPaths: readonly string[];
-}): Promise<ResolvedCheckerEntrySelection[]> {
-  return Promise.all(
-    getActiveCheckers(options.config).map(async (checker) => ({
-      checker,
-      selection: await resolveCheckerEntrySelection(
-        {
-          config: options.config,
-          sourceConfigPaths: options.sourceConfigPaths,
-        },
-        createCheckerEntrySelectionOptions(checker),
-      ),
-    })),
-  );
-}
-
-async function collectAutoEntryPaths(options: {
-  config: ResolvedLiminaInputs;
-  sourceConfigPaths: readonly string[];
-  packageRootForPath?: (configPath: string) => string | undefined;
-}): Promise<string[]> {
-  const selection = await resolveCheckerEntrySelection(
-    {
-      config: options.config,
-      sourceConfigPaths: options.sourceConfigPaths,
-      packageRootForPath: options.packageRootForPath,
-    },
-    createAutoEntrySelectionOptions(options.config),
-  );
-  return selection.effectiveEntryPaths;
-}
 
 function collectActiveEntryPaths(options: {
   autoEntryPaths: readonly string[];
@@ -63,12 +28,18 @@ export async function resolveOwnershipEntries(options: {
   namedSelections: ResolvedCheckerEntrySelection[];
   activeEntryPaths: string[];
 }> {
-  const namedSelections = await collectNamedSelections(options);
-  const autoEntryPaths = await collectAutoEntryPaths(options);
+  const { namedSelections, autoSelection } = selectWorkspaceEntries(options);
+  for (const { checker, selection } of namedSelections) {
+    assertValidEntryPaths({
+      checkerName: checker.name,
+      entryPaths: selection.includedEntryPaths,
+      rootDir: options.config.rootDir,
+    });
+  }
   return {
     namedSelections,
     activeEntryPaths: collectActiveEntryPaths({
-      autoEntryPaths,
+      autoEntryPaths: autoSelection.effectiveEntryPaths,
       namedSelections,
     }),
   };

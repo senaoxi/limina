@@ -15,7 +15,8 @@ If you only have a task name, [open the details for this run](./built-in-tasks.m
 | A component was missed or you only have a compiler exit code           | [Framework dependencies](#framework) and [compiler diagnostics](#checker-build-diagnostics)                                   |
 | JSON imports report `TS6307`                                           | [How to include JSON explicitly](#json)                                                                                       |
 | pnpm refuses to install at the root                                    | [Whether to install in the workspace root](#pnpm-root)                                                                        |
-| An error mentions `regions.scope.exclude`                              | [Which directory or config the rule matched](#regions)                                                                        |
+| A source project selects a file in an output directory                 | [How to separate source from output](#output-directory)                                                                       |
+| An error mentions `regions.scope.exclude`                              | [Which package directory the rule matched](#regions)                                                                          |
 
 ## Why do I see an old report after editing a file?
 
@@ -117,11 +118,18 @@ For this example, add the JSON to the source `tsconfig`'s `include`, retaining t
 
 JSON is outside the fixed Proof inventory. Once the compiler inputs are correct, rerun `pnpm exec limina check`. Directly included JSON files must still respect package scope and any enabled ancestor entry constraint.
 
-## Errors excluding a package or config {#regions}
+## A project selects a file in an output directory {#output-directory}
+
+Look for `LIMINA_GRAPH_SOURCE_PACKAGE_SCOPE_MISMATCH` with an `output directory` line. For example, `tools/tsconfig.json` might select `product/manual.ts` while `producer/tsconfig.json` declares `../product` as its [output directory](./config/regions.md#output-directories). The `declared by` line identifies the project or package entry that reserved the directory.
+
+- For handwritten code, move the file into the source tree or choose a dedicated output directory.
+- For a generated file, remove it from `files` or narrow `include`. A consumer can still use the generated declaration through the dependency's public entry.
+
+## Errors excluding a package or package scope {#regions}
 
 ### `regions.scope.exclude[...].kind is required`
 
-Every exclusion must declare one kind: `workspace-package`, `package-scope`, or `tsconfig`. Limina does not infer the kind from the path. The first two select candidate root directories; `tsconfig` selects exact config-root-relative `tsconfig.json` or `tsconfig.*.json` paths, without globs, and keeps the package activated.
+Use `workspace-package` for a workspace member or `package-scope` for a nested manifest directory. Limina requires an explicit `kind` for each rule. To skip an automatic TypeScript entry, use [`regions.checkers.auto.exclude`](./config/checkers.md#skip-auto-entry).
 
 ### `regions.scope.exclude[...] does not match an exact governance candidate.` {#regions-exclude-no-match}
 

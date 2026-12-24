@@ -17,7 +17,9 @@ pnpm exec limina-migrate --dry-run --yes
 pnpm exec limina-migrate --yes
 ```
 
-两种模式都展示从冻结补丁派生的完整文件操作清单，包括 schema、references、implicitRefs、outputs 与精确 exclusions。正常执行只写获准的计划子集。默认上下文保留在内存中；只有隔离要求持久化 `regions.scope.exclude` 时，计划才在根 manifest 旁创建最小静态 `limina.config.mjs`。不会生成空配置、执行 init 或修改依赖／脚本。
+两种模式都展示 schema、`references`、`implicitRefs`、输出声明和自动入口选择的改动计划。正式执行只写入计划中获准的改动，不修改依赖或脚本。
+
+迁移会保留无法读取的文件。如果其他项目和必要关系都能保留，可以为损坏的自动入口添加精确的 `regions.checkers.auto.exclude` 规则。如果具名检查器或必要引用仍能到达该文件，迁移会报告接入未完成。没有现成的 Limina 配置时，工具在内存中使用默认值，只有需要保存安全的排除规则时才在根包清单旁创建最小静态配置 `limina.config.mjs`。
 
 `--dry-run` 输出 Preview，不执行迁移器控制的 create/update、事务文件、graph/cache 发布、审计发布（包括失败报告）或迁移后验证。预览不要求 Git 工作树或写入授权。完整且含受治理源码的计划返回零；不完整或失败计划返回非零。用户配置模块和现有第三方入口仍可执行代码：预览不是 JavaScript 副作用沙箱。之后的每次调用都会独立重新规划。
 

@@ -15,7 +15,8 @@
 | 组件没有参与检查，或者只看到编译器退出码             | [框架依赖](#framework)和[编译器原始诊断](#checker-build-diagnostics)                                        |
 | 导入 JSON 出现 `TS6307`                              | [如何明确包含 JSON](#json)                                                                                  |
 | pnpm 拒绝把依赖装到根目录                            | [是否应在工作区根安装](#pnpm-root)                                                                          |
-| `regions.scope.exclude` 报错                         | [规则有没有匹配到目标目录或配置](#regions)                                                                  |
+| 源码项目选中了输出目录中的文件                       | [如何分开存放源码和产物](#output-directory)                                                                 |
+| `regions.scope.exclude` 报错                         | [规则有没有匹配到目标包目录](#regions)                                                                      |
 
 ## 改了文件，为什么还看到旧报告？
 
@@ -117,11 +118,18 @@ export const name = settings.name;
 
 JSON 不在 Proof 必须覆盖的文件集合内。修正编译器输入后，重跑 `pnpm exec limina check`。直接纳入的 JSON 文件仍须遵守包作用域和已启用的入口祖先约束。
 
-## 排除包或配置时出现错误 {#regions}
+## 源码项目选中了输出目录中的文件 {#output-directory}
+
+当 `LIMINA_GRAPH_SOURCE_PACKAGE_SCOPE_MISMATCH` 的详情中出现 `output directory` 时，查看 `declared by` 标出的项目或包检查条目。例如，`tools/tsconfig.json` 选中了 `product/manual.ts`，而 `producer/tsconfig.json` 把 `../product` 声明为[输出目录](./config/regions.md#output-directories)。
+
+- 如果是手写代码，请把文件移到源码目录，或另选专用的输出目录。
+- 如果是生成的文件，请将它移出 `files` 列表或收窄 `include`。通过依赖包的公开入口导入时，仍可使用生成的声明。
+
+## 排除包或包作用域时出现错误 {#regions}
 
 ### 排除规则缺少 `kind` {#regions-exclude-kind-is-required}
 
-每条排除规则必须声明一种 `kind`：`workspace-package`、`package-scope` 或 `tsconfig`。Limina 不根据路径推断类型。前两者选择候选根目录；`tsconfig` 选择相对于配置根的精确 `tsconfig.json` 或 `tsconfig.*.json` 文件路径，不接受通配模式，并保持包激活。
+排除工作区成员用 `workspace-package`，排除嵌套清单所在的目录用 `package-scope`。每条规则都要明确填写 `kind`。若只想跳过自动发现的 TypeScript 入口，请使用 [`regions.checkers.auto.exclude`](./config/checkers.md#skip-auto-entry)。
 
 ### 排除规则未匹配精确治理候选 {#regions-exclude-no-match}
 

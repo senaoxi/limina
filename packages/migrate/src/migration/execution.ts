@@ -244,6 +244,9 @@ function createResult(options: {
   const { config, plan, state, verification } = options;
   const analysis = readAnalysis(plan.records);
   if (plan.incomplete) state.incompleteFiles.push(configContextPath(config));
+  for (const record of plan.records)
+    if (record.kind === 'isolation-blocked')
+      state.incompleteFiles.push(record.configPath);
   return {
     ...previewStatus(plan, options.dryRun),
     inputSource: options.source,
@@ -380,6 +383,9 @@ async function runApplied(
     {
       ...context.runOptions,
       verificationSource: source,
+      excludedConfigs: plan.records
+        .filter(({ kind }) => kind === 'isolated')
+        .map(({ configPath }) => configPath),
       rootBinding: context.rootBinding,
     },
   );

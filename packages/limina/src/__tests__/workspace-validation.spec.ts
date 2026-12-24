@@ -441,17 +441,164 @@ describe('validated workspace context', () => {
       fixture.path('packages/app/.tools/.inner/dist'),
     ]);
     fixture.config.regions = {
-      scope: {
-        exclude: [
-          {
-            kind: 'tsconfig',
-            include: ['packages/app/.tools/tsconfig.json'],
-            reason: 'Isolate the intermediate solution.',
-          },
-        ],
-      },
+      checkers: { auto: { exclude: ['packages/app/tsconfig.json'] } },
     };
     expect((await validateFixture(fixture)).outputRoots).toEqual([]);
+  });
+
+  it('separates visible descriptors from output declarations of active projects', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/tsconfig.json': outputsTsconfig('dist'),
+      'packages/app/tools/tsconfig.json': outputsTsconfig('../generated'),
+      'packages/app/tsconfig.unused.json': outputsTsconfig('..'),
+      'packages/app/generated/tsconfig.json': '{}',
+    });
+    const producer = 'packages/app/tools/tsconfig.json';
+    const auto = { exclude: [producer] };
+    fixture.config.regions = { checkers: { auto } };
+    const skipped = await validateFixture(fixture);
+    expect(skipped.sourceConfigPaths).toContain(fixture.path(producer));
+    expect(skipped.sourceConfigPaths).toContain(
+      fixture.path('packages/app/generated/tsconfig.json'),
+    );
+    expect(skipped.outputRoots).toEqual([fixture.path('packages/app/dist')]);
+    expect(skipped.outputMutationAuthorities?.has(fixture.path(producer))).toBe(
+      false,
+    );
+    fixture.config.regions = {
+      checkers: { auto, tsc: { include: [producer] } },
+    };
+    const named = await validateFixture(fixture);
+    expect(named.outputRoots).toEqual([
+      fixture.path('packages/app/dist'),
+      fixture.path('packages/app/generated'),
+    ]);
+    expect(named.outputMutationAuthorities?.has(fixture.path(producer))).toBe(
+      true,
+    );
+    expect(named.sourceConfigPaths).not.toContain(
+      fixture.path('packages/app/generated/tsconfig.json'),
+    );
+  });
+
+  it('admits a solution member by physical identity but never through an output path', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/tsconfig.json': json({
+        files: [],
+        references: [{ path: './alias/tsconfig.lib.json' }],
+      }),
+      'packages/app/real/tsconfig.lib.json': outputsTsconfig('../product'),
+    });
+    const alias = fixture.path('packages/app/alias');
+    const member = fixture.path('packages/app/alias/tsconfig.lib.json');
+    await symlink(fixture.path('packages/app/real'), alias, 'junction');
+    const context = await validateFixture(fixture);
+    expect(
+      new WorkspaceRegionPathIndex(context).isSourceConfigPath(member),
+    ).toBe(true);
+    expect(context.outputRoots).toEqual([fixture.path('packages/app/product')]);
+    expect(context.outputMutationAuthorities?.has(member)).toBe(true);
+
+    setPackageOutput(fixture.config, 'packages/app/generated');
+    await mkdir(fixture.path('packages/app/generated'));
+    await symlink(
+      fixture.path('packages/app/real'),
+      fixture.path('packages/app/generated/alias'),
+      'junction',
+    );
+    await writeText(
+      fixture.path('packages/app/tsconfig.json'),
+      json({
+        files: [],
+        references: [{ path: './generated/alias/tsconfig.lib.json' }],
+      }),
+    );
+    const excluded = await validateFixture(fixture);
+    expect(excluded.outputRoots).toEqual([
+      fixture.path('packages/app/generated'),
+    ]);
+    expect(
+      new WorkspaceRegionPathIndex(excluded).isSourceConfigPath(
+        fixture.path('packages/app/generated/alias/tsconfig.lib.json'),
+      ),
+    ).toBe(false);
+  });
+
+  it('keeps a shared output cut while switching write authority to the remaining producer', async () => {
+    const first = 'packages/app/a/tsconfig.json';
+    const second = 'packages/app/b/tsconfig.json';
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      [first]: outputsTsconfig('../product'),
+      [second]: outputsTsconfig('../product'),
+    });
+    const product = fixture.path('packages/app/product');
+    const both = await validateFixture(fixture);
+    expect(both.outputRoots).toEqual([product]);
+    expect(both.outputMutationAuthorities?.size).toBe(2);
+    for (const [excluded, active] of [
+      [first, second],
+      [second, first],
+    ] as const) {
+      fixture.config.regions = { checkers: { auto: { exclude: [excluded] } } };
+      const current = await validateFixture(fixture);
+      expect(current.outputRoots).toEqual([product]);
+      expect(current.outputMutationAuthorities?.keys().toArray()).toEqual([
+        fixture.path(active),
+      ]);
+      const index = new WorkspaceRegionPathIndex(current);
+      expect(
+        index.classifyPath(fixture.path('packages/app/product/entry.ts')).output
+          ?.declaredBy,
+      ).toEqual([fixture.path(active)]);
+    }
+  });
+
+  it('follows only solution references, including when the root inherits its inputs', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/tsconfig.json': json({
+        extends: './base.json',
+        references: [{ path: './tools' }],
+      }),
+      'packages/app/base.json': json({ include: ['src/*.ts'] }),
+      'packages/app/src/main.ts': 'export {};',
+      'packages/app/tools/tsconfig.json': outputsTsconfig('../product'),
+    });
+    const producer = 'packages/app/tools/tsconfig.json';
+    fixture.config.regions = { checkers: { auto: { exclude: [producer] } } };
+    expect((await validateFixture(fixture)).outputRoots).toEqual([]);
+    await writeText(
+      fixture.path('packages/app/base.json'),
+      json({ files: [] }),
+    );
+    const selected = await validateFixture(fixture);
+    expect(selected.outputRoots).toEqual([
+      fixture.path('packages/app/product'),
+    ]);
+    expect(
+      selected.outputMutationAuthorities?.has(fixture.path(producer)),
+    ).toBe(true);
+  });
+
+  it('only reports unsafe declarations that survive output visibility changes', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/tsconfig.json': outputsTsconfig('generated'),
+      'packages/app/generated/tsconfig.json': outputsTsconfig('..'),
+    });
+    const selected = await validateFixture(fixture);
+    expect(selected.outputRoots).toEqual([
+      fixture.path('packages/app/generated'),
+    ]);
+    fixture.config.regions = {
+      checkers: { auto: { exclude: ['packages/app/tsconfig.json'] } },
+    };
+    await expectValidationIssue(validateFixture(fixture), {
+      code: 'LIMINA_WORKSPACE_OUTPUT_ROOT_INVALID',
+    });
   });
 
   it('withdraws hidden output authority when another output removes the referring solution', async () => {
@@ -774,8 +921,16 @@ describe('validated workspace context', () => {
   ])('reports a %s visibility cycle', async (_kind, files) => {
     const fixture = await createFixture({ ...privateAppFiles, ...files });
 
+    const declarations = Object.keys(files).map((file) =>
+      expect.stringContaining(file),
+    );
     await expectValidationIssue(validateFixture(fixture), {
       code: 'LIMINA_WORKSPACE_OUTPUT_CYCLE',
+      evidence: [
+        expect.objectContaining({
+          lines: expect.arrayContaining(declarations),
+        }),
+      ],
     });
   });
 });

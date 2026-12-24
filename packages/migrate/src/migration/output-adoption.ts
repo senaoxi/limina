@@ -170,7 +170,7 @@ export async function adoptOptionalOutputs(
   state: MigrationPlanningState,
 ): Promise<void> {
   const baseline = await readBaseline(state);
-  const sources = baseline.sources;
+  const sources = baseline.sources.filter((file) => state.objects.has(file));
   let processed = 0;
   const reportProcessed = () =>
     reportOutputProgress(++processed, sources.length);

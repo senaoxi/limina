@@ -19,7 +19,7 @@
 
 - **Discovery guard**：`governance-root.spec.ts` 挑战配置选择、最近 manifest fail-fast、祖先独立性、共享根 manifest 内容、workspace manager 必需与 single manager 可选。`workspace-discovery.spec.ts` 保留同根 descriptor 优先级、显式 manager 优先、所消费声明投影、manager-specific selection 和 lexical alias。`single-package-knip.spec.ts` 将 validated canonical identity 贯通无名称 dependency/owner 匹配，并拒绝重复物理根。即使 manager identity 缺失或开启 nameless-scope extension，嵌套 workspace 声明仍是 hard cut。兼容边界见[发现 authority](./system-model.md#工作区发现-authority)。
 
-**Migration 输入守卫**：精确 `tsconfig` 排除在 outputs 声明读取前生效，不改变 package 激活。可选 outputs 试加入复用完整 reader，保护入口、managed source 与每个 solution 的可达集合；仅 descriptor 数量不能授予接受资格。[Migration 拓扑测试](../../../packages/migrate/src/__tests__/migration-topology.spec.ts)与[新进程 CLI 覆盖](../../../packages/migrate/integration/tests/migration.spec.ts)覆盖自隐藏、稳定隐藏正常成员、缺源码保留、空输入隔离、域外目标内容／路径探测规避及 solution 声明展开。输入消费只验证声明可读与激活范围，checker mapping 留给正常语义分析。完整行为归[迁移生命周期](./lifecycle.md#migration-是另一种事务)所有。
+**Migration 输入守卫**。只有其他入口和必要引用都不依赖某个不可读的自动入口时，才能用精确的 `regions.checkers.auto.exclude` 隔离它。[迁移拓扑测试](../../../packages/migrate/src/__tests__/migration-topology.spec.ts)和[新进程 CLI 用例](../../../packages/migrate/integration/tests/migration.spec.ts)覆盖输入读取。隔离和试加可选输出声明时，都要保住其余入口、受管源码项目和每个解决方案的成员可达性。只比较候选配置数量会漏掉丢失的成员。详见[迁移生命周期](./lifecycle.md#migration-是另一种事务)。
 
 ## I02 — semantic authority 不随 final checker owner 改写
 
@@ -124,6 +124,7 @@
 - **Problem**。如果只从编译器程序推导清单，就会遗漏所有 `include` 都没选中的目录。
 - **Root cause**：治理想覆盖的 source 与 checker observation capability 不同。
 - **Enforcement / Why it works**。[清单](../../../packages/limina/src/core/workspace/expected-source-files.ts)使用 TypeScript 后缀和显式或推断启用的框架主后缀，进入已准入的点目录，跳过依赖树、VitePress 缓存及构建目录和已验证的输出根。[直接成员生产者](../../../packages/limina/src/core/build-graph/direct-members.ts)和图准备共享已冻结的检查器、声明及归属约束。[覆盖索引](../../../packages/limina/src/governance/proof-membership.ts)按项目成员及入口可达性的增减调整计数。共享声明只有在最后一条覆盖路径消失时才出现缺口。
+- **输出边界**。Proof 跳过已校验输出根下的所有文件，包括未被选中的手写文件。如果 Source Config 直接选中其中的文件，必须在过滤成员前[校验归属](../../../packages/limina/src/core/build-graph/source-package-scope.ts)，否则同一次过滤可能让两项检查同时漏掉错误输入。Proof 例外无法放行这类冲突。
 - **Concrete example**：显式 Astro scope 中出现未被 checker roots 覆盖的邻接 framework 文件，不仅凭“文件存在”拒绝 graph，而由适用的 proof source boundary 检查 coverage 缺口；冻结 `semanticAuthority` 仍为 `typescript`、仅因构建染色使 `finalOwner` 为 `vue-tsc` 的纯 TS 项目不会激活默认 `.vue` 纳入。
 - **Protected property**：治理覆盖声明不超出实际 checker 能力，且工作区治理边界独立于 `.gitignore` 保持确定性。
 - **Evidence / Strength / Confidence**：[proof tests](../../../packages/limina/src/__tests__/proof.spec.ts)、[proof plan tests](../../../packages/limina/src/__tests__/proof-plan.spec.ts)、[Knip tests](../../../packages/limina/src/__tests__/knip.spec.ts)、[source plan tests](../../../packages/limina/src/__tests__/source-plan.spec.ts)、[generated graph tests](../../../packages/limina/src/__tests__/generated-graph.spec.ts)；**Strongly executable / Confirmed**。

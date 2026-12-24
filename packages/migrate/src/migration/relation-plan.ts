@@ -88,7 +88,7 @@ function classifyUnretained(
 ): string {
   const rules: [boolean, string][] = [
     [file === target, 'self reference'],
-    [plan.state.isolated.has(target), 'isolated target'],
+    [plan.state.failedInputs.has(target), 'invalid target'],
     [
       !isOrdinaryTypecheckConfigPath(target),
       'not an ordinary source/solution config',

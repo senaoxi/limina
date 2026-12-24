@@ -217,10 +217,10 @@ The `limina` root entry exports `defineConfig` at runtime. Use `import type` to 
 
 The two optional `regions` fields apply across the active packages.
 
-| Field                               | What it controls                                                                          |
-| ----------------------------------- | ----------------------------------------------------------------------------------------- |
-| [`regions.scope`](./regions.md)     | Which packages participate, where discovery stops and which project configs are excluded. |
-| [`regions.checkers`](./checkers.md) | Which project entries to use and which checkers own them.                                 |
+| Field                               | What it controls                                                                   |
+| ----------------------------------- | ---------------------------------------------------------------------------------- |
+| [`regions.scope`](./regions.md)     | Which packages participate and where discovery stops at nested package boundaries. |
+| [`regions.checkers`](./checkers.md) | Which project entries to use and which checkers own them.                          |
 
 For example, suppose `scripts/tsconfig.json` covers tools in `scripts/.tools/`. This config lets discovery continue through eligible nested package scopes, adds the hidden tools to the default coverage requirements and assigns the scripts project to `tsc`.
 

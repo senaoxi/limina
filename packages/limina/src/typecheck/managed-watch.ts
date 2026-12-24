@@ -72,8 +72,11 @@ export async function runBuildWithWatch<
     isWatchRecovery: boolean,
   ): TypecheckRunner {
     return async (target) => {
-      if (!hasTscWatchHandoff(target) || signal.aborted)
+      if (signal.aborted) return runner(target, { signal });
+      if (!hasTscWatchHandoff(target)) {
+        if (isWatchRecovery) requiresRecovery = false;
         return runner(target, { signal });
+      }
       const hasStartupDrift = inputs.captureStartup();
       function onWatchReady(): void {
         if (isClosed) return;
@@ -184,7 +187,10 @@ export async function runBuildWithWatch<
         if (isClosed) return;
         changed = Promise.withResolvers<void>();
         const change = inputs.takeChange();
-        if (change === 'removed') await stop();
+        // An imported declaration can change without changing the generated
+        // plan. The solution builder may otherwise reuse its previous result.
+        if (change === 'declaration') requiresRecovery = true;
+        else if (change === 'removed') await stop();
         if (active === undefined || change !== 'incremental')
           await update(false);
       }

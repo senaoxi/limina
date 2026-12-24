@@ -4,12 +4,12 @@ A repository may contain a library you ship, an experimental package, and test f
 
 If all workspace members should participate, you can usually omit `regions.scope`. When excluding something, decide what you want to keep.
 
-| Goal                                                                 | Setting                                                                                           |
-| -------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| Another workflow checks an entire workspace package                  | Use a `workspace-package` rule in `regions.scope.exclude`.                                        |
-| A parent package should stop at a nested manifest                    | This is the default. Use `package-scope` for an explicit exclusion.                               |
-| Isolate one broken TypeScript config but keep the package and source | Use an exact `tsconfig` rule and address any references to it.                                    |
-| Review required coverage or change entry discovery                   | See [Required checker coverage](./source-boundary.md) and [Checker configuration](./checkers.md). |
+| Goal                                                      | Setting                                                                                           |
+| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| Another workflow checks an entire workspace package       | Use a `workspace-package` rule in `regions.scope.exclude`.                                        |
+| A parent package should stop at a nested manifest         | This is the default. Use `package-scope` for an explicit exclusion.                               |
+| Skip one automatic entry while keeping the package active | Use [`regions.checkers.auto.exclude`](./checkers.md#skip-auto-entry).                             |
+| Review required coverage or change entry discovery        | See [Required checker coverage](./source-boundary.md) and [Checker configuration](./checkers.md). |
 
 For example, if the workspace contains `packages/playground` but another checking workflow handles it, exclude it by package directory:
 
@@ -42,7 +42,7 @@ interface RegionScopeConfig {
 }
 
 interface RegionExcludeConfig {
-  kind: 'workspace-package' | 'package-scope' | 'tsconfig';
+  kind: 'workspace-package' | 'package-scope';
   include: string[];
   reason: string;
 }
@@ -54,7 +54,7 @@ interface RegionExcludeConfig {
 
 Limina starts at each active package root. If the workspace selects `.tools` as a package, Limina discovers `.tools/tsconfig.json` and looks for source inside that package. In an ordinary package, automatic discovery skips dot directories such as `.tools` and `.cache`. The path `.` still means the current directory.
 
-To include a hidden project, select its `tsconfig.json` with a [named checker](./checkers.md) or reference it from a selected solution. This admits the referenced config and its own reachable references. Other configs in the directory stay out of scope. Nested workspace and package boundaries, exact config exclusions and output roots still apply.
+To include a hidden project, select its `tsconfig.json` with a [named checker](./checkers.md) or reference it from a selected solution. This admits the referenced config and its own reachable references. Other configs in the directory stay out of scope. Nested workspace boundaries, package boundaries and output directories still apply.
 
 For example, an unselected `.cache/tsconfig.json` cannot hide `generated/` by declaring `liminaOptions.outputs.outDir` as `../generated`. If the solution that introduced a hidden config disappears under an output root, Limina reevaluates the config's visibility before retaining its outputs.
 
@@ -75,30 +75,6 @@ Each package kind has one candidate set:
 A rule is matched only against candidates of the same kind. A directory that is both an activated package and a nested package scope therefore keeps those identities separate.
 
 Every package-kind rule must match at least one candidate of its declared kind. `workspace-package` rules are validated against the complete raw package candidate set before activation and overlap validation. `package-scope` rules are validated after nested descriptor and output visibility stabilizes. Descriptor paths, fixed discovery ignores such as `node_modules`, `.git`, `.limina`, and configured output directories, and paths belonging only to another kind cannot satisfy a rule. Multiple rules may not match the same candidate; make their patterns non-overlapping instead of relying on array order.
-
-### Exact tsconfig exclusion
-
-`kind: 'tsconfig'` takes exact config-root-relative `tsconfig.json` or `tsconfig.*.json` file paths. It accepts `../` but not directory/glob selectors. Matching uses the projected canonical file identity, before output declarations and descriptor stability. It removes only matching config descriptors; package activation and source-file authority remain unchanged. Missing excluded files remain harmless, so deleting an isolated broken file does not invalidate its exclusion. Package-kind candidate-match and overlap rules do not apply to this kind.
-
-```js
-import { defineConfig } from 'limina';
-
-export default defineConfig({
-  regions: {
-    scope: {
-      exclude: [
-        {
-          kind: 'tsconfig',
-          include: ['packages/app/tools/tsconfig.json'],
-          reason: 'This config cannot be parsed; its incoming memberships were pruned.',
-        },
-      ],
-    },
-  },
-});
-```
-
-The example does not exclude `packages/app`, sibling configs, or files under `tools`. A surviving solution reference to the excluded file is still an input problem. See [migration](../cli.md#limina-migration) for persistence and dynamic-config limitations.
 
 ### Why can an excluded package still appear in errors?
 
@@ -153,7 +129,7 @@ The default check validates package scope during `workspace:validate`. It report
 - two lexical package roots that resolve to the same physical directory report `LIMINA_WORKSPACE_PACKAGE_IDENTITY_CONFLICT`;
 - unsafe output ownership and non-stable output visibility report `LIMINA_WORKSPACE_OUTPUT_ROOT_INVALID` or `LIMINA_WORKSPACE_OUTPUT_CYCLE`.
 
-Migration uses the same package authority checks and inventories configs for normalization or isolation. Discovery recovery is limited to recoverable `outputs` input errors; it uses trusted initial candidates and rereads input topology before and after writing. These are workspace validation errors. Invalid package regions do not participate in ownership, source discovery, generated graphs, migration, package selection, release selection, or artifact generation.
+Migration uses the same package boundaries. These are workspace validation errors. Invalid package regions do not participate in ownership, source discovery, generated graphs, migration, package selection, release selection, or artifact generation.
 
 ## extendNestedPackageScopes
 
@@ -174,7 +150,7 @@ Extension is local to the current region. Limina may continue through several co
 
 An extended package scope does not become a new source owner. Its source continues to use the surrounding workspace package's owner manifest and dependency declarations. The nested manifest still remains the nearest package scope for relative-import boundaries and `package.json#imports` resolution.
 
-## How do I keep output paths from hiding source?
+## How do I keep output paths from hiding source? {#output-directories}
 
 For example, `liminaOptions.outputs.outDir: "dist"` in `packages/app/tsconfig.json` and `package.entries[].outDir: "packages/app/dist"` in the workspace config can refer to the same directory. Check where each path starts before entering it.
 
@@ -184,9 +160,15 @@ For example, `liminaOptions.outputs.outDir: "dist"` in `packages/app/tsconfig.js
 - issue paths are relative to `config.rootDir`, including `../` when needed;
 - Limina keeps generated checker configs, internal declarations, and caches under `.limina`. For external packages it uses paths such as `external/<stable-id>/...` so that `../` cannot take those files outside the directory. Files for consumers go to the output directory you specify.
 
-**Give outputs a dedicated directory.** Examples include `packages/app/dist`, `packages/app/generated`, and `../shared/dist`. Avoid pointing `outDir` at the project or package root. Limina removes output directories from source discovery. Treating a package root as output could hide both source and configuration.
+**Give outputs a dedicated directory.** For example, `packages/app/tools/tsconfig.json` can write to `../generated`. The directory can be outside `tools`. Keep source files out of `packages/app/generated` and make sure no project's `files` or `include` picks up files there.
 
-Limina also checks these cases.
+Limina recognizes two sources of output directories, even before a build runs.
 
-- An output must never equal or contain `config.rootDir` or any active package root, contain `.limina`, or sit inside it. Checks cover both the configured path and the physical path after resolving symlinks. Excluding a parent package leaves active child packages protected.
-- Directories declared by `package.entries` always count as output. An output declared by a `tsconfig` counts only while the config is discoverable and outside those package outputs. A directory that hides its own declaring config, or two outputs that hide each other's configs, cause an error.
+- A `package.entries[].outDir` declaration applies independently of checker selection.
+- A source config's `liminaOptions.outputs` applies when automatic discovery, a named checker or a selected solution's references bring that project into the check. Setting TypeScript's `compilerOptions.outDir` alone does not register an output directory with Limina.
+
+For example, if you skip the automatic entry for `tools/tsconfig.json`, a selected solution can still reference it. Remove the last route to the project and its declaration stops applying. If no other declaration covers `generated`, [Proof](./source-boundary.md#dot-segments) looks there again for files that require coverage.
+
+Inside an output directory, even a nested `package.json` cannot bring files back into source discovery. A config that directly selects an output file gets a [boundary error](../troubleshooting.md#output-directory). A consumer can still import a package whose public entry resolves to a built declaration there.
+
+An output directory cannot equal or contain `config.rootDir` or an active package root, or overlap `.limina`. Limina checks both configured paths and physical paths after resolving symlinks. Active child packages remain protected even if their parent is excluded. If directories hide their own declaring configs or two configs hide one another, Limina reports the conflict.

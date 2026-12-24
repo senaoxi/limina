@@ -25,6 +25,7 @@ By default, a nested `package.json` stops traversal by the outer package. With [
 A package can have several `tsconfig` files. To understand an ownership error, look at how the file entered the project.
 
 - Files selected directly by `files`, `include`, or TypeScript defaults are root files. A source config and its roots must share their nearest `package.json`. Only one source config can own an implementation file directly.
+- Root files must stay outside [output directories](./regions.md#output-directories), even when both paths share the same package. A package import can still resolve to a built declaration there.
 - Configs within that package scope can share `.d.ts`, `.d.mts`, and `.d.cts` roots. If several configs can interpret imports in a declaration, select one with [`liminaOptions.declarationContexts`](../concepts.md#choose-a-declaration-configuration-context).
 - Reading a file through `import` or a relative `compilerOptions.types` entry does not transfer ownership. A relative type path can select a declaration in another active package. Graph preparation rejects targets inside excluded regions or regions where discovery stopped, even if no project reference is needed.
 

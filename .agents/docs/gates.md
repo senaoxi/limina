@@ -14,6 +14,8 @@ The [commit rules](../../packages/gates/src/commit/config.mjs), [message entry](
 
 `build:tools` compiles gates before build tools, independently of the Limina product. Build tools consume the license guard through the gates export; gates do not depend on build tools or either product. The package is excluded from the public release group and published product manifests. Commit and privacy entries use Node's native TypeScript support and run after dependency installation without requiring generated `dist` files. Release/ESLint exports use compiled output.
 
+The two private tools build with standalone `tsconfig.bootstrap.json` files. These files sit outside the selected source graph, so their TypeScript output settings cannot exclude `dist` from Proof. Keep both directories in [the root configuration](../../limina.config.ts) under `package.entries` with `checks: []`. This records the artifacts without scheduling publication checks or adding a second source owner for the tools.
+
 The gates TypeScript scopes use the same build checker as their typed consumers in root/build tooling. Consolidation creates declaration relations across these scopes; one internal declaration component must have one checker owner. Keep this relation intact when changing checker routing rather than bypassing graph validation.
 
 ## ESLint structure policy

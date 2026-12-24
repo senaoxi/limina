@@ -661,10 +661,7 @@ describe('runMigration', () => {
     });
 
     expect(result.modifiedFiles).toEqual([]);
-    expect(result.skippedFiles).toEqual(
-      expect.arrayContaining(toPortablePaths([sourcePath, hardlinkPath])),
-    );
-    expect(result.skippedFiles).toHaveLength(2);
+    expect(result.skippedFiles).toEqual(toPortablePaths([hardlinkPath]));
     expect(result.hardlinkSkippedFiles).toEqual(
       toPortablePaths([hardlinkPath]),
     );
@@ -1115,7 +1112,7 @@ describe('runMigration', () => {
 
     expect(result.checkerEntryCount).toBe(1);
     expect(result.recursiveReferenceCount).toBe(2);
-    expect(result.modifiedFiles).toHaveLength(4);
+    expect(result.modifiedFiles).toHaveLength(3);
     expect(result.skippedFiles).toHaveLength(0);
     expect(solution).toMatchObject({
       $schema: nestedPackageSchemaPath,
@@ -1138,7 +1135,7 @@ describe('runMigration', () => {
       outDir: './test-dist',
       rootDir: './src',
     });
-    expect(ignored).toHaveProperty('$schema', nestedPackageSchemaPath);
+    expect(ignored).not.toHaveProperty('$schema');
   });
 
   it('migrates referenced named leaves including build/dts/check/base suffixes while ignoring unreferenced configs', async () => {
@@ -1267,7 +1264,7 @@ describe('runMigration', () => {
     expect(dependency).toHaveProperty('$schema', nestedPackageSchemaPath);
   });
 
-  it('normalizes activated sources independently of checker entry exclusions', async () => {
+  it('keeps an excluded automatic entry unchanged when no other entry reaches it', async () => {
     const { config, fixture } = await createCommittedFixture(
       {
         'packages/pkg/src/index.ts': defaultSource,
@@ -1294,13 +1291,15 @@ describe('runMigration', () => {
 
     const result = await runMigration(config);
     expect(result.checkerEntryCount).toBe(1);
-    expect(result.modifiedFiles).toHaveLength(2);
+    expect(result.modifiedFiles).toEqual([
+      fixture.path('packages/pkg/tsconfig.json'),
+    ]);
     await expect(
       fixture.readJson('packages/pkg/tsconfig.json'),
     ).resolves.toHaveProperty('$schema', nestedPackageSchemaPath);
     await expect(
       fixture.readJson('packages/skip/tsconfig.json'),
-    ).resolves.toHaveProperty('$schema', nestedPackageSchemaPath);
+    ).resolves.not.toHaveProperty('$schema');
   });
 
   it('requires scope authorization before a non-interactive defaults migration', async () => {

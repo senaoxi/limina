@@ -1721,47 +1721,23 @@ export default defineConfig(async ({ mode }) => ({regions: {checkers: { tsc: { i
   });
 });
 
-describe('exact tsconfig region exclusions', () => {
-  it('accepts exact default and named config files without interpreting package selectors', () => {
-    expect(() =>
-      validateLiminaConfig({
-        regions: {
-          scope: {
-            exclude: [
-              {
-                kind: 'tsconfig',
-                include: [
-                  'packages/app/tsconfig.json',
-                  '../external/tsconfig.lib.json',
-                ],
-                reason: 'Unreadable config input',
-              },
-            ],
-          },
-        },
-      }),
-    ).not.toThrow();
-  });
-  it.each(['packages/app', 'packages/*/tsconfig.json', 'packages/app/*.json'])(
-    'rejects non-exact tsconfig selector %s',
-    (include) => {
-      expect(() =>
-        validateLiminaConfig({
-          regions: {
-            scope: {
-              exclude: [
-                {
-                  kind: 'tsconfig',
-                  include: [include],
-                  reason: 'invalid selector',
-                },
-              ],
+it('limits scope exclusions to package boundaries', () => {
+  expect(() =>
+    validateLiminaConfig({
+      regions: {
+        scope: {
+          exclude: [
+            {
+              // @ts-expect-error Removed selector must also fail runtime validation.
+              kind: 'tsconfig',
+              include: ['packages/app/tsconfig.json'],
+              reason: 'Skip this entry.',
             },
-          },
-        }),
-      ).toThrow('exact tsconfig');
-    },
-  );
+          ],
+        },
+      },
+    }),
+  ).toThrow('regions.scope.exclude[0].kind must be one of:');
 });
 
 describe('persistent analysis cache configuration', () => {

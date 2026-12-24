@@ -3,6 +3,7 @@ import { workflowMode } from '#utils/workflow-mode';
 import { rm } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { LIMINA_CHECK_ISSUE_CODES as codes } from '../check-reporting/codes';
 import * as graphModel from '../dependency-graph/model';
 import {
   collectDependencyGraph,
@@ -471,6 +472,32 @@ describe('collectDependencyGraph', () => {
             resolvedPath: 'packages/b/dist/types.d.ts',
             specifier: '@example/b/types',
           },
+        ],
+      });
+      // A declaration consumed via exports cannot also be claimed as a root,
+      // even when a package entry is the only remaining output declaration.
+      await writeFiles(fixture.rootDir, {
+        'packages/b/tsconfig.lib.json': typecheckBuildConfig([
+          'src/**/*.ts',
+          'dist/types.d.ts',
+        ]),
+      });
+      await expect(
+        collectDependencyGraph({
+          ...fixture.config,
+          package: {
+            entries: [{ name: '@example/b', outDir: 'packages/b/dist' }],
+          },
+        }),
+      ).rejects.toMatchObject({
+        issues: [
+          expect.objectContaining({
+            code: codes.graphSourcePackageScopeMismatch,
+            detailLines: expect.arrayContaining([
+              '  file: packages/b/dist/types.d.ts',
+              '  declared by: limina.config.mjs#package.entries[0].outDir',
+            ]),
+          }),
         ],
       });
     } finally {

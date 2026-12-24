@@ -1,9 +1,6 @@
-import {
-  configContextPath,
-  type RegionScopeConfig,
-} from 'limina/internal/config/runner';
 import type { InputTopologyResult } from 'limina/internal/core/build-graph/input-topology';
 import path from 'pathe';
+import { type AutoExclusion, rejectIsolation } from './automatic-isolation';
 import { createCommitGroups } from './commit-groups';
 import { addStaticConfigExclusions } from './config-edit';
 import { isExpectedInputFailure } from './discovery';
@@ -11,16 +8,6 @@ import { MigrationJsoncInputError } from './jsonc-validation';
 import type { MigrationPlanningState } from './planning-state';
 import type { MigrationWritePlanItem } from './transaction';
 import { createMigrationWritePlanItem } from './transform';
-
-function regionExclusions(scope: RegionScopeConfig | undefined) {
-  return scope?.exclude ?? [];
-}
-
-function plannedExclusions(state: MigrationPlanningState) {
-  const existing = regionExclusions(state.config.regions?.scope);
-  const planned = regionExclusions(state.candidateConfig.regions?.scope);
-  return planned.slice(existing.length);
-}
 
 function sourcePatch(
   state: MigrationPlanningState,
@@ -36,7 +23,7 @@ function sourcePatch(
       status: 'modified',
     };
   }
-  return state.blockedTargets.has(file)
+  return state.blockedTargets.has(file) || !state.objects.has(file)
     ? undefined
     : readSourcePatch(state, file);
 }
@@ -61,91 +48,65 @@ function readSourcePatch(
     return undefined;
   }
 }
-function recordExclusions(
-  state: MigrationPlanningState,
-  configPath: string,
-  exclusions: ReturnType<typeof plannedExclusions>,
-): void {
-  state.records.push({
-    configPath,
-    kind: 'exclusions-planned',
-    message:
-      'Persist exact config exclusions; package activation is unchanged.',
-    details: exclusions,
-  });
-}
-function createIsolationConfig(
-  state: MigrationPlanningState,
-  exclusions: ReturnType<typeof plannedExclusions>,
-): MigrationWritePlanItem {
-  const configPath = path.join(state.config.rootDir, 'limina.config.mjs');
-  recordExclusions(state, configPath, exclusions);
-  return {
-    operation: 'create',
-    configPath,
-    originalBytes: null,
-    originalContent: null,
-    nextContent: `export default ${JSON.stringify({ regions: { scope: { exclude: exclusions } } }, null, 2)};\n`,
-    status: 'modified',
-  };
-}
-function updateIsolationConfig(
-  state: MigrationPlanningState,
-  configPath: string,
-  exclusions: ReturnType<typeof plannedExclusions>,
-): MigrationWritePlanItem {
-  const originalContent = state.snapshot.get(configPath)!;
-  const nextContent = addStaticConfigExclusions(
-    configPath,
-    originalContent,
-    exclusions,
-  );
-  recordExclusions(state, configPath, exclusions);
-  return {
-    configPath,
-    originalBytes: Buffer.from(originalContent),
-    originalContent,
-    nextContent,
-    status: 'modified',
-  };
-}
 function isolationPatch(
   state: MigrationPlanningState,
-  exclusions: ReturnType<typeof plannedExclusions>,
-): MigrationWritePlanItem {
-  return state.config.configPath === undefined
-    ? createIsolationConfig(state, exclusions)
-    : updateIsolationConfig(state, state.config.configPath, exclusions);
-}
-async function exclusionPatch(
-  state: MigrationPlanningState,
-): Promise<MigrationWritePlanItem | undefined> {
-  const exclusions = plannedExclusions(state);
+  exclusions: readonly AutoExclusion[],
+): MigrationWritePlanItem | undefined {
   if (exclusions.length === 0) return undefined;
+  const patterns = exclusions.map(({ pattern }) => pattern);
+  const configPath =
+    state.config.configPath ??
+    path.join(state.config.rootDir, 'limina.config.mjs');
+  const original = state.snapshot.get(configPath);
   try {
-    return isolationPatch(state, exclusions);
+    const nextContent =
+      state.config.configPath === undefined
+        ? `export default ${JSON.stringify({ regions: { checkers: { auto: { exclude: patterns } } } }, null, 2)};\n`
+        : addStaticConfigExclusions(configPath, original!, patterns);
+    state.records.push({
+      configPath,
+      kind: 'exclusions-planned',
+      message: 'Exclude failed automatic Checker entries only.',
+      details: patterns,
+    });
+    for (const { file, reason, pattern } of exclusions)
+      state.records.push({
+        configPath: file,
+        kind: 'isolated',
+        message: reason,
+        details: pattern,
+      });
+    const content = { configPath, nextContent, status: 'modified' as const };
+    return state.config.configPath === undefined
+      ? {
+          ...content,
+          operation: 'create',
+          originalBytes: null,
+          originalContent: null,
+        }
+      : {
+          ...content,
+          originalBytes: Buffer.from(original!),
+          originalContent: original!,
+        };
   } catch (error) {
-    return failedExclusionPatch(state, error);
+    if (!isExpectedInputFailure(error)) throw error;
+    rejectIsolation(state, error.message);
+    state.records.push({
+      configPath,
+      kind: 'exclusions-not-persisted',
+      message: error.message,
+      details: patterns,
+    });
+    return undefined;
   }
 }
-function failedExclusionPatch(
-  state: MigrationPlanningState,
-  error: unknown,
-): undefined {
-  if (!isExpectedInputFailure(error)) throw error;
-  state.incomplete = true;
-  state.records.push({
-    configPath: configContextPath(state.config),
-    kind: 'exclusions-not-persisted',
-    message: error.message,
-    details: plannedExclusions(state),
-  });
-}
-export async function freezePatches(
+export function freezePatches(
   state: MigrationPlanningState,
   topology: InputTopologyResult,
   membershipChanges: ReadonlySet<string>,
-): Promise<MigrationWritePlanItem[][]> {
+  exclusions: readonly AutoExclusion[],
+): MigrationWritePlanItem[][] {
   const files = [
     ...new Set([
       ...topology.sources,
@@ -157,7 +118,7 @@ export async function freezePatches(
   const patches = files
     .map((file) => sourcePatch(state, file))
     .filter((item) => item !== undefined);
-  const configPatch = await exclusionPatch(state);
+  const configPatch = isolationPatch(state, exclusions);
   if (configPatch) patches.push(configPatch);
   return createCommitGroups(state, patches, membershipChanges);
 }

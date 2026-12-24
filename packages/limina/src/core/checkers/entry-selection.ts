@@ -1,4 +1,5 @@
 import {
+  getActiveCheckers,
   getAutoCheckerConfig,
   type ResolvedCheckerConfig,
   type ResolvedLiminaInputs,
@@ -109,7 +110,7 @@ function formatInvalidEntryError(options: {
 
 export class CheckerEntryInputError extends Error {}
 
-function assertValidEntryPaths(options: {
+export function assertValidEntryPaths(options: {
   checkerName: string;
   entryPaths: readonly string[];
   rootDir: string;
@@ -185,4 +186,27 @@ export function createAutoEntrySelectionOptions(
     include: ['**/tsconfig.json'],
     matchRelativeToPackageRoot: true,
   };
+}
+
+// Visibility can still change during workspace discovery. Validate named
+// selectors only against the stable candidate set used by the Checker.
+export function selectWorkspaceEntries(context: CheckerEntrySelectionContext): {
+  autoSelection: CheckerEntrySelection;
+  namedSelections: {
+    checker: ResolvedCheckerConfig;
+    selection: CheckerEntrySelection;
+  }[];
+} {
+  const namedSelections = getActiveCheckers(context.config).map((checker) => ({
+    checker,
+    selection: selectCheckerEntryPaths(
+      context,
+      createCheckerEntrySelectionOptions(checker),
+    ),
+  }));
+  const autoSelection = selectCheckerEntryPaths(
+    context,
+    createAutoEntrySelectionOptions(context.config),
+  );
+  return { autoSelection, namedSelections };
 }

@@ -127,7 +127,7 @@ export default defineConfig({
 
 For instance, a package can use `typesVersions` to serve different declarations to TypeScript 6.0 and 7.0. After switching, run `pnpm exec limina checker build` and compare the diagnostics and outputs you rely on. Keep `tsc` if you need the same TypeScript rules for analysis and compilation.
 
-### Skip an automatically discovered entry
+### Skip an automatically discovered entry {#skip-auto-entry}
 
 To exclude `packages/playground/tsconfig.json` only from automatic discovery, use `exclude`:
 
@@ -143,7 +143,7 @@ export default defineConfig({
 });
 ```
 
-Paths and patterns are relative to `config.rootDir`. This excludes only an automatically discovered entry. A named checker can still select it, and another selected entry can still reach it through project references.
+Paths and patterns in `auto.exclude` are relative to `config.rootDir`. A named checker can still select the entry, and a selected solution can still reach it through `references`. In either case the source project's [output declarations](./regions.md#output-directories) remain in effect.
 
 If no selected entry covers the playground, choose an entry or document intentional gaps with [`proof.allowlist`](./proof-allowlist.md).
 

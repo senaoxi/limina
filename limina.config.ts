@@ -112,6 +112,13 @@ export default defineConfig({
         checks: ['publint', 'boundary'],
         boundary: { environment: 'node' },
       },
+      // Private artifacts are built independently by tsc -p tsconfig.bootstrap.json.
+      { name: '@limina/gates', outDir: 'packages/gates/dist', checks: [] },
+      {
+        name: '@limina/build-tools',
+        outDir: 'packages/build-tools/dist',
+        checks: [],
+      },
     ],
   },
 
