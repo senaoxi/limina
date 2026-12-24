@@ -1,5 +1,8 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { withCheckFileDigests } from '#utils/file-digest';
+import { withRequestSignal } from '#utils/request-signal';
 import { performance } from 'node:perf_hooks';
+import { setImmediate } from 'node:timers/promises';
 import type { AnalysisMetricsRecorder } from '../application/analysis/analysis-run';
 import {
   currentProfile,
@@ -8,17 +11,28 @@ import {
 import { effectiveConfigVersion } from '../config/analysis-version';
 import {
   AnalysisInputDriftError,
+  type AnalysisSnapshot,
   type StoredSnapshotStartup,
 } from '../core/analysis-cache/contracts';
 import type {
   EpochInputReplay,
   EpochInputs,
 } from '../core/analysis-cache/epoch-inputs';
+import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
-import { cacheCause } from '../core/analysis-cache/profile-decisions';
+import {
+  cacheCause,
+  type CacheOrigin,
+  profileSnapshot,
+} from '../core/analysis-cache/profile-decisions';
 import { hasStoredNativeBindings } from '../core/analysis-cache/snapshot-schema';
 import type { AnalysisBlockReadFilter } from '../core/analysis-cache/snapshot-shards';
 import { refreshStoredStartup } from '../core/analysis-cache/snapshot-startup';
+import {
+  compareSourceInputs,
+  type SourceImportMoves,
+} from '../core/analysis-cache/source-impact';
+import type { WorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { analysisCacheIdentity } from './analysis-cache-identity';
 import {
@@ -57,6 +71,7 @@ type CachePublication = 'direct' | 'read-only' | 'batch' | 'detached';
 
 export class AnalysisCacheController {
   readonly #store: AnalysisCacheStore;
+  #publishedReader?: Pick<AnalysisCacheStore, 'readSelection'>;
   readonly #buildSeed?: AnalysisCacheStore;
   readonly #sourceQueries?: SourceQueryProjection;
   readonly #tools: AnalysisToolObservation;
@@ -149,6 +164,36 @@ export class AnalysisCacheController {
       this.cache.fallback('configuration-version-unknown');
   }
 
+  // A bounded read has the same input, importer and resolution admission
+  // rules as a complete restoration. Only the set of available pages differs.
+  #createCache(
+    candidate: AnalysisSnapshot | undefined,
+    origin: CacheOrigin,
+    startup?: StoredSnapshotStartup,
+    liveConfigTimes?: ReadonlyMap<string, number>,
+  ): NativeAnalysisCache {
+    const configModules = this.#configuration.snapshot();
+    // A prior graph may have no Source-only runtime context. Supplement
+    // missing queries without displacing its snapshot or admitting a project.
+    const sourceQueries = this.#sourceQueries?.qualified(
+      this.#store.identity,
+      configModules,
+    );
+    return new NativeAnalysisCache(this.#store.identity, candidate, {
+      allowResidentReuse: !this.#force,
+      configVersion: this.#configVersion,
+      configModules,
+      sourceQueries,
+      previousOrigin:
+        !candidate && sourceQueries ? this.#sourceQueries?.origin : origin,
+      startup,
+      liveConfigTimes:
+        candidate?.header.baselineTime === undefined
+          ? liveConfigTimes
+          : undefined,
+    });
+  }
+
   #openCache(
     previous?: NativeAnalysisCache,
     reason?: 'producer-handoff',
@@ -184,28 +229,14 @@ export class AnalysisCacheController {
     )
       startup = refreshStoredStartup(candidate, stored.importerVersions);
     const admission = reader.admissionDecision;
-    const configModules = this.#configuration.snapshot();
-    // A prior graph may have no Source-only runtime context. Supplement
-    // missing queries without displacing its snapshot or admitting a project.
-    const sourceQueries = this.#sourceQueries?.qualified(
-      this.#store.identity,
-      configModules,
-    );
-    const cache = new NativeAnalysisCache(this.#store.identity, candidate, {
-      allowResidentReuse: !this.#force,
-      configVersion: this.#configVersion,
-      configModules,
-      sourceQueries,
-      previousOrigin:
-        !candidate && sourceQueries
-          ? this.#sourceQueries?.origin
-          : reader.candidateOrigin,
+    const cache = this.#createCache(
+      candidate,
+      reader.candidateOrigin,
       startup,
-      liveConfigTimes:
-        candidate !== undefined && candidate.header.baselineTime === undefined
-          ? (previous?.inputs.configTimes() ?? reader.sessionConfigTimes)
-          : undefined,
-    });
+      previous && candidate?.header.baselineTime === undefined
+        ? previous.inputs.configTimes()
+        : reader.sessionConfigTimes,
+    );
     this.#storedImporters =
       startup !== undefined &&
       cache.previous === startup.snapshot &&
@@ -238,6 +269,40 @@ export class AnalysisCacheController {
       profile.path(this.#configPath),
     );
     return cache;
+  }
+
+  #openSelection(
+    scopes: ReadonlySet<string>,
+    retire: ReadonlySet<string>,
+  ):
+    | {
+        cache: NativeAnalysisCache;
+        stage(): (() => void) | undefined;
+      }
+    | undefined {
+    if (!this.#analyzed || !this.cache.allowResidentReuse || this.#force)
+      return undefined;
+    this.assertConfigurationStable();
+    let startup: StoredSnapshotStartup | undefined;
+    const reader = this.#publishedReader ?? this.#store;
+    const previous = reader.readSelection(scopes, retire, (value) => {
+      startup = value;
+    });
+    if (!previous) return undefined;
+    const selected = this.#createCache(
+      previous.snapshot,
+      previous.liveConfigTimes ? 'invocation-memory' : 'prior-disk',
+      startup,
+      previous.liveConfigTimes,
+    );
+    if (!selected.previous) return undefined;
+    for (const config of scopes) {
+      const closure = this.cache.configClosures.get(config);
+      if (!closure?.length) return undefined;
+      selected.configClosures.set(config, closure);
+      selected.inputs.observeConfig(closure.map((filePath) => ({ filePath })));
+    }
+    return { cache: selected, stage: () => previous.stage(selected) };
   }
 
   #assertEpoch(epoch: NativeAnalysisCache): void {
@@ -401,6 +466,53 @@ export class AnalysisCacheController {
       await this.#store.remember(this.cache);
   }
 
+  // A Source-only revision is staged in the surrounding resident batch.
+  // No compiler, mutable pager or execution receipt escapes the read scope.
+  async stageSourceChanges(
+    boundary: WorkspaceSourceBoundary,
+    affected: ReadonlyMap<string, ReadonlySet<string>>,
+    retire: ReadonlySet<string>,
+    signal: AbortSignal,
+  ): Promise<
+    { readonly moves: SourceImportMoves; commit(): void } | undefined
+  > {
+    const scope = new EvidenceScope();
+    try {
+      const selection = scope.run(() =>
+        profileSnapshot('snapshot.source-selection', () =>
+          this.#openSelection(new Set(affected.keys()), retire),
+        ),
+      );
+      if (!selection) return undefined;
+      const { cache } = selection;
+      const moves = await withRequestSignal(signal, () =>
+        withCheckFileDigests(async () =>
+          scope.run(() =>
+            cache.configReads.run(() =>
+              cache.epoch.run(() =>
+                profileSnapshot('snapshot.source-observation', () =>
+                  compareSourceInputs(cache, boundary, affected),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      if (!moves) return undefined;
+      const commit = scope.run(() =>
+        profileSnapshot('snapshot.source-stage', () => selection.stage()),
+      );
+      if (!commit) return undefined;
+      await setImmediate(undefined, { signal });
+      await scope.run(() => cache.epoch.assertStable());
+      cache.inputs.assertStable();
+      await setImmediate(undefined, { signal });
+      return { commit, moves };
+    } finally {
+      scope.dispose();
+    }
+  }
+
   async publishSourceQueries(): Promise<void> {
     if (!this.#analyzed || !this.#sourceQueries) return;
     const epoch = this.cache;
@@ -417,6 +529,11 @@ export class AnalysisCacheController {
       await assertCurrent();
       epoch.inputs.assertStable();
     });
+  }
+
+  observePublishedSnapshot(staged: StagedDetachedPublication): void {
+    if (staged.payload.kind === 'write')
+      this.#publishedReader = this.#store.publishedReader(staged.payload.index);
   }
 
   stageDetachedPublication(): StagedDetachedPublication | undefined {

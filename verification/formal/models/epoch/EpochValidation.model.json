@@ -31,7 +31,8 @@
     "packages/limina/src/preflight/task-read-view.ts": "assertStable(",
     "verification/formal/evidence/governance/replay.mjs": "runImplementationReplay('governance')",
     "packages/limina/integration/formal/governance.mjs": "new LiveFactSet(",
-    "packages/limina/src/daemon/snapshot-facts.ts": "await this.validate("
+    "packages/limina/src/daemon/snapshot-facts.ts": "await this.validate(",
+    "packages/limina/src/core/typescript-semantic/native-context-inputs.ts": "function compilerImplementation("
   },
   "stateVariables": {
     "phase": "Before/after asynchronous validation.",
@@ -83,11 +84,11 @@
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
   "counterexamples": "Removing the post-validation identity check allows a detached result, as in the historical controller before 4791e9a1. The current controller rejects this schedule. After IdentityCheck, a missed notification can leave the active epoch unchanged while an observed file has different bytes.",
-  "empiricalVerification": "Run evidence/epoch/replay.mjs for serialized completion and replacement before the first identity check or during asynchronous input validation. Publication, caller-side consumption after the return, and the separate producer-handoff continuation API are outside this property. Use evidence/governance/replay.mjs for equal-size content replacement without a journal event. Run execution-input-replay.spec.ts to distinguish a shared compiler observation from a separate read of identical content.",
+  "empiricalVerification": "Run evidence/epoch/replay.mjs for serialized completion and replacement before the first identity check or during asynchronous input validation. Publication, caller-side consumption after the return, and the separate producer-handoff continuation API are outside this property. Use evidence/governance/replay.mjs for equal-size content replacement without a journal event. Run execution-input-replay.spec.ts to distinguish a shared compiler observation from a separate read of identical content. Run native-physical-input-sharing.spec.ts to require a current implementation stamp and observation even when the compiler fingerprint is resident.",
   "driftReview": {
-    "baseline": "6f0e2125f59972ef1114e0ada9fc7a9e35fc0f14",
-    "committedSourceHash": "4c10d36e0625c05b95516dda4a2fb8ef97c3901cf1c3ec335354fddba5b1e310",
-    "sourceHash": "08d729b4141cf3b0d28a449e53d58d4e402ad14afc44ed24fb2caa3af156a7cc",
+    "baseline": "2124e2adbbcf08c8e9d7f8ca6af67e6be5428a77",
+    "committedSourceHash": "08d729b4141cf3b0d28a449e53d58d4e402ad14afc44ed24fb2caa3af156a7cc",
+    "sourceHash": "f51f5887e5683a078d4a1a7d794de8928fc499b8896c61adfc2f24bf572feadb",
     "modelHash": "6697127a5f09bca63118ef334178480e36273002b17e6e1eb76dce19c1f5e2cb"
   }
 }

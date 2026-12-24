@@ -1,11 +1,13 @@
 import { expect, it } from 'vitest';
 import { EvidenceSpool } from '../core/analysis-cache/evidence-spool';
 import { detachResidentData } from '../core/analysis-cache/resident-data';
+import { freezeNativeData } from '../domain/analysis/native-evidence-freeze';
 import {
   availableEvidenceMemoryBytes,
   reserveEvidenceBytes,
 } from '../utils/evidence-budget';
 import { ResidentAnalysis, residentAnalysis } from '../utils/resident-analysis';
+import { readFixtureSourceCoverage } from './helpers/native-coverage';
 
 it('prevents work started before invalidation from reinserting stale evidence', () => {
   const observed = new Set<string>();
@@ -267,6 +269,31 @@ it('owns immutable rows without multiplying shared evidence or merging distinct 
   expect(Object.isFrozen(first)).toBe(false);
 });
 
+it('retains the same published coverage across projects without lending mutable inputs or snapshot roots', () => {
+  const index = readFixtureSourceCoverage([]);
+  const capture = () => {
+    const coverageIndexes = freezeNativeData([index]);
+    return detachResidentData({ coverageIndexes }, true, coverageIndexes)!;
+  };
+  const a = capture();
+  const b = capture();
+  expect(a.data).not.toBe(b.data);
+  expect(a.data.coverageIndexes[0]).toBe(b.data.coverageIndexes[0]);
+  expect(a.bytes).toBe(b.bytes);
+  expect(b.bytes).toBeGreaterThan(detachResidentData(index, true)!.bytes);
+
+  const mutable = structuredClone(index);
+  const untrusted = Object.freeze([mutable]);
+  const plain = detachResidentData(
+    { coverageIndexes: untrusted },
+    true,
+    untrusted,
+  )!;
+  expect(plain.data.coverageIndexes[0]).not.toBe(mutable);
+  expect(Object.isFrozen(plain.data.coverageIndexes[0])).toBe(true);
+  expect(Object.isFrozen(mutable)).toBe(false);
+});
+
 it('rejects live state and getters without running them during resident admission', () => {
   let calls = 0;
   const live = {
@@ -322,7 +349,7 @@ it('keeps changes that arrive while an older project queue is running', () => {
   expect(cache.pendingProjects('build').size).toBe(0);
 });
 
-it.each(['failure', 'event', 'commit'] as const)(
+it.each(['failure', 'event', 'declined', 'commit'] as const)(
   'publishes same-key replacements and subscriptions together (%s)',
   async (outcome) => {
     const cache = new ResidentAnalysis(() => {});
@@ -338,10 +365,11 @@ it.each(['failure', 'event', 'commit'] as const)(
     cache.run(() => retain('old'), 'prewarm');
     const gate = Promise.withResolvers<void>();
     let published = 'old';
-    const next = cache.runBatch(async () => {
+    const next = cache.runBatch(async (): Promise<(() => void) | undefined> => {
       retain('next');
       expect(cache.borrow('project')).toBe('next');
       await gate.promise;
+      if (outcome === 'declined') return undefined;
       return () => {
         published = 'next';
       };

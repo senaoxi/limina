@@ -1,3 +1,7 @@
+import {
+  formatConfigFileStamp,
+  liveConfigFileStamp,
+} from '#utils/config-file-stamp';
 import { reserveEvidenceBytes } from '#utils/evidence-budget';
 import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { randomUUID } from 'node:crypto';
@@ -131,6 +135,7 @@ function readBoundedFile(
   file: string,
   expected: Stats,
   operation: SnapshotReadOperation,
+  onStamp?: (stamp: string) => void,
 ): Buffer {
   const flags =
     constants.O_RDONLY |
@@ -149,10 +154,13 @@ function readBoundedFile(
       opened.size !== expected.size
     )
       throw new Error('Analysis file changed before reading.');
+    const before = onStamp && liveConfigFileStamp(descriptor);
     const bytes = Buffer.allocUnsafe(expected.size);
     readExactly(descriptor, bytes);
     if (fstatSync(descriptor).size !== bytes.length)
       throw new Error('Analysis file changed while reading.');
+    if (before !== undefined && before === liveConfigFileStamp(descriptor))
+      onStamp?.(before);
     return bytes;
   } finally {
     closeSync(descriptor);
@@ -164,6 +172,7 @@ export function readAnalysisCacheFile(
   file: string,
   operation: SnapshotReadOperation,
   expectedBytes?: number,
+  onStamp?: (stamp: string) => void,
 ): Buffer {
   const stats = inspectFile(namespace, file, true)!;
   const { size } = stats;
@@ -184,7 +193,7 @@ export function readAnalysisCacheFile(
     bytes =
       reservation === undefined
         ? readFileSync(file)
-        : readBoundedFile(file, stats, operation);
+        : readBoundedFile(file, stats, operation, onStamp);
     return bytes;
   } finally {
     reservation?.release();
@@ -242,31 +251,56 @@ export class AnalysisCacheBlocks {
       `${block.digest}${suffix}`,
     );
   }
-  #hasContent(block: AnalysisBlockReference): boolean {
+  #hasContent(
+    block: AnalysisBlockReference,
+    verified?: WeakMap<AnalysisBlockReference, string>,
+  ): boolean {
     try {
-      const bytes = this.read(block, 'check-block');
-      return (
-        bytes.length === block.bytes &&
-        analysisBlockDigest(bytes) === block.digest
+      let stamp: string | undefined;
+      const bytes = this.read(
+        block,
+        'check-block',
+        verified
+          ? (value) => {
+              stamp = value;
+            }
+          : undefined,
       );
+      if (
+        bytes.length !== block.bytes ||
+        analysisBlockDigest(bytes) !== block.digest
+      )
+        return false;
+      if (stamp) verified?.set(block, stamp);
+      return true;
     } catch {
       return false;
     }
   }
+  matchesStamp(block: AnalysisBlockReference, expected: string): boolean {
+    const file = this.#path(block);
+    inspectFile(this.#namespace, file, true);
+    return (
+      formatConfigFileStamp(lstatSync(file, { bigint: true })) === expected
+    );
+  }
   read(
     block: AnalysisBlockReference,
     operation: 'read-block' | 'check-block',
+    onStamp?: (stamp: string) => void,
   ): Buffer {
     return readAnalysisCacheFile(
       this.#namespace,
       this.#path(block),
       operation,
       block.bytes,
+      onStamp,
     );
   }
   stage(
     snapshot: SnapshotPublication,
     staged?: ResidentPublication,
+    verified?: WeakMap<AnalysisBlockReference, string>,
   ): {
     index: AnalysisSnapshotIndex;
     blocks: Map<string, Buffer>;
@@ -277,7 +311,7 @@ export class AnalysisCacheBlocks {
     const blocks = captureProjectBlocks(snapshot, (block, rows) => {
       const { reference, bytes } = block;
       if (rows) staged?.capture(block, rows);
-      if (!this.#hasContent(reference)) {
+      if (!this.#hasContent(reference, verified)) {
         pendingBlocks.set(reference.digest, Buffer.from(bytes));
       }
       return reference;

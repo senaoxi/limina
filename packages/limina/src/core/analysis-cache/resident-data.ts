@@ -1,5 +1,11 @@
 import { reserveEvidenceBytes } from '#utils/evidence-budget';
 import { types } from 'node:util';
+import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
+import { isPublishedNativeData } from '../../domain/analysis/native-evidence-freeze';
+
+// A workspace-wide index may occur in hundreds of independent projects.
+// Charge it to each owner so retiring one cannot hide another's live bytes.
+const coverageBytes = new WeakMap<SourceConfigCoverageIndex, number>();
 
 // A sealed query table can refer to the same source, path and request many
 // times. Charge the graph we actually keep, including every reference slot.
@@ -7,6 +13,7 @@ import { types } from 'node:util';
 export function detachResidentData<T>(
   input: T,
   shouldFreeze: boolean,
+  coverage?: readonly SourceConfigCoverageIndex[],
 ): { data: T; bytes: number } | undefined {
   const copies = new Map<object, object>();
   const strings = new Map<string, string>();
@@ -66,6 +73,21 @@ export function detachResidentData<T>(
     return shouldFreeze ? Object.freeze(row) : row;
   }
   try {
+    // Only published, deeply immutable membership data can bypass copying.
+    // Keep the enclosing snapshot and its execution receipts request-local.
+    if (shouldFreeze && coverage && isPublishedNativeData(coverage)) {
+      for (const index of coverage) {
+        if (copies.has(index)) continue;
+        let size = coverageBytes.get(index);
+        if (size === undefined) {
+          size = detachResidentData(index, true)?.bytes;
+          if (size === undefined) return undefined;
+          coverageBytes.set(index, size);
+        }
+        charge(size);
+        copies.set(index, index);
+      }
+    }
     const data = copy(input) as T;
     return { data, bytes };
   } catch {

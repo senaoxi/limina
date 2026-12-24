@@ -13,7 +13,6 @@ import {
 } from '../analysis-cache/record-table';
 
 const fingerprints = new WeakMap<object, string>();
-const canonicalJsonTrees = new WeakSet<object>();
 const quotedKeyPrefixes = new Map<string, string>();
 const MAX_QUOTED_KEY_PREFIXES = 4096;
 
@@ -27,24 +26,28 @@ function quotedKeyPrefix(key: string): string {
   return prefix;
 }
 
-function isCanonicalJsonTree(value: unknown): boolean {
+function isCanonicalJsonTree(
+  value: unknown,
+  canonicalJsonTrees: WeakSet<object> | undefined,
+): boolean {
   if (value === null || typeof value !== 'object')
     return typeof value !== 'bigint';
-  if (canonicalJsonTrees.has(value)) return true;
+  if (canonicalJsonTrees?.has(value)) return true;
   if (typeof (value as { toJSON?: unknown }).toJSON === 'function')
     return false;
   let isDeepFrozen =
-    isImmutableFingerprintData(value) || Object.isFrozen(value);
+    canonicalJsonTrees !== undefined &&
+    (isImmutableFingerprintData(value) || Object.isFrozen(value));
   if (Array.isArray(value)) {
     for (const item of value) {
       if (item === null || typeof item !== 'object') {
         if (typeof item === 'bigint') return false;
         continue;
       }
-      if (!isCanonicalJsonTree(item)) return false;
-      if (isDeepFrozen && !canonicalJsonTrees.has(item)) isDeepFrozen = false;
+      if (!isCanonicalJsonTree(item, canonicalJsonTrees)) return false;
+      if (isDeepFrozen && !canonicalJsonTrees?.has(item)) isDeepFrozen = false;
     }
-    if (isDeepFrozen) canonicalJsonTrees.add(value);
+    if (isDeepFrozen) canonicalJsonTrees?.add(value);
     return true;
   }
   const record = value as Record<string, unknown>;
@@ -56,10 +59,10 @@ function isCanonicalJsonTree(value: unknown): boolean {
       if (typeof item === 'bigint') return false;
       continue;
     }
-    if (!isCanonicalJsonTree(item)) return false;
-    if (isDeepFrozen && !canonicalJsonTrees.has(item)) isDeepFrozen = false;
+    if (!isCanonicalJsonTree(item, canonicalJsonTrees)) return false;
+    if (isDeepFrozen && !canonicalJsonTrees?.has(item)) isDeepFrozen = false;
   }
-  if (isDeepFrozen) canonicalJsonTrees.add(value);
+  if (isDeepFrozen) canonicalJsonTrees?.add(value);
   return true;
 }
 
@@ -74,6 +77,9 @@ function isImmutableFingerprintData(value: unknown): value is object {
 }
 
 interface FingerprintRecordScope {
+  // A complete build can visit millions of nested records. Keep the
+  // traversal memo local so a later one-project read cannot resize it.
+  readonly canonicalJsonTrees: WeakSet<object>;
   readonly digests: WeakMap<object, string>;
   readonly serialized: WeakMap<object, string>;
 }
@@ -82,7 +88,11 @@ const recordScopes: FingerprintRecordScope[] = [];
 
 export function withNativeFingerprintRecords<T>(collect: () => T): T {
   if (recordScopes.length > 0) return collect();
-  recordScopes.push({ digests: new WeakMap(), serialized: new WeakMap() });
+  recordScopes.push({
+    canonicalJsonTrees: new WeakSet(),
+    digests: new WeakMap(),
+    serialized: new WeakMap(),
+  });
   try {
     return collect();
   } finally {
@@ -122,9 +132,9 @@ export function nativeFingerprint(value: unknown): string {
   }
   let json: string;
   let isDeepFrozen: boolean;
-  if (isObject && isCanonicalJsonTree(value)) {
+  if (isObject && isCanonicalJsonTree(value, scope?.canonicalJsonTrees)) {
     json = JSON.stringify(value);
-    isDeepFrozen = canonicalJsonTrees.has(value);
+    isDeepFrozen = scope?.canonicalJsonTrees.has(value) === true;
   } else {
     const serialized = serializeCanonicalJson(value, scope?.serialized);
     json =

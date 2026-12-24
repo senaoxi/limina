@@ -32,6 +32,9 @@ type SnapshotRoot = Pick<AnalysisSnapshot, 'header' | 'configModules'>;
 export class AnalysisSnapshotDecoder {
   readonly #options: DecodeOptions;
   decision?: string;
+  // A well-formed snapshot for a different invocation contributes no
+  // blocks. A new complete observation can stand on its own in memory.
+  unrelated = false;
   constructor(options: DecodeOptions) {
     this.#options = options;
   }
@@ -173,6 +176,11 @@ export class AnalysisSnapshotDecoder {
           : cacheCause(modules.decision, 'config-modules-unavailable')
         : { code: value === undefined ? 'invalid-index-json' : metadata.kind };
     if (reason !== undefined) {
+      this.unrelated =
+        metadata.kind === 'identity-mismatch' ||
+        (root !== undefined &&
+          this.#options.configVersion !== undefined &&
+          root.header.configVersion !== this.#options.configVersion);
       this.decision = profile?.decision(
         'analysis-snapshot',
         {

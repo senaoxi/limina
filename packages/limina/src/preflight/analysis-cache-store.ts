@@ -33,6 +33,7 @@ import {
   type AnalysisBlockReference,
   type AnalysisSnapshotIndex,
   captureProjectScopes,
+  captureSourceUpdate,
   checkBlockDigest,
 } from '../core/analysis-cache/snapshot-shards';
 import {
@@ -71,10 +72,17 @@ type SnapshotSource =
 interface MemoryCandidate {
   parent: string | undefined;
   baseBlocks: readonly AnalysisBlockReference[];
-  configTimes: ReadonlyMap<string, number>;
+  references: readonly AnalysisBlockReference[];
+  configTimes?: ReadonlyMap<string, number>;
   index: Buffer;
   blocks: ReadonlyMap<string, Buffer>;
 }
+interface AnalysisSelection {
+  snapshot: AnalysisSnapshot;
+  liveConfigTimes?: ReadonlyMap<string, number>;
+  stage(cache: NativeAnalysisCache): (() => void) | undefined;
+}
+
 interface CacheStoreOptions {
   sourceOnly?: boolean;
   blockReadFilter?: AnalysisBlockReadFilter;
@@ -127,6 +135,10 @@ export class AnalysisCacheStore {
   #publishedIndex: Buffer | undefined;
   #baseBlocks: readonly AnalysisBlockReference[] | undefined;
   #storedRevision: string | undefined;
+  #selectedRevision: string | undefined;
+  // Only the exact reference objects from a complete, verified parent can
+  // reuse an identity. No stamp is serialized or shared with a writer.
+  readonly #parentStamps = new WeakMap<AnalysisBlockReference, string>();
   readonly #blocks: AnalysisCacheBlocks;
   sessionConfigTimes: ReadonlyMap<string, number> | undefined;
   admissionDecision?: string;
@@ -165,7 +177,10 @@ export class AnalysisCacheStore {
   }
 
   #isBaselineCurrent(): boolean {
-    const bytes = this.#readBytes('check-baseline');
+    return this.#matchesBaseline(this.#readBytes('check-baseline'));
+  }
+
+  #matchesBaseline(bytes: Buffer | undefined): boolean {
     const baseline = this.#baseline;
     return baseline.kind === 'present'
       ? physicalRevision(bytes) === baseline.revision
@@ -435,7 +450,61 @@ export class AnalysisCacheStore {
     ]);
   }
 
-  #source(index: Buffer | undefined, shouldRestore: boolean): SnapshotSource {
+  #validateParent(
+    references: readonly AnalysisBlockReference[],
+    scopes?: ReadonlySet<string>,
+    blocks?: Map<string, Buffer>,
+  ): boolean {
+    let reused = 0;
+    let read = 0;
+    try {
+      for (const reference of references) {
+        const isSelected =
+          !scopes || reference.scope === null || scopes.has(reference.scope);
+        // A disk selection reads and checks its own blocks in the decoder.
+        if (isSelected && !blocks) continue;
+        const stamp = this.#parentStamps.get(reference);
+        if (
+          !isSelected &&
+          stamp &&
+          this.#blocks.matchesStamp(reference, stamp)
+        ) {
+          reused++;
+          continue;
+        }
+        let current: string | undefined;
+        const bytes = this.#blocks.read(reference, 'read-block', (value) => {
+          current = value;
+        });
+        checkBlockDigest(reference, bytes);
+        if (current) this.#parentStamps.set(reference, current);
+        read++;
+        if (isSelected) blocks!.set(reference.digest, bytes);
+      }
+    } catch {
+      return false;
+    }
+    const profile = currentProfile();
+    profile?.metric(
+      'snapshot.reused-parent-blocks',
+      ['invocation'],
+      'calls',
+      reused,
+    );
+    profile?.metric(
+      'snapshot.checked-parent-blocks',
+      ['invocation'],
+      'calls',
+      read,
+    );
+    return true;
+  }
+
+  #source(
+    index: Buffer | undefined,
+    shouldRestore: boolean,
+    scopes?: ReadonlySet<string>,
+  ): SnapshotSource {
     const disk = { kind: 'disk', index } as const;
     if (
       !shouldRestore ||
@@ -452,16 +521,11 @@ export class AnalysisCacheStore {
     if (candidate.parent !== parent) return disk;
     // A session delta may replace a corrupt block. Verify the complete
     // physical parent, including replaced blocks, before using the delta.
+    if (candidate.baseBlocks.length === 0)
+      return { kind: 'session', ...candidate };
     const blocks = new Map(candidate.blocks);
-    try {
-      for (const reference of candidate.baseBlocks) {
-        const bytes = this.#blocks.read(reference, 'read-block');
-        checkBlockDigest(reference, bytes);
-        blocks.set(reference.digest, bytes);
-      }
-    } catch {
+    if (!this.#validateParent(candidate.baseBlocks, scopes, blocks))
       return disk;
-    }
     currentProfile()?.metric(
       'snapshot.session-candidate',
       ['invocation'],
@@ -477,17 +541,20 @@ export class AnalysisCacheStore {
     options?: {
       physicalLookup?: string;
       skipCode?: string;
+      selection?: AnalysisBlockReadFilter;
       captureStartup?: CaptureStoredStartup;
     },
   ): AnalysisSnapshot | undefined {
     const physical =
       source.kind === 'disk' &&
       residentAnalysis() &&
-      !this.#options.blockReadFilter
+      !this.#options.blockReadFilter &&
+      !options?.selection
         ? new Map<string, AnalysisBlockReference>()
         : undefined;
     const decoder = new AnalysisSnapshotDecoder({
       ...this.#options,
+      blockReadFilter: options?.selection ?? this.#options.blockReadFilter,
       captureStartup: options?.captureStartup,
       metrics: this.#diagnosticMetrics,
       readBlock: (reference) => {
@@ -496,7 +563,13 @@ export class AnalysisCacheStore {
         const bytes =
           source.kind === 'session'
             ? source.blocks.get(reference.digest)
-            : this.#blocks.read(reference, 'read-block');
+            : this.#blocks.read(
+                reference,
+                'read-block',
+                physical
+                  ? (stamp) => this.#parentStamps.set(reference, stamp)
+                  : undefined,
+              );
         if (bytes === undefined)
           throw new Error('Missing session analysis block.');
         physical?.set(reference.digest, reference);
@@ -512,11 +585,14 @@ export class AnalysisCacheStore {
       },
     });
     const result = decoder.decode(source.index, shouldRestore, options);
+    if (options?.selection) return result;
     this.#baseBlocks = result
       ? source.kind === 'session'
         ? source.baseBlocks
         : physical && physical.values().toArray()
-      : undefined;
+      : physical && decoder.unrelated
+        ? []
+        : undefined;
     this.sessionConfigTimes =
       source.kind === 'session' ? source.configTimes : undefined;
     this.admissionDecision = decoder.decision;
@@ -551,6 +627,102 @@ export class AnalysisCacheStore {
   }
   // A read-only projection owns one flat set of replacement blocks. It
   // never changes the writer baseline or inherits publication authority.
+  #retainCandidate(candidate: MemoryCandidate, written: number): void {
+    const estimate =
+      candidate.index.length +
+      (candidate.configTimes?.size ?? 0) * 256 +
+      (candidate.baseBlocks.length + candidate.references.length) * 256 +
+      candidate.blocks.values().reduce((sum, block) => sum + block.length, 0);
+    residentAnalysis()!.retain(this.#candidateKey(), candidate, estimate, [
+      this.path,
+      this.#options.configPath,
+    ]);
+    const profile = currentProfile();
+    profile?.metric('snapshot.delta-bytes', ['invocation'], 'bytes', estimate);
+    profile?.metric(
+      'snapshot.new-block-bytes',
+      ['invocation'],
+      'bytes',
+      written,
+    );
+  }
+
+  // Keep the same full candidate for the next bounded or expanded read.
+  // Only validated source rows may be replaced. An independent writer must
+  // still qualify all inputs and the physical publication baseline.
+  #stageSelection(
+    cache: NativeAnalysisCache,
+    source: SnapshotSource,
+    scopes: ReadonlySet<string>,
+    retire: ReadonlySet<string>,
+    baseBlocks: readonly AnalysisBlockReference[],
+  ): (() => void) | undefined {
+    const previous = cache.previous;
+    if (
+      !previous ||
+      previous.header.revision !== this.#selectedRevision ||
+      this.#publicationBlocker(cache) ||
+      !this.#isBaselineCurrent()
+    )
+      return undefined;
+    if (cache.inputs.changedPaths.size === 0)
+      return () => {
+        // No records changed. The existing candidate already has this revision.
+      };
+    const session = source.kind === 'session' ? source : undefined;
+    const publication = snapshotPublication(cache);
+    const inherited = new Set(baseBlocks.map((block) => block.digest));
+    const bytes = new Map<string, Buffer>();
+    const references: AnalysisBlockReference[] = [];
+    let count = 0;
+    let written = 0;
+    const current = session?.references ?? baseBlocks;
+    for (const block of current) {
+      if (block.scope && retire.has(block.scope)) continue;
+      if (block.kind === 'src' && block.scope && scopes.has(block.scope)) {
+        const next = captureSourceUpdate(publication, block.scope, previous);
+        if (!next) return undefined;
+        count++;
+        references.push(next.reference);
+        if (!inherited.has(next.reference.digest)) {
+          bytes.set(next.reference.digest, next.bytes);
+          written += next.bytes.length;
+        }
+      } else {
+        references.push(block);
+        if (inherited.has(block.digest)) continue;
+        const prior = session?.blocks.get(block.digest);
+        if (!prior) return undefined;
+        bytes.set(block.digest, prior);
+      }
+    }
+    if (count !== scopes.size) return undefined;
+    const revision = publication.header.revision;
+    this.#retainCandidate(
+      {
+        parent:
+          this.#baseline.kind === 'present'
+            ? this.#baseline.revision
+            : undefined,
+        configTimes: session?.configTimes,
+        baseBlocks,
+        references,
+        index: Buffer.from(
+          JSON.stringify({
+            header: { ...previous.header, revision },
+            configModules: previous.configModules,
+            storage: { version: ANALYSIS_STORAGE, blocks: references },
+          }),
+        ),
+        blocks: bytes,
+      },
+      written,
+    );
+    return () => {
+      this.#selectedRevision = revision;
+    };
+  }
+
   async remember(cache: NativeAnalysisCache): Promise<void> {
     const resident = residentAnalysis();
     const base = this.#baseline;
@@ -570,9 +742,20 @@ export class AnalysisCacheStore {
     try {
       const snapshot = snapshotPublication(cache);
       const inherited = new Set(baseBlocks.map((block) => block.digest));
+      const previous = resident.borrow<MemoryCandidate>(this.#candidateKey());
       const bytes = new Map<string, Buffer>();
+      let written = 0;
       const scopes = captureProjectScopes(snapshot, (block, rows) => {
         if (!inherited.has(block.reference.digest)) {
+          // Previously owned bytes are immutable. A matching digest is
+          // sufficient for storage sharing, never for input admission.
+          const existing = previous?.blocks.get(block.reference.digest);
+          if (existing && existing.length === block.reference.bytes) {
+            checkBlockDigest(block.reference, existing);
+            bytes.set(block.reference.digest, existing);
+            return block.reference;
+          }
+          written += block.bytes.length;
           const release = resident.reserveStaging(block.bytes.length);
           if (!release) throw new Error('Resident delta generation changed.');
           reservations.push(release);
@@ -604,28 +787,16 @@ export class AnalysisCacheStore {
       const candidate: MemoryCandidate = {
         parent: base.kind === 'present' ? base.revision : undefined,
         baseBlocks,
+        references: blocks,
         configTimes: cache.inputs.configTimes(),
         index,
         blocks: bytes,
       };
       if (this.#isBaselineCurrent() && !requestSignal()?.aborted) {
         staged?.commit();
-        const estimate =
-          index.length +
-          candidate.configTimes.size * 256 +
-          baseBlocks.length * 256 +
-          bytes.values().reduce((sum, block) => sum + block.length, 0);
+        this.#selectedRevision = snapshot.header.revision;
         for (const release of reservations) release();
-        resident.retain(this.#candidateKey(), candidate, estimate, [
-          this.path,
-          this.#options.configPath,
-        ]);
-        currentProfile()?.metric(
-          'snapshot.delta-bytes',
-          ['invocation'],
-          'bytes',
-          estimate,
-        );
+        this.#retainCandidate(candidate, written);
       }
     } catch {
       // A non-publishable read-only projection cannot fail a completed analysis.
@@ -722,10 +893,11 @@ export class AnalysisCacheStore {
     this.candidateOrigin =
       source.kind === 'disk'
         ? 'prior-disk'
-        : source.parent === undefined
+        : source.baseBlocks.length === 0
           ? 'invocation-memory'
           : 'mixed';
     this.#publishedIndex = undefined;
+    this.#selectedRevision = snapshot?.header.revision;
     this.#storedRevision =
       source.kind === 'session' ? undefined : snapshot?.header.revision;
     if (start !== undefined)
@@ -735,6 +907,64 @@ export class AnalysisCacheStore {
         durationMs: performance.now() - start,
       });
     return snapshot;
+  }
+
+  // A client may publish after the batch finishes. Bind the exact staged
+  // index to a separate reader, keeping the original writer's CAS baseline.
+  publishedReader(
+    index: AnalysisSnapshotIndex,
+  ): Pick<AnalysisCacheStore, 'readSelection'> {
+    const reader = new AnalysisCacheStore(this.#options);
+    reader.#baseline = {
+      kind: 'present',
+      revision: physicalRevision(Buffer.from(`${JSON.stringify(index)}\n`))!,
+    };
+    reader.#baseBlocks = index.storage.blocks;
+    // Staging already checked pre-existing blocks against their digests.
+    // Newly written blocks have no matching proof until their first read.
+    for (const block of index.storage.blocks) {
+      const stamp = this.#parentStamps.get(block);
+      if (stamp) reader.#parentStamps.set(block, stamp);
+    }
+    reader.#selectedRevision = index.header.revision;
+    return reader;
+  }
+
+  // Open a read-only slice of the exact publication that supplied this view.
+  // The same decoder checks the physical parent, schema, block digests and
+  // cross-page joins. A slice never replaces the writer's complete baseline.
+  readSelection(
+    scopes: ReadonlySet<string>,
+    retire: ReadonlySet<string>,
+    captureStartup: CaptureStoredStartup,
+  ): AnalysisSelection | undefined {
+    if (
+      !this.#selectedRevision ||
+      !residentAnalysis() ||
+      this.#options.blockReadFilter
+    )
+      return undefined;
+    const index = this.#readBytes('read-bytes');
+    if (!this.#matchesBaseline(index)) return undefined;
+    const source = this.#source(index, true, scopes);
+    const snapshot = this.#decodeSnapshot(source, true, {
+      selection: { scopes },
+      captureStartup,
+    });
+    if (snapshot?.header.revision !== this.#selectedRevision) return undefined;
+    const baseBlocks = this.#baseBlocks ?? [];
+    if (
+      source.kind === 'disk' &&
+      (baseBlocks.length === 0 || !this.#validateParent(baseBlocks, scopes))
+    )
+      return undefined;
+    return {
+      snapshot,
+      liveConfigTimes:
+        source.kind === 'session' ? source.configTimes : undefined,
+      stage: (cache) =>
+        this.#stageSelection(cache, source, scopes, retire, baseBlocks),
+    };
   }
 
   stageDetachedPublication(
@@ -766,7 +996,11 @@ export class AnalysisCacheStore {
     try {
       const snapshot = snapshotPublication(cache);
       snapshot.header.baselineTime = Date.now();
-      const { index, blocks } = this.#blocks.stage(snapshot, staged);
+      const { index, blocks } = this.#blocks.stage(
+        snapshot,
+        staged,
+        this.#parentStamps,
+      );
       return {
         candidateKey,
         payload: {

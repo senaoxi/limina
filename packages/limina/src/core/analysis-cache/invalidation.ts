@@ -7,71 +7,186 @@ import type {
 } from './contracts';
 import type { AnalysisInputs } from './inputs';
 import { analysisRecordEntries } from './record-iteration';
-import type { AnalysisBlockReference } from './snapshot-shards';
+import type {
+  AnalysisBlockReference,
+  SnapshotRecordGroups,
+} from './snapshot-shards';
 
-const manifests = new WeakMap<
-  AnalysisSnapshot,
-  readonly AnalysisBlockReference[]
->();
+// Edges contain only detached ids. A page can outlive its decoded records,
+// but a join between two pages belongs to the selected snapshot alone.
+class Edges {
+  readonly #targets = new Map<string, string[]>();
+  bytes = 0;
 
-export function bindInvalidationManifest(
-  snapshot: AnalysisSnapshot,
-  blocks: readonly AnalysisBlockReference[],
-): void {
-  if (residentAnalysis()) manifests.set(snapshot, blocks);
+  add(key: string, id: string): void {
+    const ids = this.#targets.get(key);
+    this.bytes += 24 + id.length * 2;
+    if (ids) ids.push(id);
+    else {
+      this.#targets.set(key, [id]);
+      this.bytes += 160 + key.length * 2;
+    }
+  }
+
+  inputs(dependencies: readonly InputDependency[], id: string): void {
+    for (const { inputId } of dependencies) this.add(inputId, id);
+  }
+
+  copy(key: string, into: Set<string>): void {
+    const ids = this.#targets.get(key);
+    if (ids) for (const id of ids) into.add(id);
+  }
+
+  collect(keys: ReadonlySet<string>, into: Set<string>): void {
+    if (keys.size < this.#targets.size) {
+      for (const key of keys) this.copy(key, into);
+    } else if (keys.size > 0) {
+      for (const [key, ids] of this.#targets)
+        if (keys.has(key)) for (const id of ids) into.add(id);
+    }
+  }
 }
 
-type QueryIndex = Map<string, string[]>;
+export class InvalidationPage {
+  readonly #environment = new Edges();
+  readonly #shared = new Edges();
+  readonly #resolved = new Edges();
+  readonly #runtime = new Edges();
+  readonly #imported = new Edges();
+  readonly #queryOwners = new Edges();
+  readonly #contextQueries = new Edges();
+  readonly #contextImporters = new Edges();
+  readonly #queryContexts = new Edges();
+  readonly #queryImporters = new Edges();
 
-// Build inverse edges only during a dirty scan of this exact manifest.
-function markChangedQueries(
-  snapshot: AnalysisSnapshot,
-  group: 'queries' | 'runtimeQueries',
-  changed: ReadonlySet<string>,
-  dirty: Set<string>,
-): void {
-  const manifest = manifests.get(snapshot);
-  const resident = manifest && residentAnalysis();
-  const key = resident && JSON.stringify(['query-inputs', group, manifest]);
-  const previous = key && resident?.borrow<QueryIndex>(key);
-  if (previous) {
-    for (const id of changed) {
-      const queries = previous.get(id);
-      if (queries) for (const query of queries) dirty.add(query);
+  constructor(rows: SnapshotRecordGroups) {
+    for (const [id, context] of analysisRecordEntries(rows.contexts)) {
+      this.#environment.inputs(context.environment.dependencies, id);
+      this.#shared.inputs(context.sharedEnvironment.dependencies, id);
+      for (const query of context.sharedEnvironment.queryIds)
+        this.#queryContexts.add(query, id);
     }
+    let count = 0;
+    for (const [id, query] of analysisRecordEntries(rows.queries)) {
+      this.#resolved.inputs(query.dependencies, id);
+      this.#queryOwners.add(query.contextId, id);
+      count++;
+    }
+    for (const [id, query] of analysisRecordEntries(rows.runtimeQueries)) {
+      this.#runtime.inputs(query.dependencies, id);
+      count++;
+    }
+    for (const [id, importer] of analysisRecordEntries(rows.importers)) {
+      this.#imported.inputs(importer.dependencies, id);
+      this.#contextImporters.add(importer.contextId, id);
+      for (const query of importer.queryIds) {
+        this.#contextQueries.add(importer.contextId, query);
+        this.#queryImporters.add(query, id);
+      }
+    }
+    currentProfile()?.metric(
+      'snapshot.indexed-queries',
+      ['invocation'],
+      'calls',
+      count,
+    );
+  }
+
+  get bytes(): number {
+    return (
+      2048 +
+      this.#environment.bytes +
+      this.#shared.bytes +
+      this.#resolved.bytes +
+      this.#runtime.bytes +
+      this.#imported.bytes +
+      this.#queryOwners.bytes +
+      this.#contextQueries.bytes +
+      this.#contextImporters.bytes +
+      this.#queryContexts.bytes +
+      this.#queryImporters.bytes
+    );
+  }
+
+  affected(
+    changed: ReadonlySet<string>,
+    resolution: Set<string>,
+    semantic: Set<string>,
+    dirty: AnalysisInvalidation,
+  ): void {
+    this.#environment.collect(changed, resolution);
+    this.#shared.collect(changed, semantic);
+    this.#resolved.collect(changed, dirty.resolutionDirty);
+    // Runtime-only queries cannot dirty Native semantics.
+    this.#runtime.collect(changed, dirty.runtimeResolutionDirty);
+    this.#imported.collect(changed, dirty.semanticDirty);
+  }
+
+  queries(contexts: ReadonlySet<string>, dirty: AnalysisInvalidation): void {
+    this.#contextQueries.collect(contexts, dirty.resolutionDirty);
+  }
+
+  consumers(contexts: Set<string>, dirty: AnalysisInvalidation): void {
+    this.#queryContexts.collect(dirty.resolutionDirty, contexts);
+    this.#queryImporters.collect(dirty.resolutionDirty, dirty.semanticDirty);
+  }
+
+  importers(contexts: ReadonlySet<string>, dirty: AnalysisInvalidation): void {
+    this.#contextImporters.collect(contexts, dirty.semanticDirty);
+  }
+
+  invalidateContext(id: string, dirty: AnalysisInvalidation): void {
+    this.#queryOwners.copy(id, dirty.resolutionDirty);
+    this.#contextImporters.copy(id, dirty.semanticDirty);
+  }
+}
+
+const storedPages = new WeakMap<
+  AnalysisSnapshot,
+  readonly InvalidationPage[]
+>();
+
+export function indexInvalidationPage(
+  rows: SnapshotRecordGroups,
+  block: AnalysisBlockReference,
+): InvalidationPage {
+  const resident = residentAnalysis();
+  if (!resident) return new InvalidationPage(rows);
+  const key = JSON.stringify([
+    'invalidation',
+    block.kind,
+    block.scope,
+    block.digest,
+    block.bytes,
+  ]);
+  const previous = resident.borrow<InvalidationPage>(key);
+  if (previous) {
     currentProfile()?.metric(
       'snapshot.reused-query-index',
       ['invocation'],
       'calls',
       1,
     );
-    return;
+    return previous;
   }
-  const index = key ? new Map<string, string[]>() : undefined;
-  let size = 0;
-  const queries = analysisRecordEntries(snapshot[group]);
-  for (const [id, query] of queries) {
-    if (!index) {
-      if (query.dependencies.some((input) => changed.has(input.inputId)))
-        dirty.add(id);
-      continue;
-    }
-    for (const { inputId } of query.dependencies) {
-      if (changed.has(inputId)) dirty.add(id);
-      const ids = index.get(inputId);
-      size += 24 + id.length * 2 + (ids ? 0 : 160 + inputId.length * 2);
-      if (ids) ids.push(id);
-      else index.set(inputId, [id]);
-    }
-  }
-  if (key && index?.size) resident?.retain(key, index, size, []);
+  const page = new InvalidationPage(rows);
+  resident.retain(key, page, page.bytes, [], 'index');
+  return page;
+}
+
+export function bindInvalidationPages(
+  snapshot: AnalysisSnapshot,
+  pages: readonly InvalidationPage[],
+): void {
+  storedPages.set(snapshot, pages);
 }
 
 /**
-Rebuilt from forward records; no second persistent source of truth.
+Derived exclusively from the selected forward records.
 */
 export class AnalysisInvalidation {
   readonly #snapshot: AnalysisSnapshot | undefined;
+  #pages?: readonly InvalidationPage[];
   readonly resolutionDirty: Set<string> = new Set<string>();
   readonly runtimeResolutionDirty: Set<string> = new Set<string>();
   readonly semanticDirty: Set<string> = new Set<string>();
@@ -86,7 +201,7 @@ export class AnalysisInvalidation {
   ) {
     this.#snapshot = snapshot;
     if (snapshot === undefined) return;
-    if (changed.size > 0) this.#invalidate(snapshot, changed);
+    if (changed.size > 0) this.#invalidate(changed);
     const importers =
       importerVersions ?? analysisRecordEntries(snapshot.importers);
     for (const [id, importer] of importers)
@@ -97,54 +212,29 @@ export class AnalysisInvalidation {
         this.syntaxDirty.add(id);
   }
 
-  #invalidate(snapshot: AnalysisSnapshot, changed: ReadonlySet<string>): void {
-    const isInputChanged = (input: InputDependency): boolean =>
-      changed.has(input.inputId);
-    const isQueryDirty = (id: string): boolean => this.resolutionDirty.has(id);
-    const resolutionContexts = new Set<string>();
-    const semanticContexts = new Set<string>();
-    for (const [id, context] of analysisRecordEntries(snapshot.contexts)) {
-      if (context.environment.dependencies.some(isInputChanged)) {
-        resolutionContexts.add(id);
-        semanticContexts.add(id);
-      } else if (context.sharedEnvironment.dependencies.some(isInputChanged)) {
-        semanticContexts.add(id);
-      }
-    }
+  #indexes(): readonly InvalidationPage[] {
+    const snapshot = this.#snapshot;
+    if (!snapshot) return [];
+    return (this.#pages ??= storedPages.get(snapshot) ?? [
+      new InvalidationPage(snapshot),
+    ]);
+  }
 
-    markChangedQueries(snapshot, 'queries', changed, this.resolutionDirty);
-    // Runtime-only queries cannot dirty Native semantics.
-    markChangedQueries(
-      snapshot,
-      'runtimeQueries',
-      changed,
-      this.runtimeResolutionDirty,
-    );
-    if (resolutionContexts.size > 0)
-      for (const [, importer] of analysisRecordEntries(snapshot.importers))
-        if (resolutionContexts.has(importer.contextId))
-          for (const id of importer.queryIds) this.resolutionDirty.add(id);
-
+  #invalidate(changed: ReadonlySet<string>): void {
+    const pages = this.#indexes();
+    const resolution = new Set<string>();
+    const semantic = new Set<string>();
+    for (const page of pages)
+      page.affected(changed, resolution, semantic, this);
+    for (const id of resolution) semantic.add(id);
+    for (const page of pages) page.queries(resolution, this);
     // A query dirtied in one context can also serve another context.
-    for (const [id, context] of analysisRecordEntries(snapshot.contexts))
-      if (context.sharedEnvironment.queryIds.some(isQueryDirty))
-        semanticContexts.add(id);
-    for (const [id, importer] of analysisRecordEntries(snapshot.importers))
-      if (
-        semanticContexts.has(importer.contextId) ||
-        importer.dependencies.some(isInputChanged) ||
-        importer.queryIds.some(isQueryDirty)
-      )
-        this.semanticDirty.add(id);
+    for (const page of pages) page.consumers(semantic, this);
+    for (const page of pages) page.importers(semantic, this);
   }
 
   invalidateContext(id: string): void {
     this.contextDirty.add(id);
-    const snapshot = this.#snapshot;
-    if (snapshot === undefined) return;
-    for (const [key, query] of analysisRecordEntries(snapshot.queries))
-      if (query.contextId === id) this.resolutionDirty.add(key);
-    for (const [key, importer] of analysisRecordEntries(snapshot.importers))
-      if (importer.contextId === id) this.semanticDirty.add(key);
+    for (const page of this.#indexes()) page.invalidateContext(id, this);
   }
 }

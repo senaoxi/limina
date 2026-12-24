@@ -9,7 +9,11 @@ import { physicalEntry } from './physical-entry';
 /**
 TypeScript enumerates immediate type packages. Their declaration trees are trusted until --force.
 */
-export function typePackageInventory(root: string): unknown {
+export function typePackageInventory(
+  root: string,
+  observe?: (file: string, shouldCheckContents: boolean) => void,
+): unknown {
+  observe?.(root, true);
   const directory = readReplayStat(root);
   const packages = directory?.isDirectory()
     ? readdirSync(root)
@@ -17,13 +21,16 @@ export function typePackageInventory(root: string): unknown {
         .flatMap((name) => {
           if (name.startsWith('.')) return [];
           const member = path.join(root, name);
+          observe?.(member, false);
           if (!readReplayStat(member)?.isDirectory()) return [];
+          const manifest = path.join(member, 'package.json');
+          observe?.(manifest, true);
           return [
             [
               name,
               pathBinding(member),
               physicalEntry(member),
-              packageManifestState(path.join(member, 'package.json')),
+              packageManifestState(manifest),
             ],
           ];
         })

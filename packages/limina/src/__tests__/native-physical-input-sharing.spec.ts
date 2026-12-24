@@ -5,10 +5,11 @@ import {
 } from '#utils/analysis-input';
 import { configFileStamp } from '#utils/config-file-stamp';
 import { pathBinding, PathBindingReplay } from '#utils/path-binding';
+import { ResidentAnalysis } from '#utils/resident-analysis';
 import { workflowMode } from '#utils/workflow-mode';
 import fs from 'node:fs';
 import { mkdir, rename, symlink, unlink, writeFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import ts from 'typescript';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
@@ -36,6 +37,7 @@ import { createSemanticRepairFixture } from './helpers/semantic-repair';
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
+  syncBuiltinESMExports();
   await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
 });
 
@@ -510,62 +512,79 @@ it('isolates staged directory inventories from replaced keys and planned outputs
   expect(createHost().directoryExists!(path('third'))).toBe(false);
 });
 
-it('reuses the stamped TypeScript implementation across uncached contexts without duplicating reads', async () => {
-  const { path: fixturePath } = await setup();
-  const entry = fixturePath('src/index.ts');
-  const configPath = fixturePath('tsconfig.json');
-  await mkdir(fixturePath('src'), { recursive: true });
-  await writeFile(entry, 'export const answer = 42;\n');
-  const typeScriptPath = createRequire(import.meta.url).resolve('typescript');
-  const project = {
-    configPath,
-    fileNames: [entry],
-    options: {},
-    workspaceSourceBoundary: createWorkspaceSourceBoundary([entry]),
-  };
-  const reads = vi.spyOn(fs, 'readFileSync');
-  const countTypeScriptReads = () =>
-    reads.mock.calls.filter(([file]) => file === typeScriptPath).length;
-  const collectUncached = () => {
-    const scope = new EpochInputs();
-    const result = scope.collect(() => nativeContextInputs(project));
-    const published: AnalysisRead[] = [];
-    withAnalysisReads(
-      (input) => {
-        published.push(input);
-      },
-      () => scope.publish(),
-    );
-    const implementationRead = published.find(
-      (input) => input.path === typeScriptPath,
-    );
-    return {
-      fingerprint: result.context.inputs.typescriptImplementation,
-      implementationRead,
-      scope,
+it.each(['uncached', 'resident'] as const)(
+  'replays the stamped TypeScript implementation without rereading it across %s contexts',
+  async (mode) => {
+    const { path: fixturePath } = await setup();
+    const entry = fixturePath('src/index.ts');
+    const configPath = fixturePath('tsconfig.json');
+    await mkdir(fixturePath('src'), { recursive: true });
+    await writeFile(entry, 'export const answer = 42;\n');
+    const typeScriptPath = createRequire(import.meta.url).resolve('typescript');
+    const project = {
+      configPath,
+      fileNames: [entry],
+      options: {},
+      workspaceSourceBoundary: createWorkspaceSourceBoundary([entry]),
     };
-  };
+    const reads = vi.spyOn(fs, 'readFileSync');
+    syncBuiltinESMExports();
+    const countTypeScriptReads = () =>
+      reads.mock.calls.filter(([file]) => file === typeScriptPath).length;
+    const resident = new ResidentAnalysis(() => {});
+    const collect = () => {
+      const cache =
+        mode === 'resident'
+          ? new NativeAnalysisCache('typescript', undefined, {
+              allowResidentReuse: true,
+            })
+          : undefined;
+      const scope = new EpochInputs(cache?.inputs);
+      const result = scope.collect(() => nativeContextInputs(project, cache));
+      const published: AnalysisRead[] = [];
+      withAnalysisReads(
+        (input) => {
+          published.push(input);
+        },
+        () => scope.publish(),
+      );
+      const implementationRead = published.find(
+        (input) => input.path === typeScriptPath,
+      );
+      return {
+        fingerprint: result.context.inputs.typescriptImplementation,
+        implementationRead,
+        scope,
+      };
+    };
 
-  const first = collectUncached();
-  const afterFirst = countTypeScriptReads();
-  const rest = Array.from({ length: 4 }, () => collectUncached());
-  const afterRest = countTypeScriptReads();
+    const first = resident.run(collect);
+    const afterFirst = countTypeScriptReads();
+    if (mode === 'resident') expect(afterFirst).toBeGreaterThan(0);
+    const rest = Array.from({ length: 4 }, () => resident.run(collect));
+    const afterRest = countTypeScriptReads();
 
-  expect(first.implementationRead).toBeDefined();
-  if (configFileStamp(typeScriptPath) !== undefined) {
-    expect(afterRest - afterFirst).toBe(0);
-    for (const run of rest) {
-      expect(run.fingerprint).toBe(first.fingerprint);
-      expect(run.implementationRead).toBe(first.implementationRead);
+    expect(first.implementationRead).toBeDefined();
+    if (configFileStamp(typeScriptPath) !== undefined) {
+      expect(afterRest - afterFirst).toBe(0);
+      for (const run of rest) {
+        expect(run.fingerprint).toBe(first.fingerprint);
+        expect(run.implementationRead).toBe(first.implementationRead);
+      }
+      if (mode === 'resident') {
+        const separate = new ResidentAnalysis(() => {}).run(collect);
+        expect(separate.fingerprint).toBe(first.fingerprint);
+        expect(countTypeScriptReads()).toBeGreaterThan(afterRest);
+      }
     }
-  }
-  const replay = new EpochInputReplay();
-  for (const run of [first, ...rest]) {
-    await expect(
-      run.scope.assertStable(undefined, replay),
-    ).resolves.toBeUndefined();
-  }
-});
+    const replay = new EpochInputReplay();
+    for (const run of [first, ...rest]) {
+      await expect(
+        run.scope.assertStable(undefined, replay),
+      ).resolves.toBeUndefined();
+    }
+  },
+);
 
 it('matches nativeFingerprint across key orders, numeric-index keys, toJSON, and frozen canonical trees', () => {
   const sorted = Object.freeze({

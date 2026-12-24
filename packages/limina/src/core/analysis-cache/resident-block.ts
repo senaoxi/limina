@@ -5,7 +5,9 @@ import {
   residentAnalysis,
   residentEntryBytes,
 } from '#utils/resident-analysis';
+import { isDeepStrictEqual } from 'node:util';
 import { currentProfile } from '../../application/analysis/observability';
+import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import { freezeOwnedNativeData } from '../../domain/analysis/native-evidence-freeze';
 import { profileSnapshot } from './profile-decisions';
 import { detachResidentData } from './resident-data';
@@ -52,31 +54,67 @@ export function hasValidLocalRecords(
   return true;
 }
 
+function mapSnapshots(
+  rows: SnapshotRecordGroups,
+  map: (snapshot: NativeEvidenceSnapshot) => NativeEvidenceSnapshot,
+): SnapshotRecordGroups {
+  let contexts: SnapshotRecordGroups['contexts'] | undefined;
+  for (const [id, record] of Object.entries(rows.contexts)) {
+    const native = record.native;
+    if (!native) continue;
+    const snapshot = map(native.snapshot);
+    if (snapshot === native.snapshot) continue;
+    contexts ??= { ...rows.contexts };
+    contexts[id] = Object.freeze({
+      ...record,
+      native: Object.freeze({ ...native, snapshot }),
+    });
+  }
+  return {
+    ...rows,
+    contexts: contexts ? Object.freeze(contexts) : rows.contexts,
+  };
+}
+
+// Adjacent pages often repeat the entire workspace membership list. Keep a
+// single weak hint per session, never an identity proof or an eviction root.
+const coverage = new WeakMap<
+  ResidentAnalysis,
+  WeakRef<NativeEvidenceSnapshot['coverageIndexes']>
+>();
+
+function sealTemplate(rows: SnapshotRecordGroups, resident: ResidentAnalysis) {
+  return sealResidentRecords(
+    mapSnapshots(rows, (snapshot) => {
+      const indexes = snapshot.coverageIndexes;
+      if (indexes.length === 0) return snapshot;
+      const previous = coverage.get(resident)?.deref();
+      if (previous === indexes) return snapshot;
+      if (!previous || !isDeepStrictEqual(previous, indexes)) {
+        coverage.set(resident, new WeakRef(indexes));
+        return snapshot;
+      }
+      return freezeOwnedNativeData({ ...snapshot, coverageIndexes: previous });
+    }),
+  );
+}
+
 // Only the root of a Native snapshot can receive an execution receipt or
 // evidence spool binding. Give the request its own root and share frozen data.
 function requestRecords(template: SnapshotRecordGroups): SnapshotRecordGroups {
-  const contexts = Object.fromEntries(
-    Object.entries(template.contexts).map(([id, record]) => {
-      const native = record.native;
-      if (!native) return [id, record];
-      const snapshot = freezeOwnedNativeData({ ...native.snapshot });
-      return [
-        id,
-        Object.freeze({
-          ...record,
-          native: Object.freeze({ ...native, snapshot }),
-        }),
-      ];
-    }),
+  const view = mapSnapshots(template, (snapshot) =>
+    freezeOwnedNativeData({ ...snapshot }),
   );
-  const view = { ...template, contexts: Object.freeze(contexts) };
   templates.set(view, template);
   return view;
 }
 
-function prepareTemplate(copy: SnapshotRecordGroups): SnapshotRecordGroups {
+function prepareTemplate(
+  copy: SnapshotRecordGroups,
+  resident: ResidentAnalysis,
+): SnapshotRecordGroups {
   const template = profileSnapshot('snapshot.stage-schema', () =>
-    sealResidentRecords(parseStoredSnapshotRecords(copy)),
+    sealTemplate(parseStoredSnapshotRecords(copy), resident),
   );
   if (
     profileSnapshot('snapshot.stage-structure', () =>
@@ -196,7 +234,7 @@ export class ResidentPublication {
       }
       this.#staged.push({
         key,
-        rows: prepareTemplate(copy),
+        rows: prepareTemplate(copy, this.#resident),
         size,
         release,
       });
@@ -269,7 +307,7 @@ export function readVerifiedRecords(
   const { rows, size } = decodeRecords(block, bytes, true);
   currentProfile()?.metric('daemon.decoded-blocks', ['invocation'], 'calls', 1);
   if (size === undefined) return rows;
-  const sealed = sealResidentRecords(rows);
+  const sealed = sealTemplate(rows, resident);
   resident.retain(
     key,
     sealed,

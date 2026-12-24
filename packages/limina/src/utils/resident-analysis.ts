@@ -16,6 +16,7 @@ type Owner =
   | 'export'
   | 'publication'
   | 'prewarm'
+  | 'source:delta'
   | Domain
   | `${Domain}:prepare`
   | `verdict:${Domain}`;
@@ -47,6 +48,7 @@ interface Request {
   schedules?: Map<string, () => void>;
   staged?: Map<string, Entry>;
   publish?: () => void;
+  discarded?: boolean;
 }
 const scopes = new AsyncLocalStorage<Request>();
 export function residentAnalysis(): ResidentAnalysis | undefined {
@@ -165,17 +167,24 @@ export class ResidentAnalysis {
   // A preparation and its dependent projections share one working set.
   // The last await is in prepare. Publish the graph and all its replacement
   // rows on the same turn, or leave the previous subscriptions intact.
-  async runBatch(prepare: () => Promise<() => void>): Promise<boolean> {
+  async runBatch(
+    prepare: () => Promise<(() => void) | undefined>,
+    owner: 'prewarm' | 'source:delta' = 'prewarm',
+  ): Promise<boolean> {
     let isCommitted = false;
     await this.run(async () => {
       const request = scopes.getStore()!;
       request.staged = new Map();
       const publish = await prepare();
+      if (!publish) {
+        request.discarded = true;
+        return;
+      }
       request.publish = () => {
         publish();
         isCommitted = true;
       };
-    }, 'prewarm');
+    }, owner);
     return isCommitted;
   }
   run<T>(operation: () => T, owner?: Owner): T {
@@ -197,7 +206,7 @@ export class ResidentAnalysis {
       let isCommitted = false;
       const { schedules } = request;
       try {
-        if (hasSucceeded && this.#current(request)) {
+        if (hasSucceeded && !request.discarded && this.#current(request)) {
           if (schedules) {
             scopes.run(request, () => {
               for (const publish of schedules.values()) publish();
@@ -359,6 +368,9 @@ export class ResidentAnalysis {
       return;
     }
     this.#install(key, entry);
+  }
+  tracks(file: string): boolean {
+    return this.#byPath.has(file);
   }
   invalidate(file: string, isObserved = false): void {
     const keys = this.#byPath.get(file);

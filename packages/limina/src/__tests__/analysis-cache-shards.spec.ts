@@ -1,5 +1,6 @@
 import { readAnalysisInput } from '#utils/analysis-input';
 import { compareCodeUnits } from '#utils/collections';
+import { ResidentAnalysis } from '#utils/resident-analysis';
 import { spawnSync } from 'node:child_process';
 import fs, {
   mkdirSync,
@@ -41,6 +42,10 @@ import {
   unpackRecordTable,
 } from '../core/analysis-cache/record-table';
 import {
+  readVerifiedRecords,
+  stageResidentPublication,
+} from '../core/analysis-cache/resident-block';
+import {
   decodeShardPayload,
   encodeShardPayload,
   type ShardPayloadV6,
@@ -66,6 +71,9 @@ import {
   analysisBlockDigest,
   type AnalysisBlockReference,
   type AnalysisSnapshotIndex,
+  captureProjectBlocks,
+  checkBlockDigest,
+  emptyRecords,
   encodeAnalysisBlocks,
   type EncodedBlock,
   encodeScopedAnalysisBlocks,
@@ -1541,6 +1549,45 @@ it('marks lastWriteFailed and rolls back newly written blocks when destination c
   }
 });
 
+it('keeps a shared query bound when its config also belongs to an unopened project', () => {
+  const { file, records } = createFixture();
+  const snapshot = records();
+  const config = file('b', 'tsconfig.dts.json');
+  const inputId = JSON.stringify(['physical', 'config-mtime', config]);
+  const binding = JSON.stringify(['physical', 'binding', config]);
+  snapshot.inputs[inputId] = {
+    kind: 'config-mtime',
+    path: config,
+    version: 'm',
+  };
+  snapshot.inputs[binding] = { kind: 'binding', path: config, version: 'b' };
+  const dependencies = [{ inputId, expectedVersion: 'm' }];
+  snapshot.queries['declaration-0']!.dependencies = dependencies;
+  snapshot.queries.shared = {
+    ...snapshot.queries['declaration-0']!,
+    contextId: 'shared',
+  };
+  const { read } = createBlockStore(snapshot, [
+    ...encodeAnalysisBlocks(snapshot),
+  ]);
+  const opened: (string | null)[] = [];
+  const selected = read(
+    undefined,
+    { filter: { scopes: new Set([file('a', 'tsconfig.json')]) } },
+    (block) => {
+      opened.push(block.scope);
+    },
+  );
+  expect(opened).not.toContain(config);
+  expect(selected).toMatchObject({
+    inputs: {
+      [inputId]: snapshot.inputs[inputId],
+      [binding]: snapshot.inputs[binding],
+    },
+    queries: { shared: snapshot.queries.shared },
+  });
+});
+
 it('filters already-emitted inputs and files before building the global ledger shard', () => {
   const { file, records } = createFixture();
   const snapshot = records();
@@ -1640,12 +1687,8 @@ it('produces a compact collision-resistant WorkspaceSourceBoundary identity with
   expect(withCoverage.identity).not.toBe(first.identity);
 });
 
-it('brands decoded native snapshot and inventory as published data and rejects extra keys in fast-parsed records', () => {
-  const workspace = createFixture();
-  const projectConfig = workspace.file('pkg', 'tsconfig.json');
-  const sourceFile = workspace.file('pkg', 'src', 'a.ts');
-  const snapshot = emptySnapshot('id', 'cfg');
-  snapshot.contexts.ctx1 = createContextRecord(projectConfig, {
+function nativeContextRecord(projectConfig: string, sourceFile: string) {
+  return createContextRecord(projectConfig, {
     native: {
       snapshot: {
         version: NATIVE_EVIDENCE_VERSION,
@@ -1700,6 +1743,117 @@ it('brands decoded native snapshot and inventory as published data and rejects e
       boundaryIdentity: 'b1',
     },
   });
+}
+
+it.each(['staged', 'decoded'])(
+  'shares only equal frozen coverage across %s pages and isolates each receipt root',
+  (mode) => {
+    const { file } = createFixture();
+    const scopes = ['a', 'b', 'c'].map((name) => file(name, 'tsconfig.json'));
+    const original = file('a', 'index.ts');
+    const replacement = file('a', 'new.ts');
+    const cache = new ResidentAnalysis(() => {});
+    const blocks = cache.run(() => {
+      const publication =
+        mode === 'staged' ? stageResidentPublication() : undefined;
+      try {
+        const captured = captureProjectBlocks(
+          {
+            projectScopes: scopes,
+            readScope(scope) {
+              const rows = emptyRecords();
+              if (scope === null) return rows;
+              const source = scope === scopes[2] ? replacement : original;
+              const context = nativeContextRecord(
+                scope,
+                file('src', 'index.ts'),
+              );
+              const native = context.native!;
+              native.snapshot = {
+                ...native.snapshot,
+                coverageIndexes: [
+                  {
+                    inputVersion: 'v',
+                    universe: {
+                      id: 'u',
+                      revision: 'r',
+                      inputVersion: 'v',
+                      selectionEvidenceId: 'selection',
+                      scopeFingerprint: 'scope',
+                      sourceConfigIds: scopes,
+                      discovery: 'open',
+                    },
+                    configurations: [
+                      {
+                        configId: scopes[0]!,
+                        inputVersion: 'v',
+                        state: 'enumerated',
+                        evidenceId: 'proof',
+                        complete: true,
+                        members: [
+                          {
+                            lexicalPath: source,
+                            physical: {
+                              state: 'unavailable',
+                              reason: 'fixture',
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              };
+              rows.contexts[scope] = context;
+              return rows;
+            },
+          },
+          (block, records) => {
+            publication?.capture(block, records!);
+            return block;
+          },
+        );
+        publication?.commit();
+        return captured.filter(({ reference }) => reference.kind === 'src');
+      } finally {
+        publication?.close();
+      }
+    }, 'publication');
+    const read = () =>
+      blocks.map(({ reference, bytes }) => {
+        checkBlockDigest(reference, bytes);
+        return readVerifiedRecords(reference, bytes).contexts[reference.scope!]!
+          .native!.snapshot;
+      });
+    const expected = read();
+    expect(cache.status().entries).toBe(
+      mode === 'staged' ? scopes.length + 1 : 0,
+    );
+    const snapshots = cache.run(read);
+    expect(snapshots).toStrictEqual(expected);
+    const [a, b, changed] = snapshots;
+    const indexes = a!.coverageIndexes;
+    expect(b!.coverageIndexes).toBe(indexes);
+    expect(changed!.coverageIndexes).not.toBe(indexes);
+    expect(changed!.coverageIndexes[0]!.configurations).toMatchObject([
+      { members: [{ lexicalPath: replacement }] },
+    ]);
+    expect(Object.isFrozen(indexes[0]!.configurations[0])).toBe(true);
+    const again = cache.run(read);
+    expect(again[0]).not.toBe(a);
+    expect(again[0]!.coverageIndexes).toBe(indexes);
+    expect(
+      new ResidentAnalysis(() => {}).run(read)[0]!.coverageIndexes,
+    ).not.toBe(indexes);
+  },
+);
+
+it('brands decoded native snapshot and inventory as published data and rejects extra keys in fast-parsed records', () => {
+  const workspace = createFixture();
+  const projectConfig = workspace.file('pkg', 'tsconfig.json');
+  const sourceFile = workspace.file('pkg', 'src', 'a.ts');
+  const snapshot = emptySnapshot('id', 'cfg');
+  snapshot.contexts.ctx1 = nativeContextRecord(projectConfig, sourceFile);
   const {
     header: _header,
     configModules: _configModules,

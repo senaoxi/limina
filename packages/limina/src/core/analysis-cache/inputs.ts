@@ -29,6 +29,7 @@ import {
   isAbsentMissingChildVersion,
   resolveNegativeProbe,
 } from './negative-probe';
+import { requiresPriorBinding } from './physical-entry';
 import { analysisRecordEntries } from './record-iteration';
 
 function retainedInput(
@@ -97,8 +98,7 @@ export class AnalysisInputs {
     kind: InputKind,
     previous: AnalysisInput | undefined,
   ): AnalysisInput | undefined {
-    if (!['content', 'bytes', 'config-mtime', 'affecting-mtime'].includes(kind))
-      return previous;
+    if (!requiresPriorBinding(kind)) return previous;
     const binding = this.observe(path, 'binding');
     return readAnalysisRecord(this.previous, binding.inputId)?.version ===
       binding.expectedVersion

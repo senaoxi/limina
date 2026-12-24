@@ -228,6 +228,12 @@ describe.runIf(workflowMode() === 'active')(
         await writeFile(target, 'export const value = 1;\n');
         await writeFile(first, imported);
         await writeFile(second, imported);
+        // This lookup remains current through both changes of the "./dep" target.
+        await writeFile(fixture.path('packages/app/src/stable.ts'), empty);
+        await writeFile(
+          fixture.path('packages/app/src/independent.ts'),
+          'export { v } from "./stable";\n',
+        );
         let current: ProjectVersion | undefined;
         const update = async (files: string[], isContentOnly = true) => {
           const batch = new ProjectBatch(current, {
@@ -260,12 +266,14 @@ describe.runIf(workflowMode() === 'active')(
         await unlink(target);
         const removed = await update([target, fallback], false);
         expect(removed.batch.summary()).toMatchObject({ full: 1, reused: 1 });
+        expect(removed.result.resolutions).toBe(1);
         expect(removed.project.paths.has(key(fallback))).toBe(true);
         expect(removed.project.paths.has(key(target))).toBe(true);
         expect(removed.result.plan).toEqual((await run('disabled')).plan);
         await writeFile(target, 'export const value = 3;\n');
         const restored = await update([target], false);
         expect(restored.batch.summary().full).toBe(1);
+        expect(restored.result.resolutions).toBe(1);
         expect(restored.project.paths.has(key(fallback))).toBe(false);
         expect(restored.result.plan).toEqual((await run('disabled')).plan);
       } finally {

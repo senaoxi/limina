@@ -311,6 +311,19 @@ export class WorkspaceSession {
     }
   }
 
+  // A failed lookup can leave a hint on an ancestor of the workspace.
+  // Its unrelated children cannot become workspace members.
+  #isLookupAncestor(directory: string): boolean {
+    const watch = this.#directories.get(directory);
+    return (
+      this.#root !== undefined &&
+      this.#root !== directory &&
+      watch?.isRequired === false &&
+      watch.origin === undefined &&
+      isPathInsideDirectory(this.#root, directory)
+    );
+  }
+
   #isRelevant(file: string, kind: WorkspaceChangeKind): boolean {
     if (
       this.#current.observed.has(file) ||
@@ -338,7 +351,9 @@ export class WorkspaceSession {
     return (
       (kind === 'deleted' &&
         this.#directories.get(file)?.isRequired === true) ||
-      extensions.has(path.extname(file).toLowerCase()) ||
+      (extensions.has(path.extname(file).toLowerCase()) &&
+        (!this.#isLookupAncestor(path.dirname(file)) ||
+          this.cache.tracks(file))) ||
       Boolean(this.#current.isLookup?.(file)) ||
       Boolean(this.#draft?.isLookup?.(file))
     );
@@ -504,6 +519,29 @@ export class WorkspaceSession {
     this.#onInvalidate?.(file);
   }
 
+  // A missed second edit can leave a newer file behind the journal entry.
+  // Only adopt the identity whose bytes were observed in this batch.
+  hasCurrentSourceChanges(files: readonly string[]): boolean {
+    return files.every((file) => {
+      const expected = this.#latest.get(file);
+      if (!expected) return false;
+      const current = ordinaryIdentity(file);
+      return (
+        current?.binding === expected.binding && current.hash === expected.hash
+      );
+    });
+  }
+
+  // An equivalent Source update keeps the existing subscriptions. Advance
+  // only identities covered by the committed change journal.
+  commitSourceChanges(files: readonly string[]): void {
+    for (const file of files) {
+      const latest = this.#latest.get(file);
+      if (latest) this.#current.identities.set(file, latest);
+      this.#latest.delete(file);
+    }
+  }
+
   matchesOrdinarySource(file: string): boolean {
     const expected = this.#writing.identities.get(file);
     if (!expected) return false;
@@ -601,6 +639,13 @@ export class WorkspaceSession {
 
   watchedDirectories(): readonly string[] {
     return this.#directories.keys().toArray();
+  }
+
+  membershipDirectories(): readonly string[] {
+    return this.#directories
+      .keys()
+      .filter((directory) => !this.#isLookupAncestor(directory))
+      .toArray();
   }
 
   /**
