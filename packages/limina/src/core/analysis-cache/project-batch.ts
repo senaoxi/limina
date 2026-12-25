@@ -222,6 +222,7 @@ export class ProjectBatch {
   readonly #framework = new Map<string, LookupPaths>();
   readonly #owners = new Map<string, Set<string>>();
   readonly #actions = new Map<string, Action>();
+  readonly #plannedActions = new Map<string, Action>();
   readonly #counts = { discoveries: 0, lookups: 0, programs: 0, fallbacks: 0 };
 
   constructor(previous: ProjectVersion | undefined, changes: BatchChanges) {
@@ -295,6 +296,7 @@ export class ProjectBatch {
     this.#definitions.clear();
     this.#owners.clear();
     this.#actions.clear();
+    this.#plannedActions.clear();
     const previous = this.#previous;
     const directories =
       this.#changes.directories?.map((file) => `${this.#key(file)}/`) ?? [];
@@ -341,8 +343,10 @@ export class ProjectBatch {
     }
     if (previous) {
       for (const config of previous.projects.keys())
-        if (!this.#definitions.has(config))
+        if (!this.#definitions.has(config)) {
           this.#actions.set(config, 'removed');
+          this.#plannedActions.set(config, 'removed');
+        }
       for (const [file, owners] of previous.owners) {
         const current = this.#owners.get(file);
         if (
@@ -392,14 +396,14 @@ export class ProjectBatch {
       // A lookup hit schedules the consumer. For complete Native projects the
       // same root diff, input versions, target owners and query receipts as a
       // disk restore decide which importers need another observation.
-      this.#actions.set(
-        config,
+      const action: Action =
         shouldInvalidate || hasLookup
           ? 'full'
           : isDirty
             ? 'incremental'
-            : 'reused',
-      );
+            : 'reused';
+      this.#actions.set(config, action);
+      this.#plannedActions.set(config, action);
       if (previous && (shouldInvalidate || (hasLookup && !definition.native)))
         invalidated.push(config);
     }
@@ -408,6 +412,22 @@ export class ProjectBatch {
 
   requiresWork(config: string): boolean {
     return this.#actions.get(config) !== 'reused';
+  }
+
+  classifiedConfigs(): {
+    readonly incremental: readonly string[];
+    readonly invalidated: readonly string[];
+  } {
+    const incremental: string[] = [];
+    const invalidated: string[] = [];
+    // Report the planned invalidation impact rather than post-collection
+    // capability widenings (e.g. `source` -> `complete`), which re-collect an
+    // unchanged project without any input or config change.
+    for (const [config, action] of this.#plannedActions) {
+      if (action === 'full' || action === 'removed') invalidated.push(config);
+      else if (action === 'incremental') incremental.push(config);
+    }
+    return { incremental, invalidated };
   }
 
   collected(config: string): void {

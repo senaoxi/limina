@@ -1,4 +1,7 @@
+import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
+import type { WorkspacePackage } from '#core/workspace/actions';
 import { compareCodeUnits } from '#utils/collections';
+import { digestFile } from '#utils/file-digest';
 import {
   isInsideNodeModules,
   isPathInsideDirectory,
@@ -11,6 +14,7 @@ import { effectiveConfigVersion } from '../config/analysis-version';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import type { SourceImportMove } from '../core/analysis-cache/source-impact';
 import { prepareSourceProjectEntries } from '../core/facts/source-projects';
+import type { WorkspaceDependencyDeclaration } from '../core/packages/authority';
 import { createUnitByProjectPath } from '../core/project-dependencies/project-alignment';
 import { nativeFingerprint } from '../core/typescript-semantic/native-file-identity';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
@@ -21,7 +25,6 @@ import {
   hashGovernanceInput,
   packageScopeVersion,
 } from '../governance/digests';
-import { projectKnipOwner } from '../governance/knip-members';
 import {
   collectProofInputs,
   type ProofInputs,
@@ -39,12 +42,18 @@ import { createSourcePackageReads } from '../governance/source-package-reads';
 import type { GovernanceInput } from '../governance/subscriptions';
 import type { LiminaPreflightManager } from '../preflight';
 import {
-  knipPackageVersion,
-  observeKnipMembers,
-} from '../source-check/knip/member-evidence';
-import { getRootKnipConfigPath } from '../source-check/knip/root-config';
+  collectPackageManifestEntryTargets,
+  normalizeManifestTargetPath,
+} from '../source-check/knip/manifest-entries';
+import {
+  getRootKnipConfigPath,
+  readRootKnipConfigDigest,
+} from '../source-check/knip/root-config';
 import { collectKnipConfigClosure } from '../source-check/knip/routing';
-import { collectOwnerSourceModuleSets } from '../source-check/knip/unused';
+import {
+  collectOwnerSourceModuleSets,
+  type OwnerSourceModuleSet,
+} from '../source-check/knip/unused';
 import { sourceOwnershipInput } from '../source-check/source-projects';
 import type { SourceProjectEntry } from '../source-check/source-types';
 import { collectTsconfigGovernance } from '../source-check/tsconfig-governance-collection';
@@ -53,7 +62,6 @@ import type { PrepareResponse } from './compute-snapshot';
 import type { FactMetrics } from './fact-manifest';
 import type {
   SourceImportPolicyData,
-  SourceKnipPlanData,
   SourceProjectManifestEntry,
   SourceProjectsManifestData,
   SourceRoutesData,
@@ -640,6 +648,35 @@ export async function collectSourceRows(options: {
   };
 }
 
+export interface SourceKnipPackageEntry {
+  readonly generatedFiles: ReadonlyMap<string, string>;
+  readonly generatedKnipConfig?: GeneratedTsconfigGraphResult['generatedKnipConfigs'][number];
+  readonly membersDigest: string;
+  readonly ownerModuleSet?: OwnerSourceModuleSet;
+  readonly packageDirectory: string;
+  readonly structureDigest: string;
+}
+
+export interface SourceKnipRegistry {
+  readonly byDirectory: ReadonlyMap<string, SourceKnipPackageEntry>;
+  readonly generatedKnipDiagnostics: GeneratedTsconfigGraphResult['generatedKnipDiagnostics'];
+  readonly ownerModuleSets: readonly OwnerSourceModuleSet[];
+  readonly pathIndex: WorkspaceRegionPathIndex;
+  readonly rootKnipDigest: string;
+  readonly sourceConfigPaths: readonly string[];
+  readonly workspaceContext: ComputedSnapshot['workspaceContext'];
+  readonly workspaceDependencyDeclarations: readonly WorkspaceDependencyDeclaration[];
+  readonly workspacePackages: readonly WorkspacePackage[];
+}
+
+function safeConfigDigest(filePath: string): string | null {
+  try {
+    return digestFile(filePath).hash;
+  } catch {
+    return null;
+  }
+}
+
 export async function buildSourceKnipPlanEntry(options: {
   readonly activeSnapshot: ComputedSnapshot;
   readonly baseObservedPaths: ReadonlySet<string>;
@@ -649,8 +686,7 @@ export async function buildSourceKnipPlanEntry(options: {
   readonly workspaceLookup: WorkspaceLookupIndex;
   readonly workspacePathIndex: WorkspaceRegionPathIndex;
 }): Promise<{
-  readonly payload: SourceKnipPlanData;
-  readonly packageVersions: ReadonlyMap<string, string>;
+  readonly payload: SourceKnipRegistry;
   readonly stamps: Map<string, string>;
 }> {
   const {
@@ -690,68 +726,143 @@ export async function buildSourceKnipPlanEntry(options: {
   });
   const { generatedFiles, generatedKnipConfigs, generatedKnipDiagnostics } =
     graph;
-  const closure = collectKnipConfigClosure(
-    generatedKnipConfigs.flatMap((entry) => entry.references),
-    generatedFiles,
+  const ownerByDirectory = new Map(
+    ownerModuleSets.map((set) => [
+      normalizeAbsolutePath(set.owner.directory),
+      set,
+    ]),
   );
-  const generatedFilesSlice = new Map<string, string>();
-  for (const file of closure) {
-    const content = generatedFiles.get(file);
-    if (content !== undefined) {
-      generatedFilesSlice.set(file, content);
+  const generatedByDirectory = new Map(
+    generatedKnipConfigs.map((entry) => [
+      normalizeAbsolutePath(entry.packageDirectory),
+      entry,
+    ]),
+  );
+  const declarationsByImporter = Map.groupBy(
+    workspaceDependencyDeclarations,
+    (declaration) => declaration.importerIdentity,
+  );
+  const configDigests = new Map<string, string | null>();
+  const digestConfig = (filePath: string): string | null => {
+    const normalized = normalizeAbsolutePath(filePath);
+    if (configDigests.has(normalized)) return configDigests.get(normalized)!;
+    const digest = safeConfigDigest(normalized);
+    configDigests.set(normalized, digest);
+    return digest;
+  };
+
+  const byDirectory = new Map<string, SourceKnipPackageEntry>();
+  const allClosure = new Set<string>();
+  for (const workspacePackage of workspacePackages) {
+    const packageDirectory = normalizeAbsolutePath(workspacePackage.directory);
+    const ownerIdentity = getPackageOwnerIdentity(
+      workspaceContext,
+      packageDirectory,
+    );
+    const ownerModuleSet = ownerByDirectory.get(packageDirectory);
+    const generatedKnipConfig = generatedByDirectory.get(packageDirectory);
+    const packageGeneratedFiles = new Map<string, string>();
+    const packageClosure = generatedKnipConfig
+      ? collectKnipConfigClosure(generatedKnipConfig.references, generatedFiles)
+      : [];
+    for (const file of packageClosure) {
+      allClosure.add(file);
+      const content = generatedFiles.get(file);
+      if (content !== undefined) {
+        packageGeneratedFiles.set(file, content);
+      }
     }
+    const declarations = (declarationsByImporter.get(ownerIdentity) ?? []).map(
+      (declaration) => [
+        declaration.dependencyName,
+        declaration.sectionName,
+        declaration.specifier,
+      ],
+    );
+    const projectStructures = (ownerModuleSet?.projects ?? []).map(
+      (project) => [
+        project.configPath,
+        digestConfig(project.configPath),
+        project.configClosure.map((file) => [file, digestConfig(file)]),
+        project.paths,
+        project.rootDir,
+        project.outDir,
+        project.checkers,
+      ],
+    );
+    const structureDigest = hashGovernanceInput([
+      ownerIdentity,
+      workspacePackage.name,
+      workspacePackage.manifest,
+      declarations,
+      projectStructures,
+      generatedKnipConfig?.configPath,
+      generatedKnipConfig?.references,
+      Array.from(packageGeneratedFiles).sort((left, right) =>
+        compareCodeUnits(left[0], right[0]),
+      ),
+    ]);
+    const membersDigest = hashGovernanceInput(ownerModuleSet?.files ?? []);
+    byDirectory.set(packageDirectory, {
+      generatedFiles: packageGeneratedFiles,
+      ...(generatedKnipConfig !== undefined && { generatedKnipConfig }),
+      membersDigest,
+      ...(ownerModuleSet !== undefined && { ownerModuleSet }),
+      packageDirectory,
+      structureDigest,
+    });
   }
 
-  const evidence = observeKnipMembers(
-    config,
-    sourceProjectEntries,
-    graph,
-    preflight.getAnalysisCache()?.cache.inputs,
-  );
-  const byOwner = Map.groupBy(ownerModuleSets, (set) => set.ownerIdentity);
-  const packageVersions = new Map<string, string>();
-  for (const package_ of workspacePackages) {
-    const target = getPackageOwnerIdentity(
-      workspaceContext,
-      package_.directory,
-    );
-    packageVersions.set(
-      target,
-      knipPackageVersion(target, byOwner.get(target) ?? [], evidence),
-    );
-  }
-  // The client qualifies the effective Knip configuration, plugin and tool inputs.
+  const rootKnipPath = getRootKnipConfigPath(config);
+  const rootKnipDigest = readRootKnipConfigDigest(rootKnipPath);
+  const sourceConfigPaths = sourceProjectEntries
+    .map((entry) => entry.sourceConfigPath ?? entry.project.resolverConfigPath)
+    .sort(compareCodeUnits);
 
   const observed = new Set(baseObservedPaths);
   addFilteredPath(observed, root);
   addFilteredPath(observed, config.governanceRoot.rootDir);
-  addFilteredPath(observed, getRootKnipConfigPath(config));
-  for (const file of closure) addFilteredPath(observed, file);
+  addFilteredPath(observed, rootKnipPath);
+  for (const file of allClosure) addFilteredPath(observed, file);
   for (const { project, fileNames } of sourceProjectEntries) {
     addFilteredPath(observed, project.configPath);
     addFilteredPath(observed, project.resolverConfigPath);
+    for (const item of project.configClosure)
+      addFilteredPath(observed, item.filePath);
     for (const file of fileNames) addFilteredPath(observed, file);
   }
   for (const entry of workspaceContext.descriptorCandidates)
     addFilteredPath(observed, entry.path);
-  for (const workspacePackage of workspacePackages)
+  for (const workspacePackage of workspacePackages) {
     addFilteredPath(
       observed,
       path.join(workspacePackage.directory, 'package.json'),
     );
+    for (const rawTarget of collectPackageManifestEntryTargets(
+      workspacePackage.manifest,
+    )) {
+      const relative = normalizeManifestTargetPath(rawTarget);
+      if (relative !== null) {
+        addFilteredPath(
+          observed,
+          path.join(workspacePackage.directory, relative),
+        );
+      }
+    }
+  }
 
   return {
     payload: {
-      generatedFiles: generatedFilesSlice,
-      generatedKnipConfigs,
+      byDirectory,
       generatedKnipDiagnostics,
-      ownerModuleSets: ownerModuleSets.map(projectKnipOwner),
-      evidence,
+      ownerModuleSets,
+      pathIndex: workspacePathIndex,
+      rootKnipDigest,
+      sourceConfigPaths,
       workspaceContext,
       workspaceDependencyDeclarations,
       workspacePackages,
     },
-    packageVersions,
     stamps: captureStamps(addObservedParentDirectories(observed, root)),
   };
 }

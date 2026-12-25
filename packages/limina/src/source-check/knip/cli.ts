@@ -82,6 +82,9 @@ function createKnipArguments(options: KnipCliInvocation): string[] {
   appendOptionalArgument(arguments_, '--tsConfig', options.tsConfigFile);
   appendWorkspaceArguments(arguments_, options.workspaceNames);
   appendOptionalArgument(arguments_, '--reporter', options.coverageReporter);
+  if (options.cacheLocation !== undefined) {
+    arguments_.push('--cache', '--cache-location', options.cacheLocation);
+  }
   arguments_.push(
     '--reporter',
     'json',

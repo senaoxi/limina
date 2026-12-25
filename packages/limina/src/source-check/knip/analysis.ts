@@ -44,6 +44,9 @@ async function collectKnipReport(
   const runner = options.knipRunner ?? runKnipCli;
   return withTemporaryKnipConfig(
     {
+      ...(options.cacheLocation !== undefined && {
+        cacheLocation: options.cacheLocation,
+      }),
       config,
       group: groups[0],
       rootDir: rootDirectory,

@@ -25,7 +25,6 @@ export const ruleDependencies = {
     'source-project-context',
     'source-project-facts',
   ],
-  'source:knip': ['source-knip-plan'],
   'proof:ancestor-entry': ['proof-ancestor-entry'],
   'proof:source-coverage': ['proof-coverage'],
 } as const;
@@ -43,7 +42,6 @@ export function isTargetedDependency(kind: GovernanceDataKind): boolean {
     'source-project-facts',
     'source-project-ownership',
     'source-tsconfig-scope',
-    'source-knip-plan',
   ].includes(kind);
 }
 
@@ -75,8 +73,6 @@ export function validateSubscription(request: RequestGovernanceTask): void {
           kind === 'source-project-ownership'
         ),
     ) ||
-    (subtaskId === 'source:knip' &&
-      (typeof request.policyDigest !== 'string' || !request.policyDigest)) ||
     (required.some(isTargetedDependency) ? !target : target !== undefined)
   ) {
     throw new Error(`Invalid ${taskId.split(':', 1)[0]} rule subscription.`);
@@ -130,9 +126,6 @@ export function hasRuleSummary(
   if (!summary || !isCount(summary.checks)) return false;
   const counts = summary.counts;
   switch (rule) {
-    case 'source:knip': {
-      return counts?.groups === 1;
-    }
     case 'source:import-policy': {
       return (
         summary.warnings === undefined ||

@@ -4,6 +4,7 @@ import { currentProfile } from '../../application/analysis/observability';
 import { AnalysisInputDriftError } from '../../core/analysis-cache/contracts';
 import type { WorkspaceDependencyDeclaration } from '../../core/packages/authority';
 import type { WorkspaceLookupIndex } from '../../core/workspace/lookup';
+import type { PackageOwnerIdentity } from '../../core/workspace/owner-identity';
 import type {
   ValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
@@ -15,7 +16,6 @@ import type {
   KnipPlans,
   SourceKnipVerdictEntry,
 } from '../../governance/verdict-cache';
-import type { GovernanceDelivery } from '../../preflight/daemon-bridge';
 import type { SourceFinding } from '../findings';
 import { collectKnipSourceIssues, type KnipCliRunner } from '../knip';
 import type { SourceCheckIssue } from '../report';
@@ -25,11 +25,7 @@ import {
   type KnipPackagePlan,
 } from './analysis-plan';
 import { addGeneratedKnipDiagnostics } from './diagnostics';
-import {
-  canTrackKnipPlugins,
-  captureKnipEvidence,
-  type KnipPackageEvidence,
-} from './evidence';
+import { captureKnipEvidence, type KnipPackageEvidence } from './evidence';
 import type { KnipMemberEvidence } from './member-evidence';
 import { loadRootKnipConfig } from './root-config';
 import type { KnipGeneratedGraphSlice } from './routing';
@@ -41,34 +37,44 @@ import {
 import { collectSourceKnipWorkspaceConfigs } from './workspace-config';
 
 type SuccessTable = Record<string, SourceKnipVerdictEntry>;
-interface KnipValidationOptions {
+
+export interface PrepareKnipPlansOptions {
+  readonly checks: CheckCounter;
+  readonly config: ResolvedLiminaConfig;
+  readonly enabled?: boolean;
+  readonly findings: SourceFinding[];
+  readonly generatedGraph: KnipGeneratedGraphSlice;
+  readonly ownerModuleSets: OwnerSourceModuleSet[];
+  readonly previousPlans?: KnipPlans;
+  readonly selectedPackageDirectories?: ReadonlySet<string>;
+  readonly workspaceContext: ValidatedWorkspaceContext;
+  readonly workspaceDependencyDeclarations: WorkspaceDependencyDeclaration[];
+  readonly workspacePackages: WorkspacePackage[];
+}
+
+export interface ExecutedKnipPackageOutcome {
+  readonly cacheRefreshed: boolean;
+  readonly checks: number;
+  readonly directory: string;
+  readonly issues: SourceCheckIssue[];
+  readonly target: PackageOwnerIdentity;
+}
+
+interface KnipValidationOptions extends PrepareKnipPlansOptions {
   enabled: boolean;
   previous?: SuccessTable;
-  previousPlans?: KnipPlans;
   evidence: KnipMemberEvidence;
-  request?: (
-    target: string,
-    evidence: KnipPackageEvidence,
-  ) => Promise<GovernanceDelivery<unknown> | undefined>;
   beforeAnalysis?: () => Promise<void>;
   afterAnalysis?: () => Promise<void>;
-  checks: CheckCounter;
-  config: ResolvedLiminaConfig;
-  generatedGraph: KnipGeneratedGraphSlice;
-  findings: SourceFinding[];
   knipRunner?: KnipCliRunner;
-  ownerModuleSets: OwnerSourceModuleSet[];
   sourceIssues: SourceCheckIssue[];
-  workspaceDependencyDeclarations: WorkspaceDependencyDeclaration[];
   workspaceLookup?: WorkspaceLookupIndex;
-  workspacePackages: WorkspacePackage[];
-  workspaceContext: ValidatedWorkspaceContext;
   pathIndex: WorkspaceRegionPathIndex;
 }
 
-function prepareKnipAnalysis(
-  options: KnipValidationOptions,
-  plans: KnipPlans,
+export function prepareKnipPackagePlans(
+  options: PrepareKnipPlansOptions,
+  plans: KnipPlans = {},
 ): KnipPackagePlan[] {
   const before = options.findings.length;
   const knipWorkspaceConfigs = collectSourceKnipWorkspaceConfigs({
@@ -90,6 +96,7 @@ function prepareKnipAnalysis(
   const plan = createKnipAnalysisPlan({
     plans,
     previousPlans: options.enabled ? options.previousPlans : undefined,
+    selectedPackageDirectories: options.selectedPackageDirectories,
     config: options.config,
     declarations: options.workspaceDependencyDeclarations,
     findings: options.findings,
@@ -104,12 +111,20 @@ function prepareKnipAnalysis(
   return options.findings.length > before ? [] : plan;
 }
 
-async function runPackage(
-  options: KnipValidationOptions,
-  plan: KnipPackagePlan,
-) {
-  let enabledPlugins: readonly string[] | undefined;
+async function runPackage(options: {
+  readonly cacheLocation?: string;
+  readonly config: ResolvedLiminaConfig;
+  readonly knipRunner?: KnipCliRunner;
+  readonly pathIndex: WorkspaceRegionPathIndex;
+  readonly plan: KnipPackagePlan;
+  readonly workspaceContext: ValidatedWorkspaceContext;
+  readonly workspacePackages: WorkspacePackage[];
+}): Promise<ExecutedKnipPackageOutcome> {
+  const { plan } = options;
   const knipIssues = await collectKnipSourceIssues({
+    ...(options.cacheLocation !== undefined && {
+      cacheLocation: options.cacheLocation,
+    }),
     analysisGroups: [plan.group],
     config: options.config,
     ignoredKeys: plan.ignoredDependencies,
@@ -118,9 +133,6 @@ async function runPackage(
     ownerProjects: [],
     packageConfig: knipExecutionConfig(plan),
     modules: plan.modules,
-    onCoverage: (plugins) => {
-      enabledPlugins = plugins;
-    },
     workspacePackages: options.workspacePackages,
     workspaceContext: options.workspaceContext,
   });
@@ -146,10 +158,102 @@ async function runPackage(
     });
   }
   return {
+    cacheRefreshed: options.cacheLocation !== undefined,
     checks: checks.value,
+    directory: plan.directory,
     issues,
-    canTrack: canTrackKnipPlugins(enabledPlugins),
+    target: plan.target,
   };
+}
+
+export async function executeKnipPackagePlans(options: {
+  readonly cacheLocationForPlan?: (
+    plan: KnipPackagePlan,
+  ) => Promise<string | null>;
+  readonly config: ResolvedLiminaConfig;
+  readonly knipRunner?: KnipCliRunner;
+  readonly pathIndex: WorkspaceRegionPathIndex;
+  readonly plans: readonly KnipPackagePlan[];
+  readonly workspaceContext: ValidatedWorkspaceContext;
+  readonly workspacePackages: WorkspacePackage[];
+}): Promise<ExecutedKnipPackageOutcome[]> {
+  if (options.plans.length === 0) return [];
+  // A package launches a separate Knip process. Keep a bounded number alive
+  // and merge their diagnostics in plan order, independent of completion order.
+  return runPool({
+    items: options.plans,
+    concurrency: Math.min(
+      4,
+      resolvePackageEntryConcurrency({
+        config: options.config,
+        itemCount: options.plans.length,
+      }),
+    ),
+    run: async (plan) => {
+      const cacheLocation =
+        (await options.cacheLocationForPlan?.(plan)) ?? undefined;
+      return runPackage({
+        cacheLocation,
+        config: options.config,
+        knipRunner: options.knipRunner,
+        pathIndex: options.pathIndex,
+        plan,
+        workspaceContext: options.workspaceContext,
+        workspacePackages: options.workspacePackages,
+      });
+    },
+  });
+}
+
+export function recordKnipWorkMetrics(options: {
+  readonly executed: number;
+  readonly matchedPlans?: number;
+  readonly reused: number;
+  readonly reusedPlans?: number;
+  readonly total: number;
+}): void {
+  const profile = currentProfile();
+  if (!profile) return;
+  profile.metric(
+    'governance.source.knip.targets',
+    ['invocation'],
+    'items',
+    options.total,
+  );
+  if (options.matchedPlans !== undefined) {
+    profile.metric(
+      'governance.source.knip.plans-matched',
+      ['invocation'],
+      'items',
+      options.matchedPlans,
+    );
+  }
+  if (options.reusedPlans !== undefined) {
+    profile.metric(
+      'governance.source.knip.plans-reused',
+      ['invocation'],
+      'items',
+      options.reusedPlans,
+    );
+  }
+  profile.metric(
+    'governance.source.knip.reused',
+    ['invocation'],
+    'items',
+    options.reused,
+  );
+  profile.metric(
+    'governance.source.knip.executed',
+    ['invocation'],
+    'items',
+    options.executed,
+  );
+  profile.metric(
+    'governance.source.knip-hit',
+    ['invocation'],
+    'calls',
+    Number(options.total > 0 && options.executed === 0),
+  );
 }
 
 interface KnipOutcome {
@@ -159,72 +263,12 @@ interface KnipOutcome {
   executed: number;
 }
 
-function recordWork(total: number, planned: number, executed: number) {
-  const profile = currentProfile();
-  profile?.metric(
-    'governance.source.knip.targets',
-    ['invocation'],
-    'items',
-    total,
-  );
-  profile?.metric(
-    'governance.source.knip.plans-matched',
-    ['invocation'],
-    'items',
-    planned,
-  );
-  profile?.metric(
-    'governance.source.knip.reused',
-    ['invocation'],
-    'items',
-    total - executed,
-  );
-  profile?.metric(
-    'governance.source.knip.executed',
-    ['invocation'],
-    'items',
-    executed,
-  );
-  profile?.metric(
-    'governance.source.knip-hit',
-    ['invocation'],
-    'calls',
-    Number(total > 0 && !executed),
-  );
-}
-
-type Delivery = GovernanceDelivery<unknown>;
-type Receipt = Extract<Delivery, { kind: 'execute' }>;
-
-async function readDecisions(
-  options: KnipValidationOptions,
-  targets: Map<string, KnipPackageEvidence>,
-) {
-  const decisions = new Map<string, Delivery>();
-  const request = options.request;
-  if (!request) return decisions;
-  const keys = [...targets];
-  for (let index = 0; index < keys.length; index += 8) {
-    await Promise.all(
-      keys.slice(index, index + 8).map(async ([target, inputs]) => {
-        const delivery = await request(target, inputs);
-        if (!delivery || delivery.dataVersion !== inputs.version)
-          throw new AnalysisInputDriftError(target);
-        decisions.set(target, delivery);
-      }),
-    );
-  }
-  return decisions;
-}
-
 function checkCount(
   options: KnipValidationOptions,
   target: string,
   inputs: KnipPackageEvidence,
-  delivery?: Delivery,
 ) {
   const canReuse = options.enabled && inputs.reusable;
-  if (canReuse && delivery?.kind === 'skip') return delivery.summary.checks;
   const cached = canReuse && options.previous?.[target];
   return cached && cached.target === target && cached.digest === inputs.digest
     ? cached.checks
@@ -242,12 +286,10 @@ export async function addKnipBackedSourceProblems(
   };
   if (!isSourceKnipEnabled(options.config)) return result;
   const prepared: KnipPlans = {};
-  const plans = prepareKnipAnalysis(options, prepared);
+  const plans = prepareKnipPackagePlans(options, prepared);
   if (plans.length === 0) return result;
   await options.beforeAnalysis?.();
   const { targets: input, stamps } = captureKnipEvidence(options, plans);
-  const decisions = await readDecisions(options, input);
-  const receipts: [Receipt, number | undefined][] = [];
   // A package launches a separate Knip process. Keep a bounded number alive
   // and merge their diagnostics in plan order, independent of completion order.
   const rows = await runPool({
@@ -262,16 +304,24 @@ export async function addKnipBackedSourceProblems(
     run: async (plan) => {
       const { target } = plan;
       const inputs = input.get(target)!;
-      const delivery = decisions.get(target);
-      const cached = checkCount(options, target, inputs, delivery);
+      const cached = checkCount(options, target, inputs);
       const outcome =
-        cached === undefined ? await runPackage(options, plan) : undefined;
-      return { target, inputs, delivery, cached, outcome };
+        cached === undefined
+          ? await runPackage({
+              config: options.config,
+              knipRunner: options.knipRunner,
+              pathIndex: options.pathIndex,
+              plan,
+              workspaceContext: options.workspaceContext,
+              workspacePackages: options.workspacePackages,
+            })
+          : undefined;
+      return { target, inputs, cached, outcome };
     },
   });
   let matched = 0;
   let reusedPlans = 0;
-  for (const { target, inputs, delivery, cached, outcome } of rows) {
+  for (const { target, inputs, cached, outcome } of rows) {
     const project = prepared[target];
     if (project) {
       result.plans[target] = project;
@@ -282,7 +332,7 @@ export async function addKnipBackedSourceProblems(
     const isCacheable =
       options.enabled &&
       inputs.reusable &&
-      (!outcome || (outcome.issues.length === 0 && outcome.canTrack));
+      (!outcome || outcome.issues.length === 0);
     if (outcome) {
       result.executed++;
       options.sourceIssues.push(...outcome.issues);
@@ -296,8 +346,6 @@ export async function addKnipBackedSourceProblems(
         plan: inputs.plan,
         digest: inputs.digest,
       };
-    if (delivery?.kind === 'execute')
-      receipts.push([delivery, isCacheable ? checks : undefined]);
   }
   await options.afterAnalysis?.();
   const final = captureKnipEvidence(options, plans);
@@ -312,25 +360,12 @@ export async function addKnipBackedSourceProblems(
     )
       throw new AnalysisInputDriftError(target);
   }
-  const published = await runPool({
-    items: receipts,
-    concurrency: 8,
-    run: async ([delivery, checks]) => {
-      const isAccepted = await delivery.report(
-        checks === undefined
-          ? { status: 'error' }
-          : { status: 'ok', summary: { checks, counts: { groups: 1 } } },
-      );
-      return isAccepted || checks === undefined;
-    },
-  });
-  result.accepted = !published.includes(false);
-  currentProfile()?.metric(
-    'governance.source.knip.plans-reused',
-    ['invocation'],
-    'items',
+  recordKnipWorkMetrics({
+    executed: result.executed,
+    matchedPlans: matched,
+    reused: plans.length - result.executed,
     reusedPlans,
-  );
-  recordWork(plans.length, matched, result.executed);
+    total: plans.length,
+  });
   return result;
 }

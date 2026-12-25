@@ -41,24 +41,6 @@ export interface KnipPackageEvidence {
   readonly reusable: boolean;
 }
 
-const knownPlugins = new Set([
-  'node',
-  'pnpm',
-  'npm',
-  'yarn',
-  'bun',
-  'typescript',
-  'vite',
-]);
-
-export function canTrackKnipPlugins(
-  plugins: readonly string[] | undefined,
-): boolean {
-  return (
-    plugins !== undefined && plugins.every((name) => knownPlugins.has(name))
-  );
-}
-
 // Stamps only guard a live run. They do not form part of a reusable verdict:
 // equal bytes in a later command can still validate a previous result.
 class KnipObservation {

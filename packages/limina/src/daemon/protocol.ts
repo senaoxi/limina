@@ -5,14 +5,14 @@ import type { Socket } from 'node:net';
 import { deserialize, serialize } from 'node:v8';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
 import type { WorkspaceDependencyDeclaration } from '../core/packages/authority';
+import type { PackageOwnerIdentity } from '../core/workspace/owner-identity';
 import type { ValidatedWorkspaceContext } from '../core/workspace/validated-context';
-import type { KnipOwnerInput } from '../governance/knip-members';
 import type { SourceImportInput } from '../governance/source-imports';
 import type {
   GovernanceDataKind,
   GovernanceSubtaskId,
 } from '../governance/subscriptions';
-import type { KnipMemberEvidence } from '../source-check/knip/member-evidence';
+import type { OwnerSourceModuleSet } from '../source-check/knip/unused/types';
 import type {
   DaemonProfileMetricEntry,
   DaemonProfileTelemetry,
@@ -143,15 +143,38 @@ export interface SourceFactsPage {
   }[];
 }
 
-export interface SourceKnipPlanData {
-  readonly evidence: KnipMemberEvidence;
-  readonly generatedFiles: ReadonlyMap<string, string>;
-  readonly generatedKnipConfigs: GeneratedTsconfigGraphResult['generatedKnipConfigs'];
+export interface PendingKnipWorkspacePackage {
+  readonly clearKnipCache: boolean;
+  readonly ownerIdentity: PackageOwnerIdentity;
+  readonly packageDirectory: string;
+}
+
+export interface SourceKnipPackagesData {
   readonly generatedKnipDiagnostics: GeneratedTsconfigGraphResult['generatedKnipDiagnostics'];
-  readonly ownerModuleSets: readonly KnipOwnerInput[];
+  readonly pendingPackages: readonly PendingKnipWorkspacePackage[];
+  readonly reusedChecks: number;
+  readonly reusedPackages: number;
+  readonly rootHasSourceModules: boolean;
+  readonly totalTargets: number;
   readonly workspaceContext: ValidatedWorkspaceContext;
   readonly workspaceDependencyDeclarations: readonly WorkspaceDependencyDeclaration[];
   readonly workspacePackages: readonly WorkspacePackage[];
+}
+
+export interface SourceKnipPackageFilesData {
+  readonly generatedFiles: ReadonlyMap<string, string>;
+  readonly generatedKnipConfig?: GeneratedTsconfigGraphResult['generatedKnipConfigs'][number];
+  readonly ownerModuleSet?: OwnerSourceModuleSet;
+  readonly packageDirectory: string;
+}
+
+export interface ReportKnipPackagesRequest extends GovernanceRead {
+  readonly cacheRefreshed: readonly string[];
+  readonly completed: readonly {
+    readonly checks: number;
+    readonly packageDirectory: string;
+  }[];
+  readonly graphVersion: number;
 }
 
 export interface BindWorkspaceRequest {
@@ -200,9 +223,14 @@ export type ReadGovernanceDataRequest = GovernanceRead &
     | { readonly kind: 'source-projects-manifest'; readonly cache: boolean }
     | { readonly kind: 'region-file-owners' }
     | {
-        readonly kind: 'source-knip-plan';
+        readonly kind: 'source-knip-packages';
+        readonly cache: boolean;
         readonly graphVersion: number;
-        readonly knownMembers?: ReadonlyMap<string, string>;
+      }
+    | {
+        readonly kind: 'source-knip-package-files';
+        readonly graphVersion: number;
+        readonly packageDirectory: string;
       }
     | { readonly kind: 'source-import-policy'; readonly graphVersion: number }
     | {
@@ -217,7 +245,8 @@ export interface ReadGovernanceDataResponse {
   readonly payload:
     | SourceProjectsManifestData
     | SourceImportPolicyData
-    | SourceKnipPlanData
+    | SourceKnipPackagesData
+    | SourceKnipPackageFilesData
     | SourceFactsPage
     | RegionFileOwnersData;
   readonly telemetry?: DaemonProfileTelemetry;
@@ -334,6 +363,12 @@ type BaseMessage =
       request: ReportGovernanceTask;
     }
   | { kind: 'governance-task-reported'; id: string; accepted: boolean }
+  | {
+      kind: 'report-knip-packages';
+      id: string;
+      request: ReportKnipPackagesRequest;
+    }
+  | { kind: 'knip-packages-reported'; id: string; accepted: boolean }
   | { kind: 'prepare'; id: string; request: PrepareRequest }
   | { kind: 'prepared'; id: string; response: PrepareResponse }
   | { kind: 'prepare-consumer'; id: string; request: PrepareConsumerRequest }

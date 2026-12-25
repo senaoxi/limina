@@ -37,18 +37,21 @@ import type { KnipConfig } from './types';
 import { createOwnerSourceFileKey, type OwnerSourceModuleSet } from './unused';
 import { collectUnusedModuleConfig } from './unused/config';
 
-export interface KnipPackagePlan {
-  target: PackageOwnerIdentity;
-  directory: string;
-  workspace: string;
+export interface SelectedKnipTarget {
+  readonly target: PackageOwnerIdentity;
+  readonly directory: string;
+  readonly workspace: string;
+  readonly modules: OwnerSourceModuleSet[];
+  readonly declarations: WorkspaceDependencyDeclaration[];
+  readonly includeFiles: boolean;
+}
+
+export interface KnipPackagePlan extends SelectedKnipTarget {
   group: KnipSourceAnalysisGroup;
-  modules: OwnerSourceModuleSet[];
-  declarations: WorkspaceDependencyDeclaration[];
   ignoredDependencies: Set<string>;
   ignoredModuleKeys: Set<string>;
   config: KnipConfig;
   workspaceKeys: readonly string[];
-  includeFiles: boolean;
 }
 
 function collectConfiguredFieldsByOwner(
@@ -92,6 +95,7 @@ function getIgnoredProjectFiles(options: {
 interface PlanOptions {
   previousPlans?: KnipPlans;
   plans?: KnipPlans;
+  selectedPackageDirectories?: ReadonlySet<string>;
   config: ResolvedLiminaConfig;
   declarations: WorkspaceDependencyDeclaration[];
   findings: SourceFinding[];
@@ -176,10 +180,22 @@ function prepareConfig(options: PlanOptions, plans: KnipPlans) {
     knipWorkspaceConfigs,
     workspacePackages,
   });
+  const unusedWorkspaceConfigs =
+    options.selectedPackageDirectories === undefined
+      ? knipWorkspaceConfigs
+      : new Map(
+          [...knipWorkspaceConfigs].filter(
+            ([ownerIdentity, record]) =>
+              options.selectedPackageDirectories!.has(record.owner.directory) ||
+              ownerModuleSets.some(
+                (set) => set.ownerIdentity === ownerIdentity,
+              ),
+          ),
+        );
   const unused = collectUnusedModuleConfig({
     config,
     findings,
-    knipWorkspaceConfigs,
+    knipWorkspaceConfigs: unusedWorkspaceConfigs,
     ownerModuleSets,
   });
   const generated = new Map(
@@ -253,23 +269,25 @@ function prepareConfig(options: PlanOptions, plans: KnipPlans) {
   return { effective, ignored, ignoredModuleKeys: unused.ignoredKeys };
 }
 
-export function createKnipAnalysisPlan(
-  options: PlanOptions,
-): KnipPackagePlan[] {
+export function selectRequiredKnipTargets(options: {
+  readonly config: ResolvedLiminaConfig;
+  readonly declarations: readonly WorkspaceDependencyDeclaration[];
+  readonly knipWorkspaceConfigs: ReadonlyMap<
+    PackageOwnerIdentity,
+    SourceKnipWorkspaceConfigRecord
+  >;
+  readonly ownerModuleSets: readonly OwnerSourceModuleSet[];
+  readonly rootKnipConfig?: LoadedRootKnipConfig | null;
+  readonly workspaceContext: ValidatedWorkspaceContext;
+  readonly workspacePackages: readonly WorkspacePackage[];
+}): SelectedKnipTarget[] {
   const {
     config,
     workspaceContext,
     workspacePackages,
-    generatedGraph,
     rootKnipConfig,
+    knipWorkspaceConfigs,
   } = options;
-  const start = options.findings.length;
-  const plans = options.plans ?? {};
-  const { effective, ignored, ignoredModuleKeys } = prepareConfig(
-    options,
-    plans,
-  );
-  if (options.findings.length > start) return [];
   const root = config.governanceRoot.rootDir;
   const isIgnored = createRootKnipIgnoredWorkspaceMatcher(rootKnipConfig);
   const modules = new Map(
@@ -279,8 +297,7 @@ export function createKnipAnalysisPlan(
     options.declarations,
     (row) => row.importerIdentity,
   );
-  const requiredOwnerIdentities = new Set<PackageOwnerIdentity>();
-  const targets = workspacePackages.flatMap((package_) => {
+  return workspacePackages.flatMap((package_) => {
     const workspace = toRelativePath(root, package_.directory);
     if (isIgnored(workspace)) return [];
     const target = getPackageOwnerIdentity(
@@ -298,10 +315,9 @@ export function createKnipAnalysisPlan(
       !isIncludeFiles &&
       !fields &&
       declarations.length === 0 &&
-      !options.knipWorkspaceConfigs.has(target)
+      !knipWorkspaceConfigs.has(target)
     )
       return [];
-    requiredOwnerIdentities.add(target);
     return [
       {
         target,
@@ -312,6 +328,46 @@ export function createKnipAnalysisPlan(
         includeFiles: isIncludeFiles,
       },
     ];
+  });
+}
+
+export function createKnipAnalysisPlan(
+  options: PlanOptions,
+): KnipPackagePlan[] {
+  const {
+    config,
+    workspaceContext,
+    workspacePackages,
+    generatedGraph,
+    rootKnipConfig,
+    selectedPackageDirectories,
+  } = options;
+  const start = options.findings.length;
+  const plans = options.plans ?? {};
+  const { effective, ignored, ignoredModuleKeys } = prepareConfig(
+    options,
+    plans,
+  );
+  if (options.findings.length > start) return [];
+  const root = config.governanceRoot.rootDir;
+  const requiredOwnerIdentities = new Set<PackageOwnerIdentity>();
+  const targets = selectRequiredKnipTargets({
+    config,
+    declarations: options.declarations,
+    knipWorkspaceConfigs: options.knipWorkspaceConfigs,
+    ownerModuleSets: options.ownerModuleSets,
+    rootKnipConfig,
+    workspaceContext,
+    workspacePackages,
+  }).filter((target) => {
+    if (
+      selectedPackageDirectories !== undefined &&
+      !selectedPackageDirectories.has(target.directory)
+    ) {
+      return false;
+    }
+    requiredOwnerIdentities.add(target.target);
+    return true;
   });
   const groups = createKnipSourceAnalysisGroups({
     config,

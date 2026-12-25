@@ -147,7 +147,7 @@
     "packages/limina/src/__tests__/proof-plan.spec.ts": "rechecks uncovered files",
     "packages/limina/src/__tests__/governance-verdict-cache.spec.ts": "gates verdict cache activation",
     "packages/limina/src/governance/proof-inputs.ts": "function collectProofInputs(",
-    "packages/limina/src/governance/knip-members.ts": "function readKnipMembers(",
+    "packages/limina/src/daemon/knip-governance-state.ts": "class KnipGovernanceTracker",
     "packages/limina/src/governance/proof-membership.ts": "function projectProofMembership(",
     "packages/limina/src/core/build-graph/direct-members.ts": "function collectDirectMembers(",
     "packages/limina/src/preflight/source-query-history.ts": "class SourceQueryProjection",

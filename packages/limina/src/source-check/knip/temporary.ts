@@ -29,6 +29,7 @@ export default ({selectedWorkspaces, includedWorkspaceDirs, enabledPlugins, repo
 `;
 
 export interface KnipExecution {
+  cacheLocation?: string;
   config: KnipConfig;
   group: KnipSourceAnalysisGroup;
   modules: readonly OwnerSourceModuleSet[];
@@ -177,6 +178,9 @@ export async function withTemporaryKnipConfig(
       rootDir: options.rootDir,
       include: options.include,
       workspaceNames: [workspace],
+      ...(options.cacheLocation !== undefined && {
+        cacheLocation: options.cacheLocation,
+      }),
       ...(tsConfigFile && { tsConfigFile }),
       ...(onCoverage && { coverageReporter: reporter }),
     });

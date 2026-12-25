@@ -38,6 +38,7 @@ import type {
   ReadGovernanceDataRequest,
   ReadGovernanceDataResponse,
   ReportGovernanceTask,
+  ReportKnipPackagesRequest,
   RequestGovernanceTask,
   RequestGovernanceTaskResponse,
 } from './protocol';
@@ -369,6 +370,17 @@ export class DaemonComputeClient {
       await this.#request(
         { id: randomUUID(), kind: 'report-governance-task', request },
         'governance-task-reported',
+      )
+    ).accepted;
+  }
+
+  async reportKnipPackages(
+    request: ReportKnipPackagesRequest,
+  ): Promise<boolean> {
+    return (
+      await this.#request(
+        { id: randomUUID(), kind: 'report-knip-packages', request },
+        'knip-packages-reported',
       )
     ).accepted;
   }

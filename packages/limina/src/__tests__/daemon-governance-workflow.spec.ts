@@ -50,11 +50,6 @@ import type {
 } from '../daemon/protocol';
 import { WorkspaceSession } from '../daemon/session';
 import type { LiminaCheckRunTaskStats } from '../execution/run-recorder';
-import {
-  type KnipMemberPages,
-  knownKnipMembers,
-  readKnipMembers,
-} from '../governance/knip-members';
 import { isRunGraphCheckImpl } from '../graph-check/runner';
 import { GraphLogger } from '../logger';
 import { createWorkspaceValidationTask } from '../pipeline/execution-tasks';
@@ -1103,7 +1098,7 @@ export default {
           files: ['index.ts', '../product/manual.ts'],
         }),
       );
-      const members = async (checkId: string, previous?: KnipMemberPages) => {
+      const queryKnip = async (checkId: string, shouldComplete = true) => {
         service.admitCommand(vi.fn());
         const { payload: manifest } = await service.readGovernanceData(
           { checkId, kind: 'source-projects-manifest', cache: true },
@@ -1114,27 +1109,67 @@ export default {
         const { payload } = await service.readGovernanceData(
           {
             checkId,
-            kind: 'source-knip-plan',
+            kind: 'source-knip-packages',
             graphVersion: manifest.graphVersion,
-            knownMembers: knownKnipMembers(previous),
+            cache: true,
           },
           signal,
         );
-        if (!('ownerModuleSets' in payload))
-          throw new Error('Missing Knip plan.');
-        const result = readKnipMembers(payload.ownerModuleSets, previous);
+        if (!('pendingPackages' in payload))
+          throw new Error('Missing Knip package selection.');
+        const modules = [];
+        for (const pending of payload.pendingPackages) {
+          const { payload: filesPayload } = await service.readGovernanceData(
+            {
+              checkId,
+              kind: 'source-knip-package-files',
+              graphVersion: manifest.graphVersion,
+              packageDirectory: pending.packageDirectory,
+            },
+            signal,
+          );
+          if (!('packageDirectory' in filesPayload))
+            throw new Error('Missing Knip package files.');
+          if (filesPayload.ownerModuleSet !== undefined) {
+            modules.push(filesPayload.ownerModuleSet);
+          }
+        }
+        if (shouldComplete && payload.pendingPackages.length > 0) {
+          expect(
+            service.reportKnipPackages({
+              checkId,
+              graphVersion: manifest.graphVersion,
+              completed: payload.pendingPackages.map((item) => ({
+                checks: 1,
+                packageDirectory: item.packageDirectory,
+              })),
+              cacheRefreshed: payload.pendingPackages.map(
+                (item) => item.packageDirectory,
+              ),
+            }),
+          ).toBe(true);
+        }
         publishCommand(service);
-        return result;
+        return {
+          modules,
+          pendingPackages: payload.pendingPackages,
+          reusedPackages: payload.reusedPackages,
+        };
       };
-      const initial = await members('initial');
+      const initial = await queryKnip('initial');
       const owned = [
         workspace.file('a/index.ts'),
         workspace.file('b/index.ts'),
       ];
+      expect(initial.pendingPackages).toHaveLength(1);
       expect(initial.modules).toMatchObject([
         { files: [...owned, workspace.file('product/manual.ts')] },
       ]);
-      expect((await members('warm', initial.pages)).changed).toBe(false);
+      expect(await queryKnip('warm')).toMatchObject({
+        pendingPackages: [],
+        reusedPackages: 1,
+        modules: [],
+      });
 
       workspace.write(
         'b/tsconfig.json',
@@ -1143,7 +1178,7 @@ export default {
           liminaOptions: { outputs: { outDir: '../product' } },
         }),
       );
-      await expect(members('conflict', initial.pages)).rejects.toMatchObject({
+      await expect(queryKnip('conflict')).rejects.toMatchObject({
         issues: [
           {
             code: LIMINA_CHECK_ISSUE_CODES.graphSourcePackageScopeMismatch,
@@ -1154,8 +1189,10 @@ export default {
       service.endCommand(false);
 
       workspace.write('a/tsconfig.json', JSON.stringify(leaf));
-      expect(await members('fixed', initial.pages)).toMatchObject({
-        changed: true,
+      expect(await queryKnip('fixed')).toMatchObject({
+        pendingPackages: [
+          { packageDirectory: workspace.root, clearKnipCache: true },
+        ],
         modules: [{ files: owned }],
       });
     });
@@ -2764,88 +2801,96 @@ export default {
       expect(await executed()).toEqual([['source:import-authority', a]]);
       expect(transferred()).toEqual([a]);
 
-      // 6. Config hash reset clears memo and source-knip-plan tracks enabled plan & edits,
-      //    ignoring transient `.tsbuild` creation/removal inside package directories.
+      // 6. Config hash reset clears memo and two-step Knip governance tracks
+      //    per-package completion and cache invalidation while ignoring transient `.tsbuild`.
       await rebind('source-h2', { knip: true });
+      const packageA = workspace.file('packages/pkg-a');
+      const packageB = workspace.file('packages/pkg-b');
+      const openKnip = async (checkId: string) => {
+        const { payload: manifest } = await service.readGovernanceData(
+          { checkId, kind: 'source-projects-manifest', cache: true },
+          signal,
+        );
+        if (!('projects' in manifest))
+          throw new Error('Missing Source directory.');
+        const { payload } = await service.readGovernanceData(
+          {
+            checkId,
+            kind: 'source-knip-packages',
+            graphVersion: manifest.graphVersion,
+            cache: true,
+          },
+          signal,
+        );
+        if (!('pendingPackages' in payload))
+          throw new Error('Missing Knip packages payload.');
+        return { graphVersion: manifest.graphVersion, payload };
+      };
+
       service.admitCommand(vi.fn());
-      const target = workspace.file('packages/pkg-b');
-      const knipRule = (id: string, owner = target): RequestGovernanceTask => ({
-        target: owner,
-        policyDigest: 'knip-policy',
-        cache: true,
-        checkId: id,
-        requestId: id,
-        taskId: 'source:check',
-        subtaskId: 'source:knip',
-        dependencies: ['source-knip-plan'],
-      });
-      const incomplete = knipRule('incomplete');
-      const pending = await service.requestGovernanceTask(incomplete, signal);
-      expect(pending.kind).toBe('execute');
-      expect(
-        service.reportGovernanceTask({
-          ...incomplete,
-          versions: pending.versions,
-          status: 'ok',
-          summary: { checks: 1, counts: { groups: 0 } },
-        }),
-      ).toBe(false);
-      expect(
-        service.reportGovernanceTask({
-          ...incomplete,
-          versions: pending.versions,
-          status: 'ok',
-          summary: { checks: 1, counts: { groups: 1 } },
-        }),
-      ).toBe(false);
-      const knipCold = await service.requestGovernanceTask(
-        knipRule('knipCold'),
+      const coldKnip = await openKnip('knip-cold');
+      expect(coldKnip.payload.pendingPackages).toMatchObject([
+        { packageDirectory: packageA, clearKnipCache: true },
+        { packageDirectory: packageB, clearKnipCache: true },
+      ]);
+      const packageBFiles = await service.readGovernanceData(
+        {
+          checkId: 'knip-cold',
+          kind: 'source-knip-package-files',
+          graphVersion: coldKnip.graphVersion,
+          packageDirectory: packageB,
+        },
         signal,
       );
-      expect(knipCold.kind).toBe('execute');
-      if (knipCold.kind !== 'execute') {
-        throw new Error('Expected execute reply for cold Knip plan.');
-      }
-      expect(knipCold.versions).toMatchObject([
-        { kind: 'source-knip-plan', target },
-      ]);
-      expect(knipCold.dataVersion).toBeTruthy();
-      const otherTarget = workspace.file('packages/pkg-a');
+      expect(packageBFiles.payload).toMatchObject({
+        packageDirectory: packageB,
+        ownerModuleSet: {
+          files: [workspace.file('packages/pkg-b/src/index.ts')],
+        },
+      });
+      // Reject malformed or unknown package reports.
       expect(
-        service.reportGovernanceTask({
-          ...knipRule('knipCold', otherTarget),
-          versions: knipCold.versions,
-          status: 'ok',
-          summary: { checks: 1, counts: { groups: 1 } },
+        service.reportKnipPackages({
+          checkId: 'knip-cold',
+          graphVersion: coldKnip.graphVersion,
+          completed: [{ checks: -1, packageDirectory: packageB }],
+          cacheRefreshed: [],
+        }),
+      ).toBe(false);
+      expect(
+        service.reportKnipPackages({
+          checkId: 'knip-cold',
+          graphVersion: coldKnip.graphVersion,
+          completed: [
+            { checks: 1, packageDirectory: workspace.file('packages/unknown') },
+          ],
+          cacheRefreshed: [],
         }),
       ).toBe(false);
       const transientTsbuild = workspace.file('packages/pkg-a/.tsbuild');
       mkdirSync(transientTsbuild, { recursive: true });
       rmSync(transientTsbuild, { force: true, recursive: true });
       expect(
-        service.reportGovernanceTask({
-          requestId: 'knipCold',
-          target,
-          taskId: 'source:check',
-          subtaskId: 'source:knip',
-          versions: knipCold.versions,
-          status: 'ok',
-          summary: { checks: 1, counts: { groups: 1 } },
+        service.reportKnipPackages({
+          checkId: 'knip-cold',
+          graphVersion: coldKnip.graphVersion,
+          completed: [
+            { checks: 1, packageDirectory: packageA },
+            { checks: 1, packageDirectory: packageB },
+          ],
+          cacheRefreshed: [packageA, packageB],
         }),
       ).toBe(true);
-      expect(
-        service.reportGovernanceTask({
-          ...knipRule('knipCold'),
-          versions: knipCold.versions,
-          status: 'ok',
-          summary: { checks: 0, counts: { groups: 1 } },
-        }),
-      ).toBe(false);
       publishCommand(service);
-      expect(
-        (await service.requestGovernanceTask(knipRule('query-17'), signal))
-          .kind,
-      ).toBe('skip');
+
+      service.admitCommand(vi.fn());
+      const warmKnip = await openKnip('knip-warm');
+      expect(warmKnip.payload.pendingPackages).toEqual([]);
+      expect(warmKnip.payload.reusedPackages).toBe(2);
+      expect(warmKnip.payload.reusedChecks).toBe(2);
+      publishCommand(service);
+
+      // Ordinary source edit invalidates only pkg-b while preserving its Knip cache.
       const future4 = new Date(Date.now() + 20_000);
       workspace.write('packages/pkg-b/src/index.ts', 'export const b = 999;\n');
       utimesSync(
@@ -2853,10 +2898,62 @@ export default {
         future4,
         future4,
       );
+      service.admitCommand(vi.fn());
+      const editedSource = await openKnip('knip-source-edit');
+      expect(editedSource.payload.pendingPackages).toMatchObject([
+        { packageDirectory: packageB, clearKnipCache: false },
+      ]);
+      expect(editedSource.payload.reusedPackages).toBe(1);
       expect(
-        (await service.requestGovernanceTask(knipRule('query-18'), signal))
-          .kind,
-      ).toBe('execute');
+        service.reportKnipPackages({
+          checkId: 'knip-source-edit',
+          graphVersion: editedSource.graphVersion,
+          completed: [{ checks: 1, packageDirectory: packageB }],
+          cacheRefreshed: [packageB],
+        }),
+      ).toBe(true);
+      publishCommand(service);
+
+      // Source tsconfig edit invalidates pkg-b with clearKnipCache: true, leaving pkg-a clean.
+      const future5 = new Date(Date.now() + 40_000);
+      workspace.write(
+        'packages/pkg-b/tsconfig.json',
+        JSON.stringify({
+          compilerOptions: tsOptions({ strictNullChecks: true }),
+          include: ['src/**/*.ts'],
+        }),
+      );
+      utimesSync(
+        workspace.file('packages/pkg-b/tsconfig.json'),
+        future5,
+        future5,
+      );
+      service.admitCommand(vi.fn());
+      const editedTsconfig = await openKnip('knip-tsconfig-edit');
+      expect(editedTsconfig.payload.pendingPackages).toMatchObject([
+        { packageDirectory: packageB, clearKnipCache: true },
+      ]);
+      expect(editedTsconfig.payload.reusedPackages).toBe(1);
+      expect(
+        service.reportKnipPackages({
+          checkId: 'knip-tsconfig-edit',
+          graphVersion: editedTsconfig.graphVersion,
+          completed: [{ checks: 1, packageDirectory: packageB }],
+          cacheRefreshed: [packageB],
+        }),
+      ).toBe(true);
+      publishCommand(service);
+
+      // Root knip.json edit clears all packages' governance state and Knip caches.
+      workspace.write('knip.json', JSON.stringify({ ignoreWorkspaces: [] }));
+      service.admitCommand(vi.fn());
+      const editedRootKnip = await openKnip('knip-root-json-edit');
+      expect(editedRootKnip.payload.pendingPackages).toMatchObject([
+        { packageDirectory: packageA, clearKnipCache: true },
+        { packageDirectory: packageB, clearKnipCache: true },
+      ]);
+      expect(editedRootKnip.payload.reusedPackages).toBe(0);
+      publishCommand(service);
       expect(prepareSpy).toHaveBeenCalledTimes(0);
       expect(openFactsSpy).toHaveBeenCalledTimes(0);
     });
