@@ -167,7 +167,22 @@ export interface BindWorkspaceRequest {
   readonly rootDir: string;
 }
 
+export interface MessageServerTiming {
+  readonly decodeUs: number;
+  readonly workUs: number;
+}
+
+export interface DaemonBindAnalysisSummary {
+  readonly changedFiles?: number;
+  readonly durationMs: number;
+  readonly mode: 'cold' | 'incremental' | 'prewarm' | 'warm';
+  readonly rebuiltProjects?: number;
+  readonly reusedProjects?: number;
+  readonly totalProjects?: number;
+}
+
 export interface BindWorkspaceResponse {
+  readonly analysis?: DaemonBindAnalysisSummary;
   readonly telemetry?: DaemonProfileTelemetry;
   readonly configHash: string;
   readonly reset: boolean;
@@ -255,7 +270,7 @@ export interface ReportGovernanceTask extends GovernanceRequestIdentity {
 
 export type Control = 'status' | 'stop' | 'restart' | 'compute';
 
-export type Message =
+type BaseMessage =
   | ResponseTiming
   | {
       kind: 'hello';
@@ -382,6 +397,10 @@ export type Message =
       structuredIssues?: readonly unknown[];
     }
   | { kind: 'status'; status: Record<string, unknown> };
+
+export type Message = BaseMessage & {
+  readonly serverTiming?: MessageServerTiming;
+};
 
 export interface ResponseTiming {
   readonly kind: 'response-timing';

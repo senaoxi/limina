@@ -145,8 +145,15 @@ export interface GovernanceFactsResponse {
   readonly telemetry?: DaemonProfileTelemetry;
 }
 
+export interface DaemonPrepareComputeSummary {
+  readonly durationMs: number;
+  readonly mode: 'cold' | 'warm';
+  readonly totalProjects: number;
+}
+
 export interface PrepareResponse {
   readonly cachePublication?: DetachedCachePublicationPayload;
+  readonly computeSummary?: DaemonPrepareComputeSummary;
   readonly dependencyGraph?: DependencyGraphDocument;
   readonly entryRoutes?: CheckerRoutes.CollectCheckerGraphProjectRoutesResult;
   readonly expectedSourceFiles?: readonly string[];

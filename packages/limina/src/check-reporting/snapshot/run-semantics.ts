@@ -178,6 +178,7 @@ function isPlannedTaskCarriesExecutionData(
     task.startedAt !== undefined,
     task.completedAt !== undefined,
     task.durationMs !== undefined,
+    task.daemon !== undefined,
     task.blockedBy !== undefined,
     task.reason !== undefined,
     hasRunnerStatistics(task),
@@ -198,6 +199,7 @@ function isNotRunCarriesExecutionState(run: LiminaCheckRunSummary): boolean {
     run.completedAt !== undefined,
     run.durationMs !== undefined,
     run.cachePublishDurationMs !== undefined,
+    run.daemon !== undefined,
     run.blockedBy !== undefined,
   ].some(Boolean);
 }

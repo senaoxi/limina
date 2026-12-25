@@ -3,23 +3,29 @@ import type {
   CheckerTargetCheckItemSnapshot,
   LiminaCheckRunBlockedBy,
   LiminaCheckRunCheckItemSummary,
+  LiminaCheckRunDaemonSummary,
   LiminaCheckRunSummary,
   LiminaCheckRunTaskSummary,
+  LiminaCheckTaskDaemonSummary,
 } from './types';
 import {
   CHECKER_TARGET_ID_PATTERN,
   hasOnlyKeys,
   isAllValid,
+  isFiniteNonNegativeNumber,
   isKnownIssueTask,
+  isLiminaCheckDaemonAnalysisMode,
   isLiminaCheckRunCheckItemStatus,
   isLiminaCheckRunPhaseStatus,
   isLiminaCheckRunResult,
   isLiminaCheckRunTaskKind,
   isLiminaCheckRunTaskStatus,
   isNonEmptyString,
+  isNonNegativeInteger,
   isOptionalArray,
   isOptionalFiniteNonNegativeNumber,
   isOptionalLiminaCheckItemUnit,
+  isOptionalNonNegativeInteger,
   isOptionalRecord,
   isOptionalString,
   isRecord,
@@ -38,12 +44,43 @@ const CHECK_ITEM_STATISTIC_KEYS = [
 
 const PHASE_ITEM_KEYS = ['durationMs', 'itemKind', 'name', 'status'] as const;
 
+const TASK_DAEMON_KEYS = [
+  'bytes',
+  'cachedRules',
+  'calls',
+  'codecDurationMs',
+  'ipcDurationMs',
+  'totalRules',
+  'workDurationMs',
+] as const;
+
+const RUN_DAEMON_KEYS = [
+  'analysisDurationMs',
+  'analysisMode',
+  'bindDurationMs',
+  'changedFiles',
+  'connectDurationMs',
+  'consumerPrepareDurationMs',
+  'ipcBytes',
+  'ipcCalls',
+  'ipcCodecDurationMs',
+  'ipcDurationMs',
+  'queueDurationMs',
+  'rebuiltProjects',
+  'reusedProjects',
+  'spawnDurationMs',
+  'spawned',
+  'totalProjects',
+  'workDurationMs',
+] as const;
+
 const TASK_KEYS = [
   'blockedBy',
   'checkItems',
   'checksPassed',
   'checksTotal',
   'completedAt',
+  'daemon',
   'durationMs',
   'generation',
   'id',
@@ -62,12 +99,63 @@ const RUN_KEYS = [
   'completedAt',
   'configPath',
   'createdAt',
+  'daemon',
   'durationMs',
   'pipeline',
   'result',
   'startedAt',
   'tasks',
 ] as const;
+
+export function isLiminaCheckTaskDaemonSummary(
+  value: unknown,
+): value is LiminaCheckTaskDaemonSummary {
+  if (!isRecord(value)) return false;
+  const cached = value.cachedRules;
+  const total = value.totalRules;
+  const hasConsistentRules =
+    !isNonNegativeInteger(cached) ||
+    !isNonNegativeInteger(total) ||
+    cached <= total;
+  return isAllValid([
+    hasOnlyKeys(value, TASK_DAEMON_KEYS),
+    isNonNegativeInteger(value.calls),
+    isNonNegativeInteger(value.bytes),
+    isFiniteNonNegativeNumber(value.ipcDurationMs),
+    isFiniteNonNegativeNumber(value.codecDurationMs),
+    isFiniteNonNegativeNumber(value.workDurationMs),
+    isOptionalNonNegativeInteger(cached),
+    isOptionalNonNegativeInteger(total),
+    hasConsistentRules,
+  ]);
+}
+
+export function isLiminaCheckRunDaemonSummary(
+  value: unknown,
+): value is LiminaCheckRunDaemonSummary {
+  if (!isRecord(value)) return false;
+  return isAllValid([
+    hasOnlyKeys(value, RUN_DAEMON_KEYS),
+    typeof value.spawned === 'boolean',
+    value.spawned === true || value.spawnDurationMs === undefined,
+    isOptionalFiniteNonNegativeNumber(value.spawnDurationMs),
+    isLiminaCheckDaemonAnalysisMode(value.analysisMode),
+    isFiniteNonNegativeNumber(value.connectDurationMs),
+    isFiniteNonNegativeNumber(value.queueDurationMs),
+    isFiniteNonNegativeNumber(value.bindDurationMs),
+    isFiniteNonNegativeNumber(value.analysisDurationMs),
+    isOptionalFiniteNonNegativeNumber(value.consumerPrepareDurationMs),
+    isNonNegativeInteger(value.ipcCalls),
+    isNonNegativeInteger(value.ipcBytes),
+    isFiniteNonNegativeNumber(value.ipcDurationMs),
+    isFiniteNonNegativeNumber(value.ipcCodecDurationMs),
+    isFiniteNonNegativeNumber(value.workDurationMs),
+    isOptionalNonNegativeInteger(value.changedFiles),
+    isOptionalNonNegativeInteger(value.rebuiltProjects),
+    isOptionalNonNegativeInteger(value.reusedProjects),
+    isOptionalNonNegativeInteger(value.totalProjects),
+  ]);
+}
 
 export function isLiminaCheckRunBlockedBy(
   value: unknown,
@@ -220,6 +308,7 @@ export function isLiminaCheckRunTaskSummary(
     hasValidTaskStatistics(value),
     isOptionalArray(value.checkItems, isLiminaCheckRunCheckItemSummary),
     isOptionalRecord(value.blockedBy, isLiminaCheckRunBlockedBy),
+    isOptionalRecord(value.daemon, isLiminaCheckTaskDaemonSummary),
   ]);
 }
 
@@ -264,5 +353,6 @@ export function isLiminaCheckRunSummary(
     hasValidRunTiming(value),
     hasValidRunMetadata(value),
     isOptionalRecord(value.blockedBy, isLiminaCheckRunBlockedBy),
+    isOptionalRecord(value.daemon, isLiminaCheckRunDaemonSummary),
   ]);
 }

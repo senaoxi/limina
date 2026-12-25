@@ -51,6 +51,7 @@ import {
   messages,
   send,
 } from './protocol';
+import { DaemonTelemetryCollector } from './telemetry';
 
 function start(
   location: Endpoint,
@@ -105,16 +106,22 @@ async function connect(
   canShareCwd = false,
 ) {
   let owner = readOwner(location);
+  let isSpawned = false;
+  let spawnDurationMs: number | undefined;
   if (!owner || hasExited(owner.pid)) {
     if (operation !== 'compute') {
       if (owner) throw new EndpointFailure('probe-owner', 'process-exited');
       return null;
     }
+    const spawnStartedAt = performance.now();
     await start(location, owner?.revision, deadline);
+    spawnDurationMs = Math.max(0, performance.now() - spawnStartedAt);
+    isSpawned = true;
     owner = readOwner(location);
     if (!owner || hasExited(owner.pid))
       throw new EndpointFailure('startup', 'process-exited');
   }
+  const handshakeStartedAt = performance.now();
   const remaining = deadline - Date.now();
   if (remaining <= 0) throw new EndpointFailure('connect', 'timeout');
   const socket = createConnection(location.address(owner.token));
@@ -163,7 +170,14 @@ async function connect(
               : 'status')
     )
       throw new EndpointFailure('handshake', 'incompatible');
-    return { input, response, socket };
+    return {
+      connectDurationMs: Math.max(0, performance.now() - handshakeStartedAt),
+      input,
+      response,
+      socket,
+      spawnDurationMs,
+      spawned: isSpawned,
+    };
   } catch (error) {
     socket.destroy();
     throw endpointFailure(stage, error);
@@ -324,10 +338,16 @@ export async function dispatch(options: {
   );
   profile?.metric('daemon.connect', ['invocation'], 'us', connectUs);
   profile?.metric('daemon.config', ['invocation'], 'us', options.configUs);
+  const telemetryCollector = new DaemonTelemetryCollector({
+    connectDurationMs: connection.connectDurationMs,
+    spawnDurationMs: connection.spawnDurationMs,
+    spawned: connection.spawned,
+  });
   const client = new DaemonComputeClient(
     connection.socket,
     connection.input,
     signal,
+    telemetryCollector,
   );
   const completion: NonNullable<DaemonSessionContext['completion']> = {
     state: 'pending',
@@ -347,17 +367,20 @@ export async function dispatch(options: {
     rehydratePreparedGraph,
     rehydrateValidatedWorkspace,
     replayProfileTelemetry: replayDaemonProfileTelemetry,
+    telemetryCollector,
   };
   let isAdmitted = false;
   try {
     const queuedAt = performance.now();
     try {
       await client.acquire();
+      const queueDurationMs = Math.max(0, performance.now() - queuedAt);
+      telemetryCollector.recordQueue(queueDurationMs);
       profile?.metric(
         'daemon.queue',
         ['invocation'],
         'us',
-        Math.round((performance.now() - queuedAt) * 1000),
+        Math.round(queueDurationMs * 1000),
       );
       isAdmitted = true;
       try {
@@ -376,6 +399,7 @@ export async function dispatch(options: {
         capabilities?.requiresSemanticFacts ??
         (command.name !== 'proof' &&
           !(command.name === 'graph' && command.action === 'export'));
+      const bindStartedAt = performance.now();
       const bound = await client.bindWorkspace({
         deferPreparationFailure:
           command.name === 'check' || command.name === 'source',
@@ -394,6 +418,10 @@ export async function dispatch(options: {
         regions: config.regions,
         rootDir: config.rootDir,
       });
+      telemetryCollector.recordBind(
+        performance.now() - bindStartedAt,
+        bound.analysis,
+      );
       replayDaemonProfileTelemetry(profile, bound.telemetry);
     } catch (error) {
       client.governanceSignal.throwIfAborted();

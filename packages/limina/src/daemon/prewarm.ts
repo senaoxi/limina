@@ -47,6 +47,14 @@ export interface BatchSummary extends Partial<ProjectBatchSummary> {
   readonly preemptions: number;
 }
 
+export interface BatchActivateOutcome {
+  readonly batchesRun: number;
+  readonly changedFiles: number;
+  readonly durationMs: number;
+  readonly lastBatch?: BatchSummary;
+  readonly wasBaseline: boolean;
+}
+
 export interface BatchAttempt {
   readonly changes: ReturnType<WorkspaceSession['batchChanges']>;
   commit(summary?: ProjectBatchSummary): void;
@@ -306,7 +314,10 @@ export class BatchScheduler {
     }
   }
 
-  async activate(binding: PrewarmBinding, signal: AbortSignal): Promise<void> {
+  async activate(
+    binding: PrewarmBinding,
+    signal: AbortSignal,
+  ): Promise<BatchActivateOutcome> {
     signal.throwIfAborted();
     const previous = this.#binding;
     const narrowsToSource =
@@ -317,6 +328,7 @@ export class BatchScheduler {
       previous.needsCallerEnvironment === binding.needsCallerEnvironment &&
       previous.capabilities.length > 1 &&
       previous.capabilities.includes('source:check');
+    let wasBaseline = this.#baseline;
     if (
       narrowsToSource ||
       !previous ||
@@ -335,22 +347,40 @@ export class BatchScheduler {
       this.#binding = binding;
       // A current complete batch already contains Source. Restrict future
       // work, including a pending edit, to the incoming subscription.
-      if (!narrowsToSource) this.#baseline = true;
+      if (!narrowsToSource) {
+        this.#baseline = true;
+        wasBaseline = true;
+      }
     }
-    await this.flush(signal);
+    const flushed = await this.flush(signal);
+    return {
+      ...flushed,
+      lastBatch: this.#lastBatch,
+      wasBaseline,
+    };
   }
 
-  async flush(signal: AbortSignal): Promise<void> {
+  async flush(
+    signal: AbortSignal,
+  ): Promise<{ batchesRun: number; changedFiles: number; durationMs: number }> {
     signal.throwIfAborted();
     this.#waiters++;
     this.#clearTimer();
+    let batchesRun = 0;
+    let changedFiles = 0;
+    let durationMs = 0;
     try {
       while (this.#binding && (this.#active || this.#pending)) {
         const active = this.#active ?? this.#start(this.#binding);
         const result = await waitForBatch(active, signal);
         signal.throwIfAborted();
         if ('error' in result) throw result.error;
+        if (this.#lastBatch?.status !== 'committed') continue;
+        batchesRun += 1;
+        changedFiles += this.#lastBatch.files;
+        durationMs += this.#lastBatch.durationMs;
       }
+      return { batchesRun, changedFiles, durationMs };
     } finally {
       this.#waiters--;
       this.#schedule();

@@ -204,6 +204,11 @@ async function runExecutionPlanWithController(
               source: selectSourceOutcome(publicationInputs),
             };
       await beginDaemonFinish();
+      const daemonTelemetry =
+        currentDaemonSession()?.telemetryCollector?.snapshot();
+      if (daemonTelemetry !== undefined) {
+        options.checkRunRecorder?.recordDaemonTelemetry(daemonTelemetry);
+      }
       context.state.finish(completedOutcome);
       finishCheckRecording(options.checkRunRecorder, completedOutcome);
       if (workflowMode() === 'shadow') {

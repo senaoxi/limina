@@ -32,6 +32,7 @@ import type {
   ReportGovernanceTask,
   RequestGovernanceTask,
 } from '../daemon/protocol';
+import type { DaemonTelemetryCollector } from '../daemon/telemetry';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import type { ArtifactPlan } from '../domain/artifacts/plan';
 import { hasRuleSummary, ruleDependencies } from '../governance/subscriptions';
@@ -120,6 +121,7 @@ export interface DaemonSessionContext {
     target: AnalysisObserver | undefined,
     telemetry: DaemonProfileTelemetry | undefined,
   ) => void;
+  readonly telemetryCollector?: DaemonTelemetryCollector;
 }
 
 export interface HydratedGraphBinding {

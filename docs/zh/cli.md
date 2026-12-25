@@ -177,7 +177,7 @@ pnpm exec limina check --package @scope/pkg
 
 **读报告时先找失败的那一行。** `Preparation` 列出各任务共用的工作，例如读取工作区和生成配置（由工作区 Daemon 承接且准备与缓存发布均健康时，非 `--verbose` 摘要会收敛健康的 `Preparation` 与 `Finalize` 分区，出错或传入 `--verbose` 时完整展示）。准备失败时，依赖它的检查会显示 `blocked`。`Checks` 列出各项检查的结果，并将成对运行的 `checker:build` 与 `checker:typecheck` 合并显示为 `checker check`。配合 `--issues` 查询时，可使用 `--task checker:check` 同时筛选两项检查器任务的问题。在本地运行或 `--verbose` 模式下启用缓存时，还可以在 `Finalize` 看到保存分析缓存的步骤。
 
-默认检查准备好后可以并行执行，所以不能把每行耗时相加当成总时间。`--verbose` 可以展开准备、复用已有结果和运行检查器的耗时。`<1ms` 表示不到一毫秒，`outside reported phases` 是没有归入已列阶段的时间。
+默认检查准备好后可以并行执行，所以不能把每行耗时相加当成总时间。使用工作区 Daemon 时，摘要头部还会展示一行 `Daemon:` 总览，汇总本次是否冷启动、解析模式与耗时（`init`、`incremental`、`prewarm hit` 或 `warm hit` 及涉及的项目/文件数）、显著排队等待以及去重后的 IPC 通讯耗时（调用次数与字节量）。传入 `--verbose` 可进一步展开准备、复用已有结果、检查器命令、Daemon 的 `lifecycle:`/`transport:` 明细，以及每个治理任务下的 `· daemon:` 计算、IPC/编解码、调用次数、传输量与规则缓存命中数（成对检查器任务合并显示在 `checker check` 下）。这些运行级 `run.daemon` 与任务级 `daemon` 指标会持久化保存在 `.limina/check/last-run.json` 中，并可通过 `limina check --issues --format json` 读取。`<1ms` 表示不到一毫秒，`outside reported phases` 是没有归入已列阶段的时间。
 
 执行 `check`、`graph check`、`source check` 或 `proof check` 时，添加 `--verbose` 即可在任务树中查看复用情况，无须开启 `--profile`。Graph 按项目、Source 按检查导入的文件统计复用和重查数量。Proof 显示 `Coverage reused` 或 `Coverage checked`。使用 Daemon 时，Graph 和 Source 还会显示本次采集事实的项目数，采用了后台事实时也会显示对应项目数。这些明细不会改变检查总数。
 

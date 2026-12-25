@@ -41,8 +41,12 @@ import type {
   RequestGovernanceTask,
   RequestGovernanceTaskResponse,
 } from './protocol';
-import { send } from './protocol';
+import { frameMeasurement, send } from './protocol';
 import { publicationReader } from './publication-blocks';
+import {
+  currentDaemonTelemetryTask,
+  type DaemonTelemetryCollector,
+} from './telemetry';
 
 export class DaemonComputeExecutionError extends Error {
   override readonly name = 'DaemonComputeExecutionError';
@@ -69,6 +73,7 @@ export class DaemonComputeClient {
   readonly #closures = new Map<string, Map<string, RegisteredExecutionInput>>();
   readonly #signal: AbortSignal;
   readonly #governance = new AbortController();
+  readonly #telemetry: DaemonTelemetryCollector | undefined;
   #closed = false;
   #closeError: Error | undefined;
   readonly #onAbort: () => void;
@@ -78,9 +83,11 @@ export class DaemonComputeClient {
     socket: Socket,
     input: ReturnType<typeof messages>,
     signal: AbortSignal,
+    telemetry?: DaemonTelemetryCollector,
   ) {
     this.#socket = socket;
     this.#signal = signal;
+    this.#telemetry = telemetry;
     this.governanceSignal = AbortSignal.any([signal, this.#governance.signal]);
     this.#onAbort = () => this.close();
     signal.addEventListener('abort', this.#onAbort, { once: true });
@@ -199,11 +206,43 @@ export class DaemonComputeClient {
     const observer = currentProfile();
     const outgoing = observer ? { ...message, trace: true } : message;
     const profile = observer && profileRequest(observer, outgoing, queuedAt);
+    const telemetry = this.#telemetry;
+    const taskId =
+      telemetry === undefined ? undefined : currentDaemonTelemetryTask();
+    const startedAtMs = telemetry === undefined ? 0 : performance.now();
+    const recordTelemetry = (reply?: Message) => {
+      if (telemetry === undefined) return;
+      const endedAtMs = performance.now();
+      const requestFrame = frameMeasurement(outgoing);
+      const replyFrame =
+        reply === undefined ? undefined : frameMeasurement(reply);
+      const serverTiming = reply?.serverTiming;
+      const computeSummary =
+        reply?.kind === 'prepared' ? reply.response.computeSummary : undefined;
+      telemetry.recordRpc({
+        bytes: (requestFrame?.bytes ?? 0) + (replyFrame?.bytes ?? 0),
+        codecUs:
+          (requestFrame?.durationUs ?? 0) +
+          (serverTiming?.decodeUs ?? 0) +
+          (replyFrame?.durationUs ?? 0),
+        computeSummary,
+        endedAtMs,
+        replyKind: reply?.kind,
+        requestKind: message.kind,
+        serverWorkUs: serverTiming?.workUs ?? 0,
+        startedAtMs,
+        taskId,
+      });
+    };
     return new Promise((resolve, reject) => {
       this.#pending.set(message.id, {
         profile,
-        reject,
+        reject: (error) => {
+          recordTelemetry();
+          reject(error);
+        },
         resolve: (reply) => {
+          recordTelemetry(reply);
           if (!allowed.includes(reply.kind as T)) {
             profile?.finish('failed');
             reject(
@@ -222,6 +261,7 @@ export class DaemonComputeClient {
       } catch (error) {
         this.#pending.delete(message.id);
         profile?.finish('failed');
+        recordTelemetry();
         reject(
           new DaemonComputeDisconnectedError('Failed to send daemon request.', {
             cause: error,

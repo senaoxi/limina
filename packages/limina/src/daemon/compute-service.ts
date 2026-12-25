@@ -164,6 +164,7 @@ import {
   statStamp,
 } from './governance-data';
 import {
+  type BatchActivateOutcome,
   type BatchAttempt,
   BatchScheduler,
   type PrewarmBinding,
@@ -172,6 +173,7 @@ import {
 import type {
   BindWorkspaceRequest,
   BindWorkspaceResponse,
+  DaemonBindAnalysisSummary,
   DerivedReferenceGraphData,
   DerivedReferenceGraphEdge,
   DerivedReferenceGraphPackage,
@@ -1061,6 +1063,7 @@ export class DaemonComputeService {
   #boundConfig: ResolvedLiminaConfig | undefined;
   #boundConfigBuffer: Buffer | undefined;
   #configResets = 0;
+  #lastCommandBatchVersion = 0;
 
   constructor(options: {
     root: string;
@@ -3296,10 +3299,77 @@ export class DaemonComputeService {
     command.notify([path.relative(this.#root, file)]);
   }
 
+  #summarizeBindAnalysis(options: {
+    activateOutcome: BatchActivateOutcome | undefined;
+    isForced: boolean;
+    isNewBind: boolean;
+  }): DaemonBindAnalysisSummary {
+    const previousCommandVersion = this.#lastCommandBatchVersion;
+    const lastBatch =
+      options.activateOutcome?.lastBatch ?? this.#prewarm.status().lastBatch;
+    if (lastBatch?.status === 'committed') {
+      this.#lastCommandBatchVersion = Math.max(
+        this.#lastCommandBatchVersion,
+        lastBatch.version,
+      );
+    }
+    if (options.isForced) {
+      return { durationMs: 0, mode: 'cold' };
+    }
+    const projectCounts = (batch: typeof lastBatch) => {
+      if (batch === undefined) return {};
+      const rebuilt = (batch.full ?? 0) + (batch.incremental ?? 0);
+      const reused = batch.reused ?? 0;
+      const total = rebuilt + reused;
+      if (total === 0) return {};
+      return {
+        rebuiltProjects: rebuilt,
+        reusedProjects: reused,
+        totalProjects: total,
+      };
+    };
+    const outcome = options.activateOutcome;
+    if (outcome !== undefined && outcome.batchesRun > 0) {
+      const isCold = options.isNewBind || outcome.wasBaseline;
+      return {
+        ...(!isCold &&
+          outcome.changedFiles > 0 && {
+            changedFiles: outcome.changedFiles,
+          }),
+        durationMs: outcome.durationMs,
+        mode: isCold ? 'cold' : 'incremental',
+        ...projectCounts(lastBatch),
+      };
+    }
+    if (
+      lastBatch !== undefined &&
+      lastBatch.status === 'committed' &&
+      lastBatch.version > previousCommandVersion
+    ) {
+      return {
+        ...(lastBatch.files > 0 && { changedFiles: lastBatch.files }),
+        durationMs: lastBatch.durationMs,
+        mode: 'prewarm',
+        ...projectCounts(lastBatch),
+      };
+    }
+    const knownProjects = this.#projects?.projects.size;
+    return {
+      durationMs: 0,
+      mode: options.isNewBind ? 'cold' : 'warm',
+      ...(knownProjects !== undefined &&
+        knownProjects > 0 && {
+          rebuiltProjects: 0,
+          reusedProjects: knownProjects,
+          totalProjects: knownProjects,
+        }),
+    };
+  }
+
   async #awaitBinding(
     request: BindWorkspaceRequest,
     signal: AbortSignal,
-  ): Promise<void> {
+  ): Promise<BatchActivateOutcome | undefined> {
     const config = this.#boundConfig!;
     const configBuffer = this.#boundConfigBuffer!;
     const analysis = request.analysis;
@@ -3319,6 +3389,7 @@ export class DaemonComputeService {
     }
     this.#session.bindWorkspaceInputs(this.#root, clientInputs);
     this.#session.assertAvailable();
+    let activateOutcome: BatchActivateOutcome | undefined;
     if (
       analysis &&
       !analysis.force &&
@@ -3328,7 +3399,7 @@ export class DaemonComputeService {
       analysis.subscriptionCapabilities.length > 0
     ) {
       try {
-        await this.#prewarm.activate(
+        activateOutcome = await this.#prewarm.activate(
           {
             caller: callerIdentity(this.#root),
             needsCallerEnvironment:
@@ -3359,11 +3430,12 @@ export class DaemonComputeService {
     signal.throwIfAborted();
     const command = this.#command;
     if (command?.phase !== 'waiting') {
-      return;
+      return activateOutcome;
     }
 
     command.startVersion = this.#session.changes.version;
     command.phase = 'running';
+    return activateOutcome;
   }
 
   // runSerializedCommand owns the permit. Watcher callbacks and beginFinish
@@ -3583,11 +3655,18 @@ export class DaemonComputeService {
       !request.analysis?.force
     ) {
       this.#monitor?.refreshConfigClosure();
-      await this.#awaitBinding(request, signal);
+      const activateOutcome = await this.#awaitBinding(request, signal);
       return {
+        analysis: this.#summarizeBindAnalysis({
+          activateOutcome,
+          isForced: false,
+          isNewBind: false,
+        }),
         configHash: request.configHash,
         reset: false,
-        telemetry: this.#command?.batchTelemetry,
+        ...(this.#command?.batchTelemetry !== undefined && {
+          telemetry: this.#command.batchTelemetry,
+        }),
       };
     }
     const isReset = this.#boundConfigHash !== undefined;
@@ -3662,15 +3741,23 @@ export class DaemonComputeService {
         'Configuration changed while restarting. Run limina check to reload it.',
       );
     }
+    let activateOutcome: BatchActivateOutcome | undefined;
     try {
-      await this.#awaitBinding(request, signal);
+      activateOutcome = await this.#awaitBinding(request, signal);
     } finally {
       this.#sourceQueries = undefined;
     }
     return {
+      analysis: this.#summarizeBindAnalysis({
+        activateOutcome,
+        isForced: request.analysis?.force === true,
+        isNewBind: true,
+      }),
       configHash: request.configHash,
       reset: isReset,
-      telemetry: this.#command?.batchTelemetry,
+      ...(this.#command?.batchTelemetry !== undefined && {
+        telemetry: this.#command.batchTelemetry,
+      }),
     };
   }
 
@@ -4129,6 +4216,7 @@ export class DaemonComputeService {
       }
     }
 
+    const computeStartedAt = performance.now();
     const computed = await this.#computePreparedSnapshot({
       capabilities,
       config,
@@ -4138,6 +4226,10 @@ export class DaemonComputeService {
       purpose: request.purpose,
       signal,
     });
+    const computeDurationMs = Math.max(0, performance.now() - computeStartedAt);
+    const totalProjects = new Set(
+      computed.graph.governedSources.values().flatMap((units) => units.keys()),
+    ).size;
     this.#prewarm.bind(request, config, configBuffer, capabilities, version);
     const response = this.#registerSnapshot(computed, request);
     if (
@@ -4169,7 +4261,14 @@ export class DaemonComputeService {
         });
       }
     }
-    return response;
+    return {
+      ...response,
+      computeSummary: {
+        durationMs: computeDurationMs,
+        mode: 'cold',
+        totalProjects,
+      },
+    };
   }
 
   async prepareConsumer(

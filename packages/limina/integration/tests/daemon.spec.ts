@@ -3209,3 +3209,79 @@ it('routes standalone checker build through the shared daemon, ignores soft grap
     'LIMINA_GRAPH_REFERENCE_CYCLE',
   );
 });
+
+it('persists daemon telemetry in last-run.json and renders overview and verbose breakdown across cold, incremental, and warm checks', async () => {
+  const { file, run } = fixture();
+  const cold = await run('check');
+  expect(cold).toMatch(/Daemon: started \(.+\) · init /u);
+  expect(cold).toContain('IPC ');
+  expect(cold).not.toContain('lifecycle:');
+  expect(cold).not.toContain('· daemon:');
+
+  const coldSnapshot = JSON.parse(
+    readFileSync(file('.limina', 'check', 'last-run.json'), 'utf8'),
+  ) as {
+    version: number;
+    run: {
+      daemon?: {
+        analysisMode: string;
+        ipcCalls: number;
+        ipcBytes: number;
+        spawned: boolean;
+        spawnDurationMs?: number;
+      };
+      tasks: {
+        issueTask: string;
+        daemon?: { calls: number; bytes: number };
+      }[];
+    };
+  };
+  expect(coldSnapshot.version).toBe(12);
+  expect(coldSnapshot.run.daemon).toMatchObject({
+    analysisMode: 'cold',
+    spawned: true,
+  });
+  expect(coldSnapshot.run.daemon!.spawnDurationMs).toBeGreaterThanOrEqual(0);
+  expect(coldSnapshot.run.daemon!.ipcCalls).toBeGreaterThan(0);
+  expect(coldSnapshot.run.daemon!.ipcBytes).toBeGreaterThan(0);
+  expect(
+    coldSnapshot.run.tasks.some(
+      (task) =>
+        task.issueTask === 'source:check' && (task.daemon?.calls ?? 0) > 0,
+    ),
+  ).toBe(true);
+
+  writeFileSync(file('src', 'index.ts'), 'export const value: number = 24;\n');
+  const updated = await run('check', '--verbose');
+  expect(updated).toMatch(/Daemon: (?:incremental|prewarm hit) /u);
+  expect(updated).toContain('lifecycle:');
+  expect(updated).toContain('transport:');
+  expect(updated).toContain('· daemon:');
+
+  const queried = await run('check', '--issues', '--format', 'json');
+  const queriedPayload = JSON.parse(queried) as {
+    version: number;
+    run: typeof coldSnapshot.run;
+  };
+  expect(queriedPayload.version).toBe(12);
+  expect(queriedPayload.run.daemon?.spawned).toBe(false);
+  expect(['incremental', 'prewarm']).toContain(
+    queriedPayload.run.daemon?.analysisMode,
+  );
+  expect(
+    queriedPayload.run.tasks.some(
+      (task) =>
+        task.issueTask === 'graph:check' && (task.daemon?.calls ?? 0) > 0,
+    ),
+  ).toBe(true);
+
+  const warm = await run('check');
+  expect(warm).toMatch(/Daemon: warm hit \(/u);
+  const warmSnapshot = JSON.parse(
+    readFileSync(file('.limina', 'check', 'last-run.json'), 'utf8'),
+  ) as typeof coldSnapshot;
+  expect(warmSnapshot.run.daemon).toMatchObject({
+    analysisMode: 'warm',
+    spawned: false,
+  });
+});

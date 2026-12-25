@@ -5,6 +5,7 @@ import type {
   LiminaCheckItemUnit,
   LiminaCheckRunSummary,
   LiminaCheckRunTaskSummary,
+  LiminaCheckTaskDaemonSummary,
   ValidationCheckItemSnapshot,
 } from '../snapshot';
 
@@ -14,6 +15,7 @@ export type ActiveCheckItemSummary =
 
 export interface CheckRunTaskExecutionStats {
   checkItems: ActiveCheckItemSummary[];
+  daemon?: LiminaCheckTaskDaemonSummary;
   disabledReason?: string;
   durationMs?: number;
   failed: number;
@@ -128,6 +130,30 @@ function createTaskStat(
   };
 }
 
+function mergeTaskDaemonSummary(
+  existing: LiminaCheckTaskDaemonSummary | undefined,
+  incoming: LiminaCheckTaskDaemonSummary | undefined,
+): LiminaCheckTaskDaemonSummary | undefined {
+  if (incoming === undefined) return existing;
+  if (existing === undefined) return { ...incoming };
+  const totalRules =
+    existing.totalRules !== undefined || incoming.totalRules !== undefined
+      ? (existing.totalRules ?? 0) + (incoming.totalRules ?? 0)
+      : undefined;
+  const cachedRules =
+    totalRules === undefined
+      ? undefined
+      : (existing.cachedRules ?? 0) + (incoming.cachedRules ?? 0);
+  return {
+    bytes: existing.bytes + incoming.bytes,
+    ...(totalRules !== undefined && { cachedRules, totalRules }),
+    calls: existing.calls + incoming.calls,
+    codecDurationMs: existing.codecDurationMs + incoming.codecDurationMs,
+    ipcDurationMs: existing.ipcDurationMs + incoming.ipcDurationMs,
+    workDurationMs: existing.workDurationMs + incoming.workDurationMs,
+  };
+}
+
 function appendTaskItems(
   stat: CheckRunTaskExecutionStats,
   task: LiminaCheckRunTaskSummary,
@@ -183,6 +209,7 @@ function aggregateTasks(
       stat.disabledReason ??= getDisabledReason(task);
     }
     appendTaskItems(stat, task);
+    stat.daemon = mergeTaskDaemonSummary(stat.daemon, task.daemon);
     if (
       task.durationMs !== undefined &&
       (task.state !== 'disabled' || stat.state === 'disabled')

@@ -9,10 +9,15 @@ import { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
 import { DaemonComputeClient } from '../daemon/compute-client';
 import { prepareReply } from '../daemon/ipc-profile';
 import { messages, send } from '../daemon/protocol';
+import {
+  DaemonTelemetryCollector,
+  withDaemonTelemetryTask,
+} from '../daemon/telemetry';
+import { taskId } from '../execution/tasks';
 import { DaemonComputeDisconnectedError } from '../preflight/daemon-bridge';
 import { encodeAnalysisProfile } from '../profiling/report-schema';
 
-async function openChannel() {
+async function openChannel(telemetry?: DaemonTelemetryCollector) {
   const connected = Promise.withResolvers<Socket>();
   const server = createServer(connected.resolve);
   server.listen(0, '127.0.0.1');
@@ -27,20 +32,27 @@ async function openChannel() {
     socket,
     messages(socket),
     abort.signal,
+    telemetry,
   );
   const validate = () =>
     client.validateInputs({ mode: 'graph', snapshotId: 'private-snapshot' });
-  const next = async () => {
+  const nextMessage = async () => {
     const frame = await input.next();
-    if (frame.done || frame.value.kind !== 'validate-inputs')
-      throw new Error('Expected validation request.');
+    if (frame.done) throw new Error('Unexpected daemon channel close.');
     return frame.value;
+  };
+  const next = async () => {
+    const frame = await nextMessage();
+    if (frame.kind !== 'validate-inputs')
+      throw new Error('Expected validation request.');
+    return frame;
   };
   return {
     abort,
     client,
     peer,
     next,
+    nextMessage,
     validate,
     close() {
       client.close();
@@ -213,4 +225,120 @@ it('rejects raw identifiers in a daemon request profile scope', () => {
   );
   observer.stop(true);
   expect(() => encodeAnalysisProfile(observer.snapshot())).toThrow();
+});
+
+it('records lightweight daemon telemetry with per-task attribution and non-overlapping IPC intervals without trace', async () => {
+  const telemetry = new DaemonTelemetryCollector({
+    connectDurationMs: 1.5,
+    spawnDurationMs: 30,
+    spawned: true,
+  });
+  const { client, close, peer, nextMessage } = await openChannel(telemetry);
+  const sourceTaskId = taskId('step:1:task:source:check');
+  try {
+    const acquirePromise = client.acquire();
+    const acquireMessage = await nextMessage();
+    expect(acquireMessage.kind).toBe('acquire');
+    expect(acquireMessage).not.toHaveProperty('trace');
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    if (acquireMessage.kind === 'acquire') {
+      prepareReply(peer, acquireMessage).reply({
+        id: acquireMessage.id,
+        kind: 'admitted',
+      });
+    }
+    await acquirePromise;
+    telemetry.recordQueue(25);
+    telemetry.recordBind(12, {
+      changedFiles: 2,
+      durationMs: 10,
+      mode: 'incremental',
+      rebuiltProjects: 1,
+      reusedProjects: 4,
+      totalProjects: 5,
+    });
+
+    const taskPromise = withDaemonTelemetryTask(sourceTaskId, () =>
+      Promise.all([
+        client.requestGovernanceTask({
+          cache: true,
+          checkId: 'check-1',
+          dependencies: ['source-routes'],
+          requestId: 'req-1',
+          subtaskId: 'source:routes',
+          taskId: 'source:check',
+        }),
+        client.requestGovernanceTask({
+          cache: true,
+          checkId: 'check-1',
+          dependencies: ['source-tsconfig-scope'],
+          requestId: 'req-2',
+          subtaskId: 'source:tsconfig-scope',
+          taskId: 'source:check',
+        }),
+      ]),
+    );
+    const [firstMessage, secondMessage] = [
+      await nextMessage(),
+      await nextMessage(),
+    ];
+    expect(firstMessage).not.toHaveProperty('trace');
+    expect(secondMessage).not.toHaveProperty('trace');
+    if (firstMessage.kind === 'request-governance-task') {
+      prepareReply(peer, firstMessage).reply({
+        id: firstMessage.id,
+        kind: 'governance-task-skip',
+        response: {
+          dataVersion: 'v1',
+          kind: 'skip',
+          summary: { checks: 3 },
+          versions: [{ commitId: 1, kind: 'source-routes' }],
+        },
+      });
+    }
+    if (secondMessage.kind === 'request-governance-task') {
+      prepareReply(peer, secondMessage).reply({
+        id: secondMessage.id,
+        kind: 'governance-task-execute',
+        response: {
+          dataVersion: 'v1',
+          kind: 'execute',
+          payload: { ok: true },
+          versions: [{ commitId: 1, kind: 'source-tsconfig-scope' }],
+        },
+      });
+    }
+    await taskPromise;
+
+    const snapshot = telemetry.snapshot();
+    expect(snapshot.run).toMatchObject({
+      analysisDurationMs: 10,
+      analysisMode: 'incremental',
+      bindDurationMs: 12,
+      changedFiles: 2,
+      connectDurationMs: 1.5,
+      ipcCalls: 3,
+      queueDurationMs: 25,
+      rebuiltProjects: 1,
+      reusedProjects: 4,
+      spawnDurationMs: 30,
+      spawned: true,
+      totalProjects: 5,
+    });
+    // Acquire's 25ms queue wait must not inflate IPC communication time.
+    expect(snapshot.run.ipcDurationMs).toBeLessThan(20);
+    expect(snapshot.run.ipcBytes).toBeGreaterThan(0);
+
+    const taskDaemon = snapshot.tasks.get(sourceTaskId);
+    expect(taskDaemon).toMatchObject({
+      cachedRules: 1,
+      calls: 2,
+      totalRules: 2,
+    });
+    expect(taskDaemon!.bytes).toBeGreaterThan(0);
+    expect(taskDaemon!.ipcDurationMs).toBeGreaterThanOrEqual(0);
+    expect(taskDaemon!.workDurationMs).toBeGreaterThanOrEqual(0);
+  } finally {
+    close();
+  }
 });

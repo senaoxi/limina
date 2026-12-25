@@ -114,7 +114,7 @@ function writeCheckSnapshot(
         ],
       },
       status: overrides.status ?? 'completed',
-      version: 11,
+      version: 12,
     }),
   );
 }
