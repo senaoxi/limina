@@ -9,10 +9,8 @@ import { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
 import { DaemonComputeClient } from '../daemon/compute-client';
 import { prepareReply } from '../daemon/ipc-profile';
 import { messages, send } from '../daemon/protocol';
-import {
-  DaemonTelemetryCollector,
-  withDaemonTelemetryTask,
-} from '../daemon/telemetry';
+import { DaemonTelemetryCollector } from '../daemon/telemetry';
+import { withExecutionTaskContext } from '../execution/task-context';
 import { taskId } from '../execution/tasks';
 import { DaemonComputeDisconnectedError } from '../preflight/daemon-bridge';
 import { encodeAnalysisProfile } from '../profiling/report-schema';
@@ -258,7 +256,7 @@ it('records lightweight daemon telemetry with per-task attribution and non-overl
       totalProjects: 5,
     });
 
-    const taskPromise = withDaemonTelemetryTask(sourceTaskId, () =>
+    const taskPromise = withExecutionTaskContext(sourceTaskId, () =>
       Promise.all([
         client.requestGovernanceTask({
           cache: true,
@@ -325,8 +323,11 @@ it('records lightweight daemon telemetry with per-task attribution and non-overl
       spawned: true,
       totalProjects: 5,
     });
-    // Acquire's 25ms queue wait must not inflate IPC communication time.
-    expect(snapshot.run.ipcDurationMs).toBeLessThan(20);
+    // Queue waiting must not enter run IPC. Only the two task requests
+    // contribute intervals; compare their measured durations, not wall time.
+    expect(snapshot.run.ipcDurationMs).toBe(
+      snapshot.tasks.get(sourceTaskId)?.ipcDurationMs,
+    );
     expect(snapshot.run.ipcBytes).toBeGreaterThan(0);
 
     const taskDaemon = snapshot.tasks.get(sourceTaskId);
@@ -341,4 +342,49 @@ it('records lightweight daemon telemetry with per-task attribution and non-overl
   } finally {
     close();
   }
+});
+
+it('excludes queue waiting and unions overlapping RPC intervals', () => {
+  const telemetry = new DaemonTelemetryCollector({
+    connectDurationMs: 0,
+    spawned: false,
+  });
+  const task = taskId('step:1:task:source:check');
+  const start = performance.now() + 10;
+  telemetry.recordQueue(25);
+  telemetry.recordRpc({
+    bytes: 10,
+    codecUs: 0,
+    requestKind: 'acquire',
+    startedAtMs: start,
+    endedAtMs: start + 25,
+    serverWorkUs: 0,
+  });
+  for (const [offset, duration, work] of [
+    [30, 12, 2000],
+    [36, 12, 3000],
+  ] as const) {
+    telemetry.recordRpc({
+      bytes: 10,
+      codecUs: 0,
+      requestKind: 'request-governance-task',
+      startedAtMs: start + offset,
+      endedAtMs: start + offset + duration,
+      serverWorkUs: work,
+      taskId: task,
+    });
+  }
+
+  const snapshot = telemetry.snapshot();
+  expect(snapshot.run).toMatchObject({
+    ipcCalls: 3,
+    ipcDurationMs: 13,
+    queueDurationMs: 25,
+    workDurationMs: 5,
+  });
+  expect(snapshot.tasks.get(task)).toMatchObject({
+    calls: 2,
+    ipcDurationMs: 13,
+    workDurationMs: 5,
+  });
 });

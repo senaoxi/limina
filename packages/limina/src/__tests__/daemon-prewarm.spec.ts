@@ -633,7 +633,11 @@ it('observes membership directories and resets prewarm on configHash change', as
     { config: next.configBuffer, configHash: next.configHash, rootDir: root },
     new AbortController().signal,
   );
-  expect(bound).toEqual({ configHash: next.configHash, reset: true });
+  expect(bound).toEqual({
+    analysis: { durationMs: 0, mode: 'cold' },
+    configHash: next.configHash,
+    reset: true,
+  });
   expect(service.status()).toMatchObject({
     boundConfigHash: next.configHash,
     configResets: 1,
@@ -650,7 +654,11 @@ it('observes membership directories and resets prewarm on configHash change', as
     { config: next.configBuffer, configHash: next.configHash, rootDir: root },
     new AbortController().signal,
   );
-  expect(same).toEqual({ configHash: next.configHash, reset: false });
+  expect(same).toEqual({
+    analysis: { durationMs: 0, mode: 'warm' },
+    configHash: next.configHash,
+    reset: false,
+  });
   expect(service.status().configResets).toBe(1);
 });
 
