@@ -1767,3 +1767,64 @@ it('arms idle prewarm from standalone governance checks without narrowing an exi
     captureStamps([sourceDirectory], firstStamps).get(sourceDirectory),
   ).not.toBe(firstStamps.get(sourceDirectory));
 });
+
+it('pauses idle prewarm while a command is admitted and suspends an active batch before foreground reads', async () => {
+  delete process.env.LIMINA_DAEMON_PREWARM;
+  process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '20';
+  const { configBuffer, configHash, file, root, service, session } =
+    await createServiceFixture({ chain: true });
+  const recordChange = session.recordChange.bind(session);
+  vi.spyOn(session, 'recordChange').mockImplementation(() => {});
+  const signal = new AbortController().signal;
+
+  await service.bindWorkspace(
+    {
+      analysis: {
+        force: false,
+        profile: false,
+        subscriptionCapabilities: ['graph:check'],
+      },
+      config: configBuffer,
+      configHash,
+      rootDir: endpoint(root).root,
+    },
+    signal,
+  );
+  expect(service.status().prewarm.bound).toBe(true);
+
+  // Trigger a scheduled idle prewarm, then admit a command before it fires.
+  writeFileSync(
+    file('packages', 'c', 'src', 'local.ts'),
+    'export const value: number = 10;\n',
+  );
+  recordChange(file('packages', 'c', 'src', 'local.ts'));
+  expect(service.status().prewarm.scheduled).toBe(true);
+  service.admitCommand(vi.fn());
+  expect(service.status().prewarm.scheduled).toBe(false);
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  expect(service.status().prewarm.active).toBe(false);
+  expect(service.status().prewarm.scheduled).toBe(false);
+  service.endCommand(false);
+
+  // Let idle prewarm actually start, then admit a command while it is active.
+  const started = Promise.withResolvers<void>();
+  const originalBeginBatch = session.beginBatch.bind(session);
+  const beginSpy = vi
+    .spyOn(session, 'beginBatch')
+    .mockImplementation((shouldRefresh) => {
+      started.resolve();
+      return originalBeginBatch(shouldRefresh);
+    });
+  await started.promise;
+  beginSpy.mockRestore();
+  expect(service.status().prewarm.active).toBe(true);
+
+  service.admitCommand(vi.fn());
+  const reply = await service.requestGovernanceTask(
+    graphRule('after-suspended-prewarm'),
+    signal,
+  );
+  expect(reply.kind).toBe('execute');
+  expect(service.status().prewarm.active).toBe(false);
+  service.endCommand(false);
+});

@@ -34,7 +34,7 @@ import {
 } from '#utils/request-signal';
 import { withRawSourceConfigCache } from '#utils/source-config-text';
 import { createHash, randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { setImmediate } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import path from 'pathe';
@@ -1000,9 +1000,18 @@ function buildRegionFileOwnersData(
   return { dataVersion, ownersByFile, rootDir: rootDirectory };
 }
 
+function canonicalWorkspaceRoot(workspace: string): string {
+  try {
+    return normalizeAbsolutePath(realpathSync(workspace));
+  } catch {
+    return normalizeAbsolutePath(workspace);
+  }
+}
+
 export class DaemonComputeService {
   readonly #facts: SnapshotFacts;
   readonly #root: string;
+  readonly #canonicalRoot: string;
   readonly #session: WorkspaceSession;
   readonly #liveHandles = new Map<string, LiveSnapshotHandle>();
   readonly #preflightRefs = new WeakMap<LiminaPreflightManager, number>();
@@ -1060,6 +1069,7 @@ export class DaemonComputeService {
     onIncompatible?: (trigger: IncompatibleTrigger) => void;
   }) {
     this.#root = options.root;
+    this.#canonicalRoot = canonicalWorkspaceRoot(options.root);
     this.#session = options.session;
     this.#monitor = options.monitor;
     this.#facts = new SnapshotFacts(options.session);
@@ -3100,6 +3110,7 @@ export class DaemonComputeService {
 
     this.#derivedGraphFastPath.stopIdleWarm();
     if (!this.#command) await this.#prewarm.flush(signal);
+    else if (this.#prewarm.status().active) await this.#prewarm.suspend(signal);
     await setImmediate(undefined, { signal });
     if (this.#command && !this.isCommandRunning)
       throw new AnalysisInputDriftError(this.#root);
@@ -3342,6 +3353,8 @@ export class DaemonComputeService {
       }
     } else if (analysis && (this.#prewarm.status().active || analysis.force)) {
       await this.#prewarm.reset(true);
+    } else if (this.#prewarm.status().active) {
+      await this.#prewarm.suspend(signal);
     }
     signal.throwIfAborted();
     const command = this.#command;
@@ -3356,6 +3369,7 @@ export class DaemonComputeService {
   // runSerializedCommand owns the permit. Watcher callbacks and beginFinish
   // run synchronously on the same event loop, so exactly one wins the cutoff.
   admitCommand(notify: ActiveCommand['notify'], isWaiting = false): void {
+    this.#prewarm.setCommandActive(true);
     this.#releaseRuleReads();
     this.#command = {
       startVersion: this.#session.changes.version,
@@ -3387,6 +3401,7 @@ export class DaemonComputeService {
   endCommand(isPublished: boolean, exportPaths?: readonly string[]): void {
     const command = this.#command;
     this.#command = undefined;
+    this.#prewarm.setCommandActive(false);
     this.#releaseRuleReads();
     if (!isPublished || command?.phase !== 'finishing') return;
     if (exportPaths) {
@@ -3440,12 +3455,12 @@ export class DaemonComputeService {
   }
 
   close(): void {
+    this.#prewarm.close();
     this.endCommand(false);
     this.#regions = undefined;
     this.#selection = undefined;
     this.#directoryListings = undefined;
     this.#lastExport.clear();
-    this.#prewarm.close();
     this.#derivedGraphFastPath.clear();
     this.#taskMemo.clear();
     this.#latestData.clear();
@@ -3469,6 +3484,7 @@ export class DaemonComputeService {
     if (failure) return;
     this.#derivedGraphFastPath.stopIdleWarm();
     if (!this.#command) await this.#prewarm.flush(signal);
+    else if (this.#prewarm.status().active) await this.#prewarm.suspend(signal);
     await setImmediate(undefined, { signal });
     signal.throwIfAborted();
     const config = this.#boundConfig;
@@ -3550,7 +3566,10 @@ export class DaemonComputeService {
     signal: AbortSignal,
   ): Promise<BindWorkspaceResponse> {
     signal.throwIfAborted();
-    if (endpoint(request.rootDir).root !== this.#root) {
+    if (
+      normalizeAbsolutePath(endpoint(request.rootDir, false).root) !==
+      this.#canonicalRoot
+    ) {
       throw new Error('Invalid workspace root for daemon bind request.');
     }
     if (
@@ -3962,11 +3981,15 @@ export class DaemonComputeService {
     )
       throw new Error('Missing analysis subscription.');
     if (!this.#command && !request.force) await this.#prewarm.flush(signal);
+    else if (this.#prewarm.status().active) await this.#prewarm.suspend(signal);
     const version = this.#session.changes.version;
     signal.throwIfAborted();
     const configBuffer = Buffer.from(request.config);
     const config = receiveConfig(configBuffer);
-    if (endpoint(config.rootDir).root !== this.#root) {
+    if (
+      normalizeAbsolutePath(endpoint(config.rootDir, false).root) !==
+      this.#canonicalRoot
+    ) {
       throw new Error('Invalid workspace root for daemon prepare request.');
     }
 
