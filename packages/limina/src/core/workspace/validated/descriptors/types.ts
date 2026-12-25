@@ -44,4 +44,5 @@ export interface IslandWalkContext {
   ownerRootDir: string;
   result: PackageIslandCollection;
   rules: readonly CompiledExclusionRule[];
+  workspacePackageRoots: ReadonlySet<string>;
 }

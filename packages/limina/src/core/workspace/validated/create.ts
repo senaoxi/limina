@@ -13,7 +13,7 @@ import type { DirectoryReplay } from './descriptors/types';
 import {
   applyWorkspacePackageExclusions,
   compileExclusionRules,
-  validatePackageScopeExclusions,
+  validateNestedPackageExclusions,
   validateWorkspacePackageExclusions,
 } from './exclusions';
 import { createValidatedOutputAuthorities } from './outputs/authorities';
@@ -41,6 +41,7 @@ async function collectWorkspaceIslands(options: {
   identities: readonly WorkspacePackageIdentity[];
   replay?: DirectoryReplay;
   rules: ReturnType<typeof compileExclusionRules>;
+  workspacePackageRoots: ReadonlySet<string>;
 }): Promise<CollectedWorkspaceIslands> {
   const islands = await collectPackageIslands(options);
   const descriptorStamps = new Map(
@@ -123,6 +124,11 @@ export async function collectWorkspaceInputSnapshot(options: {
     config: options.config,
     packages,
   });
+  const workspacePackageRoots = new Set(
+    options.rawPackages.map((workspacePackage) =>
+      normalizeAbsolutePath(workspacePackage.directory),
+    ),
+  );
   const islands = await observeAsyncWork(
     currentProfile(),
     'workspace-island-discovery',
@@ -132,6 +138,7 @@ export async function collectWorkspaceInputSnapshot(options: {
         identities: packageIdentities,
         replay: options.replay,
         rules,
+        workspacePackageRoots,
       }),
   );
   const activatedPackageRoots = packages.map((workspacePackage) =>
@@ -232,8 +239,9 @@ export async function collectValidatedWorkspaceContextFromSnapshot(options: {
         universe,
       }),
   );
-  validatePackageScopeExclusions({
+  validateNestedPackageExclusions({
     config: options.config,
+    rawPackages: options.rawPackages,
     rules,
     stableCandidates: stable.candidates,
     workspaceBoundaries: islands.boundaries.filter(

@@ -710,7 +710,7 @@ describe('loadConfig', () => {
           extendNestedPackageScopes: true,
           exclude: [
             { include: ['packages/legacy'], kind: 'workspace-package', reason: 'Legacy package.' },
-            { include: ['packages/app/fixtures/parser'], kind: 'package-scope', reason: 'Parser fixture.' },
+            { include: ['packages/app/fixtures/parser'], kind: 'nested-package', reason: 'Parser fixture.' },
           ],
         }}};\n`,
       },
@@ -725,7 +725,7 @@ describe('loadConfig', () => {
         );
         expect(
           config.regions?.scope?.exclude?.map((entry) => entry.kind),
-        ).toEqual(['workspace-package', 'package-scope']);
+        ).toEqual(['workspace-package', 'nested-package']);
         expect(config.regions?.scope?.exclude?.[0]?.reason).toBe(
           'Legacy package.',
         );
@@ -776,7 +776,7 @@ describe('loadConfig', () => {
     },
     {
       config:
-        "export default {regions: {scope: { exclude: [{ kind: 'package-scope', include: ['packages/app/test/fixtures/**'] }] }}};\n",
+        "export default {regions: {scope: { exclude: [{ kind: 'nested-package', include: ['packages/app/test/fixtures/**'] }] }}};\n",
       expected: 'reason must be a non-empty string',
       name: 'rejects region boundary exclusions without a reason',
     },
@@ -812,6 +812,11 @@ describe('loadConfig', () => {
       entry: `{ kind: 'unknown', include: ['packages/app/vendor'], reason: 'Checked separately.' }`,
       expected: 'regions.scope.exclude[0].kind must be one of',
       name: 'unknown kind',
+    },
+    {
+      entry: `{ kind: 'package-scope', include: ['packages/app/vendor'], reason: 'Checked separately.' }`,
+      expected: 'regions.scope.exclude[0].kind must be one of',
+      name: 'removed package-scope kind',
     },
     {
       entry: `{ kind: 'pnpm-workspace', include: ['packages/app/vendor'], reason: 'Checked separately.' }`,

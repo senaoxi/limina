@@ -6,7 +6,7 @@ import type { CheckerConfigMode, PipelineStep } from './pipeline-checker-types';
 import type { ReleaseConfig } from './release-types';
 import type { SourceCheckConfig } from './source-types';
 
-export type RegionExcludeKind = 'package-scope' | 'workspace-package';
+export type RegionExcludeKind = 'nested-package' | 'workspace-package';
 
 export interface RegionExcludeConfig {
   include: string[];

@@ -516,7 +516,7 @@ describe('workspace roots across consumers', () => {
       ]),
     });
   });
-  it('does not offer a workspace-root manifest as a package-scope exclusion candidate', async () => {
+  it('does not offer a workspace-root manifest as a nested-package exclusion candidate', async () => {
     const f = await fixture({
       ...declaration('npm'),
       'packages/a/package.json': '{}',
@@ -530,7 +530,7 @@ describe('workspace roots across consumers', () => {
           scope: {
             exclude: [
               {
-                kind: 'package-scope',
+                kind: 'nested-package',
                 include: ['packages/a/nested'],
                 reason: 'separate',
               },
@@ -538,6 +538,8 @@ describe('workspace roots across consumers', () => {
           },
         },
       }),
-    ).rejects.toThrow(/does not match an exact governance candidate/u);
+    ).rejects.toThrow(
+      /does not match an exact governance candidate for kind 'nested-package'\. Matched nested workspace root\(s\): packages\/a\/nested\./u,
+    );
   });
 });

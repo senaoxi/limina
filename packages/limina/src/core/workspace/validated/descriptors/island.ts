@@ -35,6 +35,7 @@ export async function collectPackageIslands(options: {
   config: ResolvedLiminaInputs;
   rules: readonly CompiledExclusionRule[];
   replay?: DirectoryReplay;
+  workspacePackageRoots: ReadonlySet<string>;
 }): Promise<PackageIslandCollection[]> {
   const roots = options.identities.map(({ package: owner }) =>
     normalizeAbsolutePath(owner.directory),
@@ -56,6 +57,7 @@ export async function collectPackageIslands(options: {
           result,
           rules: options.rules,
           replay: options.replay,
+          workspacePackageRoots: options.workspacePackageRoots,
         },
         ownerRootDirectory,
         true,
