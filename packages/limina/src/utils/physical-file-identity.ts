@@ -446,10 +446,7 @@ export function canonicalProjectedPathSync(targetPath: string): string {
         path.join(realpathSync.native(cursor), ...suffix.toReversed()),
       );
     } catch (error) {
-      if (
-        !(error instanceof Error && 'code' in error && error.code === 'ENOENT')
-      )
-        throw error;
+      if (!isMissingDirectoryError(error)) throw error;
     }
     const parent = normalizedParentDirectory(cursor);
     if (parent === cursor) return normalizedTarget;

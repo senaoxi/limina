@@ -1028,23 +1028,6 @@ function canonicalWorkspaceRoot(workspace: string): string {
   }
 }
 
-function collectChangedStampedFiles(
-  previous: ReadonlyMap<string, string>,
-  current: ReadonlyMap<string, string>,
-): string[] {
-  const changed: string[] = [];
-  for (const [file, currentStamp] of current) {
-    if (currentStamp.startsWith('d:')) continue;
-    const previousStamp = previous.get(file);
-    if (previousStamp !== currentStamp) changed.push(file);
-  }
-  for (const [file, previousStamp] of previous) {
-    if (previousStamp.startsWith('d:')) continue;
-    if (!current.has(file)) changed.push(file);
-  }
-  return changed;
-}
-
 export class DaemonComputeService {
   readonly #facts: SnapshotFacts;
   readonly #root: string;
@@ -3839,20 +3822,12 @@ export class DaemonComputeService {
     if (request.kind === 'source-knip-packages') {
       if (!this.#boundConfig || !isSourceKnipEnabled(this.#boundConfig))
         throw new Error('Knip is disabled.');
-      const previousEntry = this.#latestData.get('source-knip-plan');
       const knip = await this.#openRuleRead(
         'source-knip-plan',
         request,
         signal,
       );
       const registry = knip.read.entry.payload as SourceKnipRegistry;
-      const changedStampedFiles =
-        previousEntry !== undefined && previousEntry !== knip.read.entry
-          ? collectChangedStampedFiles(
-              previousEntry.stamps,
-              knip.read.entry.stamps,
-            )
-          : undefined;
       const packageFingerprints = new Map<string, KnipPackageFingerprint>();
       for (const [packageDirectory, entry] of registry.byDirectory) {
         packageFingerprints.set(packageDirectory, {
@@ -3870,8 +3845,8 @@ export class DaemonComputeService {
         this.#knipGovernance.resetAll(this.#session.changes.version);
       }
       this.#knipGovernance.syncBeforeQuery({
-        changedStampedFiles,
         config: this.#boundConfig,
+        currentStamps: knip.read.entry.stamps,
         isDegraded: this.#session.isDegraded,
         journal: this.#session.changes,
         packageFingerprints,
