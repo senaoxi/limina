@@ -49,6 +49,7 @@ import type {
   RequestGovernanceTask,
 } from '../daemon/protocol';
 import { WorkspaceSession } from '../daemon/session';
+import * as watcherBackend from '../daemon/watcher-backend';
 import type { LiminaCheckRunTaskStats } from '../execution/run-recorder';
 import { isRunGraphCheckImpl } from '../graph-check/runner';
 import { GraphLogger } from '../logger';
@@ -2535,6 +2536,14 @@ export default {
     });
 
     it('evaluates source:check via manifest, batched project facts, and Knip plan without prepare/openFacts while sharing derived-reference-graph', async () => {
+      // All edits in this fixture are journaled explicitly, including removal
+      // of a watched directory and replacement with a file. Native lost-tree
+      // callbacks bypass recordChange and may arrive after command admission;
+      // those correctly abort a real command but must not race this test's
+      // injected event order. Preserve production directory identity checks.
+      vi.spyOn(watcherBackend, 'loadWatcherBackend').mockResolvedValue({
+        subscribe: async () => ({ unsubscribe: async () => {} }),
+      });
       const workspace = createWorkspace({
         'limina.config.mjs': 'export default {};\n',
         'package.json': JSON.stringify({
