@@ -1,5 +1,6 @@
 import type {
   BuiltinTaskName,
+  ExecutableBuiltinTaskName,
   LiminaCommand,
   ResolvedLiminaConfig,
 } from '#config/runner';
@@ -49,6 +50,7 @@ interface StandaloneOptions {
 }
 
 interface StandaloneCommand {
+  command?: string;
   domain:
     | 'build'
     | 'checker'
@@ -57,7 +59,8 @@ interface StandaloneCommand {
     | 'proof'
     | 'release'
     | 'source';
-  task: BuiltinTaskName;
+  subscriptionTasks?: readonly BuiltinTaskName[];
+  task: ExecutableBuiltinTaskName;
   title: string;
   flags: GlobalFlags & { verbose?: boolean };
   configCommand?: LiminaCommand;
@@ -141,7 +144,10 @@ async function isExecuteStandaloneCommand(
   const isExecute = async () => {
     const { domain, task, title, flags, analysisCache } = options;
     const command =
-      domain === 'build' ? 'limina build' : `limina ${task.replace(':', ' ')}`;
+      options.command ??
+      (domain === 'build'
+        ? 'limina build'
+        : `limina ${task.replace(':', ' ')}`);
     flow.intro(command);
     options.validate?.();
     const { commandContext, config } = await loadStandaloneContext(
@@ -167,7 +173,9 @@ async function isExecuteStandaloneCommand(
       ...(analysisCache !== false &&
         domain !== 'package' &&
         domain !== 'release' && {
-          subscriptionPlan: planCapabilitySubscriptions([task]),
+          subscriptionPlan: planCapabilitySubscriptions(
+            options.subscriptionTasks ?? [task],
+          ),
         }),
     });
     const issues: LiminaCheckIssue[] = [];

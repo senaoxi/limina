@@ -31,10 +31,25 @@ export class FlowTerminalRenderer {
   #spinnerFrameIndex = 0;
   #timer?: NodeJS.Timeout;
   #pendingRender?: NodeJS.Timeout;
+  #hasSnapshot = false;
+  #isClosed = false;
   #isSuspended = false;
+  readonly #handleResize = (): void => {
+    if (!this.#hasSnapshot || this.#isSuspended || this.#isClosed) return;
+    this.#scheduleRender();
+  };
 
   constructor(reservedTopRows = 0) {
     this.#reservedTopRows = reservedTopRows;
+    if (typeof process.stdout.on === 'function') {
+      process.stdout.on('resize', this.#handleResize);
+    }
+  }
+
+  #detachResize(): void {
+    if (typeof process.stdout.off === 'function') {
+      process.stdout.off('resize', this.#handleResize);
+    }
   }
 
   #columns(): number {
@@ -47,15 +62,12 @@ export class FlowTerminalRenderer {
   }
 
   #rows(): number | undefined {
-    const dimensions = this.#snapshot.terminalDimensions;
-    if (dimensions !== undefined && this.#reservedTopRows === 0)
-      return dimensions.rows;
-    const rows =
+    const physicalRows =
       readPositiveInteger(process.env.LIMINA_FLOW_RENDERER_TEST_ROWS) ??
       process.stdout.rows;
-    return rows === undefined
-      ? undefined
-      : Math.max(1, rows - this.#reservedTopRows);
+    return physicalRows === undefined
+      ? this.#snapshot.terminalDimensions?.rows
+      : Math.max(1, physicalRows - this.#reservedTopRows);
   }
 
   #clear(): void {
@@ -82,7 +94,12 @@ export class FlowTerminalRenderer {
   }
 
   #scheduleRender(): void {
-    if (this.#isSuspended || this.#pendingRender !== undefined) return;
+    if (
+      this.#isSuspended ||
+      this.#isClosed ||
+      this.#pendingRender !== undefined
+    )
+      return;
     if (this.#frame.lineCount === 0) {
       this.#render();
       return;
@@ -99,7 +116,11 @@ export class FlowTerminalRenderer {
   }
 
   #syncSpinner(): void {
-    if (this.#isSuspended || !hasRunningSnapshotWork(this.#snapshot)) {
+    if (
+      this.#isClosed ||
+      this.#isSuspended ||
+      !hasRunningSnapshotWork(this.#snapshot)
+    ) {
       this.#stopSpinner();
     } else if (this.#timer === undefined) {
       this.#timer = setInterval(() => {
@@ -120,6 +141,7 @@ export class FlowTerminalRenderer {
   }
 
   update(message: FlowRendererProcessMessage): void {
+    if (this.#isClosed) return;
     switch (message.type) {
       case 'output': {
         this.write(message.output.text, message.output.stream);
@@ -132,10 +154,17 @@ export class FlowTerminalRenderer {
       case 'resume':
       case 'snapshot':
       case 'close': {
+        this.#hasSnapshot = true;
         this.#snapshot = message.snapshot;
         if (message.type !== 'snapshot') this.#isSuspended = false;
-        if (message.type === 'close') this.#stopSpinner();
-        else this.#syncSpinner();
+        if (message.type === 'close') {
+          this.#isClosed = true;
+          this.#detachResize();
+          this.#stopSpinner();
+          this.#render();
+          return;
+        }
+        this.#syncSpinner();
         if (message.type === 'snapshot') this.#scheduleRender();
         else this.#render();
       }
@@ -147,5 +176,12 @@ export class FlowTerminalRenderer {
     this.#cancelRender();
     this.#stopSpinner();
     this.#clear();
+  }
+
+  dispose(): void {
+    this.#isClosed = true;
+    this.#detachResize();
+    this.#cancelRender();
+    this.#stopSpinner();
   }
 }

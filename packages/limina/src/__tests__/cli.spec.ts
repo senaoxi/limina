@@ -589,6 +589,22 @@ describe('limina CLI', () => {
     });
   });
 
+  it('runs checker check globally from the public command', async () => {
+    await withCliBuildFixture(async ({ cliPath, rootDir }) => {
+      const result = await runCli({
+        args: ['checker', 'check'],
+        cliPath,
+        cwd: rootDir,
+      });
+
+      expect(stripAnsi(result.stdout)).toContain('limina checker check');
+      expect(stripAnsi(result.stdout)).toContain('limina checker passed');
+      expect(
+        await readFile(path.join(rootDir, 'tsc-args.txt'), 'utf8'),
+      ).toContain('.limina/tsconfig/checkers/tsc/tsconfig.build.json');
+    });
+  });
+
   it('resolves NodeNext package imports through source outDir and emits only managed declarations', async () => {
     await withTemporaryDirectory(
       'limina-cli-declaration-emit-',
@@ -1837,6 +1853,18 @@ describe('limina CLI', () => {
       'checker build --watch requires a config argument.',
     ],
     [
+      ['checker', 'check', 'packages/pkg/tsconfig.lib.json'],
+      'checker check does not accept a config argument.',
+    ],
+    [
+      ['checker', 'check', '--preset', 'vue-tsc'],
+      'checker check does not accept --preset.',
+    ],
+    [
+      ['checker', 'check', '--watch'],
+      'checker check does not accept --watch; use `limina checker build <config> --watch` to watch a single config.',
+    ],
+    [
       ['checker', 'typecheck', '--watch'],
       'checker typecheck does not accept --watch; rerun it after source config, parser package, generated type, or framework source changes.',
     ],
@@ -2060,7 +2088,7 @@ describe('limina CLI', () => {
           'Limina check summary',
           'Executed tasks: 4 / 5 (1 disabled)',
           'Passed tasks: 2 / 4',
-          '◇ checker:typecheck',
+          '✓ checker check',
           '✕ source:check',
           '✕ knip source usage',
           'Next commands:',
@@ -2619,6 +2647,7 @@ registerHooks({
           [
             'Check issue tasks:',
             '- checker:build  1 issue',
+            '- checker:check  1 issue',
             '- command  0 issues',
             '- package:check  0 issues',
             '- release:check  0 issues',
@@ -3065,6 +3094,7 @@ describe('CLI command help exit status', () => {
     ['release', '--help'],
     ['release', 'check', '--help'],
     ['graph', 'export', '-h'],
+    ['checker', 'check', '--help'],
     ['checker', 'typecheck', '--help'],
     ['--help', 'source', 'check'],
   ])('prints help without loading configuration: %j', async (...arguments_) => {

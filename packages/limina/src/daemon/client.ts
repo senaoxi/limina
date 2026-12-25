@@ -5,7 +5,11 @@ import path from 'pathe';
 import { currentProfile } from '../application/analysis/observability';
 import { daemonDisabledReason } from '../cli/daemon-policy';
 import { executeGovernance } from '../cli/governance';
-import type { CommandResult, GovernanceCommand } from '../cli/invocation';
+import type {
+  CommandResult,
+  GovernanceCommand,
+  PreinitializedCliFlow,
+} from '../cli/invocation';
 import { publishVerdict } from '../governance/verdict-store';
 import { planPipelineSubscriptions } from '../pipeline/steps';
 import {
@@ -273,10 +277,11 @@ export async function dispatch(options: {
   command: GovernanceCommand;
   config: ResolvedLiminaConfig;
   configUs: number;
+  preinitializedFlow?: PreinitializedCliFlow;
   structured: boolean;
   signal: AbortSignal;
 }): Promise<CommandResult> {
-  const { command, config, signal, structured } = options;
+  const { command, config, preinitializedFlow, signal, structured } = options;
   const profile = currentProfile();
   const local = (failure: EndpointFailure) => {
     profile?.metric(
@@ -285,7 +290,14 @@ export async function dispatch(options: {
       'calls',
       1,
     );
-    return executeGovernance(command, config, signal, structured);
+    return executeGovernance(
+      command,
+      config,
+      signal,
+      structured,
+      undefined,
+      preinitializedFlow,
+    );
   };
   const startAt = performance.now();
   const observation = new ConfigObservation(config);
@@ -391,7 +403,14 @@ export async function dispatch(options: {
       return local(endpointFailure('queue', error));
     }
     const result = await withDaemonSession(session, () =>
-      executeGovernance(command, config, client.governanceSignal, structured),
+      executeGovernance(
+        command,
+        config,
+        client.governanceSignal,
+        structured,
+        undefined,
+        preinitializedFlow,
+      ),
     );
     if (completion.state === 'published' && !client.isClosed) {
       for (const { namespace, file, baseline, bytes } of completion.verdicts) {

@@ -5,24 +5,24 @@
 ```text
 Executed tasks: 4 / 5 (1 disabled)
 Open issues: 0
-◇ checker:typecheck (no framework targets)  disabled
+✓ checker check
 ```
 
-普通 TypeScript 的类型检查在 `checker:build` 里完成。第五项专门检查 Astro 和 Svelte。这个项目没有这两类文件需要它检查，所以四项执行、一项停用，整次检查可以通过。如果你确实想检查 Svelte，看到同样的结果就该去核对[检查器配置](./config/checkers.md#components)。
+普通 TypeScript 的类型检查在 `checker:build` 里完成。第五项计划任务（`checker:typecheck`）专门检查 Astro 和 Svelte。在默认检查摘要与交互式 Flow 树中，成对的 `checker:build` 与 `checker:typecheck` 合并显示为一条 `checker check`（当项目没有 Astro 或 Svelte 目标时，`checker:typecheck` 为停用状态，四项实际执行，整次检查可以通过）。如果你确实想检查 Svelte，看到 `4 / 5 (1 disabled)` 或直接运行 `pnpm exec limina checker typecheck` 发现停用，就该去核对[检查器配置](./config/checkers.md#components)。
 
 ## 哪一行告诉我该改什么？ {#先理解默认检查}
 
-默认检查会安排下面五项内置任务。读到 `failed` 时，先从对应的一行找起。表中的命令可以在项目根目录单独重跑这一项。
+默认检查会按报告顺序安排下面五项内置任务（`graph:check`、`source:check`、`proof:check`、`checker:build` 与 `checker:typecheck`）。读到 `failed` 时，先从对应的一行找起。表中的命令可以在项目根目录单独重跑这一项；使用 `pnpm exec limina checker check` 可连续重跑 `checker:build` 与 `checker:typecheck`。
 
 | 任务                | 一个常见问题                                                                                              | 单独重跑                             |
 | ------------------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| `graph:check`       | [用到的入口解析失败](./import-resolution-to-declaration-build-graph.md)、项目引用有误，或者违反了依赖规则 | `pnpm exec limina graph check`       |
+| `source:check`      | 应用引入了一个包，却没有在自己的 [`package.json` 中声明](./monorepo-constraints.md)                       | `pnpm exec limina source check`      |
 | `proof:check`       | 新脚本没有被任何 [`tsconfig` 选中](./troubleshooting.md#uncovered)                                        | `pnpm exec limina proof check`       |
 | `checker:build`     | TypeScript 或 Vue 代码[有类型错误](./troubleshooting.md#checker-build-diagnostics)，无法完成内部声明构建  | `pnpm exec limina checker build`     |
 | `checker:typecheck` | Astro 或 Svelte 的组件、[框架依赖或生成类型](./config/checkers.md#框架前置条件)有问题                     | `pnpm exec limina checker typecheck` |
-| `source:check`      | 应用引入了一个包，却没有在自己的 [`package.json` 中声明](./monorepo-constraints.md)                       | `pnpm exec limina source check`      |
-| `graph:check`       | [用到的入口解析失败](./import-resolution-to-declaration-build-graph.md)、项目引用有误，或者违反了依赖规则 | `pnpm exec limina graph check`       |
 
-例如，`proof:check` 只告诉你脚本有没有得到要求的检查覆盖。即使这一项通过，`checker:build` 仍能在同一个脚本里发现类型错误。想知道一次修改有没有解决全部问题，最后再跑默认检查。
+例如，`proof:check` 只告诉你脚本有没有得到要求的检查覆盖。即使这一项通过，`checker:build` 仍能在同一个脚本里发现类型错误。查询已保存问题时，`--task checker:check` 会同时筛选 `checker:build` 和 `checker:typecheck` 的结果。想知道一次修改有没有解决全部问题，最后再跑默认检查。
 
 ## 展开失败记录，找到文件 {#issues}
 

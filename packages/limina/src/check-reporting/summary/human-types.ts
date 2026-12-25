@@ -11,6 +11,7 @@ import type {
 
 export interface CheckRunSummaryHumanOptions {
   color: boolean;
+  daemonBacked?: boolean;
   issues: readonly LiminaCheckIssue[];
   queryContext?: InventoryQueryContext;
   rootDir?: string;

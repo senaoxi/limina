@@ -1,4 +1,7 @@
-import { renderCompactSnapshotLines, renderSnapshotLines } from './snapshot';
+import {
+  formatClippedOmissionSummary,
+  renderSnapshotEntries,
+} from './snapshot';
 import {
   fitRenderedLinesToTerminal,
   isFitsRenderedLines,
@@ -30,12 +33,23 @@ function canRenderFullSnapshot(options: {
   );
 }
 
+function toLineArray(
+  entries: readonly { line: string }[],
+  footerLine: string | undefined,
+): string[] {
+  const lines = entries.map((entry) => entry.line);
+  return footerLine === undefined ? lines : [...lines, footerLine];
+}
+
 export function renderSnapshotLinesForTerminal(
   snapshot: FlowRenderSnapshot,
   spinnerFrameIndex: number,
   dimensions: FlowTerminalDimensions,
 ): string[] {
-  const fullLines = renderSnapshotLines(snapshot, spinnerFrameIndex);
+  const full = renderSnapshotEntries(snapshot, spinnerFrameIndex, {
+    compact: false,
+  });
+  const fullLines = toLineArray(full.bodyEntries, full.footerLine);
 
   if (
     canRenderFullSnapshot({
@@ -44,11 +58,22 @@ export function renderSnapshotLinesForTerminal(
       preferCompact: shouldPreferCompact(snapshot),
     })
   ) {
-    return fullLines;
+    return fitRenderedLinesToTerminal(fullLines, dimensions, {
+      omittedLines: false,
+    });
   }
 
-  const compactLines = renderCompactSnapshotLines(snapshot, spinnerFrameIndex);
+  const compact = renderSnapshotEntries(snapshot, spinnerFrameIndex, {
+    compact: true,
+  });
+  const compactLines = toLineArray(compact.bodyEntries, compact.footerLine);
   return fitRenderedLinesToTerminal(compactLines, dimensions, {
-    omittedLines: compactLines.length < fullLines.length,
+    omissionSummary: (visibleBodyLineCount) =>
+      formatClippedOmissionSummary({
+        bodyEntries: compact.bodyEntries,
+        snapshot,
+        visibleBodyLineCount,
+      }),
+    omittedLines: false,
   });
 }

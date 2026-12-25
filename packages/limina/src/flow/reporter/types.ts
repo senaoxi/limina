@@ -1,5 +1,6 @@
 import type { FlowProcessRenderer } from '../process-renderer';
 import type {
+  FlowLiveFooter,
   FlowRenderHistoryEntry,
   FlowStatus,
   FlowTreeNodeStatus,
@@ -48,10 +49,12 @@ export interface LiminaFlowReporterOptions {
 }
 
 export interface LiminaFlowMessageOptions {
+  collapseChildrenOnPass?: boolean;
   collapseOnSuccess?: boolean;
   depth?: number;
   elapsedTimeMs?: number | null;
   persistInteractive?: boolean;
+  position?: 'end' | 'start';
 }
 
 export interface LiminaFlowFailureOptions extends LiminaFlowMessageOptions {
@@ -80,7 +83,9 @@ export interface LiminaFlowTreeNode {
   ) => LiminaFlowTreeNode[];
   fail: (message?: string, options?: LiminaFlowFailureOptions) => void;
   getElapsedOutsideChildren: (runner: FlowTimeInterval) => number | undefined;
+  readonly interactive?: boolean;
   pass: (message?: string, options?: LiminaFlowMessageOptions) => void;
+  resetChildren?: () => void;
   skip: (message?: string, options?: LiminaFlowMessageOptions) => void;
   start: (message?: string, options?: LiminaFlowMessageOptions) => void;
 }
@@ -113,8 +118,10 @@ export interface FlowReporterState {
   clack: ClackAdapter;
   env: NodeJS.ProcessEnv;
   hasInteractiveTree: boolean;
+  inlineResizeTimer: NodeJS.Timeout | undefined;
   interactive: boolean;
   interactiveHistory: FlowRenderHistoryEntry[];
+  liveFooter: FlowLiveFooter | undefined;
   nextProcessTransientEntryId: number;
   nextProcessTransientTaskId: number;
   outroMessage: string | undefined;
@@ -122,6 +129,7 @@ export interface FlowReporterState {
   processRenderer: FlowRenderer | undefined;
   processTransientHistory: ProcessTransientHistoryEntry[];
   reservedTopRows: number;
+  restoreResizeListener: (() => void) | undefined;
   restoreWriteStreams: (() => void) | undefined;
   spinnerFrameIndex: number;
   spinnerTimer: NodeJS.Timeout | undefined;

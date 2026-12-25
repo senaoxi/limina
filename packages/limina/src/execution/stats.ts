@@ -276,10 +276,9 @@ async function observeItem<T>(
   operation: () => Promise<T>,
 ): Promise<T> {
   const startedAt = performance.now();
-  const finish = startTaskProgressTiming(
-    state.plannedProgressItems.get(name),
-    startedAt,
-  );
+  const progressItem =
+    state.plannedProgressItems.get(name) ?? state.progress?.planItem(name);
+  const finish = startTaskProgressTiming(progressItem, startedAt);
   try {
     const result = await operation();
     const durationMs = performance.now() - startedAt;

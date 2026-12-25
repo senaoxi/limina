@@ -16,6 +16,7 @@ import {
 } from '../check-reporting/inventory-presentation';
 import {
   CHECK_ISSUE_SNAPSHOT_VERSION,
+  type CheckIssueSnapshot,
   formatCheckIssueSnapshotInventory,
   type LiminaCheckIssue,
   type LiminaCheckTaskName,
@@ -441,5 +442,91 @@ describe('check issue inventory presentation', () => {
     expect(powershell).toContain('--format json');
     expect(powershell).not.toContain('--limit');
     expect(powershell).not.toContain('--verbose');
+  });
+
+  it('expands --task checker:check to match checker build and typecheck issues', () => {
+    const buildIssue = createIssue({
+      code: LIMINA_CHECK_ISSUE_CODES.checkerBuildFailed,
+      filePath: '/repo/packages/a/src/index.ts',
+      packageName: '@example/a',
+      task: 'checker:build',
+      title: 'Checker build error',
+    });
+    const typecheckIssue = createIssue({
+      code: LIMINA_CHECK_ISSUE_CODES.checkerTypecheckFailed,
+      filePath: '/repo/packages/b/src/App.vue',
+      packageName: '@example/b',
+      task: 'checker:typecheck',
+      title: 'Checker typecheck error',
+    });
+    const sourceIssue = createIssue({
+      code: LIMINA_CHECK_ISSUE_CODES.sourceCheckFailed,
+      filePath: '/repo/packages/c/src/index.ts',
+      packageName: '@example/c',
+      task: 'source:check',
+      title: 'Source error',
+    });
+    const snapshot: CheckIssueSnapshot = {
+      command: 'limina check',
+      createdAt: '2026-07-17T00:00:00.000Z',
+      issues: [buildIssue, typecheckIssue, sourceIssue],
+      status: 'completed',
+      version: CHECK_ISSUE_SNAPSHOT_VERSION,
+    };
+
+    const presentation = {
+      maxIssues: 20,
+      maxPrimaryBlockers: DEFAULT_PRIMARY_BLOCKER_LIMIT,
+      view: 'compact' as const,
+    };
+
+    const human = stripAnsi(
+      formatCheckIssueSnapshotInventory({
+        color: false,
+        format: 'human',
+        presentation,
+        queryContext: createQueryContext({
+          filters: { tasks: ['checker:check'] },
+        }),
+        snapshot,
+      }),
+    );
+    expect(human).toContain('Matched: 2 / 3 issues');
+    expect(human).toContain('task: checker:check');
+    expect(human).not.toContain('Filter diagnostics:');
+
+    const json = JSON.parse(
+      formatCheckIssueSnapshotInventory({
+        filters: { tasks: ['checker:check'] },
+        format: 'json',
+        snapshot,
+      }),
+    ) as {
+      issueCount: number;
+      issues: { task: string }[];
+    };
+    expect(json.issueCount).toBe(2);
+    expect(
+      json.issues
+        .map((issue) => issue.task)
+        .toSorted((left, right) => left.localeCompare(right)),
+    ).toEqual(['checker:build', 'checker:typecheck']);
+
+    const unmatched = stripAnsi(
+      formatCheckIssueSnapshotInventory({
+        color: false,
+        format: 'human',
+        presentation,
+        queryContext: createQueryContext({
+          filters: { tasks: ['checker:check'] },
+        }),
+        snapshot: { ...snapshot, issues: [sourceIssue] },
+      }),
+    );
+    expect(unmatched).toContain('Matched: 0 / 1 issues');
+    expect(unmatched).toContain('Filter diagnostics:');
+    expect(unmatched).toContain(
+      'task "checker:check" has no issues in the last snapshot.',
+    );
   });
 });

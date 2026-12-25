@@ -347,6 +347,7 @@ export function colorCheckStatsLine(line: string): string {
 }
 
 export function formatTaskStatsLines(options: {
+  daemonBacked?: boolean;
   issues: readonly LiminaCheckIssue[];
   run: LiminaCheckRunSummary | undefined;
   verbose: boolean;
@@ -363,9 +364,17 @@ export function formatTaskStatsLines(options: {
     ? checkTasks
     : checkTasks.slice(0, TASK_DISPLAY_LIMIT);
   const hasPassedGraphRoutes = hasPassedGraphRoutesCheck(checkTasks);
+  const hasFailedPreparation = preparationTasks.some(
+    (task) => task.state === 'failed',
+  );
+  const isHideDaemonPreparation =
+    options.daemonBacked === true && !options.verbose;
 
   const sections: SummarySection[] = [];
-  if (preparationTasks.length > 0) {
+  if (
+    preparationTasks.length > 0 &&
+    (!isHideDaemonPreparation || hasFailedPreparation)
+  ) {
     sections.push({
       heading: 'Preparation:',
       rows: preparationTasks.flatMap((task) =>
@@ -384,7 +393,10 @@ export function formatTaskStatsLines(options: {
     ),
   });
 
-  if (options.run.cachePublishDurationMs !== undefined) {
+  if (
+    !isHideDaemonPreparation &&
+    options.run.cachePublishDurationMs !== undefined
+  ) {
     sections.push({
       heading: 'Finalize:',
       rows: [

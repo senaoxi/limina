@@ -140,6 +140,7 @@ function targetItem(
 }
 
 function renderSummary(options: {
+  daemonBacked?: boolean;
   issues?: CheckRunSummaryHumanOptions['issues'];
   run: LiminaCheckRunSummary;
   verbose?: boolean;
@@ -149,6 +150,9 @@ function renderSummary(options: {
     issues: options.issues ?? [],
     rootDir: '/repo',
     run: options.run,
+    ...(options.daemonBacked !== undefined && {
+      daemonBacked: options.daemonBacked,
+    }),
     ...(options.verbose !== undefined && { verbose: options.verbose }),
   });
 
@@ -1034,8 +1038,9 @@ describe('check run summary reporting', () => {
         'Passed tasks: 1 / 3',
         '⊘ svelte-check: examples/svelte/tsconfig.json',
       ],
+      excludes: ['◇ checker:typecheck (no framework targets)'],
       matches: [
-        /◇ checker:typecheck \(no framework targets\)\s+disabled\s+<1ms/u,
+        /✕ checker check\s+500ms/u,
         /✓ prettier --check \.\s+1 command\s+100ms/u,
         /✕ eslint \.\s+1 command\s+1 issue\s+200ms/u,
       ],
@@ -1043,6 +1048,136 @@ describe('check run summary reporting', () => {
     });
     expect(colored).toContain(
       ansi(33, '⊘ svelte-check: examples/svelte/tsconfig.json'),
+    );
+  });
+
+  it('aggregates paired checker build and typecheck issues while keeping standalone disabled typecheck explicit', () => {
+    const buildIssue = createIssue({
+      code: CODES.checkerBuildFailed,
+      task: 'checker:build',
+      title: 'TSC declaration error',
+    });
+    const typecheckIssue = createIssue({
+      code: CODES.checkerTypecheckFailed,
+      task: 'checker:typecheck',
+      title: 'Vue template error',
+    });
+    const pairedRun = createTimedRun({
+      result: 'failed',
+      tasks: [
+        taskSummary('task:typecheck', 'checker:typecheck', {
+          durationMs: 120,
+          state: 'failed',
+        }),
+        taskSummary('task:build', 'checker:build', {
+          durationMs: 280,
+          state: 'failed',
+        }),
+      ],
+    });
+    const pairedDisabledFirst = createTimedRun({
+      result: 'passed',
+      tasks: [
+        taskSummary('task:typecheck', 'checker:typecheck', {
+          durationMs: 5,
+          state: 'disabled',
+        }),
+        taskSummary('task:build', 'checker:build', {
+          durationMs: 200,
+          state: 'passed',
+        }),
+      ],
+    });
+    const standaloneDisabled = createTimedRun({
+      result: 'passed',
+      tasks: [
+        taskSummary('task:typecheck', 'checker:typecheck', {
+          durationMs: 0.4,
+          state: 'disabled',
+        }),
+      ],
+    });
+
+    expectText(
+      renderSummary({ issues: [buildIssue, typecheckIssue], run: pairedRun })
+        .plain,
+      {
+        excludes: ['checker:build', 'checker:typecheck'],
+        matches: [/✕ checker check\s+2 issues\s+400ms/u],
+      },
+    );
+    expectText(renderSummary({ run: pairedDisabledFirst }).plain, {
+      excludes: ['checker:typecheck (no framework targets)'],
+      matches: [/✓ checker check\s+200ms/u],
+    });
+    expectText(renderSummary({ run: standaloneDisabled }).plain, {
+      matches: [
+        /◇ checker:typecheck \(no framework targets\)\s+disabled\s+<1ms/u,
+      ],
+    });
+  });
+
+  it('hides healthy daemon preparation and finalize sections unless verbose or failed', () => {
+    const healthyRun = createTimedRun({
+      cachePublishDurationMs: 15,
+      result: 'passed',
+      tasks: [
+        taskSummary('prep:validate', 'workspace:validate', {
+          durationMs: 2,
+          kind: 'preparation',
+          state: 'passed',
+        }),
+        taskSummary('prep:analyze', 'core:analyze', {
+          durationMs: 40,
+          kind: 'preparation',
+          state: 'passed',
+        }),
+        taskSummary('task:graph', 'graph:check', {
+          checksTotal: 1,
+          durationMs: 10,
+          state: 'passed',
+        }),
+      ],
+    });
+
+    expectText(renderSummary({ daemonBacked: true, run: healthyRun }).plain, {
+      contains: ['✓ graph:check'],
+      excludes: [
+        'Preparation:',
+        'workspace:validate',
+        'Finalize:',
+        'publish analysis cache',
+      ],
+    });
+    expectText(
+      renderSummary({ daemonBacked: true, run: healthyRun, verbose: true })
+        .plain,
+      {
+        contains: [
+          'Preparation:',
+          'workspace:validate',
+          'Finalize:',
+          'publish analysis cache',
+        ],
+      },
+    );
+
+    const failedPrepRun = createTimedRun({
+      result: 'failed',
+      tasks: [
+        taskSummary('prep:analyze', 'core:analyze', {
+          durationMs: 40,
+          kind: 'preparation',
+          reason: 'core analysis failed',
+          state: 'failed',
+        }),
+      ],
+    });
+    expectText(
+      renderSummary({ daemonBacked: true, run: failedPrepRun }).plain,
+      {
+        contains: ['Preparation:', '✕ core:analyze'],
+      },
     );
   });
 });

@@ -32,6 +32,8 @@ export type FlowWriteArguments =
 export interface FlowWriteStream {
   columns?: number;
   isTTY?: boolean;
+  off?: (event: 'resize', listener: () => void) => unknown;
+  on?: (event: 'resize', listener: () => void) => unknown;
   rows?: number;
   write?: FlowWrite;
 }

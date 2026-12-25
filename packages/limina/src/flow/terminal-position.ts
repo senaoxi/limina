@@ -2,6 +2,7 @@ import { stripVTControlCharacters } from 'node:util';
 import stringWidth from 'string-width';
 
 const TAB_STOP_COLUMNS = 8;
+const ANSI_RESET = '\u{1B}[0m';
 const graphemeSegmenter = new Intl.Segmenter(undefined, {
   granularity: 'grapheme',
 });
@@ -39,6 +40,89 @@ function advanceColumns(
 
 export function stripTerminalControlSequences(text: string): string {
   return stripVTControlCharacters(text).replaceAll('\r', '');
+}
+
+const ESC_CODE = 0x1b;
+const BEL_CODE = 0x07;
+
+function readAnsiSequenceLength(text: string, startIndex: number): number {
+  if (text.codePointAt(startIndex) !== ESC_CODE) return 0;
+  const next = text.codePointAt(startIndex + 1);
+  if (next === undefined) return 0;
+  // CSI: ESC [ <params 0x30-0x3F>* <intermediates 0x20-0x2F>* <final 0x40-0x7E>
+  if (next === 0x5b) {
+    let index = startIndex + 2;
+    while (index < text.length) {
+      const code = text.codePointAt(index)!;
+      if (code >= 0x40 && code <= 0x7e) return index - startIndex + 1;
+      index += 1;
+    }
+    return text.length - startIndex;
+  }
+  // OSC: ESC ] ... (BEL | ESC \)
+  if (next === 0x5d) {
+    let index = startIndex + 2;
+    while (index < text.length) {
+      const code = text.codePointAt(index)!;
+      if (code === BEL_CODE) return index - startIndex + 1;
+      if (code === ESC_CODE && text.codePointAt(index + 1) === 0x5c) {
+        return index - startIndex + 2;
+      }
+      index += 1;
+    }
+    return text.length - startIndex;
+  }
+  // 2-byte ESC sequence (0x40-0x5F)
+  return next >= 0x40 && next <= 0x5f ? 2 : 0;
+}
+
+export function clampTerminalLine(text: string, maxColumns: number): string {
+  const limit = Math.max(0, Math.floor(maxColumns));
+  if (limit === 0) return '';
+  const visible = stripTerminalControlSequences(text).replaceAll('\n', ' ');
+  if (stringWidth(visible) <= limit) return text;
+  if (limit === 1) return '…';
+
+  const targetWidth = limit - 1;
+  let width = 0;
+  let output = '';
+  let hasAnsi = false;
+  let cursor = 0;
+
+  const canAppendPlain = (segmentText: string): boolean => {
+    for (const { segment } of graphemeSegmenter.segment(segmentText)) {
+      const normalized = segment === '\n' ? ' ' : segment;
+      if (normalized === '\r') continue;
+      const cellWidth = normalized === '\t' ? 1 : stringWidth(normalized);
+      if (width + cellWidth > targetWidth) return false;
+      output += normalized;
+      width += cellWidth;
+    }
+    return true;
+  };
+
+  while (cursor < text.length) {
+    const escIndex = text.indexOf('\u{1B}', cursor);
+    if (escIndex === -1) {
+      canAppendPlain(text.slice(cursor));
+      break;
+    }
+    if (escIndex > cursor && !canAppendPlain(text.slice(cursor, escIndex))) {
+      return `${output}…${hasAnsi ? ANSI_RESET : ''}`;
+    }
+    const sequenceLength = readAnsiSequenceLength(text, escIndex);
+    if (sequenceLength > 0) {
+      output += text.slice(escIndex, escIndex + sequenceLength);
+      hasAnsi = true;
+      cursor = escIndex + sequenceLength;
+    } else {
+      if (!canAppendPlain(text.slice(escIndex, escIndex + 1))) {
+        return `${output}…${hasAnsi ? ANSI_RESET : ''}`;
+      }
+      cursor = escIndex + 1;
+    }
+  }
+  return `${output}…${hasAnsi ? ANSI_RESET : ''}`;
 }
 
 export function advanceTerminalPosition(

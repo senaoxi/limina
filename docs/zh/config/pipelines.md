@@ -92,6 +92,7 @@ Configure the pipeline in the Limina config under `pipelines.lint`.
 字符串步骤可以是 Limina 内置任务：
 
 - `checker:build`
+- `checker:check`
 - `checker:typecheck`
 - `graph:prepare`
 - `graph:check`
@@ -101,6 +102,8 @@ Configure the pipeline in the Limina config under `pipelines.lint`.
 - `source:check`
 
 也可以是简单外部命令。简单命令会按空白拆分。当参数里有空格、需要 `cwd` 或环境变量时，应使用对象形式。
+
+`checker:check` 会展开为 `checker:build` 紧接 `checker:typecheck`（存在框架目标时后者等待声明构建成功），并在交互式进度树与人类可读检查摘要中合并显示为一条 `checker check`。
 
 `graph:prepare` 会验证输入并生成图文件，但不执行完整的图检查或运行编译器。只做检查的流程可使用 `graph:check`，它在内存中计算图，不生成检查器配置。检查器任务会自动获得所需的准备步骤。
 
@@ -128,7 +131,7 @@ Configure the pipeline in the Limina config under `pipelines.lint`.
 
 ## 对象任务步骤
 
-- **类型：** `{ type: 'task'; name: BuiltinTaskName }`，其中 `BuiltinTaskName` 是 `'graph:prepare' | 'graph:check' | 'source:check' | 'proof:check' | 'checker:build' | 'checker:typecheck' | 'package:check' | 'release:check'`
+- **类型：** `{ type: 'task'; name: BuiltinTaskName }`，其中 `BuiltinTaskName` 是 `'graph:prepare' | 'graph:check' | 'source:check' | 'proof:check' | 'checker:build' | 'checker:typecheck' | 'checker:check' | 'package:check' | 'release:check'`
 
 内置任务也可以写成对象：
 

@@ -1,4 +1,4 @@
-import type { FlowStatus, FlowTreeNodeStatus } from './types';
+import type { FlowLiveFooter, FlowStatus, FlowTreeNodeStatus } from './types';
 
 const ANSI_RESET = '\u{1B}[0m';
 const ANSI_GREEN = '\u{1B}[32m';
@@ -102,6 +102,18 @@ export function formatInteractiveLine(
   const renderedMessage = indentMessage(message, depth);
   const symbol = getInteractiveSymbol(status, spinnerFrameIndex);
   return `${colorInteractiveSymbol(status, symbol)}    ${renderedMessage}`;
+}
+
+export function formatLiveFooterLine(
+  footer: FlowLiveFooter,
+  spinnerFrameIndex: number,
+): string {
+  const spinner = SPINNER_FRAMES[spinnerFrameIndex % SPINNER_FRAMES.length]!;
+  const detail =
+    footer.detail === undefined || footer.detail.length === 0
+      ? ''
+      : ` · ${footer.detail}`;
+  return `└  ${spinner} ${footer.command} ${footer.phase}${detail}`;
 }
 
 export function toTreeFlowStatus(status: FlowTreeNodeStatus): FlowStatus {

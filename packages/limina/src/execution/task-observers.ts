@@ -1,90 +1,13 @@
 import type { AnalysisObserver } from '../application/analysis/observability';
 import type { LiminaCheckIssue } from '../check-reporting/snapshot';
-import type { LiminaFlowTreeNode } from '../flow';
+import type { ExecutionFlowProjection } from './flow-projection';
 import type { CheckRunRecorder } from './run-recorder';
 import type { ExecutionTask, TaskLifecycleEvent } from './tasks';
 
+export { formatFlowTaskName } from './flow-projection';
+
 export function nowIso(): string {
   return new Date(performance.timeOrigin + performance.now()).toISOString();
-}
-
-export function formatFlowTaskName(task: ExecutionTask): string {
-  if (task.issueTask === 'graph:materialize') {
-    return 'prepare reference graph';
-  }
-  return task.kind === 'command'
-    ? `command: ${task.label}`
-    : task.label.replaceAll(':', ' ');
-}
-
-interface FlowProjectionOptions {
-  event: TaskLifecycleEvent;
-  flowNode: LiminaFlowTreeNode | undefined;
-  task: ExecutionTask;
-}
-
-type FlowProjection = (options: FlowProjectionOptions) => void;
-
-function projectFlowStart(options: FlowProjectionOptions): void {
-  if (options.flowNode !== undefined) options.flowNode.start();
-}
-
-function projectFlowPass(options: FlowProjectionOptions): void {
-  if (options.event.type !== 'pass') return;
-  if (options.flowNode !== undefined) {
-    options.flowNode.pass(undefined, {
-      elapsedTimeMs: options.event.durationMs,
-    });
-  }
-}
-
-function projectFlowFail(options: FlowProjectionOptions): void {
-  if (options.event.type !== 'fail') return;
-  if (options.flowNode !== undefined) {
-    options.flowNode.fail(undefined, {
-      elapsedTimeMs:
-        options.event.executionStarted === false
-          ? null
-          : options.event.durationMs,
-    });
-  }
-}
-
-function projectFlowDisable(options: FlowProjectionOptions): void {
-  if (options.event.type !== 'disable') return;
-  const { task } = options;
-  const detail =
-    task.kind === 'task' && task.label === 'checker:typecheck'
-      ? 'disabled: no framework targets'
-      : 'disabled';
-  options.flowNode?.skip(`${formatFlowTaskName(task)} (${detail})`);
-}
-
-function projectFlowBlock(options: FlowProjectionOptions): void {
-  if (options.event.type !== 'block' || options.flowNode === undefined) return;
-  options.flowNode.block(
-    `${formatFlowTaskName(options.task)} (blocked by ${options.event.blockedBy.label})`,
-  );
-}
-
-function projectFlowSkip(options: FlowProjectionOptions): void {
-  if (options.event.type !== 'skip' || options.flowNode === undefined) return;
-  options.flowNode.skip(
-    `${formatFlowTaskName(options.task)} (${options.event.reason})`,
-  );
-}
-
-const flowProjections: Record<TaskLifecycleEvent['type'], FlowProjection> = {
-  block: projectFlowBlock,
-  disable: projectFlowDisable,
-  fail: projectFlowFail,
-  pass: projectFlowPass,
-  skip: projectFlowSkip,
-  start: projectFlowStart,
-};
-
-function projectFlow(options: FlowProjectionOptions): void {
-  flowProjections[options.event.type](options);
 }
 
 function collectProjectionFailures(
@@ -117,13 +40,15 @@ function throwProjectionFailures(failures: readonly unknown[]): void {
 
 export async function projectRecorderAndFlow(options: {
   event: TaskLifecycleEvent;
-  flowNode: LiminaFlowTreeNode | undefined;
+  flowProjection: ExecutionFlowProjection;
   recorder: CheckRunRecorder | undefined;
   task: ExecutionTask;
 }): Promise<void> {
   const settled = await Promise.allSettled([
     Promise.resolve(options.recorder?.project(options.task, options.event)),
-    Promise.resolve(projectFlow(options)),
+    Promise.resolve(
+      options.flowProjection.projectEvent?.(options.task, options.event),
+    ),
   ]);
   throwProjectionFailures(collectProjectionFailures(settled));
 }

@@ -1,7 +1,11 @@
-import { advanceTerminalPosition } from '../terminal-position';
+import {
+  advanceTerminalPosition,
+  clampTerminalLine,
+} from '../terminal-position';
 import type { FlowTerminalDimensions } from './types';
 
 export interface FitRenderedLinesOptions {
+  omissionSummary?: (visibleBodyLineCount: number) => string;
   omittedLines?: boolean;
 }
 
@@ -22,6 +26,24 @@ const TERMINAL_FRAME_CONTEXT_LINES = 6;
 const OMITTED_LINES_MARKER = '│  ...';
 function getTerminalColumns(dimensions: FlowTerminalDimensions): number {
   return Math.max(1, dimensions.columns ?? DEFAULT_TERMINAL_COLUMNS);
+}
+
+function getSingleRowLimit(columns: number): number {
+  return Math.max(1, columns - 1);
+}
+
+function clampSingleRowLine(line: string, columns: number): string {
+  return clampTerminalLine(line, getSingleRowLimit(columns));
+}
+
+function clampFooterLineInList(
+  lines: readonly string[],
+  columns: number,
+): string[] {
+  const lastLine = lines.at(-1);
+  if (!isOutroLine(lastLine)) return [...lines];
+  const clamped = clampSingleRowLine(lastLine!, columns);
+  return clamped === lastLine ? [...lines] : [...lines.slice(0, -1), clamped];
 }
 
 function getTerminalRows(dimensions: FlowTerminalDimensions): number {
@@ -77,16 +99,36 @@ function isOutroLine(line: string | undefined): boolean {
   return line !== undefined && line.startsWith('└  ');
 }
 
-function addOmittedLinesMarker(lines: string[]): string[] {
-  if (lines.includes(OMITTED_LINES_MARKER)) {
+function formatOmissionMarker(options: {
+  columns: number;
+  fitOptions: FitRenderedLinesOptions;
+  visibleBodyLineCount: number;
+}): string {
+  const raw =
+    options.fitOptions.omissionSummary?.(options.visibleBodyLineCount) ??
+    OMITTED_LINES_MARKER;
+  return clampSingleRowLine(raw, options.columns);
+}
+
+function addOmittedLinesMarker(
+  lines: string[],
+  columns: number,
+  fitOptions: FitRenderedLinesOptions,
+): string[] {
+  const lastLine = lines.at(-1);
+  const bodyCount = lines.length - Number(isOutroLine(lastLine));
+  const marker = formatOmissionMarker({
+    columns,
+    fitOptions,
+    visibleBodyLineCount: bodyCount,
+  });
+  if (lines.includes(marker)) {
     return lines;
   }
 
-  const lastLine = lines.at(-1);
-
   return isOutroLine(lastLine)
-    ? [...lines.slice(0, -1), OMITTED_LINES_MARKER, lastLine!]
-    : [...lines, OMITTED_LINES_MARKER];
+    ? [...lines.slice(0, -1), marker, lastLine!]
+    : [...lines, marker];
 }
 
 function shouldReturnOriginal(options: {
@@ -102,9 +144,12 @@ function shouldReturnOriginal(options: {
 
 function fitWithoutRowLimit(
   lines: string[],
+  columns: number,
   options: FitRenderedLinesOptions,
 ): string[] {
-  return options.omittedLines === true ? addOmittedLinesMarker(lines) : lines;
+  return options.omittedLines === true
+    ? addOmittedLinesMarker(lines, columns, options)
+    : lines;
 }
 
 function getReservedOutroRows(options: {
@@ -142,7 +187,8 @@ function createTerminalFitPlan(options: {
   const isPreserveOutro = isOutroLine(lastLine);
   const bodyLineCount = options.lines.length - Number(isPreserveOutro);
   const bodyLines = options.lines.slice(0, bodyLineCount);
-  const ellipsisRows = countRenderedTerminalRows(OMITTED_LINES_MARKER, columns);
+  // Clamped single-row omission markers always occupy one physical row.
+  const ellipsisRows = 1;
   const reservedRows = getReservedOutroRows({
     columns,
     lastLine,
@@ -219,9 +265,19 @@ function collectFittedBodyLines(options: {
   return fittedLines;
 }
 
-function appendOmissionMarker(lines: string[], plan: TerminalFitPlan): void {
+function appendOmissionMarker(
+  lines: string[],
+  plan: TerminalFitPlan,
+  fitOptions: FitRenderedLinesOptions,
+): void {
   if (plan.showOmissionMarker) {
-    lines.push(OMITTED_LINES_MARKER);
+    lines.push(
+      formatOmissionMarker({
+        columns: plan.columns,
+        fitOptions,
+        visibleBodyLineCount: lines.length,
+      }),
+    );
   }
 }
 
@@ -247,6 +303,7 @@ function finalizeFittedLines(
 }
 
 function getImmediateFitResult(options: {
+  columns: number;
   dimensions: FlowTerminalDimensions;
   fitOptions: FitRenderedLinesOptions;
   lines: string[];
@@ -256,7 +313,7 @@ function getImmediateFitResult(options: {
   }
 
   return options.dimensions.rows === undefined
-    ? fitWithoutRowLimit(options.lines, options.fitOptions)
+    ? fitWithoutRowLimit(options.lines, options.columns, options.fitOptions)
     : null;
 }
 
@@ -267,7 +324,7 @@ function fitWithRowLimit(options: {
 }): string[] {
   const plan = createTerminalFitPlan(options);
   const fittedLines = collectFittedBodyLines({ lines: options.lines, plan });
-  appendOmissionMarker(fittedLines, plan);
+  appendOmissionMarker(fittedLines, plan, options.fitOptions);
   appendPreservedOutro(fittedLines, plan);
   return finalizeFittedLines(fittedLines, options.lines);
 }
@@ -277,13 +334,20 @@ export function fitRenderedLinesToTerminal(
   dimensions: FlowTerminalDimensions,
   options: FitRenderedLinesOptions = {},
 ): string[] {
+  const columns = getTerminalColumns(dimensions);
+  const clampedLines = clampFooterLineInList(lines, columns);
   const immediate = getImmediateFitResult({
+    columns,
     dimensions,
     fitOptions: options,
-    lines,
+    lines: clampedLines,
   });
 
   return immediate === null
-    ? fitWithRowLimit({ dimensions, fitOptions: options, lines })
+    ? fitWithRowLimit({
+        dimensions,
+        fitOptions: options,
+        lines: clampedLines,
+      })
     : immediate;
 }

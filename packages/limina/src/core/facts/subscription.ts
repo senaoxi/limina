@@ -196,6 +196,11 @@ export const BUILTIN_CAPABILITY_SUBSCRIPTIONS: Readonly<
     products: ['workspace', 'ownership', 'graph'],
     requiresSemanticFacts: true,
   },
+  'checker:check': {
+    capability: 'checker:check',
+    products: ['workspace', 'ownership', 'graph'],
+    requiresSemanticFacts: true,
+  },
   'checker:typecheck': {
     capability: 'checker:typecheck',
     products: ['workspace', 'ownership', 'graph'],

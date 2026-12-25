@@ -76,10 +76,10 @@ async function inventory(f: Awaited<ReturnType<typeof fixture>>) {
 }
 
 const defaultTasks = [
-  'checker:build',
   'graph:check',
   'source:check',
   'proof:check',
+  'checker:build',
   'checker:typecheck',
 ];
 const full = {
@@ -111,10 +111,10 @@ it('refreshes all default task inventories after governance domains are omitted'
     ['workspace:validate', 'passed'],
     ['core:analyze', 'passed'],
     ['graph:materialize', 'passed'],
-    ['checker:build', 'passed'],
     ['graph:check', 'passed'],
     ['source:check', 'passed'],
     ['proof:check', 'passed'],
+    ['checker:build', 'passed'],
     ['checker:typecheck', 'disabled'],
   ]);
   expect(current.issues).toEqual([]);
