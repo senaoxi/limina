@@ -1,0 +1,54 @@
+name: Windows publication probe
+on:
+  push:
+    branches: [ci/pr10-watch-probe-50ae6527]
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-env
+        with:
+          node-version: 22.22.3
+      - run: pnpm run build
+        shell: bash
+      - name: Trace publication against native notifications
+        shell: bash
+        working-directory: packages/limina
+        run: |
+          cat > watch-probe.config.mts <<'MTS'
+          import config from './vitest.config.ts'
+          const variant = process.env.CASE
+          config.plugins = [{name:'observe-publication', enforce:'pre', transform(code,id) {
+            if (id.endsWith('/daemon/watcher-backend.ts')) {
+              return code.replace('if (isClosed) return;', "if (isClosed) return; (globalThis.watchEvents??=[]).push(['event',eventType,filename]);")
+                .replace('if (isClosed) return;\n        isClosed = true;', "if (isClosed) return; (globalThis.watchEvents??=[]).push(['watch-error',error.message]); isClosed = true;")
+            }
+            if (id.endsWith('/daemon/session.ts')) return code
+              .replace('#lost(directory: string): void {', "#lost(directory: string): void { (globalThis.watchEvents??=[]).push(['lost',directory]);")
+              .replace('this.#onInvalidate?.(file);', "(globalThis.watchEvents??=[]).push(['dir',file]); this.#onInvalidate?.(file);")
+              .replace('this.changes.record(file, change);', "(globalThis.watchEvents??=[]).push(['file',file,change]); this.changes.record(file, change);")
+            if (id.endsWith('/preflight/analysis-cache-blocks.ts')) {
+              code=code.replace('writeImmutableBlock(this.#namespace, targetPath, bytes);', "(globalThis.watchEvents??=[]).push(['writing',reference.kind]); writeImmutableBlock(this.#namespace, targetPath, bytes);")
+              if(variant==='drain')code=code.replace("if (process.platform === 'win32') await setImmediate();","await setImmediate(); await setImmediate(); await setImmediate();")
+              if(variant==='earlier')code=code.replace("if (process.platform === 'win32') await setImmediate();","").replace('writeImmutableBlock(this.#namespace, targetPath, bytes);',"await setImmediate(); await setImmediate(); writeImmutableBlock(this.#namespace, targetPath, bytes); await setImmediate(); await setImmediate();")
+              if(variant==='sync-io')code=code.replace("if (process.platform === 'win32') await setImmediate();","await readdir(path.dirname(targetPath));")
+              return code
+            }
+            if (id.endsWith('/daemon/compute-service.ts')) return code.replace('let isRetained = false;', "console.log('PROBE_RESULT',process.env.CASE,JSON.stringify({isCurrentGeneration,isPhysicalCurrent,handle:handle.generation,now:this.#session.cache.generation,watch:this.#session.status().watch,journal:this.#session.changes.batchSince(0)})); for(const event of globalThis.watchEvents??[])console.log('PROBE_EVENT',JSON.stringify(event)); globalThis.watchEvents=[]; let isRetained = false;")
+          }}]
+          export default config
+          MTS
+          failed=0
+          for variant in current drain earlier sync-io; do
+            echo "PROBE_START $variant"
+            CASE="$variant" node node_modules/vitest/vitest.mjs run src/__tests__/daemon-{prewarm,governance-workflow,consumer}.spec.ts -t 'refuses commitPublication retention|reuses prepared snapshots across release|reuses cached producer and consumer snapshots across Svelte|continues only the matching Svelte producer' --config watch-probe.config.mts --silent=false --reporter verbose || failed=1
+          done
+          exit "$failed"
