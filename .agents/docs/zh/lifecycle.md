@@ -189,6 +189,8 @@ Daemon 把完整图写入单个产物目录后，[准备快照](../../../package
 
 在 Windows 上，`@parcel/watcher` 2.6.0 的 `WindowsBackend::unsubscribe()` 会在非发起线程调用 `CancelIo` 并关闭目录句柄，随后在后台线程仍有未决的 `ReadDirectoryChangesW` 完成 APC 时立即释放 `Subscription` 及其 `OVERLAPPED` 缓冲区，在配置重置或关闭时触发原生释放后使用崩溃。因此[原生后端](../../../packages/limina/src/daemon/watcher-backend.ts)在 Windows 上改用 Node 递归 `fs.watch`——底层仍是同一单句柄 Win32 `ReadDirectoryChangesW` 原语，并由 libuv IOCP 安全完成取消与回收——保持相同的排除项与直接子项锚点过滤，不扩大监听范围。
 
+Windows 会先将 `.limina` 的事件放入队列，监听器随后才能过滤。当写入方和监听器共用事件循环时，[分离式发布](../../../packages/limina/src/preflight/analysis-cache-blocks.ts)每写完一个新块就让出执行权，让监听器处理积压的事件。事件缺少文件名时，监听覆盖仍会失效。[发布测试](../../../packages/limina/src/__tests__/daemon-prewarm.spec.ts)要求写入期间没有变化时保留缓存，代次变化后拒绝保留。
+
 移走已跟踪的目录后，内核仍可能监听原 inode。发现[目录身份](../../../packages/limina/src/daemon/directory-watches.ts)丢失时，释放共用该 inotify 文件描述符的订阅并使基线失效，再恢复覆盖。Parcel 2.6.0 的删除事件只提供旧路径，无法区分文件和目录。将排除包中未登记身份的目录移入 `node_modules` 时，内核可能保留原监听。旧路径上的域外源码通知仍会被过滤。此类安装环境变化后，用 `limina check --force` 重建订阅。不要为每个域外删除事件重扫工作区。
 
 准备候选时复用身份和过滤条件相同的订阅。等待注册完成，核对新增目录的清单和物理身份，拒绝注册期间日志又有变化的候选。回滚时释放多余订阅，若旧订阅已无法恢复，则使基线失效。先停用回调，再关闭订阅，取消后才完成注册的订阅也要释放。强制重新绑定时刷新原生目录清单。只对已知丢失的激活根做退避重试。注册失败会阻止复用并给出恢复提示。在 macOS 与 Linux 上缺少 `@parcel/watcher` 平台二进制文件时，须修复安装并重启 Daemon，不在这些平台回退到 `fs.watch`，也不扩大监听范围。参见[生命周期回归用例](../../../packages/limina/src/__tests__/daemon-watch.spec.ts)。

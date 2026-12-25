@@ -21,6 +21,7 @@ import {
 } from 'node:fs';
 import { readdir, rmdir, unlink } from 'node:fs/promises';
 import { performance } from 'node:perf_hooks';
+import { setImmediate } from 'node:timers/promises';
 import path from 'pathe';
 import { currentProfile } from '../application/analysis/observability';
 import { hasCode, readExactly } from '../core/analysis-cache/evidence-spool-io';
@@ -372,6 +373,7 @@ export class AnalysisCacheBlocks {
         } finally {
           reservation?.release();
         }
+        if (process.platform === 'win32') await setImmediate();
       }
       return { writtenBytes, writtenPaths };
     } catch (error) {
