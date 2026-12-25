@@ -8,7 +8,8 @@
     "packages/limina/src/core/build-graph/checker-ownership-dependency-facts.ts": "collectAllProjectFacts",
     "packages/limina/src/__tests__/resident-project-scheduling.spec.ts": "resident producer scheduling",
     "packages/limina/src/core/project-dependencies/resident-collection.ts": "coveredBy: peekVueExecutionInputs",
-    "packages/limina/src/core/build-graph/workspace-input.ts": "workspaceTopology: true",
+    "packages/limina/src/core/build-graph/workspace-input.ts": "executionDescriptors(context, targets, baseline)",
+    "packages/limina/src/__tests__/workspace-validation.spec.ts": "checks execution ancestors independently of another target and of full publication",
     "packages/limina/src/core/analysis-cache/resolution-execution-inputs.ts": "bindResolutionExecutionInputs",
     "packages/limina/src/preflight/analysis-cache.ts": "async #attempt",
     "verification/formal/evidence/epoch/replay.mjs": "runImplementationReplay('epoch')",
@@ -84,11 +85,11 @@
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
   "counterexamples": "Removing the post-validation identity check allows a detached result, as in the historical controller before 4791e9a1. The current controller rejects this schedule. After IdentityCheck, a missed notification can leave the active epoch unchanged while an observed file has different bytes.",
-  "empiricalVerification": "Run evidence/epoch/replay.mjs for serialized completion and replacement before the first identity check or during asynchronous input validation. Publication, caller-side consumption after the return, and the separate producer-handoff continuation API are outside this property. Use evidence/governance/replay.mjs for equal-size content replacement without a journal event. Run execution-input-replay.spec.ts to distinguish a shared compiler observation from a separate read of identical content. Run native-physical-input-sharing.spec.ts to require a current implementation stamp and observation even when the compiler fingerprint is resident.",
+  "empiricalVerification": "Run evidence/epoch/replay.mjs for serialized completion and replacement before the first identity check or during asynchronous input validation. Publication, caller-side consumption after the return, and the separate producer-handoff continuation API are outside this property. Use evidence/governance/replay.mjs for equal-size content replacement without a journal event. Use workspace-validation.spec.ts to check that a selected reader cannot validate another target or a full publication, even when all three share a replay. Run execution-input-replay.spec.ts to distinguish a shared compiler observation from a separate read of identical content. Run native-physical-input-sharing.spec.ts to require a current implementation stamp and observation even when the compiler fingerprint is resident.",
   "driftReview": {
-    "baseline": "2124e2adbbcf08c8e9d7f8ca6af67e6be5428a77",
-    "committedSourceHash": "08d729b4141cf3b0d28a449e53d58d4e402ad14afc44ed24fb2caa3af156a7cc",
-    "sourceHash": "f51f5887e5683a078d4a1a7d794de8928fc499b8896c61adfc2f24bf572feadb",
+    "baseline": "51e8f560f73635f391f00a96daf373db5ce67be3",
+    "committedSourceHash": "a3c6c244951a08a2f6515c6e91adce5a27408d0e1e82b91161af201f6f3ed4a5",
+    "sourceHash": "a3c6c244951a08a2f6515c6e91adce5a27408d0e1e82b91161af201f6f3ed4a5",
     "modelHash": "6697127a5f09bca63118ef334178480e36273002b17e6e1eb76dce19c1f5e2cb"
   }
 }

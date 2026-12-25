@@ -176,9 +176,9 @@
   "counterexamples": "Last-wins makes implicit authority depend on order. Inherited intent changes a leaf's authority. A failed role probe drops an unenumerated scope. Generic pending collection duplicates locked collection. Detached companion analysis loses its owning framework. A shared solution can consume multiple exact checkers. Bypassing the source seal allows ownership publication after an issued source receipt is missing.",
   "empiricalVerification": "Run generated-graph.spec.ts (direct and ambiguous intent, solution discovery, Vue promotion and shared solutions), typecheck.spec.ts (inherited named ownership), analysis-observation.spec.ts (source and companion purposes), independent-core-governance.spec.ts (scoped failure), and analysis-completion.spec.ts (Core outcome and admission boundaries). Exercise standalone Stage B1 ownership in core-facts-and-subscriptions.spec.ts. Run active-completeness.spec.ts for a missing source receipt and generated-graph.spec.ts for mixed automatic solutions after promotion and named source leaves. Run astro-semantic-toolchain.spec.ts for post-eviction fact/read replay and framework-analysis-cache.spec.ts for live Astro execution inputs. Compare owners after a component split against forced analysis in producer-handoff-reuse.spec.ts. Compare wildcard selection with TypeScript in checker-entry-selection.spec.ts. Use workspace-validation.spec.ts to check that a referenced hidden config gains authority without admitting its siblings, and that withdrawing a producer revokes its output authority even when a shared directory remains excluded.",
   "driftReview": {
-    "baseline": "2124e2adbbcf08c8e9d7f8ca6af67e6be5428a77",
-    "committedSourceHash": "6f8fda791bd9d678e60e04e236bb78644d1aa9979547728b6dfd866faa977eb0",
-    "sourceHash": "c29c779247edbc35395ec66f4bc4f3e6cf79753a7fabe8960c997c09522ebd30",
+    "baseline": "51e8f560f73635f391f00a96daf373db5ce67be3",
+    "committedSourceHash": "ada0b8dd90b29d1cd72565db99e6efb22e969c4f351930bba334e901732fe797",
+    "sourceHash": "ada0b8dd90b29d1cd72565db99e6efb22e969c4f351930bba334e901732fe797",
     "modelHash": "f29b2d7aaf7a171641c1467070b8d5f38fb4bcac936ccc9ddf8bc57a7a95a9a9"
   }
 }
