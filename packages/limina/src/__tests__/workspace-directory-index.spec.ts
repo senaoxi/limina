@@ -994,9 +994,16 @@ describe('workspace region adversarial cases', () => {
     const paths = fixture.paths(
       'alias/missing/deep.ts',
       'physical/missing/deep.ts',
+      'alias/tsconfig.json/package.json',
+      'physical/tsconfig.json/package.json',
       'alias/generated/missing.ts',
       'outside.ts',
     );
+    expect(
+      canonicalProjectedPathSync(
+        fixture.path('alias/tsconfig.json/package.json'),
+      ),
+    ).toBe(fixture.path('physical/tsconfig.json/package.json'));
     expectDifferentialClassifications(context, paths);
     for (const filePath of paths) {
       const first = index.classifyPath(filePath);

@@ -51,9 +51,27 @@ function isIgnoredKnipPath(filePath: string): boolean {
   );
 }
 
+function collectChangedStampedFiles(
+  previous: ReadonlyMap<string, string>,
+  current: ReadonlyMap<string, string>,
+): string[] {
+  const changed: string[] = [];
+  for (const [file, currentStamp] of current) {
+    if (currentStamp.startsWith('d:')) continue;
+    const previousStamp = previous.get(file);
+    if (previousStamp !== currentStamp) changed.push(file);
+  }
+  for (const [file, previousStamp] of previous) {
+    if (previousStamp.startsWith('d:')) continue;
+    if (!current.has(file)) changed.push(file);
+  }
+  return changed;
+}
+
 export class KnipGovernanceTracker {
   #rootKnipDigest: string | undefined;
   #journalVersion = 0;
+  #lastSyncedStamps: ReadonlyMap<string, string> | undefined;
   readonly #packages = new Map<string, KnipPackageGovernanceRecord>();
   readonly #configOwners = new Map<string, string>();
 
@@ -139,6 +157,7 @@ export class KnipGovernanceTracker {
     this.#packages.clear();
     this.#configOwners.clear();
     this.#rootKnipDigest = undefined;
+    this.#lastSyncedStamps = undefined;
     if (journalVersion !== undefined) {
       this.#journalVersion = Math.max(this.#journalVersion, journalVersion);
     }
@@ -221,8 +240,8 @@ export class KnipGovernanceTracker {
   }
 
   syncBeforeQuery(options: {
-    readonly changedStampedFiles?: readonly string[];
     readonly config: ResolvedLiminaConfig;
+    readonly currentStamps?: ReadonlyMap<string, string>;
     readonly isDegraded: boolean;
     readonly journal: ChangeJournal;
     readonly packageFingerprints: ReadonlyMap<string, KnipPackageFingerprint>;
@@ -231,14 +250,15 @@ export class KnipGovernanceTracker {
     readonly sourceConfigPaths: Iterable<string>;
   }): void {
     const {
-      changedStampedFiles,
       config,
+      currentStamps,
       isDegraded,
       journal,
       packageFingerprints,
       pathIndex,
       sourceConfigPaths,
     } = options;
+    const previousStamps = this.#lastSyncedStamps;
     const rootKnipPath = getRootKnipConfigPath(config);
     const currentRootKnipDigest =
       options.rootKnipDigest ?? readRootKnipConfigDigest(rootKnipPath);
@@ -257,6 +277,12 @@ export class KnipGovernanceTracker {
         this.resetAll(batch.version);
         this.#rootKnipDigest = currentRootKnipDigest;
       } else {
+        const changedStampedFiles =
+          previousStamps !== undefined &&
+          currentStamps !== undefined &&
+          previousStamps !== currentStamps
+            ? collectChangedStampedFiles(previousStamps, currentStamps)
+            : undefined;
         const didReset = this.#applyFileChanges({
           directories: batch.directories,
           files: batch.files,
@@ -266,18 +292,22 @@ export class KnipGovernanceTracker {
         if (didReset) {
           this.#rootKnipDigest = currentRootKnipDigest;
         }
-        this.#journalVersion = batch.version;
-      }
-      if (changedStampedFiles && changedStampedFiles.length > 0) {
-        const didReset = this.#applyFileChanges({
-          directories: [],
-          files: changedStampedFiles,
-          pathIndex,
-          rootKnipPath,
-        });
-        if (didReset) {
-          this.#rootKnipDigest = currentRootKnipDigest;
+        if (
+          !didReset &&
+          changedStampedFiles &&
+          changedStampedFiles.length > 0
+        ) {
+          const didStampReset = this.#applyFileChanges({
+            directories: [],
+            files: changedStampedFiles,
+            pathIndex,
+            rootKnipPath,
+          });
+          if (didStampReset) {
+            this.#rootKnipDigest = currentRootKnipDigest;
+          }
         }
+        this.#journalVersion = batch.version;
       }
     }
 
@@ -314,6 +344,7 @@ export class KnipGovernanceTracker {
       existing.membersDigest = fingerprint.membersDigest;
     }
     this.#refreshConfigOwners(sourceConfigPaths, pathIndex);
+    this.#lastSyncedStamps = currentStamps;
   }
 
   selectPendingPackages(options: {

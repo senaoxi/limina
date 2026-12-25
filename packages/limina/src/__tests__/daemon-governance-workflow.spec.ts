@@ -193,7 +193,7 @@ function manualChanges(session: WorkspaceSession) {
 function observeFixtureWrites(
   session: WorkspaceSession,
   workspace: ReturnType<typeof createWorkspace>,
-): void {
+) {
   const record = manualChanges(session);
   const write = workspace.write;
   vi.spyOn(workspace, 'write').mockImplementation((name, content) => {
@@ -206,6 +206,7 @@ function observeFixtureWrites(
     else record(first, 'directory');
     return file;
   });
+  return record;
 }
 
 function publishCommand(service: DaemonComputeService): void {
@@ -2580,7 +2581,7 @@ export default {
         });
       const { service, session } = startService(workspace.root);
       const signal = new AbortController().signal;
-      observeFixtureWrites(session, workspace);
+      const recordChange = observeFixtureWrites(session, workspace);
       let activeConfig = makeSourceConfig();
       let activeHash = 'source-h1';
       let activePayload = transferConfig(activeConfig)!;
@@ -2889,6 +2890,103 @@ export default {
       expect(warmKnip.payload.reusedPackages).toBe(2);
       expect(warmKnip.payload.reusedChecks).toBe(2);
       publishCommand(service);
+
+      // Replacing a source subdirectory with a regular file leaves deleted
+      // child paths (`sub/leaf.ts`) in the change journal while `sub` is now a
+      // file on disk; Knip invalidation must project them to pkg-b without ENOTDIR.
+      workspace.write(
+        'packages/pkg-b/src/sub/leaf.ts',
+        'export const l = 1;\n',
+      );
+      workspace.write(
+        'packages/pkg-b/src/index.ts',
+        "import { l } from './sub/leaf.js';\nexport const b = l;\n",
+      );
+      service.admitCommand(vi.fn());
+      const subdirectoryKnip = await openKnip('knip-subdir-seed');
+      expect(
+        service.reportKnipPackages({
+          checkId: 'knip-subdir-seed',
+          graphVersion: subdirectoryKnip.graphVersion,
+          completed: [{ checks: 1, packageDirectory: packageB }],
+          cacheRefreshed: [packageB],
+        }),
+      ).toBe(true);
+      publishCommand(service);
+
+      rmSync(workspace.file('packages/pkg-b/src/sub'), {
+        force: true,
+        recursive: true,
+      });
+      recordChange(workspace.file('packages/pkg-b/src/sub/leaf.ts'), 'deleted');
+      writeFileSync(workspace.file('packages/pkg-b/src/sub'), 'plain\n');
+      recordChange(workspace.file('packages/pkg-b/src/sub'), 'created');
+      workspace.write('packages/pkg-b/src/index.ts', 'export const b = 2;\n');
+      service.admitCommand(vi.fn());
+      const fileProbeKnip = await openKnip('knip-file-child-probe');
+      expect(fileProbeKnip.payload.pendingPackages).toMatchObject([
+        { packageDirectory: packageB, clearKnipCache: false },
+      ]);
+      expect(fileProbeKnip.payload.reusedPackages).toBe(1);
+      expect(
+        service.reportKnipPackages({
+          checkId: 'knip-file-child-probe',
+          graphVersion: fileProbeKnip.graphVersion,
+          completed: [{ checks: 1, packageDirectory: packageB }],
+          cacheRefreshed: [packageB],
+        }),
+      ).toBe(true);
+      publishCommand(service);
+
+      // If syncBeforeQuery fails mid-flight (e.g. ELOOP) after source-knip-plan
+      // is already published into #latestData, the next query still diffs against
+      // the last successfully synced stamps rather than losing unjournaled edits.
+      if (process.platform !== 'win32') {
+        const unjournaledFuture = new Date(Date.now() + 15_000);
+        writeFileSync(
+          workspace.file('packages/pkg-b/src/index.ts'),
+          'export const b = 777;\n',
+        );
+        utimesSync(
+          workspace.file('packages/pkg-b/src/index.ts'),
+          unjournaledFuture,
+          unjournaledFuture,
+        );
+        workspace.write(
+          'packages/pkg-a/src/helper.ts',
+          'export const helper = 2;\n',
+        );
+        const loopPath = workspace.file('packages/pkg-a/src/loop.mjs');
+        symlinkSync(loopPath, loopPath);
+        recordChange(loopPath, 'created');
+        service.admitCommand(vi.fn());
+        await expect(openKnip('knip-eloop')).rejects.toThrow(
+          expect.objectContaining({ code: 'ELOOP' }),
+        );
+        service.endCommand(false);
+        rmSync(loopPath, { force: true });
+        recordChange(loopPath, 'deleted');
+
+        service.admitCommand(vi.fn());
+        const recoveredKnip = await openKnip('knip-recovered');
+        expect(recoveredKnip.payload.pendingPackages).toMatchObject([
+          { packageDirectory: packageA, clearKnipCache: false },
+          { packageDirectory: packageB, clearKnipCache: false },
+        ]);
+        expect(recoveredKnip.payload.reusedPackages).toBe(0);
+        expect(
+          service.reportKnipPackages({
+            checkId: 'knip-recovered',
+            graphVersion: recoveredKnip.graphVersion,
+            completed: [
+              { checks: 1, packageDirectory: packageA },
+              { checks: 1, packageDirectory: packageB },
+            ],
+            cacheRefreshed: [packageA, packageB],
+          }),
+        ).toBe(true);
+        publishCommand(service);
+      }
 
       // Ordinary source edit invalidates only pkg-b while preserving its Knip cache.
       const future4 = new Date(Date.now() + 20_000);
