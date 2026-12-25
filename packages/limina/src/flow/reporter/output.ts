@@ -1,6 +1,10 @@
 import { type FlowWritableChunk, toWritableText } from '../render-model';
 import type { FlowWriteStream } from '../terminal-frame';
-import { redrawInteractiveHistory, writeTracked } from './rendering';
+import {
+  redrawInteractiveHistory,
+  stopInlineResize,
+  writeTracked,
+} from './rendering';
 import { isSendProcessSnapshot } from './state';
 import type { FlowReporterState, LiminaFlowOutputOptions } from './types';
 
@@ -38,6 +42,7 @@ function isReportProcessOutro(
   message: string,
 ): boolean {
   if (state.processRenderer?.active !== true) return false;
+  state.liveFooter = undefined;
   state.outroMessage = message;
   isSendProcessSnapshot(state);
   return true;
@@ -47,8 +52,10 @@ function reportInteractiveOutro(
   state: FlowReporterState,
   message: string,
 ): void {
+  stopInlineResize(state);
   if (isReportProcessOutro(state, message)) return;
   if (state.statusOnly) {
+    state.liveFooter = undefined;
     state.outroMessage = message;
     redrawInteractiveHistory(state);
     return;

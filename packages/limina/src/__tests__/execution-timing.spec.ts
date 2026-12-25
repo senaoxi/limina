@@ -65,6 +65,7 @@ function scheduler(
       },
     },
     flowNodes: new Map(),
+    flowProjection: { flowNodes: new Map() },
     infrastructureError: undefined,
     locks: new ResourceLockSet(),
     options: {

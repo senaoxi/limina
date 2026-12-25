@@ -1,4 +1,4 @@
-import type { FlowWritableChunk } from './render-model';
+import type { FlowLiveFooter, FlowWritableChunk } from './render-model';
 import {
   reportIntro,
   reportOutro,
@@ -8,6 +8,7 @@ import {
   closeFlowRenderer,
   emitFlow,
   formatReporterFailure,
+  renderTreeChange,
 } from './reporter/rendering';
 import { createFlowReporterState } from './reporter/state';
 import { createFlowTask } from './reporter/task';
@@ -56,6 +57,14 @@ export class LiminaFlowReporter {
 
   outro(message: string): void {
     reportOutro(this.#state, message);
+  }
+
+  setLiveFooter(footer: FlowLiveFooter | undefined): void {
+    this.#state.liveFooter = footer;
+    if (!this.#state.interactive || this.#state.outroMessage !== undefined) {
+      return;
+    }
+    renderTreeChange(this.#state);
   }
 
   start(

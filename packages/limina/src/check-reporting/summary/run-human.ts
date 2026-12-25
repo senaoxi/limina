@@ -197,6 +197,7 @@ function createRunSummaryLines(options: {
       verbose: options.verbose,
     }),
     ...formatTaskStatsLines({
+      daemonBacked: options.request.daemonBacked,
       issues: options.request.issues,
       run: options.request.run,
       verbose: options.verbose,

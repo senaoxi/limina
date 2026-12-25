@@ -276,8 +276,54 @@ export function syncSpinnerTimer(state: FlowReporterState): void {
   startSpinner(state);
 }
 
+const INLINE_RESIZE_THROTTLE_MS = 16;
+
+export function stopInlineResize(state: FlowReporterState): void {
+  if (state.inlineResizeTimer !== undefined) {
+    clearTimeout(state.inlineResizeTimer);
+    state.inlineResizeTimer = undefined;
+  }
+  const restore = state.restoreResizeListener;
+  state.restoreResizeListener = undefined;
+  restore?.();
+}
+
+function ensureInlineResizeListener(state: FlowReporterState): void {
+  if (
+    !state.interactive ||
+    state.processRenderer !== undefined ||
+    state.outroMessage !== undefined ||
+    state.restoreResizeListener !== undefined ||
+    state.stdout === undefined
+  ) {
+    return;
+  }
+  const stdout = state.stdout;
+  const attach = stdout.on;
+  if (typeof attach !== 'function') return;
+  const onResize = (): void => {
+    if (
+      state.outroMessage !== undefined ||
+      state.inlineResizeTimer !== undefined
+    ) {
+      return;
+    }
+    state.inlineResizeTimer = setTimeout(() => {
+      state.inlineResizeTimer = undefined;
+      if (state.outroMessage !== undefined) return;
+      redrawInteractiveHistory(state);
+    }, INLINE_RESIZE_THROTTLE_MS);
+    state.inlineResizeTimer.unref?.();
+  };
+  attach.call(stdout, 'resize', onResize);
+  state.restoreResizeListener = () => {
+    stdout.off?.('resize', onResize);
+  };
+}
+
 export function renderTreeChange(state: FlowReporterState): void {
   if (!state.interactive || isSendProcessSnapshot(state)) return;
+  ensureInlineResizeListener(state);
   syncSpinnerTimer(state);
   redrawInteractiveHistory(state);
 }
@@ -285,6 +331,7 @@ export function renderTreeChange(state: FlowReporterState): void {
 export async function closeFlowRenderer(
   state: FlowReporterState,
 ): Promise<void> {
+  stopInlineResize(state);
   if (state.processRenderer === undefined) {
     stopSpinner(state);
     return;

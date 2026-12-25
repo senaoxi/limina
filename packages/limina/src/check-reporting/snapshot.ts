@@ -10,6 +10,7 @@ export {
   writeNotRunCheckIssueSnapshot,
 } from './snapshot/check-io';
 export { formatCheckIssueSnapshotInventory } from './snapshot/inventory';
+export { expandTaskFilterValues } from './snapshot/inventory/filters';
 export { isLiminaCheckIssue } from './snapshot/issue-validation';
 export {
   createSourceCheckIssue,

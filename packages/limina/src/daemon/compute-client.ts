@@ -534,7 +534,9 @@ export function commandCapabilitiesForPrepare(
       return ['proof:check'];
     }
     case 'checker': {
-      return ['checker:build'];
+      return command.action === 'check'
+        ? ['checker:build', 'checker:typecheck']
+        : ['checker:build'];
     }
     default: {
       return ['graph:check', 'source:check', 'proof:check'];

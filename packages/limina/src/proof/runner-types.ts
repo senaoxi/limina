@@ -41,6 +41,7 @@ export interface RunProofCheckImplOptions {
 }
 
 export const PROOF_PROGRESS_ITEM_NAMES = [
+  'prepare proof inputs',
   'source coverage',
   'entry ancestry',
 ] as const;

@@ -101,7 +101,7 @@ export function createLiminaCli(): ReturnType<typeof cac> {
   cli
     .command(
       'checker <action> [config]',
-      'Run checker build or typecheck entries',
+      'Run checker check, build, or typecheck entries',
     )
     .option('--preset <preset>', 'Build checker preset: tsc, vue-tsc, or tsgo')
     .option('-w, --watch', 'Watch input files and rebuild on changes')
@@ -114,14 +114,14 @@ export function createLiminaCli(): ReturnType<typeof cac> {
         flags: CheckerFlags,
       ) => {
         if (
-          action === 'build' &&
+          (action === 'build' || action === 'check') &&
           !(flags.watch === true || flags.w === true) &&
           isDaemonEnabled()
         ) {
           (await import('./parse')).rejectUnknownCheckerOptions(flags);
           return (await import('../daemon/commands')).runDaemonCommand({
             name: 'checker',
-            action: 'build',
+            action,
             configPath,
             flags,
           });

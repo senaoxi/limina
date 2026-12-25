@@ -9,10 +9,11 @@ import {
   type SubscriptionPlan,
 } from '../core/facts/subscription';
 import type { ExecutionPlan, ExecutionTask } from '../execution/tasks';
-import type { NormalizedPipelineStep } from './types';
+import type { ExecutablePipelineStep, NormalizedPipelineStep } from './types';
 
 const builtInTaskNames = new Set<string>([
   'checker:build',
+  'checker:check',
   'checker:typecheck',
   'graph:check',
   'graph:prepare',
@@ -23,12 +24,40 @@ const builtInTaskNames = new Set<string>([
 ]);
 
 export const defaultCheckPipeline: readonly PipelineStep[] = [
-  'checker:build',
   'graph:check',
   'source:check',
   'proof:check',
+  'checker:build',
   'checker:typecheck',
 ];
+
+export function expandPipelineSteps(
+  steps: readonly NormalizedPipelineStep[],
+): ExecutablePipelineStep[] {
+  const expanded: ExecutablePipelineStep[] = [];
+  let checkerGroupIndex = 0;
+  for (const step of steps) {
+    if (step.type === 'task' && step.name === 'checker:check') {
+      const flowGroup = {
+        id: `checker-check:step:${checkerGroupIndex}`,
+        label: 'checker check',
+      };
+      checkerGroupIndex += 1;
+      expanded.push(
+        { flowGroup, name: 'checker:build', type: 'task' },
+        {
+          flowGroup,
+          name: 'checker:typecheck',
+          requiresPreviousSuccess: true,
+          type: 'task',
+        },
+      );
+      continue;
+    }
+    expanded.push(step as ExecutablePipelineStep);
+  }
+  return expanded;
+}
 
 export function planPipelineSubscriptions(
   config: ResolvedLiminaConfig,
@@ -38,10 +67,10 @@ export function planPipelineSubscriptions(
     pipelineName === undefined
       ? defaultCheckPipeline
       : (findPipelineSteps(config, pipelineName) ?? []);
-  const capabilities = rawSteps.flatMap((rawStep) => {
-    const step = normalizePipelineStep(rawStep);
-    return step.type === 'task' ? [step.name] : [];
-  });
+  const expanded = expandPipelineSteps(rawSteps.map(normalizePipelineStep));
+  const capabilities = expanded.flatMap((step) =>
+    step.type === 'task' ? [step.name] : [],
+  );
   return planCapabilitySubscriptions(capabilities);
 }
 

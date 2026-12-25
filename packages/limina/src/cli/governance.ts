@@ -4,6 +4,7 @@ import type { FlowRenderer } from '../flow/reporter/types';
 import {
   type CommandResult,
   type GovernanceCommand,
+  type PreinitializedCliFlow,
   withInvocation,
 } from './invocation';
 import { enableCliCompileCache } from './load-actions';
@@ -21,9 +22,16 @@ export function executeGovernance(
   signal: AbortSignal,
   isStructured = false,
   flowRenderer?: FlowRenderer,
+  preinitializedFlow?: PreinitializedCliFlow,
 ): Promise<CommandResult> {
   const result: CommandResult = { passed: true, issueCount: 0, issues: [] };
-  const invocation = { config, result, structured: isStructured, flowRenderer };
+  const invocation = {
+    config,
+    result,
+    structured: isStructured,
+    flowRenderer,
+    preinitializedFlow,
+  };
   return withRequestSignal(signal, () =>
     withInvocation(invocation, async () => {
       signal.throwIfAborted();

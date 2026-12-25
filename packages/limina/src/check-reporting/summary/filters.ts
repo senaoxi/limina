@@ -2,9 +2,10 @@ import {
   formatInventoryQueryCommand,
   type InventoryQueryContext,
 } from '../inventory-presentation';
-import type {
-  CheckIssueInventoryFilters,
-  CheckIssueSnapshot,
+import {
+  type CheckIssueInventoryFilters,
+  type CheckIssueSnapshot,
+  expandTaskFilterValues,
 } from '../snapshot';
 import { type CountEntry, createHumanIssueOverview } from './overview';
 
@@ -76,7 +77,9 @@ export function formatFilterDiagnostics(options: {
     const available = new Set(entries.map((entry) => entry.name));
     const command = formatInventoryQueryCommand(queryContext, { filterHelp });
     for (const value of selected) {
-      if (available.has(value)) continue;
+      const candidates =
+        filterHelp === 'task' ? expandTaskFilterValues([value]) : [value];
+      if (candidates.some((candidate) => available.has(candidate))) continue;
       diagnostics.push(
         filterHelp === 'rule'
           ? `  - Supported rule "${value}" is absent from the last snapshot.`

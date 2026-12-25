@@ -59,7 +59,12 @@ export async function closeCliFlow(
 
 export async function isRunCliFlowWithCleanup(
   flow: CliFlowBoundary,
-  messages: { aborted?: string; failed: string; passed: string },
+  messages: {
+    aborted?: string;
+    failed: string;
+    getOutroMessage?: (isPassed: boolean) => string | null | undefined;
+    passed: string;
+  },
   isExecute: () => Promise<boolean>,
 ): Promise<boolean> {
   let isPassed = false;
@@ -72,9 +77,8 @@ export async function isRunCliFlowWithCleanup(
   }
   const message = requestSignal()?.aborted
     ? (messages.aborted ?? messages.failed)
-    : isPassed
-      ? messages.passed
-      : messages.failed;
+    : (messages.getOutroMessage?.(isPassed) ??
+      (isPassed ? messages.passed : messages.failed));
   try {
     await closeCliFlow(flow, message);
   } catch (error) {
@@ -88,12 +92,14 @@ export function runCheckWithCliFlowCleanup(
   flow: CliFlowBoundary,
   command: string,
   isExecute: () => Promise<boolean>,
+  getOutroMessage?: (isPassed: boolean) => string | null | undefined,
 ): Promise<boolean> {
   return isRunCliFlowWithCleanup(
     flow,
     {
       aborted: `${command} aborted`,
       failed: `${command} failed`,
+      getOutroMessage,
       passed: `${command} passed`,
     },
     isExecute,

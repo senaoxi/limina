@@ -1,5 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { LiminaFlowReporter, LiminaFlowTreeNode } from '../flow';
 import type { FlowRenderer } from '../flow/reporter/types';
 import type {
   CheckerFlags,
@@ -9,11 +10,17 @@ import type {
   SourceFlags,
 } from './types';
 
+export interface PreinitializedCliFlow {
+  adopted: boolean;
+  flow: LiminaFlowReporter;
+  preplannedNodes?: ReadonlyMap<string, LiminaFlowTreeNode>;
+}
+
 export type GovernanceCommand =
   | { name: 'check'; flags: CheckFlags; pipeline?: string }
   | {
       name: 'checker';
-      action: 'build';
+      action: 'build' | 'check';
       configPath?: string;
       flags: CheckerFlags;
     }
@@ -38,6 +45,7 @@ interface Invocation {
   result: CommandResult;
   structured: boolean;
   flowRenderer?: FlowRenderer;
+  preinitializedFlow?: PreinitializedCliFlow;
 }
 const invocations = new AsyncLocalStorage<Invocation>();
 export function currentInvocation(): Invocation | undefined {

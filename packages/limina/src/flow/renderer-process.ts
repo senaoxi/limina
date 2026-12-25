@@ -1,10 +1,21 @@
+import {
+  isIntegerNumber,
+  parseIntegerPrefix,
+} from '../utils/validation/is-integer';
 import type {
   FlowRendererParentMessage,
   FlowRendererProcessMessage,
 } from './render-model';
 import { FlowTerminalRenderer } from './terminal-renderer';
 
-const renderer = new FlowTerminalRenderer();
+function readReservedTopRows(): number {
+  const raw = process.env.LIMINA_FLOW_RESERVED_TOP_ROWS;
+  if (raw === undefined) return 0;
+  const parsed = parseIntegerPrefix(raw);
+  return isIntegerNumber(parsed) && parsed > 0 ? parsed : 0;
+}
+
+const renderer = new FlowTerminalRenderer(readReservedTopRows());
 
 function send(message: FlowRendererParentMessage): void {
   if (typeof process.send === 'function') process.send(message);

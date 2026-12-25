@@ -13,24 +13,25 @@ The default check writes generated configs, internal declarations, and caches un
 
 ## Find a command by task
 
-| Goal                                           | Recommended command                        | Basis for choosing it                                                        |
-| ---------------------------------------------- | ------------------------------------------ | ---------------------------------------------------------------------------- |
-| Check your changes                             | `limina check`                             | Find missed files, disallowed imports, reference issues, and type errors     |
-| Read saved results                             | `limina check --issues`                    | Add `--task proof:check` to narrow the list to coverage findings             |
-| Run custom steps                               | `limina check <name>`                      | Uses the order in the named `pipelines` entry                                |
-| See whether a new file is checked              | `limina proof check`                       | Compare expected source files with actual checker coverage                   |
-| See whether a package can import a dependency  | `limina source check`                      | Inspect dependency declarations, path boundaries, and optional Knip findings |
-| Check dependency direction                     | `limina graph check`                       | Inspect workspace imports, references, package dependencies, and graph rules |
-| Send package dependencies to another tool      | `limina graph export`                      | Get JSON for source or artifact dependencies, or both                        |
-| Refresh checker configs separately             | `limina graph prepare`                     | Writes under `.limina`. Checks normally handle this for you                  |
-| Check types and generate internal declarations | `limina checker build [config]`            | Optionally select a managed source config or aggregator                      |
-| Check Astro or Svelte                          | `limina checker typecheck`                 | Shows `disabled` when no project qualifies                                   |
-| Emit files for consumers                       | `limina build <config>`                    | Builds projects with `liminaOptions.outputs`                                 |
-| Use your own build config directly             | `limina build <config> --raw --preset tsc` | Uses the specified compiler and original `tsconfig`                          |
-| Inspect package entries and types              | `limina package check`                     | Build the outputs in `package.entries` first                                 |
-| Check packed contents before release           | `limina release check`                     | Check required files, dependency ranges, and applicable registry baselines   |
-| Generate a starter config                      | `limina init`                              | Edits project files and clears `.limina`. Save records first                 |
-| Preview changes to existing `tsconfig` files   | `limina-migrate --dry-run --yes`           | Install the separate migration tool. Preview runs the config module          |
+| Goal                                            | Recommended command                        | Basis for choosing it                                                        |
+| ----------------------------------------------- | ------------------------------------------ | ---------------------------------------------------------------------------- |
+| Check your changes                              | `limina check`                             | Find missed files, disallowed imports, reference issues, and type errors     |
+| Read saved results                              | `limina check --issues`                    | Add `--task proof:check` to narrow the list to coverage findings             |
+| Run custom steps                                | `limina check <name>`                      | Uses the order in the named `pipelines` entry                                |
+| See whether a new file is checked               | `limina proof check`                       | Compare expected source files with actual checker coverage                   |
+| See whether a package can import a dependency   | `limina source check`                      | Inspect dependency declarations, path boundaries, and optional Knip findings |
+| Check dependency direction                      | `limina graph check`                       | Inspect workspace imports, references, package dependencies, and graph rules |
+| Send package dependencies to another tool       | `limina graph export`                      | Get JSON for source or artifact dependencies, or both                        |
+| Refresh checker configs separately              | `limina graph prepare`                     | Writes under `.limina`. Checks normally handle this for you                  |
+| Run declaration builds and framework typechecks | `limina checker check`                     | Runs `checker:build` followed by `checker:typecheck`                         |
+| Check types and generate internal declarations  | `limina checker build [config]`            | Optionally select a managed source config or aggregator                      |
+| Check Astro or Svelte                           | `limina checker typecheck`                 | Shows `disabled` when no project qualifies                                   |
+| Emit files for consumers                        | `limina build <config>`                    | Builds projects with `liminaOptions.outputs`                                 |
+| Use your own build config directly              | `limina build <config> --raw --preset tsc` | Uses the specified compiler and original `tsconfig`                          |
+| Inspect package entries and types               | `limina package check`                     | Build the outputs in `package.entries` first                                 |
+| Check packed contents before release            | `limina release check`                     | Check required files, dependency ranges, and applicable registry baselines   |
+| Generate a starter config                       | `limina init`                              | Edits project files and clears `.limina`. Save records first                 |
+| Preview changes to existing `tsconfig` files    | `limina-migrate --dry-run --yes`           | Install the separate migration tool. Preview runs the config module          |
 
 ## Command Entry and Global Options
 
@@ -174,7 +175,7 @@ pnpm exec limina check --package @scope/pkg
 
 The default run schedules `graph:check`, `source:check`, `proof:check`, `checker:build`, and `checker:typecheck`. Omitting `graph`, `source`, or `proof` keeps the corresponding base checks active. `source.knip` controls only the extra unused-code analysis. Package and release checks run separately.
 
-**Find the failed row first.** `Preparation` lists shared work such as reading the workspace and generating configs. If that fails, checks that need it show `blocked`. `Checks` lists the results. A `disabled` state for `checker:typecheck` is normal without Astro or Svelte targets. With caching enabled, `Finalize` also shows the step that saves the analysis cache.
+**Find the failed row first.** `Preparation` lists shared work such as reading the workspace and generating configs (when a workspace daemon handles healthy preparation and cache publication, non-verbose summaries omit healthy `Preparation` and `Finalize` sections and show them again on failure or with `--verbose`). If preparation fails, checks that need it show `blocked`. `Checks` lists the results, grouping paired `checker:build` and `checker:typecheck` runs under `checker check`. Use `--task checker:check` with `--issues` to query findings from both checker tasks. With caching enabled in local or verbose runs, `Finalize` also shows the step that saves the analysis cache.
 
 Default checks can run concurrently once ready, so adding the rows can overstate the elapsed time. Use `--verbose` to expand timings for preparation, reuse, and checker commands. `<1ms` means less than one millisecond. `outside reported phases` accounts for time beyond the listed phases.
 
@@ -356,6 +357,17 @@ In managed `build --watch` and `checker build --watch`, the checker handles ordi
 After a successful non-watch managed build, Limina supplements TypeScript emit by copying local declaration inputs (`.d.ts`, `.d.cts`, `.d.mts`) that are under the configured output `rootDir` into `outDir` with the same relative path. Declaration inputs outside `rootDir` or from dependencies are not copied; move them under `rootDir`, widen `liminaOptions.outputs.rootDir`, or add an explicit copy step when needed.
 
 `--raw` directly runs `tsc`, `tsgo`, or `vue-tsc` against a user-maintained `tsconfig`. Raw mode requires `--preset`, does not prepare the generated graph, does not read `liminaOptions.outputs`, does not use Limina-inferred references, and rejects generated configs under `.limina`.
+
+### limina checker check
+
+`checker check` runs `checker:build` globally and, if it passes, runs `checker:typecheck` for any applicable Astro or Svelte targets.
+
+```sh
+pnpm exec limina checker check
+pnpm exec limina checker check --verbose
+```
+
+This command accepts no config path, `--preset`, or `--watch`. Use `limina checker build <config> --watch` to watch a single config.
 
 ### limina checker build [config]
 

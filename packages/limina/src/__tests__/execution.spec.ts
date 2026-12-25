@@ -35,6 +35,10 @@ import {
 } from '../execution/executor';
 import { sortCollectedIssues } from '../execution/issues';
 import { runPool } from '../execution/pool';
+import {
+  createInteractiveLivePhaseTracker,
+  createTaskProgressReporter,
+} from '../execution/progress';
 import { ResourceLockSet, type ResourceRequest } from '../execution/resources';
 import { createCheckRunRecorder } from '../execution/run-recorder';
 import { transitionTask } from '../execution/state-store';
@@ -1795,5 +1799,75 @@ describe('execution task lifecycle guard', () => {
         }),
       ).toThrow(/Invalid execution task transition/u);
     }
+  });
+
+  it('streams interactive live governance phases with fallback reset and keeps non-TTY buffered', async () => {
+    const interactiveChunks: string[] = [];
+    const interactiveFlow = new LiminaFlowReporter({
+      env: {},
+      forceTty: true,
+      stdout: {
+        columns: 120,
+        isTTY: true,
+        write: (message: string | Uint8Array) => {
+          interactiveChunks.push(
+            message instanceof Uint8Array
+              ? Buffer.from(message).toString()
+              : message,
+          );
+          return true;
+        },
+      },
+    });
+    const node = interactiveFlow.tree('source check', {
+      collapseChildrenOnPass: true,
+    });
+    node.start();
+    const progress = createTaskProgressReporter(node);
+    const live = createInteractiveLivePhaseTracker(progress, [
+      'prepare source check inputs',
+      'source graph routes',
+      'knip source usage',
+    ]);
+    expect(live).toBeDefined();
+
+    live!.start('prepare source check inputs');
+    live!.finish('prepare source check inputs', true, 12);
+    live!.start('knip source usage');
+    expect(interactiveChunks.join('')).toContain('knip source usage');
+
+    // Simulating daemon fallback clears partial children so local execution re-plans cleanly.
+    live!.reset();
+    const fallbackItems = createCheckItemAccumulator(
+      () => 0,
+      () => 0,
+      { plannedItems: ['source graph routes'], progress },
+    );
+    await fallbackItems.observe('prepare proof inputs', () =>
+      Promise.resolve(),
+    );
+    const afterReset = interactiveChunks.at(-1) ?? '';
+    expect(afterReset).toContain('prepare proof inputs');
+    expect(afterReset).not.toContain('knip source usage');
+
+    const nonTtyChunks: string[] = [];
+    const nonTtyFlow = new LiminaFlowReporter({
+      env: { CI: 'true' },
+      forceTty: false,
+      output: {
+        write: (message) => {
+          nonTtyChunks.push(message);
+        },
+      },
+      stdout: { isTTY: false },
+    });
+    const nonTtyNode = nonTtyFlow.tree('source check');
+    expect(
+      createInteractiveLivePhaseTracker(
+        createTaskProgressReporter(nonTtyNode),
+        ['source graph routes'],
+      ),
+    ).toBeUndefined();
+    expect(nonTtyChunks).toEqual([]);
   });
 });

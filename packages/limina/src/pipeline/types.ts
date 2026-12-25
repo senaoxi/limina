@@ -1,4 +1,4 @@
-import type { PipelineStep } from '#config/runner';
+import type { ExecutableBuiltinTaskName, PipelineStep } from '#config/runner';
 import type { AnalysisProviderSet } from '#core';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import type {
@@ -18,7 +18,7 @@ import type {
   LiminaCheckRunTaskStats,
 } from '../execution/run-recorder';
 import type { ExecutionPlan } from '../execution/tasks';
-import type { LiminaFlowReporter } from '../flow';
+import type { LiminaFlowReporter, LiminaFlowTreeNode } from '../flow';
 import type { LiminaPreflightManager } from '../preflight';
 import type {
   SourceCheckIssue,
@@ -34,6 +34,7 @@ export interface RunPipelineOptions {
   checkRunRecorder?: CheckRunRecorder;
   checkIssueReport?: CheckIssueReportOptions;
   commandProcess?: CommandProcessDependencies;
+  daemonBacked?: boolean;
   providers?: AnalysisProviderSet;
   cwd?: string;
   enforceReferencePolicy?: boolean;
@@ -41,11 +42,13 @@ export interface RunPipelineOptions {
   generatedGraphProvider?: () => Promise<GeneratedTsconfigGraphResult>;
   packageNames?: readonly string[];
   preflight?: LiminaPreflightManager;
+  preplannedFlowNodes?: ReadonlyMap<string, LiminaFlowTreeNode>;
   resolveKnipCliPath?: () => string;
   progress?: TaskProgressReporter;
   sourceIssueReport?: SourceIssueReportOptions;
   executionPlan?: ExecutionPlan;
   snapshotWriters?: RunExecutionPlanOptions['snapshotWriters'];
+  verbose?: boolean;
 }
 
 export interface CommandProcessDependencies {
@@ -67,6 +70,15 @@ export interface CommandProcessDependencies {
 }
 
 export type NormalizedPipelineStep = Exclude<PipelineStep, string>;
+
+export type ExecutablePipelineStep =
+  | Extract<NormalizedPipelineStep, { type: 'command' }>
+  | {
+      flowGroup?: { id: string; label: string };
+      name: ExecutableBuiltinTaskName;
+      requiresPreviousSuccess?: boolean;
+      type: 'task';
+    };
 
 export interface BuiltinTaskResult {
   disabled?: boolean;

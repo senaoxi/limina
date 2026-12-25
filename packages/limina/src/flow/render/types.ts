@@ -38,8 +38,21 @@ export type FlowRenderHistoryEntry =
   | FlowRenderStaticLine
   | FlowRenderTree;
 
+export type FlowFooterPhase =
+  | 'finalizing'
+  | 'preparing'
+  | 'running'
+  | 'syncing';
+
+export interface FlowLiveFooter {
+  command: string;
+  detail?: string;
+  phase: FlowFooterPhase;
+}
+
 export interface FlowRenderTreeNode {
   children: FlowRenderTreeNode[];
+  collapseChildrenOnPass?: boolean;
   depth: number;
   elapsedTimeMs?: number;
   message: string;
@@ -49,6 +62,7 @@ export interface FlowRenderTreeNode {
 export interface FlowRenderSnapshot {
   compactMode?: 'check-flow';
   entries: FlowRenderHistoryEntry[];
+  liveFooter?: FlowLiveFooter;
   outroMessage?: string;
   terminalDimensions?: FlowTerminalDimensions;
   treeRoots: FlowRenderTreeNode[];

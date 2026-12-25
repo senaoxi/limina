@@ -92,6 +92,7 @@ Define each external command's `command`, `args`, `cwd`, and `env` in configurat
 A string step can be a built-in Limina task:
 
 - `checker:build`
+- `checker:check`
 - `checker:typecheck`
 - `graph:prepare`
 - `graph:check`
@@ -101,6 +102,8 @@ A string step can be a built-in Limina task:
 - `source:check`
 
 It can also be a simple external command. Simple commands are split on whitespace; use object form when arguments contain spaces, or when the step needs `cwd` or environment variables.
+
+`checker:check` expands into `checker:build` followed by `checker:typecheck` (with framework typechecking waiting for a successful build when targets apply) and renders them together as one `checker check` group in interactive output and human check summaries.
 
 `graph:prepare` validates inputs and generates graph files, but does not run the full graph check or a compiler. A check-only workflow can use `graph:check`, which calculates the graph in memory without generating checker configs. Checker tasks receive the necessary preparation automatically.
 
@@ -128,7 +131,7 @@ Object form declares an external command explicitly:
 
 ## Object task step
 
-- **Type:** `{ type: 'task'; name: BuiltinTaskName }` where `BuiltinTaskName` is `'graph:prepare' | 'graph:check' | 'source:check' | 'proof:check' | 'checker:build' | 'checker:typecheck' | 'package:check' | 'release:check'`
+- **Type:** `{ type: 'task'; name: BuiltinTaskName }` where `BuiltinTaskName` is `'graph:prepare' | 'graph:check' | 'source:check' | 'proof:check' | 'checker:build' | 'checker:typecheck' | 'checker:check' | 'package:check' | 'release:check'`
 
 Built-in tasks can also be written explicitly:
 

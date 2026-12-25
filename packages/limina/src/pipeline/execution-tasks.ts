@@ -33,7 +33,7 @@ import { getBuiltinTaskResources } from './resources';
 import { getPipelineStepLabel } from './steps';
 import type {
   BuiltinTaskResult,
-  NormalizedPipelineStep,
+  ExecutablePipelineStep,
   RunPipelineOptions,
 } from './types';
 
@@ -59,11 +59,14 @@ export function createBuiltinExecutionTask(options: {
   generation: number;
   id: TaskId;
   pipelineOptions: RunPipelineOptions;
-  step: Extract<NormalizedPipelineStep, { type: 'task' }>;
+  step: Extract<ExecutablePipelineStep, { type: 'task' }>;
 }): ExecutionTask {
   const shouldPinProviders = pinnedProviderTasks.has(options.step.name);
   return {
     failPolicy: 'continue',
+    ...(options.step.flowGroup !== undefined && {
+      flowGroup: options.step.flowGroup,
+    }),
     generation: options.generation,
     id: options.id,
     issueTask: options.step.name,
@@ -105,7 +108,7 @@ export function createCommandExecutionTask(options: {
   generation: number;
   id: TaskId;
   pipelineOptions: RunPipelineOptions;
-  step: Extract<NormalizedPipelineStep, { type: 'command' }>;
+  step: Extract<ExecutablePipelineStep, { type: 'command' }>;
 }): ExecutionTask {
   return {
     failPolicy: 'stop-pipeline',

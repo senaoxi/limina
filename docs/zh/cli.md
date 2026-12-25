@@ -13,24 +13,25 @@ pnpm exec limina check --issues --verbose
 
 ## 按用途查命令
 
-| 目标                                 | 推荐命令                                   | 判断依据                                   |
-| ------------------------------------ | ------------------------------------------ | ------------------------------------------ |
-| 检查改动                             | `limina check`                             | 查找遗漏文件、违规导入、项目引用和类型错误 |
-| 只读上次检查的问题                   | `limina check --issues`                    | 加 `--task proof:check` 可筛选覆盖问题     |
-| 运行自定义步骤                       | `limina check <name>`                      | 名字来自 `pipelines`，按配置顺序执行       |
-| 新文件是否纳入检查                   | `limina proof check`                       | 对照源码范围与检查器实际覆盖的文件         |
-| 这个包能否导入某个依赖               | `limina source check`                      | 看包清单、路径边界及可选的 Knip 分析       |
-| 项目间的依赖方向是否合规             | `limina graph check`                       | 查工作区导入、项目引用、包依赖和图规则     |
-| 把包依赖交给外部工具                 | `limina graph export`                      | 输出 JSON，可以区分源码和产物依赖          |
-| 单独刷新检查器配置                   | `limina graph prepare`                     | 写入 `.limina`，通常由检查命令自动完成     |
-| 检查类型并生成内部声明               | `limina checker build [config]`            | 可指定受管的源码配置或聚合配置             |
-| 检查 Astro 或 Svelte                 | `limina checker typecheck`                 | 没有适用项目时显示 `disabled`              |
-| 给使用者生成文件                     | `limina build <config>`                    | 构建已配置 `liminaOptions.outputs` 的项目  |
-| 直接用自己维护的构建配置             | `limina build <config> --raw --preset tsc` | 使用指定的编译器和原始 `tsconfig`          |
-| 查看构建后的包能否正确提供类型和入口 | `limina package check`                     | 先构建 `package.entries` 指定的输出        |
-| 发布前检查打包内容                   | `limina release check`                     | 检查必需文件、依赖范围及适用的线上基线     |
-| 生成基础配置                         | `limina init`                              | 会修改项目文件并清理 `.limina`，先保存记录 |
-| 预览已有 `tsconfig` 需要的调整       | `limina-migrate --dry-run --yes`           | 需要单独安装迁移工具，预览会执行配置模块   |
+| 目标                                 | 推荐命令                                   | 判断依据                                               |
+| ------------------------------------ | ------------------------------------------ | ------------------------------------------------------ |
+| 检查改动                             | `limina check`                             | 查找遗漏文件、违规导入、项目引用和类型错误             |
+| 只读上次检查的问题                   | `limina check --issues`                    | 加 `--task proof:check` 可筛选覆盖问题                 |
+| 运行自定义步骤                       | `limina check <name>`                      | 名字来自 `pipelines`，按配置顺序执行                   |
+| 新文件是否纳入检查                   | `limina proof check`                       | 对照源码范围与检查器实际覆盖的文件                     |
+| 这个包能否导入某个依赖               | `limina source check`                      | 看包清单、路径边界及可选的 Knip 分析                   |
+| 项目间的依赖方向是否合规             | `limina graph check`                       | 查工作区导入、项目引用、包依赖和图规则                 |
+| 把包依赖交给外部工具                 | `limina graph export`                      | 输出 JSON，可以区分源码和产物依赖                      |
+| 单独刷新检查器配置                   | `limina graph prepare`                     | 写入 `.limina`，通常由检查命令自动完成                 |
+| 连续执行声明构建与框架类型检查       | `limina checker check`                     | 先运行 `checker:build`，通过后运行 `checker:typecheck` |
+| 检查类型并生成内部声明               | `limina checker build [config]`            | 可指定受管的源码配置或聚合配置                         |
+| 检查 Astro 或 Svelte                 | `limina checker typecheck`                 | 没有适用项目时显示 `disabled`                          |
+| 给使用者生成文件                     | `limina build <config>`                    | 构建已配置 `liminaOptions.outputs` 的项目              |
+| 直接用自己维护的构建配置             | `limina build <config> --raw --preset tsc` | 使用指定的编译器和原始 `tsconfig`                      |
+| 查看构建后的包能否正确提供类型和入口 | `limina package check`                     | 先构建 `package.entries` 指定的输出                    |
+| 发布前检查打包内容                   | `limina release check`                     | 检查必需文件、依赖范围及适用的线上基线                 |
+| 生成基础配置                         | `limina init`                              | 会修改项目文件并清理 `.limina`，先保存记录             |
+| 预览已有 `tsconfig` 需要的调整       | `limina-migrate --dry-run --yes`           | 需要单独安装迁移工具，预览会执行配置模块               |
 
 ## 命令入口与全局选项
 
@@ -174,7 +175,7 @@ pnpm exec limina check --package @scope/pkg
 
 默认检查会安排 `graph:check`、`source:check`、`proof:check`、`checker:build` 和 `checker:typecheck`。省略 `graph`、`source` 或 `proof` 仍然会执行对应的基础检查。`source.knip` 只控制额外的未使用代码分析。包检查和发布检查需要另行运行。
 
-**读报告时先找失败的那一行。** `Preparation` 列出各任务共用的工作，例如读取工作区和生成配置。这里失败时，依赖它的检查会显示 `blocked`。`Checks` 列出各项检查的结果。如果项目没有 Astro 或 Svelte，`checker:typecheck` 显示 `disabled` 是正常的。启用缓存时还可以在 `Finalize` 看到保存分析缓存的步骤。
+**读报告时先找失败的那一行。** `Preparation` 列出各任务共用的工作，例如读取工作区和生成配置（由工作区 Daemon 承接且准备与缓存发布均健康时，非 `--verbose` 摘要会收敛健康的 `Preparation` 与 `Finalize` 分区，出错或传入 `--verbose` 时完整展示）。准备失败时，依赖它的检查会显示 `blocked`。`Checks` 列出各项检查的结果，并将成对运行的 `checker:build` 与 `checker:typecheck` 合并显示为 `checker check`。配合 `--issues` 查询时，可使用 `--task checker:check` 同时筛选两项检查器任务的问题。在本地运行或 `--verbose` 模式下启用缓存时，还可以在 `Finalize` 看到保存分析缓存的步骤。
 
 默认检查准备好后可以并行执行，所以不能把每行耗时相加当成总时间。`--verbose` 可以展开准备、复用已有结果和运行检查器的耗时。`<1ms` 表示不到一毫秒，`outside reported phases` 是没有归入已列阶段的时间。
 
@@ -356,6 +357,17 @@ pnpm exec limina build packages/app/tsconfig.raw.json --raw --preset vue-tsc
 托管构建在非 `watch` 模式成功后，还会补充 TypeScript 输出：把输出 `rootDir` 内的本地声明输入（`.d.ts`、`.d.cts`、`.d.mts`）按相对路径复制到 `outDir`。位于 `rootDir` 外或依赖包中的声明不会被复制；需要时把声明移入 `rootDir`、扩大 `liminaOptions.outputs.rootDir`，或添加显式复制步骤。
 
 `--raw` 用于直接运行 `tsc`、`tsgo` 或 `vue-tsc` 构建用户维护的 `tsconfig`。原始模式必须传 `--preset`，不会准备生成图，不读取 `liminaOptions.outputs`，不使用 Limina 推断引用，并拒绝 `.limina` 下的生成配置。
+
+### `limina checker check`
+
+`checker check` 先全局执行 `checker:build`，通过后继续对适用的 Astro 或 Svelte 目标执行 `checker:typecheck`。
+
+```sh
+pnpm exec limina checker check
+pnpm exec limina checker check --verbose
+```
+
+这条命令不接受配置路径、`--preset` 或 `--watch`。需要监听单个配置时请使用 `limina checker build <config> --watch`。
 
 ### `limina checker build [config]`
 

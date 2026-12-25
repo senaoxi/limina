@@ -697,10 +697,11 @@ describe('LiminaFlowReporter', () => {
         '◆      source check (9.31s)\n',
         '◆      proof check (5.78s)\n',
         '◆      checker build (14.01s)\n',
-        '│  ...\n',
+        '◆      checker typecheck (1ms)\n',
         '└  limina check passed\n',
       ],
       excludes: [
+        '│  ...',
         'source graph routes',
         'project routes and configs',
         'framework checker entries',
@@ -719,10 +720,9 @@ describe('LiminaFlowReporter', () => {
         '◆    default check (8.87s)\n',
         '◆      graph check (3.87s)\n',
         '◆      source check (8.84s)\n',
-        '│  ...\n',
         '└  limina check passed\n',
       ],
-      excludes: ['source graph routes'],
+      excludes: ['│  ...', 'source graph routes'],
     });
   });
 
@@ -763,10 +763,11 @@ describe('LiminaFlowReporter', () => {
         '◆      source check (8.65s)\n',
         '◆      proof check (4.28s)\n',
         '◆      checker build (2.62s)\n',
-        '│  ...\n',
+        '◆      checker typecheck (1ms)\n',
         '└  limina check passed\n',
       ],
       excludes: [
+        '│  ...',
         'source graph routes',
         'project references',
         'reference completeness',
@@ -775,7 +776,7 @@ describe('LiminaFlowReporter', () => {
     });
   });
 
-  it('marks height-clipped check-flow tree frames as omitted', async () => {
+  it('marks height-clipped check-flow tree frames with semantic hidden task counts', async () => {
     const { chunks, flow } = createInlineReporter('check', {
       columns: 160,
       isTTY: true,
@@ -826,7 +827,7 @@ describe('LiminaFlowReporter', () => {
         '┌  limina check\n',
         '◆    default check (9.77s)\n',
         '◆      graph check (4.58s total)\n',
-        '│  ...\n',
+        '│  ... +4 tasks hidden (4 passed)\n',
         '└  limina check passed\n',
       ],
       excludes: ['checker typecheck'],
@@ -1029,6 +1030,7 @@ describe('LiminaFlowReporter', () => {
     flow.intro('limina check');
     const root = flow.tree('default check');
     const graph = root.child('graph check');
+    const source = root.child('source check');
     const [routes, references, completeness] = graph.children([
       'source graph routes',
       'project references',
@@ -1042,6 +1044,8 @@ describe('LiminaFlowReporter', () => {
     references.pass(undefined, { elapsedTimeMs: 12 });
     completeness.pass(undefined, { elapsedTimeMs: 0 });
     graph.fail(undefined, { elapsedTimeMs: 200 });
+    source.start();
+    source.pass(undefined, { elapsedTimeMs: 20 });
     root.fail(undefined, { elapsedTimeMs: 220 });
 
     const output = chunks.join('');
@@ -1050,10 +1054,49 @@ describe('LiminaFlowReporter', () => {
       contains: [
         '┌  limina check\n',
         '✕    default check (220ms total)\n',
-        '│  ...\n',
+        '│  ... +2 items hidden\n',
       ],
       excludes: ['project references'],
     });
+  });
+
+  it('auto-collapses passed top-level check children while keeping running and failed children visible', async () => {
+    const { chunks, flow } = createInlineReporter('check', {
+      columns: 100,
+      isTTY: true,
+      rows: 24,
+    });
+
+    flow.intro('limina check');
+    const graph = flow.tree('graph check');
+    const source = flow.tree('source check');
+    const graphRoute = graph.child('source graph routes');
+    const knip = source.child('knip source usage');
+
+    graph.start();
+    graphRoute.start();
+    expect(await getLastRenderedFrame(chunks.join(''), 100, 24)).toContain(
+      'source graph routes',
+    );
+    graphRoute.pass(undefined, { elapsedTimeMs: 12 });
+    graph.pass(undefined, { elapsedTimeMs: 25 });
+
+    source.start();
+    knip.start();
+    const midFrame = await getLastRenderedFrame(chunks.join(''), 100, 24);
+    expect(midFrame).toContain('◆    graph check (25ms total)');
+    expect(midFrame).not.toContain('source graph routes');
+    expect(midFrame).toContain('knip source usage');
+
+    knip.fail(undefined, { elapsedTimeMs: 40 });
+    source.fail(undefined, { elapsedTimeMs: 55 });
+    flow.outro('limina check failed');
+    const finalFrame = await getLastRenderedFrame(chunks.join(''), 100, 24);
+    expect(finalFrame).toContain('◆    graph check (25ms total)');
+    expect(finalFrame).not.toContain('source graph routes');
+    expect(finalFrame).toContain('✕    source check (55ms total)');
+    expect(finalFrame).toContain('✕      knip source usage (40ms)');
+    expect(finalFrame).not.toContain('│  ...');
   });
 
   it('renders tree nodes with running and completed states', () => {
