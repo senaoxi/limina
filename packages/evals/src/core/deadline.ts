@@ -36,10 +36,13 @@ export class GradingDeadline {
       const result = await Promise.race([
         operation(),
         new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(
-            () => reject(new GradingDeadlineExceeded()),
-            remaining,
-          );
+          const expire = () => {
+            // A rounded timer can fire before the monotonic budget expires.
+            const pending = this.remaining();
+            if (pending > 0) timer = setTimeout(expire, pending);
+            else reject(new GradingDeadlineExceeded());
+          };
+          timer = setTimeout(expire, remaining);
         }),
       ]);
       this.timeout(1);
