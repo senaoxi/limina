@@ -27,7 +27,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import path from 'pathe';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   AnalysisObserver,
   runWithProfile,
@@ -82,6 +82,17 @@ const execFileAsync = promisify(execFile);
 const packageRoot = fileURLToPath(new URL('../../', import.meta.url));
 
 const cleanups: (() => void)[] = [];
+
+beforeEach(() => {
+  // These governance tests supply journal events explicitly or exercise
+  // independent input revalidation without delivery. Keep the production
+  // watch plans and directory identities, but isolate native subscription
+  // callbacks and teardown. daemon-watch and daemon integration exercise
+  // actual native delivery separately.
+  vi.spyOn(watcherBackend, 'loadWatcherBackend').mockResolvedValue({
+    subscribe: async () => ({ unsubscribe: async () => {} }),
+  });
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -2536,14 +2547,6 @@ export default {
     });
 
     it('evaluates source:check via manifest, batched project facts, and Knip plan without prepare/openFacts while sharing derived-reference-graph', async () => {
-      // All edits in this fixture are journaled explicitly, including removal
-      // of a watched directory and replacement with a file. Native lost-tree
-      // callbacks bypass recordChange and may arrive after command admission;
-      // those correctly abort a real command but must not race this test's
-      // injected event order. Preserve production directory identity checks.
-      vi.spyOn(watcherBackend, 'loadWatcherBackend').mockResolvedValue({
-        subscribe: async () => ({ unsubscribe: async () => {} }),
-      });
       const workspace = createWorkspace({
         'limina.config.mjs': 'export default {};\n',
         'package.json': JSON.stringify({
