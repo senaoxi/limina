@@ -101,6 +101,15 @@ export class RegionWatches {
     return this.#committed === regions;
   }
 
+  // On Windows, @parcel/watcher 2.6.0's WindowsBackend::unsubscribe destroys
+  // Subscription while a ReadDirectoryChangesW completion APC can still be
+  // pending (parcel-bundler/watcher#262). Detach committed reuse on non-forced
+  // config resets so unchanged roots can be re-adopted via find() without
+  // unsubscribing, while retain() still releases changed or discarded trees.
+  detachForRebind(): void {
+    this.#committed = undefined;
+  }
+
   retain(required?: WatchBindings): boolean {
     // Region topology and exact inputs have independent lifetimes. For an
     // unchanged plan, only reconcile the small set of external masks.

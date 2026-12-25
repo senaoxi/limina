@@ -3751,7 +3751,9 @@ export class DaemonComputeService {
     if (isReset) {
       this.#command?.issued.clear();
       this.#command?.pending.clear();
-      this.#session.resetForConfigChange();
+      this.#session.resetForConfigChange({
+        isForced: Boolean(request.analysis?.force),
+      });
       this.#configResets++;
     }
     // The synchronous reset records a synthetic unknown change. Reject

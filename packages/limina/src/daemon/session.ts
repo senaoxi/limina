@@ -240,9 +240,13 @@ export class WorkspaceSession {
     throw this.#failure;
   }
 
-  #clear(): void {
+  #clear(shouldPreserveWatches = false): void {
     // Forced rebinds must also refresh Parcel's native directory inventory.
-    this.#watches.close();
+    // On Windows, healthy non-forced config resets keep live handles parked
+    // until the next bind's retain() re-adopts unchanged roots or drops stale
+    // ones, avoiding unnecessary @parcel/watcher 2.6.0 unsubscribe teardown.
+    if (shouldPreserveWatches) this.#watches.detachForRebind();
+    else this.#watches.close();
     for (const timer of this.#missing.values()) clearTimeout(timer);
     this.#missing.clear();
     this.#draft = undefined;
@@ -647,9 +651,13 @@ export class WorkspaceSession {
     );
   }
 
-  resetForConfigChange(): void {
+  resetForConfigChange(options?: { readonly isForced?: boolean }): void {
     if (this.#closed) return;
-    this.#clear();
+    const shouldPreserveWatches =
+      options?.isForced === false &&
+      process.platform === 'win32' &&
+      !this.isDegraded;
+    this.#clear(shouldPreserveWatches);
     this.changes.record(undefined, 'unknown');
   }
 
