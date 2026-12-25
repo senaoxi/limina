@@ -4,8 +4,7 @@ import type {
   EventType,
   SubscribeCallback,
 } from '@parcel/watcher';
-import fs, {
-  type FSWatcher,
+import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -1404,125 +1403,129 @@ it('accepts equivalent canonical workspace root spellings and rejects foreign ro
   ).rejects.toThrow('Invalid workspace root for daemon bind request.');
 });
 
-it('filters and releases recursive fs.watch subscriptions safely on Windows', async () => {
-  const { loadWatcherBackend } = await vi.importActual<
-    typeof import('../daemon/watcher-backend')
-  >('../daemon/watcher-backend');
-  const { file, project, root } = await fixture((at) => {
-    mkdirSync(at('project', 'dist[beta]'), { recursive: true });
-    mkdirSync(at('project', 'distb'), { recursive: true });
-    writeFileSync(at('project', 'distb', 'keep.ts'), 'export {};');
-    writeFileSync(at('knip.json'), '{}');
-  });
+it('reuses unchanged subscriptions across non-forced config resets on Windows and retires changed or forced ones', async () => {
   const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
   Object.defineProperty(process, 'platform', {
     configurable: true,
     value: 'win32',
   });
-  const listeners: {
-    listener: (eventType: 'change' | 'rename', filename: string | null) => void;
-    watcher: {
-      close: ReturnType<typeof vi.fn>;
-      onError?: (error: Error) => void;
-    };
-  }[] = [];
-  const watchSpy = vi.spyOn(fs, 'watch').mockImplementation(((
-    _target,
-    _options,
-    listener,
-  ) => {
-    const fakeWatcher = {
-      close: vi.fn(),
-      on(event: string, handler: (error: Error) => void) {
-        if (event === 'error') fakeWatcher.onError = handler;
-        return fakeWatcher;
-      },
-      onError: undefined as ((error: Error) => void) | undefined,
-      ref: vi.fn(),
-      unref: vi.fn(),
-    };
-    listeners.push({
-      listener: listener as (
-        eventType: 'change' | 'rename',
-        filename: string | null,
-      ) => void,
-      watcher: fakeWatcher,
-    });
-    return fakeWatcher as unknown as FSWatcher;
-  }) as typeof fs.watch);
+  const unsubscribes: ReturnType<typeof vi.fn<() => Promise<void>>>[] = [];
+  const subscribeSpy = vi.fn(async () => {
+    const unsubscribe = vi.fn(async () => {});
+    unsubscribes.push(unsubscribe);
+    return { unsubscribe };
+  });
   try {
-    const windowsBackend = await loadWatcherBackend();
-    const regionEvents: {
-      error: Error | null;
-      paths: string[];
-      types: string[];
-    }[] = [];
-    const regionSub = await windowsBackend.subscribe(
-      project,
-      new Set(['dist[beta]']),
-      false,
-      (error, events) => {
-        regionEvents.push({
-          error,
-          paths: events.map((event) => toPortablePath(event.path)),
-          types: events.map((event) => event.type),
-        });
+    const { config, file, project, root, session, source } = await fixture(
+      (at) => {
+        writeFileSync(
+          at('project', 'tsconfig.json'),
+          JSON.stringify({
+            compilerOptions: { types: [], noEmit: true },
+            include: ['src'],
+          }),
+        );
+        writeFileSync(at('limina.config.ts'), 'export default {};');
       },
     );
-    expect(watchSpy).toHaveBeenCalledWith(
-      project,
-      { persistent: false, recursive: true },
-      expect.any(Function),
-    );
-    const region = listeners[0]!;
-    region.listener('change', 'DIST[BETA]\\ignored.ts');
-    region.listener('change', 'src\\node_modules\\pkg\\index.ts');
-    region.listener('change', 'src');
-    region.listener('change', 'distb\\keep.ts');
-    region.listener('rename', 'distb\\missing.ts');
-    expect(regionEvents).toEqual([
-      {
-        error: null,
-        paths: [file('project', 'distb', 'keep.ts')],
-        types: ['update'],
-      },
-      {
-        error: null,
-        paths: [file('project', 'distb', 'missing.ts')],
-        types: ['delete'],
-      },
-    ]);
-    await regionSub.unsubscribe();
-    await regionSub.unsubscribe();
-    expect(region.watcher.close).toHaveBeenCalledOnce();
-    region.listener('change', 'distb\\keep.ts');
-    expect(regionEvents).toHaveLength(2);
+    session.resetForConfigChange();
+    native.subscribe = subscribeSpy;
+    native.anchor = subscribeSpy;
 
-    const anchorEvents: { error: Error | null; paths: string[] }[] = [];
-    const anchorSub = await windowsBackend.subscribe(
-      root,
-      new Set(['knip.json']),
-      true,
-      (error, events) => {
-        anchorEvents.push({
-          error,
-          paths: events.map((event) => toPortablePath(event.path)),
-        });
-      },
+    const service = new DaemonComputeService({ root, session });
+    onTestFinished(() => service.close());
+    const signal = new AbortController().signal;
+    const check = (id: string) =>
+      service.requestGovernanceTask(
+        { ...coverageRule(id), profile: true },
+        signal,
+      );
+
+    await service.bindWorkspace(
+      { config: transferConfig(config)!, configHash: 'v1', rootDir: root },
+      signal,
     );
-    const anchor = listeners[1]!;
-    anchor.listener('change', 'other.json');
-    anchor.listener('change', 'project\\knip.json');
-    anchor.listener('change', 'KNIP.JSON');
-    anchor.listener('rename', null);
-    expect(anchorEvents).toEqual([
-      { error: null, paths: [file('KNIP.JSON')] },
-      { error: expect.any(Error), paths: [] },
-    ]);
-    expect(anchor.watcher.close).toHaveBeenCalledOnce();
-    await anchorSub.unsubscribe();
+    expect(await check('v1')).toMatchObject({ payload: { files: 1 } });
+    const initialSubscribes = subscribeSpy.mock.calls.length;
+    const initialRegion = stream(project);
+    expect(initialSubscribes).toBeGreaterThan(0);
+
+    // Non-forced configHash reset keeps healthy Windows handles parked and
+    // re-adopts unchanged roots without calling unsubscribe().
+    await service.bindWorkspace(
+      { config: transferConfig(config)!, configHash: 'v2', rootDir: root },
+      signal,
+    );
+    expect(
+      unsubscribes.every((unsubscribe) => unsubscribe.mock.calls.length === 0),
+    ).toBe(true);
+    const parkedVersion = session.changes.version;
+    emit(source, 'update', initialRegion);
+    emit(project, 'update', initialRegion);
+    expect(session.changes.version).toBe(parkedVersion);
+    expect(session.isDegraded).toBe(false);
+
+    expect(await check('v2')).toMatchObject({ payload: { files: 1 } });
+    expect(subscribeSpy).toHaveBeenCalledTimes(initialSubscribes);
+    expect(
+      unsubscribes.every((unsubscribe) => unsubscribe.mock.calls.length === 0),
+    ).toBe(true);
+    expect(stream(project)).toBe(initialRegion);
+
+    // Re-adopted stream continues delivering real edits after rebind.
+    const beforeEdit = session.changes.version;
+    writeFileSync(source, 'export const updated = 1;');
+    emit(source, 'update', initialRegion);
+    expect(session.changes.since(beforeEdit).files).toContain(source);
+
+    // Changing output ignores on a non-forced reset opens a new stream and
+    // retires the superseded one at commit.
+    writeFileSync(
+      file('project', 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: { types: [], noEmit: true },
+        include: ['src'],
+        liminaOptions: { outputs: { outDir: './dist' } },
+      }),
+    );
+    await service.bindWorkspace(
+      { config: transferConfig(config)!, configHash: 'v3', rootDir: root },
+      signal,
+    );
+    expect(await check('v3')).toMatchObject({ payload: { files: 1 } });
+    expect(subscribeSpy.mock.calls.length).toBeGreaterThan(initialSubscribes);
+    expect(
+      unsubscribes.some((unsubscribe) => unsubscribe.mock.calls.length === 1),
+    ).toBe(true);
+    const updatedRegion = stream(project);
+    expect(updatedRegion).not.toBe(initialRegion);
+
+    // A stream error arriving while parked drops only that parked handle and
+    // does not leave the next rebind degraded.
+    session.resetForConfigChange({ isForced: false });
+    updatedRegion(new Error('parked error'), []);
+    expect(session.isDegraded).toBe(false);
+    session.bindWorkspaceInputs(root, [config.configPath]);
+    await service.bindWorkspace(
+      { config: transferConfig(config)!, configHash: 'v4', rootDir: root },
+      signal,
+    );
+    expect(await check('v4')).toMatchObject({ payload: { files: 1 } });
+    expect(session.isDegraded).toBe(false);
+
+    // Forced rebind immediately unsubscribes all live handles.
+    const unsubscribesBeforeForce = unsubscribes.reduce(
+      (sum, unsubscribe) => sum + unsubscribe.mock.calls.length,
+      0,
+    );
+    session.resetForConfigChange({ isForced: true });
+    const unsubscribesAfterForce = unsubscribes.reduce(
+      (sum, unsubscribe) => sum + unsubscribe.mock.calls.length,
+      0,
+    );
+    expect(unsubscribesAfterForce).toBeGreaterThan(unsubscribesBeforeForce);
+    expect(streams.size).toBe(0);
   } finally {
-    watchSpy.mockRestore();
     if (originalPlatform)
       Object.defineProperty(process, 'platform', originalPlatform);
   }

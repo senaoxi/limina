@@ -187,11 +187,11 @@ Daemon 把完整图写入单个产物目录后，[准备快照](../../../package
 
 在 Linux 上，Parcel 按路径缓存 inotify 的目录清单。从精确输入切换到区域，或变更输出排除项时，先释放同路径的旧清单。Parcel 收到目录创建事件时会注册该目录。核对设备号和 inode 后即可复用，不能据此推断整棵移入目录的后代都有覆盖。接纳缺少注册证据的新后代时，重新订阅受影响的区域。普通请求无需重新扫描工作区。
 
-在 Windows 上，`@parcel/watcher` 2.6.0 的 `WindowsBackend::unsubscribe()` 会在非发起线程调用 `CancelIo` 并关闭目录句柄，随后在后台线程仍有未决的 `ReadDirectoryChangesW` 完成 APC 时立即释放 `Subscription` 及其 `OVERLAPPED` 缓冲区，在配置重置或关闭时触发原生释放后使用崩溃。因此[原生后端](../../../packages/limina/src/daemon/watcher-backend.ts)在 Windows 上改用 Node 递归 `fs.watch`——底层仍是同一单句柄 Win32 `ReadDirectoryChangesW` 原语，并由 libuv IOCP 安全完成取消与回收——保持相同的排除项与直接子项锚点过滤，不扩大监听范围。
+在 Windows 上，`@parcel/watcher` 2.6.0 的 `WindowsBackend::unsubscribe()` 会在非发起线程调用 `CancelIo` 并执行 `CloseHandle` 后立即销毁 `Subscription`（及其 `OVERLAPPED` 缓冲区），而后台线程上可能仍有未决的 `ReadDirectoryChangesW` 完成 APC（上游 `parcel-bundler/watcher#262`）。Limina 在 Windows 上继续统一使用 `@parcel/watcher` 且不保留 `fs.watch` 回退；为减少健康状态下的非强制配置重置触发 `unsubscribe()`，[会话重置](../../../packages/limina/src/daemon/session.ts)通过 `detachForRebind()` 清除目录覆盖并暂存活跃的 Windows [区域与锚点订阅](../../../packages/limina/src/daemon/region-watches.ts)，使下一次绑定可直接复用未变化的根目录订阅而不触发取消订阅，同时仍会释放发生变更、被丢弃、出错、强制重置（`--force`）或会话关闭时的订阅。这可以降低仅修改配置时触发 `#262` 的风险，但无法在必须取消订阅时从 JS 层根除上游原生缺陷。
 
 移走已跟踪的目录后，内核仍可能监听原 inode。发现[目录身份](../../../packages/limina/src/daemon/directory-watches.ts)丢失时，释放共用该 inotify 文件描述符的订阅并使基线失效，再恢复覆盖。Parcel 2.6.0 的删除事件只提供旧路径，无法区分文件和目录。将排除包中未登记身份的目录移入 `node_modules` 时，内核可能保留原监听。旧路径上的域外源码通知仍会被过滤。此类安装环境变化后，用 `limina check --force` 重建订阅。不要为每个域外删除事件重扫工作区。
 
-准备候选时复用身份和过滤条件相同的订阅。等待注册完成，核对新增目录的清单和物理身份，拒绝注册期间日志又有变化的候选。回滚时释放多余订阅，若旧订阅已无法恢复，则使基线失效。先停用回调，再关闭订阅，取消后才完成注册的订阅也要释放。强制重新绑定时刷新原生目录清单。只对已知丢失的激活根做退避重试。注册失败会阻止复用并给出恢复提示。在 macOS 与 Linux 上缺少 `@parcel/watcher` 平台二进制文件时，须修复安装并重启 Daemon，不在这些平台回退到 `fs.watch`，也不扩大监听范围。参见[生命周期回归用例](../../../packages/limina/src/__tests__/daemon-watch.spec.ts)。
+准备候选时复用身份和过滤条件相同的订阅。等待注册完成，核对新增目录的清单和物理身份，拒绝注册期间日志又有变化的候选。回滚时释放多余订阅，若旧订阅已无法恢复，则使基线失效。先停用回调，再关闭订阅，取消后才完成注册的订阅也要释放。强制重新绑定时刷新原生目录清单。只对已知丢失的激活根做退避重试。注册失败会阻止复用并给出恢复提示。缺少 `@parcel/watcher` 平台二进制文件时，须修复安装并重启 Daemon，绝不回退到 `fs.watch`，也不扩大监听范围。参见[生命周期回归用例](../../../packages/limina/src/__tests__/daemon-watch.spec.ts)。
 
 配置匹配、覆盖健康、相关变更处理完毕时，普通读取和默认检查结论可以复用最近一次完整分析。客户端不等迟到的通知。系统静默漏发时没有固定刷新期限，可用 `limina check --force` 重新发现输入。终端输出、退出码和发布的问题记录属于同一次运行。实际发生的 Checker 或写入失败仍计入结论。[执行输入校验](../../../packages/limina/src/core/build-graph/workspace-input.ts)用独立的读取器复核原始描述文件和所选输入的祖先。局部校验不能替其他目标或完整发布背书。新的成功回执、持久化缓存发布和受管写入各自保留输入校验。[常驻分析](../../../packages/limina/src/utils/resident-analysis.ts)不设固定字节上限。缓存条目本身不能授权监听或回填失效代次。
 

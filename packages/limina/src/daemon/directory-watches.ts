@@ -47,16 +47,29 @@ export class DirectoryWatches {
 
   constructor(events: WatchEvents) {
     this.#events = events;
-    this.#regions = new RegionWatches((root, file, type) => {
-      if (!isPathInsideDirectory(file, root)) return;
-      if (file === root) {
-        if (type === 'delete' || !this.isCurrent(root)) events.lost(root);
-        return;
-      }
-      const directory = normalizedParentDirectory(file);
-      if (!this.has(directory) && !this.has(file)) return;
-      events.change(directory, path.basename(file), type);
-    }, events.lost);
+    this.#regions = new RegionWatches(
+      (root, file, type) => {
+        if (!isPathInsideDirectory(file, root)) return;
+        if (file === root) {
+          if (!this.has(root)) {
+            if (type === 'delete') this.#regions.releaseSubtree(root);
+            return;
+          }
+          if (type === 'delete' || !this.isCurrent(root)) events.lost(root);
+          return;
+        }
+        const directory = normalizedParentDirectory(file);
+        if (!this.has(directory) && !this.has(file)) return;
+        events.change(directory, path.basename(file), type);
+      },
+      (root) => {
+        if (!this.has(root)) {
+          this.#regions.releaseSubtree(root);
+          return;
+        }
+        events.lost(root);
+      },
+    );
   }
 
   async open(
@@ -165,6 +178,11 @@ export class DirectoryWatches {
     for (const directory of this.#live.keys()) {
       if (!required.has(directory)) this.release(directory);
     }
+  }
+
+  detachForRebind(): void {
+    this.#regions.detachForRebind();
+    this.#live.clear();
   }
 
   close(): void {
