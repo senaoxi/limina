@@ -39,6 +39,7 @@ export interface KnipSourceAnalysisGroup {
 export type KnipSourceIssueType = 'dependencies' | 'files';
 
 export interface KnipCliInvocation {
+  cacheLocation?: string;
   coverageReporter?: string;
   configPath: string;
   include: KnipSourceIssueType[];
@@ -64,6 +65,7 @@ export interface KnipConfig extends KnipWorkspaceConfig {
 }
 
 export interface CollectKnipSourceIssuesOptions {
+  cacheLocation?: string;
   packageConfig?: KnipConfig;
   modules?: readonly OwnerSourceModuleSet[];
   onCoverage?: (plugins: readonly string[]) => void;

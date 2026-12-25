@@ -319,6 +319,15 @@ async function dispatchComputeMessage(options: {
         });
         break;
       }
+      case 'report-knip-packages': {
+        const isAccepted = computeService.reportKnipPackages(message.request);
+        reply({
+          accepted: isAccepted,
+          id: message.id,
+          kind: 'knip-packages-reported',
+        });
+        break;
+      }
       case 'prepare-consumer': {
         const response = await computeService.prepareConsumer(
           message.request,

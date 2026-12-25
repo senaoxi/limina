@@ -30,6 +30,7 @@ import type {
   GovernanceVersion,
   ReadGovernanceDataRequest,
   ReportGovernanceTask,
+  ReportKnipPackagesRequest,
   RequestGovernanceTask,
 } from '../daemon/protocol';
 import type { DaemonTelemetryCollector } from '../daemon/telemetry';
@@ -196,6 +197,23 @@ export async function readGovernanceData<T>(
     if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
     error.reportFallback();
     return undefined;
+  }
+}
+
+export async function isKnipPackagesReported(
+  options: ReportKnipPackagesRequest,
+): Promise<boolean> {
+  const session = currentDaemonSession();
+  if (!session || session.client.isClosed) return false;
+  try {
+    return await session.client.reportKnipPackages({
+      ...options,
+      profile: session.profile || currentProfile() !== undefined,
+    });
+  } catch (error) {
+    if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
+    error.reportFallback();
+    return false;
   }
 }
 

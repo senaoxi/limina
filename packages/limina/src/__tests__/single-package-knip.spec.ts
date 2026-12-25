@@ -13,11 +13,6 @@ import {
   collectValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
 } from '../core/workspace/validated-context';
-import {
-  knownKnipMembers,
-  projectKnipOwner,
-  readKnipMembers,
-} from '../governance/knip-members';
 import type { SourceFinding } from '../source-check/findings';
 import type { KnipCliInvocation } from '../source-check/knip';
 import { createKnipConfigForSourceAnalysis } from '../source-check/knip/config';
@@ -56,68 +51,6 @@ async function validated(f: Awaited<ReturnType<typeof fixture>>) {
   });
   return { config, context };
 }
-
-it('requires the current package and exact member page before decoding a Knip cache hit', async () => {
-  const f = await fixture({
-    'package.json': json({ workspaces: ['child'], packageManager: 'npm@1' }),
-    'child/package.json': json({ name: 'child' }),
-    'src/index.ts': 'export const value = 1;',
-    'src/global.d.ts': 'declare const ambient: string;',
-    'tsconfig.json': tsconfig,
-  });
-  const { context } = await validated(f);
-  const ownerIdentity = getPackageOwnerIdentity(context, f.path());
-  const files = [f.path('src/index.ts')];
-  const original = {
-    files,
-    ownerIdentity,
-    owner: {
-      directory: f.path(),
-      manifest: {},
-      packageJsonPath: f.path('package.json'),
-    },
-    projects: [
-      {
-        configPath: f.path('tsconfig.json'),
-        configClosure: [],
-        checkers: ['tsc'],
-        paths: {},
-        members: [...files, f.path('src/global.d.ts')],
-      },
-    ],
-  };
-  const projected = projectKnipOwner(original);
-  const { pages } = readKnipMembers([projected], undefined);
-  const hit = { ...projected, page: undefined };
-  expect(knownKnipMembers(pages)?.get(ownerIdentity)).toBe(hit.version);
-  expect(readKnipMembers([hit], pages)).toMatchObject({
-    changed: false,
-    modules: [original],
-  });
-  const moved = {
-    ...hit,
-    ownerIdentity: getPackageOwnerIdentity(context, f.path('child')),
-  };
-  const replaced = { [moved.ownerIdentity]: pages[ownerIdentity]! };
-  expect(() => readKnipMembers([moved], replaced)).toThrow(
-    'mismatched Knip members',
-  );
-  const damaged = {
-    [ownerIdentity]: { ...pages[ownerIdentity]!, bytes: 'truncated' },
-  };
-  expect(knownKnipMembers(damaged)?.get(ownerIdentity)).not.toBe(hit.version);
-  expect(() => readKnipMembers([hit], damaged)).toThrow(
-    'mismatched Knip members',
-  );
-  expect(readKnipMembers([projected], damaged)).toMatchObject({
-    changed: true,
-    modules: [original],
-  });
-  expect(readKnipMembers([], pages)).toMatchObject({
-    changed: true,
-    pages: {},
-  });
-});
 
 describe('Knip governance root contract', () => {
   it.each([false, true])(

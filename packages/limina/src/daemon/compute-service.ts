@@ -160,9 +160,15 @@ import {
   isTransientLiminaPath,
   relocateSourceFacts,
   type SourceDirectory,
+  type SourceKnipRegistry,
   type SourcePreparation,
   statStamp,
 } from './governance-data';
+import {
+  type KnipGovernanceReport,
+  KnipGovernanceTracker,
+  type KnipPackageFingerprint,
+} from './knip-governance-state';
 import {
   type BatchActivateOutcome,
   type BatchAttempt,
@@ -170,6 +176,10 @@ import {
   type PrewarmBinding,
 } from './prewarm';
 
+import type { SourceFinding } from '../source-check/findings';
+import { selectRequiredKnipTargets } from '../source-check/knip/analysis-plan';
+import { loadRootKnipConfig } from '../source-check/knip/root-config';
+import { collectSourceKnipWorkspaceConfigs } from '../source-check/knip/workspace-config';
 import type {
   BindWorkspaceRequest,
   BindWorkspaceResponse,
@@ -188,10 +198,12 @@ import type {
   ReadGovernanceDataResponse,
   RegionFileOwnersData,
   ReportGovernanceTask,
+  ReportKnipPackagesRequest,
   RequestGovernanceTask,
   RequestGovernanceTaskResponse,
   SourceImportPolicyData,
-  SourceKnipPlanData,
+  SourceKnipPackageFilesData,
+  SourceKnipPackagesData,
 } from './protocol';
 import {
   publicationChunk,
@@ -599,7 +611,13 @@ interface ActiveCommand {
   readonly notify: (files: readonly string[]) => void;
   readonly pending: Map<string, GovernanceTaskMemoEntry | null>;
   readonly issued: Map<string, IssuedRule | null>;
-  knipTasks?: Set<string>;
+  knipRead?: {
+    readonly checkId: string;
+    readonly graphVersion: number;
+    readonly read: RuleRead;
+    readonly targetDirectories: ReadonlySet<string>;
+  };
+  pendingKnipReport?: KnipGovernanceReport;
   phase: 'waiting' | 'running' | 'aborted' | 'finishing';
 }
 
@@ -1010,6 +1028,23 @@ function canonicalWorkspaceRoot(workspace: string): string {
   }
 }
 
+function collectChangedStampedFiles(
+  previous: ReadonlyMap<string, string>,
+  current: ReadonlyMap<string, string>,
+): string[] {
+  const changed: string[] = [];
+  for (const [file, currentStamp] of current) {
+    if (currentStamp.startsWith('d:')) continue;
+    const previousStamp = previous.get(file);
+    if (previousStamp !== currentStamp) changed.push(file);
+  }
+  for (const [file, previousStamp] of previous) {
+    if (previousStamp.startsWith('d:')) continue;
+    if (!current.has(file)) changed.push(file);
+  }
+  return changed;
+}
+
 export class DaemonComputeService {
   readonly #facts: SnapshotFacts;
   readonly #root: string;
@@ -1039,6 +1074,7 @@ export class DaemonComputeService {
   };
   #activeClients = 0;
   readonly #taskMemo = new Map<string, GovernanceTaskMemoEntry>();
+  readonly #knipGovernance = new KnipGovernanceTracker();
   #command: ActiveCommand | undefined;
   #regions: WorkspaceRegionPathIndex | undefined;
   #selection?: WorkspaceSelection;
@@ -1598,6 +1634,8 @@ export class DaemonComputeService {
             next.projects.values().map((project) => project.paths),
             nativeCompilerPathPolicy().key,
           );
+          const batchPathIndex =
+            await snapshot.preflight.ensureWorkspacePathIndex();
           await setImmediate(undefined, { signal });
           const replay = new EpochInputReplay();
           await assertObservedGraphInputsStable(snapshot.graph, replay);
@@ -1611,6 +1649,16 @@ export class DaemonComputeService {
               throw new AnalysisInputDriftError(this.#root);
             watches.commit(() => attempt.commit(batch.summary()));
             this.#projects = next;
+            this.#knipGovernance.applyProjectBatchImpact({
+              changedFiles: attempt.changes.files,
+              classified: batch.classifiedConfigs(),
+              config: snapshot.config,
+              directories: attempt.changes.directories,
+              journalVersion: attempt.changes.version,
+              overflow: attempt.changes.overflow,
+              pathIndex: batchPathIndex,
+              sourceConfigPaths: next.projects.keys(),
+            });
             if (runtimeQueries) this.#runtimeQueries = runtimeQueries;
             this.#missedChange = undefined;
             this.#hardBoundaryCache = boundary.validation;
@@ -3010,11 +3058,7 @@ export class DaemonComputeService {
             payload: built.payload,
             stamps: built.stamps,
           }),
-          [...built.packageVersions].map(([target, dataVersion]) => ({
-            kind: dataKind,
-            target,
-            dataVersion,
-          })),
+          [],
         );
         return { entry, telemetry: ownedTelemetry };
       }
@@ -3060,7 +3104,6 @@ export class DaemonComputeService {
           memo.versions.some(
             ({ target, kind }) =>
               target !== undefined &&
-              kind !== 'source-knip-plan' &&
               (kind === 'source-tsconfig-scope'
                 ? !entry.inputs!.has(governanceKey(kind, target))
                 : !byTarget.has(target)),
@@ -3465,7 +3508,10 @@ export class DaemonComputeService {
     if (command?.phase !== 'running') return false;
     // A registration error may still publish its diagnostic.
     // No success receipt can cross a gap known at the cutoff.
-    if (this.#session.isDegraded) command.pending.clear();
+    if (this.#session.isDegraded) {
+      command.pending.clear();
+      command.pendingKnipReport = undefined;
+    }
     command.phase = 'finishing';
     return true;
   }
@@ -3484,16 +3530,8 @@ export class DaemonComputeService {
           this.#lastExport.set(normalizeAbsolutePath(file), stamp);
       }
     }
-    // The client selects effective Knip targets after applying workspace
-    // ignores. A published empty selection must also retire prior receipts.
-    if (command.knipTasks) {
-      for (const [key, memo] of this.#taskMemo) {
-        if (
-          !command.knipTasks.has(key) &&
-          memo.versions.some(({ kind }) => kind === 'source-knip-plan')
-        )
-          this.#taskMemo.delete(key);
-      }
+    if (command.pendingKnipReport) {
+      this.#knipGovernance.commitReport(command.pendingKnipReport);
     }
     for (const [task, entry] of command.pending) {
       if (entry === null) this.#taskMemo.delete(task);
@@ -3520,6 +3558,7 @@ export class DaemonComputeService {
     else if (this.#command?.phase === 'running') {
       this.#command.phase = 'aborted';
       this.#command.pending.clear();
+      this.#command.pendingKnipReport = undefined;
       this.#command.notify([]);
     }
     this.#derivedGraphFastPath.stopIdleWarm();
@@ -3535,6 +3574,7 @@ export class DaemonComputeService {
     this.#lastExport.clear();
     this.#derivedGraphFastPath.clear();
     this.#taskMemo.clear();
+    this.#knipGovernance.resetAll(this.#session.changes.version);
     this.#latestData.clear();
     this.#sourceProjectFactsCache.clear();
     this.#hardBoundaryCache = undefined;
@@ -3677,6 +3717,7 @@ export class DaemonComputeService {
     }
     this.#derivedGraphFastPath.clear();
     this.#taskMemo.clear();
+    this.#knipGovernance.resetAll(this.#session.changes.version);
     // A policy edit resets all published projections. Keep only a comparison
     // baseline. The next Proof rebuilds discovery on the current tree and
     // independently revalidates every compiler read before using it.
@@ -3793,30 +3834,132 @@ export class DaemonComputeService {
       };
     }
     const directory = this.#checkDirectory(read, request.graphVersion);
-    if (request.kind === 'source-knip-plan') {
+    if (request.kind === 'source-knip-packages') {
       if (!this.#boundConfig || !isSourceKnipEnabled(this.#boundConfig))
         throw new Error('Knip is disabled.');
-      const knip = await this.#openRuleRead(request.kind, request, signal);
-      if (this.#command) this.#command.knipTasks ??= new Set();
-      const plan = knip.read.entry.payload as SourceKnipPlanData;
-      const known = request.knownMembers;
-      return {
-        payload: known?.size
-          ? {
-              ...plan,
-              ownerModuleSets: plan.ownerModuleSets.map((row) =>
-                known.get(row.ownerIdentity) === row.version
-                  ? {
-                      owner: row.owner,
-                      ownerIdentity: row.ownerIdentity,
-                      version: row.version,
-                    }
-                  : row,
-              ),
-            }
-          : plan,
-        telemetry: knip.telemetry,
+      const previousEntry = this.#latestData.get('source-knip-plan');
+      const knip = await this.#openRuleRead(
+        'source-knip-plan',
+        request,
+        signal,
+      );
+      const registry = knip.read.entry.payload as SourceKnipRegistry;
+      const changedStampedFiles =
+        previousEntry !== undefined && previousEntry !== knip.read.entry
+          ? collectChangedStampedFiles(
+              previousEntry.stamps,
+              knip.read.entry.stamps,
+            )
+          : undefined;
+      const packageFingerprints = new Map<string, KnipPackageFingerprint>();
+      for (const [packageDirectory, entry] of registry.byDirectory) {
+        packageFingerprints.set(packageDirectory, {
+          membersDigest: entry.membersDigest,
+          structureDigest: entry.structureDigest,
+        });
+      }
+      const canCache =
+        request.cache &&
+        this.#boundConfig.cache !== false &&
+        this.#canUseStampFastPath() &&
+        (!knip.read.entry.usedCallerEnvironment ||
+          missingCallerEnvironment.getStore() === undefined);
+      if (!canCache) {
+        this.#knipGovernance.resetAll(this.#session.changes.version);
+      }
+      this.#knipGovernance.syncBeforeQuery({
+        changedStampedFiles,
+        config: this.#boundConfig,
+        isDegraded: this.#session.isDegraded,
+        journal: this.#session.changes,
+        packageFingerprints,
+        pathIndex: registry.pathIndex,
+        sourceConfigPaths: registry.sourceConfigPaths,
+      });
+      const configFindings: SourceFinding[] = [];
+      const knipWorkspaceConfigs = collectSourceKnipWorkspaceConfigs({
+        config: this.#boundConfig,
+        findings: configFindings,
+        workspaceContext: registry.workspaceContext,
+      });
+      const rootKnipConfig = loadRootKnipConfig({
+        config: this.#boundConfig,
+        findings: configFindings,
+      });
+      const hasConfigErrors =
+        configFindings.length > 0 ||
+        registry.generatedKnipDiagnostics.length > 0;
+      const targets = hasConfigErrors
+        ? []
+        : selectRequiredKnipTargets({
+            config: this.#boundConfig,
+            declarations: registry.workspaceDependencyDeclarations,
+            knipWorkspaceConfigs,
+            ownerModuleSets: registry.ownerModuleSets,
+            rootKnipConfig,
+            workspaceContext: registry.workspaceContext,
+            workspacePackages: registry.workspacePackages,
+          });
+      const selection = this.#knipGovernance.selectPendingPackages({
+        canCache,
+        targets,
+      });
+      if (this.#command) {
+        this.#command.knipRead = {
+          checkId: request.checkId,
+          graphVersion: request.graphVersion,
+          read: knip.read,
+          targetDirectories: new Set(
+            targets.map((target) => normalizeAbsolutePath(target.directory)),
+          ),
+        };
+      }
+      const rootDirectory = normalizeAbsolutePath(
+        this.#boundConfig.governanceRoot.rootDir,
+      );
+      const payload: SourceKnipPackagesData = {
+        generatedKnipDiagnostics: registry.generatedKnipDiagnostics,
+        pendingPackages: selection.pendingPackages,
+        reusedChecks: selection.reusedChecks,
+        reusedPackages: selection.reusedPackages,
+        rootHasSourceModules:
+          registry.byDirectory.get(rootDirectory)?.ownerModuleSet !== undefined,
+        totalTargets: selection.totalTargets,
+        workspaceContext: registry.workspaceContext,
+        workspaceDependencyDeclarations:
+          registry.workspaceDependencyDeclarations,
+        workspacePackages: registry.workspacePackages,
       };
+      return { payload, telemetry: knip.telemetry };
+    }
+    if (request.kind === 'source-knip-package-files') {
+      if (!this.#boundConfig || !isSourceKnipEnabled(this.#boundConfig))
+        throw new Error('Knip is disabled.');
+      const knipRead = this.#reads.get('source-knip-plan');
+      if (
+        !knipRead ||
+        knipRead.checkId !== request.checkId ||
+        this.#latestData.get('source-knip-plan') !== knipRead.entry
+      ) {
+        throw new Error('Unknown Knip governance read.');
+      }
+      const registry = knipRead.entry.payload as SourceKnipRegistry;
+      const packageDirectory = normalizeAbsolutePath(request.packageDirectory);
+      const entry = registry.byDirectory.get(packageDirectory);
+      if (entry === undefined) {
+        throw new Error(`Unknown Knip workspace package: ${packageDirectory}.`);
+      }
+      const payload: SourceKnipPackageFilesData = {
+        generatedFiles: entry.generatedFiles,
+        ...(entry.generatedKnipConfig !== undefined && {
+          generatedKnipConfig: entry.generatedKnipConfig,
+        }),
+        ...(entry.ownerModuleSet !== undefined && {
+          ownerModuleSet: entry.ownerModuleSet,
+        }),
+        packageDirectory: entry.packageDirectory,
+      };
+      return { payload };
     }
     const inputs = read.entry.inputs!;
     if (request.kind === 'source-import-policy') {
@@ -3871,19 +4014,8 @@ export class DaemonComputeService {
         ? 'derived-reference-graph'
         : taskId === 'proof:check'
           ? 'proof-coverage'
-          : subtaskId === 'source:knip'
-            ? 'source-knip-plan'
-            : 'source-projects-manifest';
-    if (
-      projection === 'source-knip-plan' &&
-      (!this.#boundConfig || !isSourceKnipEnabled(this.#boundConfig))
-    ) {
-      throw new Error('Knip is disabled.');
-    }
-    if (
-      taskId === 'source:check' &&
-      (projection !== 'source-knip-plan' || request.graphVersion !== undefined)
-    ) {
+          : 'source-projects-manifest';
+    if (taskId === 'source:check') {
       const source = this.#reads.get('source-projects-manifest');
       if (
         !source ||
@@ -3933,7 +4065,6 @@ export class DaemonComputeService {
         : ruleDependencies[subtaskId][0];
     const primary = inputs.find((input) => input.kind === primaryKind)!;
     const key = governanceKey(subtaskId, target);
-    if (subtaskId === 'source:knip') command?.knipTasks?.add(key);
     const memo = this.#taskMemo.get(key);
     const canCache =
       request.cache &&
@@ -4031,6 +4162,67 @@ export class DaemonComputeService {
       summary: report.summary,
       policyDigest: request.policyDigest,
     });
+    return true;
+  }
+
+  reportKnipPackages(report: ReportKnipPackagesRequest): boolean {
+    const command = this.#command;
+    if (command?.phase !== 'running') return false;
+    const { knipRead } = command;
+    if (
+      !knipRead ||
+      this.#boundConfig?.cache === false ||
+      this.#session.isDegraded ||
+      knipRead.checkId !== report.checkId ||
+      knipRead.graphVersion !== report.graphVersion ||
+      knipRead.read.signal.aborted ||
+      !Array.isArray(report.completed) ||
+      !Array.isArray(report.cacheRefreshed) ||
+      this.#reads.get('source-knip-plan') !== knipRead.read ||
+      this.#latestData.get('source-knip-plan') !== knipRead.read.entry ||
+      this.#hasDerivedHandleMismatch(
+        knipRead.read.entry,
+        knipRead.read.snapshotId,
+      ) ||
+      report.completed.some(
+        (entry) =>
+          typeof entry.packageDirectory !== 'string' ||
+          !knipRead.targetDirectories.has(
+            normalizeAbsolutePath(entry.packageDirectory),
+          ) ||
+          !Number.isSafeInteger(entry.checks) ||
+          entry.checks < 0,
+      ) ||
+      report.cacheRefreshed.some(
+        (directory) =>
+          typeof directory !== 'string' ||
+          !knipRead.targetDirectories.has(normalizeAbsolutePath(directory)),
+      )
+    ) {
+      return false;
+    }
+    if (knipRead.read.validatedAt === undefined) {
+      if (
+        !this.#isCachedGovernanceDataReusable(
+          knipRead.read.entry,
+          knipRead.read.snapshotId,
+          'receipt',
+        )
+      ) {
+        return false;
+      }
+      knipRead.read.validatedAt = this.#session.changes.version;
+    }
+    if (knipRead.read.validatedAt !== this.#session.changes.version) {
+      return false;
+    }
+    command.pendingKnipReport = {
+      cacheRefreshed: [...report.cacheRefreshed],
+      completed: report.completed.map((entry) => ({
+        checks: entry.checks,
+        packageDirectory: normalizeAbsolutePath(entry.packageDirectory),
+      })),
+    };
     return true;
   }
 

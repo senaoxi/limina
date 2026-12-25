@@ -1,17 +1,23 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { collectRawWorkspacePackages } from '#core/workspace/actions';
 import { resolveGovernanceRoot } from '#utils/workspace-root';
+import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { collectValidatedWorkspaceContext } from '../core/workspace/validated-context';
+import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import {
   collectKnipSourceIssues,
   collectUnusedSourceFileIssues,
   parseKnipJsonReport,
   resolveKnipCliPath,
 } from '../source-check/knip';
+import {
+  prepareKnipPackageCacheDirectory,
+  resolveKnipPackageCacheDirectory,
+} from '../source-check/knip/cache-location';
 import { createTemporaryDirectory } from './helpers/fixture-files';
 import { createFixturePathResolver } from './helpers/path';
 
@@ -362,6 +368,66 @@ describe('collectKnipSourceIssues', () => {
           code: 'ENOENT',
         });
       expect(await readFile(fixture.path('package.json'), 'utf8')).toBe('{}');
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('writes and clears isolated Knip cache under .limina without touching node_modules/.cache', async () => {
+    const fixture = await createKnipFixture({
+      'src/index.ts': 'export const value = 1;\n',
+      'src/unused.ts': 'export const unused = true;\n',
+    });
+    const namespace = createLiminaArtifactNamespace({
+      generation: 0,
+      rootDir: fixture.path(),
+    });
+    const cacheDirectory = resolveKnipPackageCacheDirectory({
+      configPath: fixture.config.configPath,
+      namespace,
+      packageDirectory: fixture.path(),
+    });
+    const runWithCache = async (shouldClearCache: boolean) => {
+      const cacheLocation = await prepareKnipPackageCacheDirectory({
+        cacheDirectory,
+        clearCache: shouldClearCache,
+        namespace,
+      });
+      return collectKnipSourceIssues({
+        ...fixture,
+        analysisGroups: [{ workspaceNames: ['.'] }],
+        cacheLocation,
+        ignoredKeys: new Set(),
+        includeFiles: true,
+        ownerProjects: [
+          {
+            directory: fixture.path(),
+            entryFiles: ['src/index.ts'],
+            ignoreFiles: [],
+            projectFiles: ['src/index.ts', 'src/unused.ts'],
+          },
+        ],
+      });
+    };
+    try {
+      const first = await runWithCache(true);
+      expect(first.unusedSourceFiles).toEqual([
+        { externalCode: 'files', filePath: fixture.path('src/unused.ts') },
+      ]);
+      expect(existsSync(fixture.path('node_modules', '.cache'))).toBe(false);
+      const cacheFiles = await readdir(cacheDirectory);
+      expect(cacheFiles.length).toBeGreaterThan(0);
+
+      const sentinel = path.join(cacheDirectory, 'sentinel.txt');
+      await writeFile(sentinel, 'keep');
+      const second = await runWithCache(false);
+      expect(second).toEqual(first);
+      expect(existsSync(sentinel)).toBe(true);
+
+      const third = await runWithCache(true);
+      expect(third).toEqual(first);
+      expect(existsSync(sentinel)).toBe(false);
+      expect((await readdir(cacheDirectory)).length).toBeGreaterThan(0);
     } finally {
       await fixture.cleanup();
     }

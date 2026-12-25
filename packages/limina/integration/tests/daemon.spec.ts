@@ -1536,34 +1536,99 @@ it.each([false, true])(
       );
     const cold = await run('cold', 'source');
     expect(cold('knip.processes')).toBe(2);
-    if (isDaemonEnabled) expect(cold('knip.members-transferred')).toBe(2);
+    if (isDaemonEnabled) {
+      expect(cold('knip.members-transferred')).toBe(2);
+      expect(existsSync(file('node_modules', '.cache'))).toBe(false);
+      expect(existsSync(file('.limina', 'cache', 'knip-v1'))).toBe(true);
+    }
     const warm = await run('warm', 'source');
-    expect(warm('knip.plans-reused')).toBe(2);
+    if (!isDaemonEnabled) expect(warm('knip.plans-reused')).toBe(2);
     expect(warm('knip.members-transferred')).toBe(0);
     expect(warm('knip.processes')).toBe(0);
     expect(warm('checks')).toBe(cold('checks'));
+
+    const knipCacheDirectories = () => {
+      const base = file('.limina', 'cache', 'knip-v1');
+      if (!existsSync(base)) return [];
+      const [configDirectory] = readdirSync(base);
+      if (!configDirectory) return [];
+      const configRoot = path.join(base, configDirectory);
+      return readdirSync(configRoot).map((entry) =>
+        path.join(configRoot, entry),
+      );
+    };
+    const sentinels: string[] = [];
+    if (isDaemonEnabled) {
+      const directories = knipCacheDirectories();
+      expect(directories).toHaveLength(2);
+      for (const directory of directories) {
+        const sentinel = path.join(directory, 'sentinel.txt');
+        writeFileSync(sentinel, 'preserve');
+        sentinels.push(sentinel);
+      }
+    }
+
     const local = file('packages', 'pkg-a', 'src', 'local.ts');
     writeFileSync(local, 'export const local = 42;');
     const body = await run('edited', 'source');
-    expect(body('knip.plans-reused')).toBe(2);
-    expect(body('knip.members-transferred')).toBe(0);
+    if (isDaemonEnabled) {
+      expect(body('knip.members-transferred')).toBe(1);
+      // Ordinary source edit preserves both packages' Knip cache stores.
+      expect(sentinels.every((sentinel) => existsSync(sentinel))).toBe(true);
+    } else {
+      expect(body('knip.plans-reused')).toBe(2);
+      expect(body('knip.members-transferred')).toBe(0);
+    }
     expect(body('knip.reused')).toBe(1);
     expect(body('knip.processes')).toBe(1);
     expect(body('checks')).toBe(cold('checks'));
     expect(body('scope.checked')).toBe(0);
+
+    if (isDaemonEnabled) {
+      // Invalidating pkg-a's source tsconfig clears only pkg-a's Knip cache.
+      writeFileSync(
+        file('packages', 'pkg-a', 'tsconfig.json'),
+        JSON.stringify({
+          compilerOptions: {
+            module: 'NodeNext',
+            noEmit: true,
+            strict: true,
+            strictNullChecks: true,
+            types: [],
+            lib: ['es5'],
+          },
+          include: ['src/**/*.ts'],
+        }),
+      );
+      const tsconfigEdit = await run('tsconfig-edit', 'source');
+      expect(tsconfigEdit('knip.reused')).toBe(1);
+      expect(tsconfigEdit('knip.processes')).toBe(1);
+      expect(tsconfigEdit('knip.members-transferred')).toBe(1);
+      expect(sentinels.filter((sentinel) => existsSync(sentinel))).toHaveLength(
+        1,
+      );
+    }
+
     writeFileSync(
       file('packages', 'pkg-a', 'src', 'extra.ts'),
       'export const extra = 1;',
     );
     const unused = 'LIMINA_SOURCE_UNUSED_MODULE';
     const added = await run('added', 'source', unused);
-    expect(added('knip.plans-reused')).toBe(1);
-    if (isDaemonEnabled) expect(added('knip.members-transferred')).toBe(1);
+    if (isDaemonEnabled) {
+      expect(added('knip.members-transferred')).toBe(1);
+    } else {
+      expect(added('knip.plans-reused')).toBe(1);
+    }
     expect(added('knip.processes')).toBe(1);
     expect(added('scope.checked')).toBe(1);
     const retry = await run('retry', 'source', unused);
-    expect(retry('knip.plans-reused')).toBe(2);
-    expect(retry('knip.members-transferred')).toBe(0);
+    if (isDaemonEnabled) {
+      expect(retry('knip.members-transferred')).toBe(1);
+    } else {
+      expect(retry('knip.plans-reused')).toBe(2);
+      expect(retry('knip.members-transferred')).toBe(0);
+    }
     expect(retry('knip.processes')).toBe(1);
     writeFileSync(
       local,
@@ -1575,25 +1640,25 @@ it.each([false, true])(
       "export default {source:{knip:true},proof:{allowlist:[{glob:'examples/**/*.ts', reason:'examples'}]}};",
     );
     const policy = await run('policy', 'source');
-    expect(policy('knip.processes')).toBe(0);
+    expect(policy('knip.processes')).toBe(isDaemonEnabled ? 2 : 0);
     expect(policy('scope.checked')).toBe(0);
     expect(policy('ownership.checked')).toBe(0);
     expect(policy('ipc-projects')).toBe(0);
 
-    // Excluding B retires B. A already excluded that sibling in its own execution.
+    // Root knip.json change clears all daemon Knip governance marks and caches.
     writeFileSync(
       file('knip.json'),
       JSON.stringify({ ignoreWorkspaces: ['packages/pkg-b'] }),
     );
     const shrink = await run('shrink', 'source');
     expect(shrink('knip.targets')).toBe(1);
-    expect(shrink('knip.reused')).toBe(1);
-    expect(shrink('knip.processes')).toBe(0);
+    expect(shrink('knip.reused')).toBe(isDaemonEnabled ? 0 : 1);
+    expect(shrink('knip.processes')).toBe(isDaemonEnabled ? 1 : 0);
     rmSync(file('knip.json'));
     const expand = await run('expand', 'source');
     expect(expand('knip.targets')).toBe(2);
-    expect(expand('knip.reused')).toBe(1);
-    expect(expand('knip.processes')).toBe(1);
+    expect(expand('knip.reused')).toBe(isDaemonEnabled ? 0 : 1);
+    expect(expand('knip.processes')).toBe(isDaemonEnabled ? 2 : 1);
   },
 );
 
@@ -1633,7 +1698,7 @@ it.each([false, true])(
     writeFileSync(entry, 'export const value = 1;');
     const edited = await run('changed', 'source', unused);
     expect(edited('knip.processes')).toBe(1);
-    expect(edited('knip.plans-reused')).toBe(2);
+    if (!isDaemonEnabled) expect(edited('knip.plans-reused')).toBe(2);
     expect(edited('scope.checked')).toBe(0);
     writeFileSync(entry, used);
     expect((await run('restored', 'source'))('knip.processes')).toBe(1);
@@ -1641,6 +1706,78 @@ it.each([false, true])(
     expect((await run('removed', 'source', unused))('knip.processes')).toBe(1);
   },
 );
+
+it('retains package Knip cache invalidation across an intervening graph check with prewarm enabled', async () => {
+  const workspace = verdictWorkspace();
+  const { file } = workspace;
+  writeFileSync(
+    file('limina.config.mjs'),
+    'export default {source:{knip:true}};',
+  );
+  for (const name of ['pkg-a', 'pkg-b']) {
+    writeFileSync(
+      file('packages', name, 'src', 'index.ts'),
+      "export * from './reader.js';",
+    );
+  }
+  const run = async (label: string, domain: 'graph' | 'source') => {
+    const output = file('.limina', 'profiles', label);
+    const result = await runLimina({
+      cwd: workspace.root,
+      args: [domain, 'check', '--profile-output', output],
+      env: { ...environment, LIMINA_DAEMON_PREWARM: 'true' },
+      fixtureName: 'knip-prewarm-invalidation',
+    });
+    expect(result.code, result.stderr + result.stdout).toBe(0);
+    const profile = await readAnalysisProfile(output);
+    return (metric: string) =>
+      profileMetric(profile, `governance.source.${metric}`);
+  };
+  const knipCacheDirectories = () => {
+    const base = file('.limina', 'cache', 'knip-v1');
+    const [configDirectory] = readdirSync(base);
+    const configRoot = path.join(base, configDirectory!);
+    return readdirSync(configRoot).map((entry) => path.join(configRoot, entry));
+  };
+
+  expect((await run('cold', 'source'))('knip.processes')).toBe(2);
+  const directories = knipCacheDirectories();
+  expect(directories).toHaveLength(2);
+  const sentinels = directories.map((directory) => {
+    const sentinel = path.join(directory, 'sentinel.txt');
+    writeFileSync(sentinel, 'preserve');
+    return sentinel;
+  });
+
+  // Invalidate pkg-a's source tsconfig, consume the batch via graph check,
+  // then make an ordinary source edit before running source check.
+  writeFileSync(
+    file('packages', 'pkg-a', 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: {
+        module: 'NodeNext',
+        noEmit: true,
+        strict: true,
+        strictNullChecks: true,
+        types: [],
+        lib: ['es5'],
+      },
+      include: ['src/**/*.ts'],
+    }),
+  );
+  await run('intervening-graph', 'graph');
+  writeFileSync(
+    file('packages', 'pkg-a', 'src', 'local.ts'),
+    'export const local = 99;',
+  );
+  const after = await run('after-source', 'source');
+  expect(after('knip.reused')).toBe(1);
+  expect(after('knip.processes')).toBe(1);
+  expect(after('knip.members-transferred')).toBe(1);
+  // pkg-a's cache must still be cleared despite the intervening graph check;
+  // pkg-b's cache sentinel stays intact.
+  expect(sentinels.filter((sentinel) => existsSync(sentinel))).toHaveLength(1);
+});
 
 it('keeps Knip aliases scoped to the importing Source Config, including missing mappings', async () => {
   const workspace = verdictWorkspace(['pkg-a']);

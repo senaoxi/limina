@@ -18,7 +18,6 @@ import {
 } from '../domain/artifacts/namespace';
 import type { GraphFinding } from '../graph-check/findings';
 import type { SourceFinding } from '../source-check/findings';
-import type { KnipMemberPages } from './knip-members';
 import type { ProofMembership } from './proof-membership';
 import {
   observeVerdict,
@@ -113,7 +112,6 @@ export interface SourceVerdictCacheData {
   readonly importAuthority: Record<string, SourceImportVerdictEntry>;
   readonly knip?: Record<string, SourceKnipVerdictEntry>;
   readonly knipPlans?: KnipPlans;
-  readonly knipMembers?: KnipMemberPages;
   readonly ownership: Record<string, ProjectVerdictEntry<SourceFinding>>;
   readonly tsconfigGovernance?: Record<
     string,
@@ -315,15 +313,6 @@ function isReusableVerdict(domain: VerdictFile, data: unknown): boolean {
         isProjectTable(data.ownership) &&
         (data.tsconfigGovernance === undefined ||
           isProjectTable(data.tsconfigGovernance)) &&
-        (data.knipMembers === undefined ||
-          (isRecord(data.knipMembers) &&
-            Object.values(data.knipMembers).every(
-              (page) =>
-                isRecord(page) &&
-                typeof page.bytes === 'string' &&
-                isCount(page.expandedLength) &&
-                (page.compression === 'deflate' || page.compression === 'zstd'),
-            ))) &&
         (data.knipPlans === undefined ||
           (isRecord(data.knipPlans) &&
             Object.entries(data.knipPlans).every(

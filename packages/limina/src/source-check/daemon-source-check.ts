@@ -1,4 +1,6 @@
 import { isSourceKnipEnabled, type ResolvedLiminaConfig } from '#config/runner';
+import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
+import { normalizeAbsolutePath } from '#utils/path';
 import { randomUUID } from 'node:crypto';
 import { currentProfile } from '../application/analysis/observability';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
@@ -6,7 +8,8 @@ import type { ValidatedWorkspaceContext } from '../core/workspace/validated-cont
 import type {
   SourceFactsPage,
   SourceImportPolicyData,
-  SourceKnipPlanData,
+  SourceKnipPackageFilesData,
+  SourceKnipPackagesData,
   SourceProjectsManifestData,
   SourceRoutesData,
 } from '../daemon/protocol';
@@ -19,7 +22,6 @@ import {
   createCheckItemAccumulator,
 } from '../execution/stats';
 import { hashGovernanceInput } from '../governance/digests';
-import { knownKnipMembers, readKnipMembers } from '../governance/knip-members';
 import { sourcePolicyVersion } from '../governance/source-inputs';
 import { sourcePageSize } from '../governance/subscriptions';
 import {
@@ -33,6 +35,7 @@ import { reportCommandResult, SourceLogger } from '../logger';
 import {
   currentDaemonSession,
   type GovernanceDelivery,
+  isKnipPackagesReported,
   readGovernanceData,
   requestGovernanceRule,
 } from '../preflight/daemon-bridge';
@@ -41,7 +44,17 @@ import { createSourceDiagnosticFinding } from './finding-utilities';
 import type { SourceFinding } from './findings';
 import { findWorkspaceRootPackage } from './import-authorization-resolution';
 import { projectDenySelection } from './import-evidence';
-import { addKnipBackedSourceProblems } from './knip/source-validation';
+import {
+  clearKnipPackageCacheDirectory,
+  prepareKnipPackageCacheDirectory,
+  resolveKnipPackageCacheDirectory,
+} from './knip/cache-location';
+import {
+  executeKnipPackagePlans,
+  prepareKnipPackagePlans,
+  recordKnipWorkMetrics,
+} from './knip/source-validation';
+import type { OwnerSourceModuleSet } from './knip/unused';
 import {
   compileSourcePolicy,
   evaluateSourceProjectImports,
@@ -152,7 +165,7 @@ export async function isRunDaemonSourceCheck(
     const imports = sourcePhase(config);
     const knip = sourcePhase(config);
     const sourceIssues: SourceCheckIssue[] = [];
-    let next: SourceVerdictCacheData = { importAuthority: {}, ownership: {} };
+    const next: SourceVerdictCacheData = { importAuthority: {}, ownership: {} };
     const scopeResults: NonNullable<
       SourceVerdictCacheData['tsconfigGovernance']
     > = {};
@@ -515,60 +528,152 @@ export async function isRunDaemonSourceCheck(
     }
 
     finishPhase(imports, 'source import authority');
-    let areMembersChanged = false;
     if (isKnipEnabled) {
       liveTracker?.start('knip source usage');
-      const knownMembers = knownKnipMembers(previous?.knipMembers);
-      const plan = await readGovernanceData<SourceKnipPlanData>({
-        knownMembers,
+      const packagesData = await readGovernanceData<SourceKnipPackagesData>({
         ...binding,
+        cache: canCache,
         graphVersion,
-        kind: 'source-knip-plan',
+        kind: 'source-knip-packages',
       });
-      if (!plan) return undefined;
-      const members = readKnipMembers(
-        plan.ownerModuleSets,
-        previous?.knipMembers,
+      if (!packagesData) return undefined;
+      const workspacePackages = [...packagesData.workspacePackages];
+      const { workspaceContext } = packagesData;
+      const { pathIndex } = await workspace(workspaceContext);
+      const pendingByDirectory = new Map(
+        packagesData.pendingPackages.map((item) => [
+          normalizeAbsolutePath(item.packageDirectory),
+          item,
+        ]),
       );
-      areMembersChanged = members.changed;
-      const outcome = await addKnipBackedSourceProblems({
-        enabled: canCache,
-        previous: previous?.knip,
-        previousPlans: previous?.knipPlans,
-        evidence: plan.evidence,
-        request: (target, inputs) =>
-          requestGovernanceRule({
-            ...request,
-            subtaskId: 'source:knip',
-            target,
-            policyDigest: inputs.digest,
-            cache: canCache && inputs.reusable,
-          }),
+      const selectedPackageDirectories = new Set(pendingByDirectory.keys());
+      const rootDirectory = normalizeAbsolutePath(
+        config.governanceRoot.rootDir,
+      );
+      const fetchDirectories = packagesData.pendingPackages.map((item) =>
+        normalizeAbsolutePath(item.packageDirectory),
+      );
+      if (
+        packagesData.rootHasSourceModules &&
+        selectedPackageDirectories.size > 0 &&
+        !selectedPackageDirectories.has(rootDirectory)
+      ) {
+        fetchDirectories.push(rootDirectory);
+      }
+      const ownerModuleSets: OwnerSourceModuleSet[] = [];
+      const generatedFiles = new Map<string, string>();
+      const generatedKnipConfigs: GeneratedTsconfigGraphResult['generatedKnipConfigs'] =
+        [];
+      let fetchedPackages = 0;
+      for (const packageDirectory of fetchDirectories) {
+        const packageFiles =
+          await readGovernanceData<SourceKnipPackageFilesData>({
+            ...binding,
+            graphVersion,
+            kind: 'source-knip-package-files',
+            packageDirectory,
+          });
+        if (!packageFiles) return undefined;
+        fetchedPackages++;
+        if (packageFiles.ownerModuleSet !== undefined) {
+          ownerModuleSets.push(packageFiles.ownerModuleSet);
+        }
+        if (packageFiles.generatedKnipConfig !== undefined) {
+          generatedKnipConfigs.push(packageFiles.generatedKnipConfig);
+        }
+        for (const [file, content] of packageFiles.generatedFiles) {
+          generatedFiles.set(file, content);
+        }
+      }
+      currentProfile()?.metric(
+        'governance.source.knip.members-transferred',
+        ['invocation'],
+        'items',
+        fetchedPackages,
+      );
+      const plans = prepareKnipPackagePlans({
         checks: knip.checks,
         config,
+        enabled: false,
         findings: knip.findings,
-        sourceIssues,
         generatedGraph: {
-          generatedFiles: plan.generatedFiles,
-          generatedKnipConfigs: plan.generatedKnipConfigs,
-          generatedKnipDiagnostics: plan.generatedKnipDiagnostics,
+          generatedFiles,
+          generatedKnipConfigs,
+          generatedKnipDiagnostics: packagesData.generatedKnipDiagnostics,
         },
-        ownerModuleSets: members.modules,
-        workspaceContext: plan.workspaceContext,
+        ownerModuleSets,
+        selectedPackageDirectories,
+        workspaceContext,
         workspaceDependencyDeclarations: [
-          ...plan.workspaceDependencyDeclarations,
+          ...packagesData.workspaceDependencyDeclarations,
         ],
-        workspacePackages: [...plan.workspacePackages],
-        ...(await workspace(plan.workspaceContext)),
+        workspacePackages,
       });
-      knip.reused = outcome.executed === 0;
-      areAllAccepted &&= outcome.accepted;
-      next = {
-        ...next,
-        knip: outcome.cache,
-        knipPlans: outcome.plans,
-        knipMembers: members.pages,
-      };
+      if (knip.findings.length === 0) {
+        knip.checks.add(packagesData.reusedChecks);
+        const outcomes = await executeKnipPackagePlans({
+          cacheLocationForPlan: async (plan) => {
+            const pending = pendingByDirectory.get(
+              normalizeAbsolutePath(plan.directory),
+            );
+            const cacheDirectory = resolveKnipPackageCacheDirectory({
+              configPath: config.configPath,
+              namespace: preflight.artifactNamespace,
+              packageDirectory: plan.directory,
+            });
+            if (!canCache) {
+              await clearKnipPackageCacheDirectory({
+                cacheDirectory,
+                namespace: preflight.artifactNamespace,
+              });
+              return null;
+            }
+            return prepareKnipPackageCacheDirectory({
+              cacheDirectory,
+              clearCache: pending?.clearKnipCache ?? true,
+              namespace: preflight.artifactNamespace,
+            });
+          },
+          config,
+          pathIndex,
+          plans,
+          workspaceContext,
+          workspacePackages,
+        });
+        const completed: { checks: number; packageDirectory: string }[] = [];
+        const cacheRefreshed: string[] = [];
+        for (const outcome of outcomes) {
+          knip.checks.add(outcome.checks);
+          if (outcome.issues.length > 0) {
+            sourceIssues.push(...outcome.issues);
+          } else {
+            completed.push({
+              checks: outcome.checks,
+              packageDirectory: outcome.directory,
+            });
+          }
+          if (outcome.cacheRefreshed) {
+            cacheRefreshed.push(outcome.directory);
+          }
+        }
+        recordKnipWorkMetrics({
+          executed: outcomes.length,
+          reused: packagesData.reusedPackages,
+          total: packagesData.totalTargets,
+        });
+        knip.reused = outcomes.length === 0;
+        if (canCache && (completed.length > 0 || cacheRefreshed.length > 0)) {
+          const isAccepted = await isKnipPackagesReported({
+            ...binding,
+            cacheRefreshed,
+            completed,
+            graphVersion,
+          });
+          areAllAccepted &&= isAccepted;
+        }
+      } else {
+        knip.reused = false;
+      }
       finishPhase(knip, 'knip source usage', sourceIssues.length);
     }
 
@@ -635,14 +740,7 @@ export async function isRunDaemonSourceCheck(
     if (
       canCache &&
       areAllAccepted &&
-      (areMembersChanged ||
-        [routes, tsconfig, ownership, imports, knip].some(
-          (phase) => !phase.reused,
-        ) ||
-        hashGovernanceInput(previous?.knip) !==
-          hashGovernanceInput(next.knip) ||
-        hashGovernanceInput(previous?.knipPlans) !==
-          hashGovernanceInput(next.knipPlans))
+      [routes, tsconfig, ownership, imports].some((phase) => !phase.reused)
     ) {
       await writeVerdictCache(verdictScope, 'source', {
         ...next,
