@@ -31,6 +31,7 @@ import {
   publicationReader,
 } from '../daemon/publication-blocks';
 import { WorkspaceSession } from '../daemon/session';
+import * as watcherBackend from '../daemon/watcher-backend';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { AnalysisCacheController } from '../preflight/analysis-cache';
 import {
@@ -190,6 +191,13 @@ async function createServiceFixture(
     );
   }
 
+  // These prewarm tests drive the journal at precise execution boundaries.
+  // Keep real directory identities, watch plans and invalidation, but do not
+  // race injected events or fixture teardown against the native subscription.
+  // Native delivery is exercised separately in daemon-watch and packed smoke.
+  vi.spyOn(watcherBackend, 'loadWatcherBackend').mockResolvedValue({
+    subscribe: async () => ({ unsubscribe: async () => {} }),
+  });
   let service: DaemonComputeService | undefined;
   const session = new WorkspaceSession((changed) => {
     service?.onWorkspaceInvalidated(changed);
@@ -822,6 +830,7 @@ it('refuses commitPublication retention after generation drift and commits clean
 
   // Second prepare followed by a watcher invalidation before commit must NOT retain staged rows.
   writeFileSync(file('src', 'index.ts'), 'export const value: number = 99;\n');
+  session.recordChange(file('src', 'index.ts'));
   const second = await service.prepare(
     {
       canPublish: true,
@@ -926,12 +935,34 @@ it.each([
     await waitForIdle(service);
     expect(service.status().prewarm.completed).toBeGreaterThan(0);
     service.setActiveClients(1);
+    const before = service.status();
     // A missed watch event must not hide a new resolution inside the provider.
-    if (missed) vi.spyOn(session, 'recordChange').mockImplementation(() => {});
     writeFileSync(leaf, content);
+    if (!missed) session.recordChange(leaf);
     const configVersion = effectiveConfigVersion(receiveConfig(configBuffer));
     const collect = async (shouldForce: boolean) => {
       const { snapshotId, generation } = await prepare(shouldForce);
+      if (!shouldForce) {
+        const after = service.status();
+        if (missed) {
+          expect(after.prewarm.completed).toBe(before.prewarm.completed);
+        } else {
+          expect(after.prewarm).toMatchObject({
+            completed: before.prewarm.completed + 1,
+            lastBatch: {
+              reused: 3 - collected,
+              status: 'committed',
+            },
+          });
+          const batch = after.prewarm.lastBatch!;
+          expect((batch.full ?? 0) + (batch.incremental ?? 0)).toBe(collected);
+          // A delivered edit is flushed by prepare. Count actual Source fact
+          // collection in that pass instead of assuming it happens on open.
+          expect(after.governance.precomputed).toBe(
+            before.governance.precomputed! + collected,
+          );
+        }
+      }
       const signatures = new Map<string, string>();
       for (const domain of ['graph', 'source'] as const) {
         const plan = await service.openFacts(
@@ -941,10 +972,11 @@ it.each([
         expect(plan.metrics, domain).toMatchObject({
           visited: 3,
           // Idle prewarm precomputes source facts only; graph open-facts stays on-demand.
+          // With no event the foreground must collect the affected Source rows.
           ...(domain === 'source'
             ? {
-                adopted: shouldForce ? 0 : 3 - collected,
-                collected: shouldForce ? 3 : collected,
+                adopted: shouldForce ? 0 : missed ? 3 - collected : 3,
+                collected: shouldForce ? 3 : missed ? collected : 0,
               }
             : { adopted: 0 }),
         });
@@ -1264,7 +1296,8 @@ it('revalidates a selected scope and keeps plan failures local to their bindings
 
 it('pages large publications under the current lease and rejects truncated or corrupt bytes', async () => {
   process.env.LIMINA_DAEMON_PREWARM = 'false';
-  const { configBuffer, file, root, service } = await createServiceFixture();
+  const { configBuffer, file, root, service, session } =
+    await createServiceFixture();
   const namespace = createLiminaArtifactNamespace({
     generation: 1,
     rootDir: root,
@@ -1293,6 +1326,7 @@ it('pages large publications under the current lease and rejects truncated or co
   const index = path.join(cache, readdirSync(cache)[0]!, 'index.liminainfo');
   const original = readFileSync(index);
   writeFileSync(file('src', 'index.ts'), 'export const value: number = 11;\n');
+  session.recordChange(file('src', 'index.ts'));
   const { cachePublication, snapshotId } = await prepare();
   if (cachePublication?.kind !== 'write')
     throw new Error('Expected new blocks');
@@ -1823,8 +1857,23 @@ it('pauses idle prewarm while a command is admitted and suspends an active batch
       started.resolve();
       return originalBeginBatch(shouldRefresh);
     });
-  await started.promise;
-  beginSpy.mockRestore();
+  // The idle scheduler deliberately unrefs its timer. Keep this unit test
+  // alive until the start signal, and fail explicitly if it never arrives.
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      started.promise,
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(
+          () => reject(new Error('Idle prewarm did not start.')),
+          5000,
+        );
+      }),
+    ]);
+  } finally {
+    clearTimeout(timeout);
+    beginSpy.mockRestore();
+  }
   expect(service.status().prewarm.active).toBe(true);
 
   service.admitCommand(vi.fn());
