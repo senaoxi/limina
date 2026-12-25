@@ -304,7 +304,7 @@ export class WatchInputs {
         if (!path.isAbsolute(raw) || isIgnoredWatchPath(raw)) continue;
         const file = key(raw);
         if (this.#lookupPaths.has(file) || members.has(file)) continue;
-        if (!members.has(normalizedParentDirectory(file))) {
+        if (!members.has(key(normalizedParentDirectory(file)))) {
           // Probe spellings use the compiler's case policy. A missing
           // candidate needs only the first absent name on an existing parent.
           let physical: string;

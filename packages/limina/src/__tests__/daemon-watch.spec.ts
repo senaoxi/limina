@@ -2,10 +2,10 @@ import { transferConfig } from '#config/transfer';
 import type {
   AsyncSubscription,
   EventType,
-  subscribe,
   SubscribeCallback,
 } from '@parcel/watcher';
-import {
+import fs, {
+  type FSWatcher,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -23,39 +23,60 @@ import {
   WorkspaceRegionPathIndex,
 } from '../core/workspace/validated-context';
 import { DaemonComputeService } from '../daemon/compute-service';
+import { DirectoryWatches } from '../daemon/directory-watches';
 import { WorkspaceSession } from '../daemon/session';
+import { WatchInputs } from '../daemon/watch-inputs';
+import type { WatcherBackend } from '../daemon/watcher-backend';
 import { coverageRule } from './helpers/daemon-governance';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
-// Drive the public Parcel callback deterministically. Directory identities,
+// Drive the watcher backend callback deterministically. Directory identities,
 // admission, event routing and subscription lifetimes use production code.
-const native: { subscribe?: typeof subscribe; anchor?: typeof subscribe } = {};
+const native: {
+  subscribe?: WatcherBackend['subscribe'];
+  anchor?: WatcherBackend['subscribe'];
+} = {};
 const streams = new Map<string, Set<SubscribeCallback>>();
 const releases = new Set<Promise<void>>();
 const registering = vi.fn<(directory: string) => void>();
-vi.mock('@parcel/watcher', () => ({
-  subscribe: (async (directory, notify, options) => {
-    registering(directory);
-    const register =
-      path.basename(directory) === 'project' ? native.subscribe : native.anchor;
-    const subscription = await register?.(directory, notify, options);
-    const callbacks = streams.get(directory) ?? new Set<SubscribeCallback>();
-    streams.set(directory, callbacks);
-    callbacks.add(notify);
-    return {
-      async unsubscribe() {
-        callbacks.delete(notify);
-        if (callbacks.size === 0) streams.delete(directory);
-        if (!subscription) return;
-        const release = subscription.unsubscribe();
-        releases.add(release);
-        await release;
-        releases.delete(release);
+vi.mock('../daemon/watcher-backend', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../daemon/watcher-backend')>();
+  return {
+    ...actual,
+    loadWatcherBackend: async (): Promise<WatcherBackend> => ({
+      subscribe: async (directory, names, isAnchor, notify) => {
+        registering(directory);
+        const register =
+          path.basename(directory) === 'project'
+            ? native.subscribe
+            : native.anchor;
+        const subscription = await register?.(
+          directory,
+          names,
+          isAnchor,
+          notify,
+        );
+        const callbacks =
+          streams.get(directory) ?? new Set<SubscribeCallback>();
+        streams.set(directory, callbacks);
+        callbacks.add(notify);
+        return {
+          async unsubscribe() {
+            callbacks.delete(notify);
+            if (callbacks.size === 0) streams.delete(directory);
+            if (!subscription) return;
+            const release = subscription.unsubscribe();
+            releases.add(release);
+            await release;
+            releases.delete(release);
+          },
+        };
       },
-    };
-  }) satisfies typeof subscribe,
-}));
+    }),
+  };
+});
 
 function stream(file: string): SubscribeCallback {
   let root = file;
@@ -1162,19 +1183,17 @@ it('keeps a linked activation outside an active root on its own physical branch'
 });
 
 it('prunes literal outputs and nested installs before native events enter the session', async () => {
-  const watcher =
-    await vi.importActual<typeof import('@parcel/watcher')>('@parcel/watcher');
+  const { loadWatcherBackend } = await vi.importActual<
+    typeof import('../daemon/watcher-backend')
+  >('../daemon/watcher-backend');
+  const actual = await loadWatcherBackend();
   const delivered = new Set<string>();
-  native.subscribe = (directory, notify, options) =>
-    watcher.subscribe(
-      directory,
-      (error, events) => {
-        if (!error)
-          for (const event of events) delivered.add(toPortablePath(event.path));
-        notify(error, events);
-      },
-      options,
-    );
+  native.subscribe = (directory, names, isAnchor, notify) =>
+    actual.subscribe(directory, names, isAnchor, (error, events) => {
+      if (!error)
+        for (const event of events) delivered.add(toPortablePath(event.path));
+      notify(error, events);
+    });
   native.anchor = native.subscribe;
   const { session, file, root } = await fixture((at) => {
     mkdirSync(at('unrelated'));
@@ -1239,7 +1258,7 @@ it('prunes literal outputs and nested installs before native events enter the se
 it('retires a failed native stream, rejects its late callbacks and keeps the next registration live', async () => {
   const callbacks: SubscribeCallback[] = [];
   const unsubscribe = vi.fn(async () => {});
-  native.subscribe = async (_directory, callback) => {
+  native.subscribe = async (_directory, _names, _isAnchor, callback) => {
     callbacks.push(callback);
     return { unsubscribe };
   };
@@ -1310,7 +1329,7 @@ it('blocks reuse after native registration fails without widening the watch', as
 it('retires inotify coverage when a watched subtree moves into an installation', async () => {
   const callbacks: SubscribeCallback[] = [];
   const unsubscribe = vi.fn(async () => {});
-  native.subscribe = async (_directory, callback) => {
+  native.subscribe = async (_directory, _names, _isAnchor, callback) => {
     callbacks.push(callback);
     return { unsubscribe };
   };
@@ -1331,4 +1350,180 @@ it('retires inotify coverage when a watched subtree moves into an installation',
   writeFileSync(control, 'export {};');
   callbacks.at(-1)!(null, [{ type: 'create', path: control }]);
   expect(session.changes.since(version).files).toEqual([control]);
+});
+
+it('keeps case-folded Windows drive lookup probes inside member directories without anchoring', () => {
+  const watches = new DirectoryWatches({
+    change: vi.fn(),
+    lost: vi.fn(),
+    unknown: vi.fn(),
+  });
+  const inputs = new WatchInputs(watches);
+  const memberDirectory = 'C:/Workspace/packages/pkg-a/src';
+  inputs.scope = {
+    directories: new Map([
+      [memberDirectory, { logical: memberDirectory, stamp: undefined }],
+    ]),
+    excludesLookup: () => false,
+    ignores: () => false,
+  } as unknown as WatchInputs['scope'];
+  const key = (value: string) => value.toLowerCase();
+  const lookup = key(`${memberDirectory}/local.ts`);
+  inputs.observeLookups([new Set([lookup])], key);
+  expect(inputs.contains(`${memberDirectory}/local.ts`)).toBe(true);
+  expect(inputs.targets(`${memberDirectory}/local.ts`)).toBeUndefined();
+  expect(inputs.hasPending).toBe(false);
+});
+
+it('accepts equivalent canonical workspace root spellings and rejects foreign roots on bind', async () => {
+  const { config, root, session } = await fixture();
+  const alias = `${root}-alias`;
+  symlinkSync(root, alias, 'junction');
+  onTestFinished(() => rmSync(alias, { force: true, recursive: true }));
+  writeFileSync(config.configPath, 'export default {};');
+  const service = new DaemonComputeService({ root: alias, session });
+  onTestFinished(() => service.close());
+  const signal = new AbortController().signal;
+  await expect(
+    service.bindWorkspace(
+      { config: transferConfig(config)!, configHash: 'alias', rootDir: root },
+      signal,
+    ),
+  ).resolves.toMatchObject({ configHash: 'alias' });
+  const other = mkdtempSync(path.join(tmpdir(), 'limina-watch-other-'));
+  onTestFinished(() => rmSync(other, { force: true, recursive: true }));
+  await expect(
+    service.bindWorkspace(
+      {
+        config: transferConfig(config)!,
+        configHash: 'foreign',
+        rootDir: toPortablePath(other),
+      },
+      signal,
+    ),
+  ).rejects.toThrow('Invalid workspace root for daemon bind request.');
+});
+
+it('filters and releases recursive fs.watch subscriptions safely on Windows', async () => {
+  const { loadWatcherBackend } = await vi.importActual<
+    typeof import('../daemon/watcher-backend')
+  >('../daemon/watcher-backend');
+  const { file, project, root } = await fixture((at) => {
+    mkdirSync(at('project', 'dist[beta]'), { recursive: true });
+    mkdirSync(at('project', 'distb'), { recursive: true });
+    writeFileSync(at('project', 'distb', 'keep.ts'), 'export {};');
+    writeFileSync(at('knip.json'), '{}');
+  });
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+  Object.defineProperty(process, 'platform', {
+    configurable: true,
+    value: 'win32',
+  });
+  const listeners: {
+    listener: (eventType: 'change' | 'rename', filename: string | null) => void;
+    watcher: {
+      close: ReturnType<typeof vi.fn>;
+      onError?: (error: Error) => void;
+    };
+  }[] = [];
+  const watchSpy = vi.spyOn(fs, 'watch').mockImplementation(((
+    _target,
+    _options,
+    listener,
+  ) => {
+    const fakeWatcher = {
+      close: vi.fn(),
+      on(event: string, handler: (error: Error) => void) {
+        if (event === 'error') fakeWatcher.onError = handler;
+        return fakeWatcher;
+      },
+      onError: undefined as ((error: Error) => void) | undefined,
+      ref: vi.fn(),
+      unref: vi.fn(),
+    };
+    listeners.push({
+      listener: listener as (
+        eventType: 'change' | 'rename',
+        filename: string | null,
+      ) => void,
+      watcher: fakeWatcher,
+    });
+    return fakeWatcher as unknown as FSWatcher;
+  }) as typeof fs.watch);
+  try {
+    const windowsBackend = await loadWatcherBackend();
+    const regionEvents: {
+      error: Error | null;
+      paths: string[];
+      types: string[];
+    }[] = [];
+    const regionSub = await windowsBackend.subscribe(
+      project,
+      new Set(['dist[beta]']),
+      false,
+      (error, events) => {
+        regionEvents.push({
+          error,
+          paths: events.map((event) => toPortablePath(event.path)),
+          types: events.map((event) => event.type),
+        });
+      },
+    );
+    expect(watchSpy).toHaveBeenCalledWith(
+      project,
+      { persistent: false, recursive: true },
+      expect.any(Function),
+    );
+    const region = listeners[0]!;
+    region.listener('change', 'DIST[BETA]\\ignored.ts');
+    region.listener('change', 'src\\node_modules\\pkg\\index.ts');
+    region.listener('change', 'src');
+    region.listener('change', 'distb\\keep.ts');
+    region.listener('rename', 'distb\\missing.ts');
+    expect(regionEvents).toEqual([
+      {
+        error: null,
+        paths: [file('project', 'distb', 'keep.ts')],
+        types: ['update'],
+      },
+      {
+        error: null,
+        paths: [file('project', 'distb', 'missing.ts')],
+        types: ['delete'],
+      },
+    ]);
+    await regionSub.unsubscribe();
+    await regionSub.unsubscribe();
+    expect(region.watcher.close).toHaveBeenCalledOnce();
+    region.listener('change', 'distb\\keep.ts');
+    expect(regionEvents).toHaveLength(2);
+
+    const anchorEvents: { error: Error | null; paths: string[] }[] = [];
+    const anchorSub = await windowsBackend.subscribe(
+      root,
+      new Set(['knip.json']),
+      true,
+      (error, events) => {
+        anchorEvents.push({
+          error,
+          paths: events.map((event) => toPortablePath(event.path)),
+        });
+      },
+    );
+    const anchor = listeners[1]!;
+    anchor.listener('change', 'other.json');
+    anchor.listener('change', 'project\\knip.json');
+    anchor.listener('change', 'KNIP.JSON');
+    anchor.listener('rename', null);
+    expect(anchorEvents).toEqual([
+      { error: null, paths: [file('KNIP.JSON')] },
+      { error: expect.any(Error), paths: [] },
+    ]);
+    expect(anchor.watcher.close).toHaveBeenCalledOnce();
+    await anchorSub.unsubscribe();
+  } finally {
+    watchSpy.mockRestore();
+    if (originalPlatform)
+      Object.defineProperty(process, 'platform', originalPlatform);
+  }
 });

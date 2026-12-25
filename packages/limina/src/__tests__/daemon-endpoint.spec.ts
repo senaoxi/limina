@@ -20,6 +20,7 @@ import {
   hasExited,
   newToken,
   readOwner,
+  runtimeEnvironmentDigest,
 } from '../daemon/endpoint';
 import { lastExit, recordExit } from '../daemon/exit';
 import { DaemonRuntimeMonitor } from '../daemon/runtime-monitor';
@@ -396,4 +397,34 @@ it('retains a replacement record and its exit history when the old service close
   await release!('stop');
   expect(readOwner(location)).toEqual(replacement);
   expect(readFileSync(`${location.file}.exit`, 'utf8')).toBe('other');
+});
+
+it('matches Windows runtime environment digests across SystemRoot casing differences', () => {
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, 'platform');
+  const originalSystemRoot = process.env.SystemRoot;
+  const originalUpper = process.env.SYSTEMROOT;
+  try {
+    Object.defineProperty(process, 'platform', {
+      configurable: true,
+      value: 'win32',
+    });
+    delete process.env.SystemRoot;
+    delete process.env.SYSTEMROOT;
+    process.env.SystemRoot = String.raw`C:\Windows`;
+    const mixedCase = runtimeEnvironmentDigest();
+    delete process.env.SystemRoot;
+    process.env.SYSTEMROOT = String.raw`C:\Windows`;
+    const upperCase = runtimeEnvironmentDigest();
+    expect(upperCase).toBe(mixedCase);
+    process.env.SYSTEMROOT = String.raw`D:\Windows`;
+    expect(runtimeEnvironmentDigest()).not.toBe(mixedCase);
+  } finally {
+    delete process.env.SystemRoot;
+    delete process.env.SYSTEMROOT;
+    if (originalSystemRoot !== undefined)
+      process.env.SystemRoot = originalSystemRoot;
+    if (originalUpper !== undefined) process.env.SYSTEMROOT = originalUpper;
+    if (originalPlatform)
+      Object.defineProperty(process, 'platform', originalPlatform);
+  }
 });

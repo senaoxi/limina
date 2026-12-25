@@ -268,8 +268,10 @@ export class WorkspaceSession {
 
   bindWorkspaceInputs(root: string, clientInputs: Iterable<string> = []): void {
     if (this.#closed) return;
-    this.#clientInputs = new Set(clientInputs);
-    this.#root = root;
+    this.#clientInputs = new Set(
+      Array.from(clientInputs, normalizeAbsolutePath),
+    );
+    this.#root = normalizeAbsolutePath(root);
   }
 
   get hasCurrentRegions(): boolean {

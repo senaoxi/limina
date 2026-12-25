@@ -77,18 +77,27 @@ function bootIdentity(): string | null {
         .toLowerCase();
       return tokenPattern.test(boot) ? boot : null;
     }
-    if (process.platform === 'win32' && process.env.SystemRoot !== undefined) {
-      const registry = execFileSync(
-        path.join(process.env.SystemRoot, 'System32', 'reg.exe'),
-        [
-          'query',
-          String.raw`HKLM\SOFTWARE\Microsoft\Cryptography`,
-          '/v',
-          'MachineGuid',
-        ],
-        { encoding: 'utf8', timeout: 1000, windowsHide: true },
-      );
-      return /MachineGuid\s+REG_SZ\s+([\da-f-]+)/i.exec(registry)?.[1] ?? null;
+    if (process.platform === 'win32') {
+      const systemRoot =
+        process.env.SystemRoot ??
+        Object.entries(process.env).find(
+          ([key]) => key.toUpperCase() === 'SYSTEMROOT',
+        )?.[1];
+      if (systemRoot !== undefined) {
+        const registry = execFileSync(
+          path.join(systemRoot, 'System32', 'reg.exe'),
+          [
+            'query',
+            String.raw`HKLM\SOFTWARE\Microsoft\Cryptography`,
+            '/v',
+            'MachineGuid',
+          ],
+          { encoding: 'utf8', timeout: 1000, windowsHide: true },
+        );
+        return (
+          /MachineGuid\s+REG_SZ\s+([\da-f-]+)/i.exec(registry)?.[1] ?? null
+        );
+      }
     }
   } catch {
     return null;

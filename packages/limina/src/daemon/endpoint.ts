@@ -100,6 +100,22 @@ export function areFileMetadataStampsEqual(
   );
 }
 
+function createEnvironmentLookup(
+  environment: NodeJS.ProcessEnv,
+  isCaseInsensitive: boolean,
+): (key: string) => string | undefined {
+  if (!isCaseInsensitive) return (key) => environment[key];
+  const byUpper = new Map<string, string | undefined>();
+  for (const [key, value] of Object.entries(environment)) {
+    const upper = key.toUpperCase();
+    if (key === upper || !byUpper.has(upper)) byUpper.set(upper, value);
+  }
+  return (key) =>
+    Object.hasOwn(environment, key)
+      ? environment[key]
+      : byUpper.get(key.toUpperCase());
+}
+
 // The foreground owns configuration evaluation, output paths and Checker
 // execution. Its environment is never installed in the shared process.
 export function callerIdentity(root: string): {
@@ -108,7 +124,8 @@ export function callerIdentity(root: string): {
   resolution: string;
 } {
   const cwd = process.cwd();
-  const { NODE_PATH } = process.env;
+  const isWin32 = process.platform === 'win32';
+  const nodePath = createEnvironmentLookup(process.env, isWin32)('NODE_PATH');
   const relative = path.relative(root, cwd);
   const isOutside =
     relative === '..' ||
@@ -121,18 +138,18 @@ export function callerIdentity(root: string): {
   // internal helpers by absolute path; differing terminal PATH entries reuse
   // the shared daemon instead of falling back locally.
   const fullEnvironment = Object.entries(process.env)
-    .map(
-      ([key, value]) => [isWindows ? key.toUpperCase() : key, value] as const,
-    )
+    .map(([key, value]) => [isWin32 ? key.toUpperCase() : key, value] as const)
     .sort((left, right) => compareCodeUnits(left[0], right[0]));
   return {
     cwd: digest(cwd),
     environment: digest([cwd, fullEnvironment]),
     resolution: digest([
       isOutside ? cwd : root,
-      NODE_PATH?.split(path.delimiter).map((entry) =>
-        path.isAbsolute(entry) ? entry : `${cwd}${path.sep}${entry}`,
-      ),
+      nodePath
+        ?.split(path.delimiter)
+        .map((entry) =>
+          path.isAbsolute(entry) ? entry : `${cwd}${path.sep}${entry}`,
+        ),
     ]),
   };
 }
@@ -155,10 +172,12 @@ const runtimeEnvironmentVariables = [
 ] as const;
 
 export function runtimeEnvironmentDigest(): string {
+  const isWin32 = process.platform === 'win32';
+  const read = createEnvironmentLookup(process.env, isWin32);
   return digest([
     'indexed-preparation-v1',
-    runtimeEnvironmentVariables.map((key) => process.env[key]),
-    isWindows ? process.env.SystemRoot : undefined,
+    runtimeEnvironmentVariables.map((key) => read(key)),
+    isWin32 ? read('SystemRoot') : undefined,
   ]);
 }
 

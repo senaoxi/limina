@@ -105,6 +105,7 @@ export class BatchScheduler {
   #last = 0;
   #baseline = false;
   #clients = 0;
+  #commandActive = false;
   #waiters = 0;
   #stopping = false;
   #failedThrough?: number;
@@ -146,6 +147,7 @@ export class BatchScheduler {
     if (
       this.#active ||
       this.#clients ||
+      this.#commandActive ||
       this.#waiters ||
       this.#stopping ||
       !this.#pending ||
@@ -294,6 +296,7 @@ export class BatchScheduler {
         active.preemptedAt !== undefined &&
         this.#pending &&
         !this.#clients &&
+        !this.#commandActive &&
         !this.#waiters &&
         !this.#stopping &&
         isEnabled()
@@ -403,6 +406,22 @@ export class BatchScheduler {
   setActiveClients(count: number): void {
     this.#clients = count;
     this.#schedule();
+  }
+
+  setCommandActive(isActive: boolean): void {
+    this.#commandActive = isActive;
+    if (isActive) this.#clearTimer();
+    else this.#schedule();
+  }
+
+  async suspend(signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    this.#clearTimer();
+    if (!this.#active) return;
+    this.#cancel(false);
+    const active = this.#active;
+    if (signal) await waitForBatch(active, signal);
+    else await active.done;
   }
 
   invalidate(): void {
