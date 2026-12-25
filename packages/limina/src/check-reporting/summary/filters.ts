@@ -2,11 +2,11 @@ import {
   formatInventoryQueryCommand,
   type InventoryQueryContext,
 } from '../inventory-presentation';
-import {
-  type CheckIssueInventoryFilters,
-  type CheckIssueSnapshot,
-  expandTaskFilterValues,
+import type {
+  CheckIssueInventoryFilters,
+  CheckIssueSnapshot,
 } from '../snapshot';
+import { expandTaskFilterValues } from '../snapshot/inventory/filters';
 import { type CountEntry, createHumanIssueOverview } from './overview';
 
 interface FilterSelection {

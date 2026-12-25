@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
 import { intervalUnionUs } from '../application/analysis/observability-summary';
 import type { Interval } from '../application/analysis/observability-types';
 import type {
@@ -7,19 +6,10 @@ import type {
   LiminaCheckTaskDaemonSummary,
 } from '../check-reporting/snapshot';
 import type { RecordedDaemonCheckTelemetry } from '../execution/run-recorder';
+import { currentExecutionTaskId } from '../execution/task-context';
 import type { TaskId } from '../execution/tasks';
 import type { DaemonPrepareComputeSummary } from './compute-snapshot';
 import type { DaemonBindAnalysisSummary, Message } from './protocol';
-
-const activeTaskStorage = new AsyncLocalStorage<TaskId>();
-
-export function withDaemonTelemetryTask<T>(taskId: TaskId, run: () => T): T {
-  return activeTaskStorage.run(taskId, run);
-}
-
-export function currentDaemonTelemetryTask(): TaskId | undefined {
-  return activeTaskStorage.getStore();
-}
 
 interface RpcBucket {
   bytes: number;
@@ -159,7 +149,7 @@ export class DaemonTelemetryCollector {
       }
     }
 
-    const taskId = event.taskId ?? activeTaskStorage.getStore();
+    const taskId = event.taskId ?? currentExecutionTaskId();
     if (taskId === undefined) return;
     let bucket = this.#taskBuckets.get(taskId);
     if (bucket === undefined) {

@@ -9,6 +9,7 @@ import type { GovernanceCommand } from '../cli/invocation';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import type { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
+import { currentExecutionTaskId } from '../execution/task-context';
 import {
   DaemonComputeDisconnectedError,
   DaemonGovernanceAbortedError,
@@ -44,10 +45,7 @@ import type {
 } from './protocol';
 import { frameMeasurement, send } from './protocol';
 import { publicationReader } from './publication-blocks';
-import {
-  currentDaemonTelemetryTask,
-  type DaemonTelemetryCollector,
-} from './telemetry';
+import type { DaemonTelemetryCollector } from './telemetry';
 
 export class DaemonComputeExecutionError extends Error {
   override readonly name = 'DaemonComputeExecutionError';
@@ -209,7 +207,7 @@ export class DaemonComputeClient {
     const profile = observer && profileRequest(observer, outgoing, queuedAt);
     const telemetry = this.#telemetry;
     const taskId =
-      telemetry === undefined ? undefined : currentDaemonTelemetryTask();
+      telemetry === undefined ? undefined : currentExecutionTaskId();
     const startedAtMs = telemetry === undefined ? 0 : performance.now();
     const recordTelemetry = (reply?: Message) => {
       if (telemetry === undefined) return;

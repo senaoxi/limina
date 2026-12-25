@@ -2,7 +2,6 @@ import { currentProfile } from '../application/analysis/observability';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import type { LiminaCheckIssue } from '../check-reporting/snapshot';
 import { createTaskFailureIssue } from '../check-reporting/snapshot';
-import { withDaemonTelemetryTask } from '../daemon/telemetry';
 import type { LiminaFlowTreeNode } from '../flow';
 import type {
   RunExecutionPlanOptions,
@@ -10,6 +9,7 @@ import type {
   StartDecision,
 } from './executor-types';
 import { createTaskProgressReporter } from './progress';
+import { withExecutionTaskContext } from './task-context';
 import { firstIssueDetail, runObservedTask } from './task-observers';
 import type {
   ExecutionTask,
@@ -115,7 +115,7 @@ export async function normalizeRunnerResult(options: {
     const startedAt = performance.now();
     trace?.runnerStarted(options.task.id, startedAt);
     try {
-      return await withDaemonTelemetryTask(options.task.id, () =>
+      return await withExecutionTaskContext(options.task.id, () =>
         options.task.run(context),
       );
     } finally {
