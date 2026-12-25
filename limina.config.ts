@@ -96,6 +96,7 @@ export default defineConfig({
 
   proof: {
     allowlist: [],
+    requireAncestorEntry: true,
   },
 
   package: {
