@@ -4,7 +4,7 @@ import type {
   PrepareResponse,
   SerializedPreparedGraph,
 } from './compute-snapshot';
-import type { Message } from './protocol';
+import type { Message, MessageServerTiming } from './protocol';
 
 type GraphHeader = Omit<
   SerializedPreparedGraph,
@@ -20,6 +20,7 @@ interface IndexedPreparation {
   readonly response: SnapshotHeader;
   readonly indexed: Buffer;
   readonly digest: string;
+  readonly serverTiming?: MessageServerTiming;
 }
 
 function checksum(
@@ -119,6 +120,9 @@ export function projectSnapshot(
     response,
     indexed,
     digest: checksum(message.kind, message.id, response, indexed),
+    ...(message.serverTiming !== undefined && {
+      serverTiming: message.serverTiming,
+    }),
   };
 }
 
@@ -217,5 +221,8 @@ export function restoreSnapshot(
       ...response,
       graph: { ...graph, executionInputData, generatedFiles },
     },
+    ...(message.serverTiming !== undefined && {
+      serverTiming: message.serverTiming,
+    }),
   };
 }

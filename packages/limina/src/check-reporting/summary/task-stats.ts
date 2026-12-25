@@ -5,6 +5,7 @@ import type {
   LiminaCheckItemUnit,
   LiminaCheckRunSummary,
 } from '../snapshot';
+import { formatTaskDaemonLine } from './daemon-format';
 import { formatDuration } from './run-metadata';
 import {
   type ActiveCheckItemSummary,
@@ -54,6 +55,7 @@ type RowMarker = '✓' | '✕' | '◇' | '⊘' | '·';
 
 interface SummaryRow {
   duration?: string;
+  isFullWidth?: boolean;
   issues?: string;
   label: string;
   metric?: string;
@@ -238,10 +240,14 @@ function buildTaskRows(
     label: formatTaskLabel(task),
     metric: formatTaskMetric(task),
   };
-  if (task.state === 'disabled') return [taskRow];
+  const daemonRows: SummaryRow[] =
+    isVerbose && task.daemon !== undefined && task.daemon.calls > 0
+      ? [{ isFullWidth: true, label: formatTaskDaemonLine(task.daemon) }]
+      : [];
+  if (task.state === 'disabled') return [taskRow, ...daemonRows];
   if (task.kind === 'preparation') {
     return isVerbose || task.state === 'failed'
-      ? [taskRow, ...createPhaseRows(task.phaseItems, isVerbose)]
+      ? [taskRow, ...createPhaseRows(task.phaseItems, isVerbose), ...daemonRows]
       : [taskRow];
   }
   const phaseRows = createPhaseRows(task.phaseItems, isVerbose);
@@ -265,8 +271,8 @@ function buildTaskRows(
   }
   return task.issueTask === 'checker:build' ||
     task.issueTask === 'checker:typecheck'
-    ? [taskRow, ...itemRows, ...phaseRows]
-    : [taskRow, ...phaseRows, ...itemRows];
+    ? [taskRow, ...itemRows, ...phaseRows, ...daemonRows]
+    : [taskRow, ...phaseRows, ...itemRows, ...daemonRows];
 }
 
 function computeColumnWidths(sections: readonly SummarySection[]) {
@@ -276,6 +282,7 @@ function computeColumnWidths(sections: readonly SummarySection[]) {
   let durationWidth = 0;
   for (const section of sections) {
     for (const row of section.rows) {
+      if (row.isFullWidth === true) continue;
       labelWidth = Math.max(labelWidth, row.label.length);
       metricWidth = Math.max(metricWidth, row.metric?.length ?? 0);
       issuesWidth = Math.max(issuesWidth, row.issues?.length ?? 0);
@@ -289,6 +296,7 @@ function formatSummaryRow(
   row: SummaryRow,
   widths: ReturnType<typeof computeColumnWidths>,
 ): string {
+  if (row.isFullWidth === true) return row.label;
   const parts = [row.label.padEnd(widths.labelWidth)];
   if (widths.metricWidth > 0) {
     parts.push((row.metric ?? '').padStart(widths.metricWidth));

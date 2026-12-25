@@ -27,21 +27,34 @@ export function prepareReply(
   profile: AnalysisObserver | undefined;
   reply: (response: Message) => void;
 } {
+  const startedAt = performance.now();
+  const requestDecodeUs = frameMeasurement(request)?.durationUs ?? 0;
   const profile =
     'trace' in request && request.trace === true
-      ? new AnalysisObserver('daemon.request', performance.now())
+      ? new AnalysisObserver('daemon.request', startedAt)
       : undefined;
   const reply = (response: Message) => {
-    if (!profile || !('id' in response) || !response.id) {
-      send(socket, response);
+    const workUs = Math.max(
+      0,
+      Math.round((performance.now() - startedAt) * 1000),
+    );
+    const stamped: Message =
+      request.kind !== 'acquire' && 'id' in response && response.id
+        ? {
+            ...response,
+            serverTiming: { decodeUs: requestDecodeUs, workUs },
+          }
+        : response;
+    if (!profile || !('id' in stamped) || !stamped.id) {
+      send(socket, stamped);
       return;
     }
-    profile.stop(response.kind !== 'failed');
+    profile.stop(stamped.kind !== 'failed');
     const metrics = profile.snapshot().metrics.filter(isRequestMetric);
-    send(socket, response, {
+    send(socket, stamped, {
       kind: 'response-timing',
-      id: response.id,
-      decodeUs: frameMeasurement(request)!.durationUs,
+      id: stamped.id,
+      decodeUs: requestDecodeUs,
       workUs: profile.now(),
       metrics,
     });

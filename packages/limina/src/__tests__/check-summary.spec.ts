@@ -1180,4 +1180,163 @@ describe('check run summary reporting', () => {
       },
     );
   });
+
+  it('renders a single-line daemon overview by default and per-task IPC breakdown in verbose mode', () => {
+    const run = createTimedRun({
+      daemon: {
+        analysisDurationMs: 310,
+        analysisMode: 'cold',
+        bindDurationMs: 315,
+        connectDurationMs: 1.4,
+        consumerPrepareDurationMs: 1400,
+        ipcBytes: 1_258_291,
+        ipcCalls: 18,
+        ipcCodecDurationMs: 9,
+        ipcDurationMs: 14,
+        queueDurationMs: 0.4,
+        rebuiltProjects: 18,
+        reusedProjects: 0,
+        spawnDurationMs: 45,
+        spawned: true,
+        totalProjects: 18,
+        workDurationMs: 335,
+      },
+      result: 'passed',
+      tasks: [
+        taskSummary('task:source', 'source:check', {
+          checksTotal: 10,
+          daemon: {
+            bytes: 317_440,
+            cachedRules: 16,
+            calls: 9,
+            codecDurationMs: 7,
+            ipcDurationMs: 11,
+            totalRules: 18,
+            workDurationMs: 19,
+          },
+          durationMs: 1200,
+          state: 'passed',
+        }),
+        taskSummary('task:build', 'checker:build', {
+          checksTotal: 2,
+          daemon: {
+            bytes: 20_480,
+            calls: 4,
+            codecDurationMs: 1.2,
+            ipcDurationMs: 3,
+            workDurationMs: 12,
+          },
+          durationMs: 400,
+          state: 'passed',
+        }),
+        taskSummary('task:typecheck', 'checker:typecheck', {
+          checksTotal: 1,
+          daemon: {
+            bytes: 10_240,
+            calls: 2,
+            codecDurationMs: 0.8,
+            ipcDurationMs: 2,
+            workDurationMs: 6,
+          },
+          durationMs: 200,
+          state: 'passed',
+        }),
+      ],
+    });
+
+    const compact = renderSummary({ daemonBacked: true, run }).plain;
+    expectText(compact, {
+      contains: [
+        'Daemon: started (45ms) · init 310ms (18 projects) · IPC 14ms (18 calls, 1.2 MB)',
+      ],
+      excludes: ['lifecycle:', 'transport:', '· daemon:'],
+    });
+
+    const detailed = renderSummary({
+      daemonBacked: true,
+      run,
+      verbose: true,
+    }).plain;
+    expectText(detailed, {
+      contains: [
+        'Daemon: started (45ms) · init 310ms (18 projects) · IPC 14ms (18 calls, 1.2 MB)',
+        'lifecycle: spawn 45ms · connect 1ms · queue <1ms · bind 315ms · consumer 1.4s',
+        'transport: work 335ms · ipc 14ms (codec 9ms, wire 5ms) · 18 calls · 1.2 MB',
+        '· daemon: work 19ms · ipc 11ms (codec 7ms) · 9 calls · 310 KB · 16/18 rules cached',
+        '· daemon: work 18ms · ipc 5ms (codec 2ms) · 6 calls · 30 KB',
+      ],
+    });
+
+    const incremental = renderSummary({
+      daemonBacked: true,
+      run: createTimedRun({
+        daemon: {
+          analysisDurationMs: 38,
+          analysisMode: 'incremental',
+          bindDurationMs: 40,
+          changedFiles: 3,
+          connectDurationMs: 0.6,
+          ipcBytes: 286_720,
+          ipcCalls: 11,
+          ipcCodecDurationMs: 4,
+          ipcDurationMs: 6,
+          queueDurationMs: 120,
+          rebuiltProjects: 2,
+          reusedProjects: 16,
+          spawned: false,
+          totalProjects: 18,
+          workDurationMs: 60,
+        },
+        result: 'passed',
+        tasks: [
+          taskSummary('task:graph', 'graph:check', {
+            checksTotal: 1,
+            durationMs: 10,
+            state: 'passed',
+          }),
+        ],
+      }),
+    }).plain;
+    expectText(incremental.replaceAll(/\s*│\n│\s+/gu, ' '), {
+      contains: [
+        'Daemon: incremental 38ms (2/18 projects, 3 files) · queue 120ms · IPC 6ms (11 calls, 280 KB)',
+      ],
+    });
+
+    const prewarmed = renderSummary({
+      daemonBacked: true,
+      run: createTimedRun({
+        daemon: {
+          analysisDurationMs: 25,
+          analysisMode: 'prewarm',
+          bindDurationMs: 0.4,
+          changedFiles: 1,
+          connectDurationMs: 0.3,
+          ipcBytes: 65_536,
+          ipcCalls: 7,
+          ipcCodecDurationMs: 1,
+          ipcDurationMs: 3,
+          queueDurationMs: 0.2,
+          rebuiltProjects: 1,
+          reusedProjects: 17,
+          spawned: false,
+          totalProjects: 18,
+          workDurationMs: 5,
+        },
+        result: 'passed',
+        tasks: [
+          taskSummary('task:graph', 'graph:check', {
+            checksTotal: 1,
+            durationMs: 10,
+            state: 'passed',
+          }),
+        ],
+      }),
+    }).plain;
+    expectText(prewarmed, {
+      contains: [
+        'Daemon: prewarm hit (25ms, 1/18 projects, 1 file) · IPC 3ms (7 calls, 64 KB)',
+      ],
+    });
+  });
 });

@@ -17,6 +17,7 @@ import {
   formatNextCommandEntries,
   getFailedTask,
 } from './commands';
+import { formatDaemonHeaderLines } from './daemon-format';
 import type { CheckRunSummaryHumanOptions } from './human-types';
 import { createHumanIssueOverview, formatRankedCounts } from './overview';
 import {
@@ -185,6 +186,7 @@ function createRunSummaryLines(options: {
     `Command: ${options.request.run.command}`,
     `Config: ${formatConfigPath(options.request.run, options.request.rootDir)}`,
     formatRunDurationLine(options.request.run.durationMs),
+    ...formatDaemonHeaderLines(options.request.run.daemon, options.verbose),
     ...formatRunExecutionLines({
       issueCount: options.overview.issueCount,
       run: options.request.run,

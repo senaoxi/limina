@@ -1,8 +1,11 @@
+import { isIntegerNumber } from '#utils/validation/is-integer';
 import { isPlainRecord } from '#utils/values';
 import {
   type CheckIssueSnapshotStatus,
+  LIMINA_CHECK_DAEMON_ANALYSIS_MODES,
   LIMINA_CHECK_ITEM_UNITS,
   LIMINA_CHECK_TASK_NAMES,
+  type LiminaCheckDaemonAnalysisMode,
   type LiminaCheckIssueSeverity,
   type LiminaCheckItemUnit,
   type LiminaCheckRunCheckItemStatus,
@@ -84,6 +87,9 @@ const TASK_STATUSES = new Set<LiminaCheckRunTaskStatus>([
   'skipped',
 ]);
 const ISSUE_TASKS = new Set<string>(LIMINA_CHECK_TASK_NAMES);
+const DAEMON_ANALYSIS_MODES = new Set<string>(
+  LIMINA_CHECK_DAEMON_ANALYSIS_MODES,
+);
 
 export function isSourceIssueSnapshotStatus(
   value: unknown,
@@ -150,6 +156,20 @@ export function isLiminaCheckRunTaskStatus(
 
 export function isKnownIssueTask(value: string): value is LiminaCheckTaskName {
   return ISSUE_TASKS.has(value);
+}
+
+export function isLiminaCheckDaemonAnalysisMode(
+  value: unknown,
+): value is LiminaCheckDaemonAnalysisMode {
+  return typeof value === 'string' && DAEMON_ANALYSIS_MODES.has(value);
+}
+
+export function isNonNegativeInteger(value: unknown): value is number {
+  return isIntegerNumber(value) && value >= 0;
+}
+
+export function isOptionalNonNegativeInteger(value: unknown): boolean {
+  return value === undefined || isNonNegativeInteger(value);
 }
 
 export function isFiniteNonNegativeNumber(value: unknown): value is number {

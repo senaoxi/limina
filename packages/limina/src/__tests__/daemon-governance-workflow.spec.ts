@@ -327,7 +327,11 @@ export default {
           },
           signal,
         ),
-      ).toEqual({ configHash: initial.configHash, reset: false });
+      ).toMatchObject({
+        analysis: expect.objectContaining({ mode: 'cold' }),
+        configHash: initial.configHash,
+        reset: false,
+      });
 
       await service.validateWorkspace(signal);
       service.admitCommand(vi.fn());
@@ -355,7 +359,11 @@ export default {
           },
           signal,
         ),
-      ).toEqual({ configHash: afterImport.configHash, reset: true });
+      ).toMatchObject({
+        analysis: expect.objectContaining({ mode: 'cold' }),
+        configHash: afterImport.configHash,
+        reset: true,
+      });
       expect(service.status()).toMatchObject({
         configResets: 1,
         taskMemoSize: 0,

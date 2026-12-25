@@ -1,7 +1,9 @@
 import type {
   LiminaCheckRunCheckItemSummary,
+  LiminaCheckRunDaemonSummary,
   LiminaCheckRunSummary,
   LiminaCheckRunTaskSummary,
+  LiminaCheckTaskDaemonSummary,
 } from '../check-reporting/snapshot';
 import { transitionTask } from './state-store';
 import type {
@@ -77,6 +79,7 @@ function cloneTaskSummary(
     ...task,
     blockedBy: cloneOptionalObject(task.blockedBy),
     checkItems: task.checkItems?.map(cloneCheckItem),
+    daemon: cloneOptionalObject(task.daemon),
   };
 }
 
@@ -84,6 +87,7 @@ function cloneRun(run: LiminaCheckRunSummary): LiminaCheckRunSummary {
   return {
     ...run,
     blockedBy: cloneOptionalObject(run.blockedBy),
+    daemon: cloneOptionalObject(run.daemon),
     tasks: run.tasks.map(cloneTaskSummary),
   };
 }
@@ -298,6 +302,11 @@ function finishRun(
   state.run.blockedBy = getOutcomeBlocker(outcome);
 }
 
+export interface RecordedDaemonCheckTelemetry {
+  run: LiminaCheckRunDaemonSummary;
+  tasks: ReadonlyMap<ExecutionTaskIdentity['id'], LiminaCheckTaskDaemonSummary>;
+}
+
 export interface CheckRunRecorder {
   readonly trace?: ExecutionTrace;
   block(task: ExecutionTaskIdentity, blockedBy: TaskReference): void;
@@ -322,6 +331,7 @@ export interface CheckRunRecorder {
   ): void;
   project(task: ExecutionTaskIdentity, event: TaskLifecycleEvent): void;
   recordCachePublish(durationMs: number): void;
+  recordDaemonTelemetry(telemetry: RecordedDaemonCheckTelemetry): void;
   skip(task: ExecutionTaskIdentity, reason: string): void;
   start(task: ExecutionTaskIdentity, startedAt: string): void;
 }
@@ -398,6 +408,18 @@ function createRecorder(state: RecorderState): CheckRunRecorder {
     project: (task, event) => projectTask(state, task, event),
     recordCachePublish: (durationMs) => {
       state.run.cachePublishDurationMs = Math.max(0, durationMs);
+    },
+    recordDaemonTelemetry: (telemetry) => {
+      state.run.daemon = { ...telemetry.run };
+      for (const [id, taskDaemon] of telemetry.tasks) {
+        const task = state.taskById.get(id);
+        if (
+          task !== undefined &&
+          ['passed', 'failed', 'disabled'].includes(task.state)
+        ) {
+          task.daemon = { ...taskDaemon };
+        }
+      }
     },
     skip: (task, reason) => projectTask(state, task, { reason, type: 'skip' }),
     start: (task, startedAt) =>
