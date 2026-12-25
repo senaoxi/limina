@@ -10,7 +10,7 @@ import {
 
 const regionScopeKeys = new Set(['exclude', 'extendNestedPackageScopes']);
 const regionEntryKeys = new Set(['include', 'kind', 'reason']);
-const regionExcludeKinds = ['workspace-package', 'package-scope'] as const;
+const regionExcludeKinds = ['workspace-package', 'nested-package'] as const;
 type RegionExcludeKind = (typeof regionExcludeKinds)[number];
 
 function isRegionExcludeKind(value: unknown): value is RegionExcludeKind {

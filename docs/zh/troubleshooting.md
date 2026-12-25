@@ -129,14 +129,14 @@ JSON 不在 Proof 必须覆盖的文件集合内。修正编译器输入后，�
 
 ### 排除规则缺少 `kind` {#regions-exclude-kind-is-required}
 
-排除工作区成员用 `workspace-package`，排除嵌套清单所在的目录用 `package-scope`。每条规则都要明确填写 `kind`。若只想跳过自动发现的 TypeScript 入口，请使用 [`regions.checkers.auto.exclude`](./config/checkers.md#skip-auto-entry)。
+排除工作区成员用 `workspace-package`，排除嵌套清单所在的目录用 `nested-package`。每条规则都要明确填写 `kind`。若只想跳过自动发现的 TypeScript 入口，请使用 [`regions.checkers.auto.exclude`](./config/checkers.md#skip-auto-entry)。
 
 ### 排除规则未匹配精确治理候选 {#regions-exclude-no-match}
 
-诊断格式为 `regions.scope.exclude[索引] does not match an exact governance candidate.`，其中“索引”是未匹配规则的位置。根据诊断检查三点：
+诊断格式为 `regions.scope.exclude[索引].include[条目索引] ("模式") does not match an exact governance candidate for kind '<kind>'.`，指明未匹配的规则与 `include` 条目；若未命中的 `nested-package` 条目实际指向了工作区成员包或嵌套工作区根，诊断还会列出对应目录路径。根据诊断检查三点：
 
-1. `kind` 与候选类型一致。
-2. 对于 `workspace-package` 或 `package-scope`，`include` 选择相对于 `config.rootDir` 的候选词法目录，必要时包含 `../`，而不是包名或配置描述文件路径。
+1. `kind` 与候选类型一致（工作区成员用 `workspace-package`，激活包内的嵌套清单目录用 `nested-package`）。
+2. 对于 `workspace-package` 或 `nested-package`，`include` 选择相对于 `config.rootDir` 的候选词法目录，必要时包含 `../`，而不是包名或配置描述文件路径。
 3. 该目录不是 `node_modules`、`.git`、`.limina` 或明确配置的输出目录等固定发现排除项。
 
 例如，要选择根目录位于 `packages/playground` 的激活包，应使用 `kind: 'workspace-package'` 和 `include: ['packages/playground']`。

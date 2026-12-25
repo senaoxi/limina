@@ -7,7 +7,7 @@ If all workspace members should participate, you can usually omit `regions.scope
 | Goal                                                      | Setting                                                                                           |
 | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
 | Another workflow checks an entire workspace package       | Use a `workspace-package` rule in `regions.scope.exclude`.                                        |
-| A parent package should stop at a nested manifest         | This is the default. Use `package-scope` for an explicit exclusion.                               |
+| A parent package should stop at a nested manifest         | This is the default. Use `nested-package` for an explicit exclusion.                              |
 | Skip one automatic entry while keeping the package active | Use [`regions.checkers.auto.exclude`](./checkers.md#skip-auto-entry).                             |
 | Review required coverage or change entry discovery        | See [Required checker coverage](./source-boundary.md) and [Checker configuration](./checkers.md). |
 
@@ -42,7 +42,7 @@ interface RegionScopeConfig {
 }
 
 interface RegionExcludeConfig {
-  kind: 'workspace-package' | 'package-scope';
+  kind: 'workspace-package' | 'nested-package';
   include: string[];
   reason: string;
 }
@@ -65,16 +65,16 @@ For example, an unselected `.cache/tsconfig.json` cannot hide `generated/` by de
 
 Every rule requires `kind`, a non-empty `include` array, and a non-empty `reason`. Limina does not infer the kind from a path.
 
-For `workspace-package` and `package-scope`, `include` patterns match only config-root-relative lexical candidate root directories. They may use `../` for activated packages outside `config.rootDir`. They do not match package names, `package.json` paths, `pnpm-workspace.yaml` paths, canonical filesystem paths, or arbitrary files. For a package or package-scope root at `packages/app/fixtures/local`, select the root with `packages/app/fixtures/local` or a root glob such as `packages/**/fixtures/**`; `**/package.json` does not select it.
+For `workspace-package` and `nested-package`, `include` patterns match only config-root-relative lexical candidate root directories. They may use `../` for activated packages outside `config.rootDir`. They do not match package names, `package.json` paths, `pnpm-workspace.yaml` paths, canonical filesystem paths, or arbitrary files. For a package or nested-package root at `packages/app/fixtures/local`, select the root with `packages/app/fixtures/local` or a root glob such as `packages/**/fixtures/**`; `**/package.json` does not select it.
 
 Each package kind has one candidate set:
 
 - `workspace-package` selects exact package-root candidates from the complete raw membership of the selected governance root, including a single-package root. Limina validates these rules before overlap checks, then removes each matched package from ownership, dependency authority, source and checker discovery, and generated graphs. A matched parent does not cascade to unmatched activated descendants; match every descendant explicitly when that is intended. Use `include: ['.']` to exclude only the root package when it is activated; this does not exclude the workspace or other activated packages. Explicit `package.entries` remain independent artifact entries and are not deleted by this rule.
-- `package-scope` selects nested `package.json` roots. It covers both eligible extended scopes and scopes where governance already stops. After exclusion, governance by the current outer package stops at that root and discovers no files below it. An independently activated workspace package beneath the boundary still starts governance from its own root; use a separate `workspace-package` exclusion to remove it from the run.
+- `nested-package` selects nested `package.json` roots inside activated packages that are neither workspace packages (active or excluded) nor nested workspace roots. It covers both eligible extended scopes and scopes where governance already stops. After exclusion, governance by the current outer package stops at that root and discovers no files below it. An independently activated workspace package beneath the boundary still starts governance from its own root; use a separate `workspace-package` exclusion to remove it from the run.
 
-A rule is matched only against candidates of the same kind. A directory that is both an activated package and a nested package scope therefore keeps those identities separate.
+A rule is matched only against candidates of the same kind. A directory that is both a workspace package and located beneath another package therefore belongs only to `workspace-package`, never `nested-package`.
 
-Every package-kind rule must match at least one candidate of its declared kind. `workspace-package` rules are validated against the complete raw package candidate set before activation and overlap validation. `package-scope` rules are validated after nested descriptor and output visibility stabilizes. Descriptor paths, fixed discovery ignores such as `node_modules`, `.git`, `.limina`, and configured output directories, and paths belonging only to another kind cannot satisfy a rule. Multiple rules may not match the same candidate; make their patterns non-overlapping instead of relying on array order.
+Every `include` entry in a rule must match at least one candidate of its declared kind. `workspace-package` rules are validated against the complete raw package candidate set before activation and overlap validation. `nested-package` rules are validated after nested descriptor and output visibility stabilizes. Descriptor paths, fixed discovery ignores such as `node_modules`, `.git`, `.limina`, and configured output directories, and paths belonging only to another kind cannot satisfy an `include` entry. When an unmatched `nested-package` entry matches a workspace package or a nested workspace root, the validation error lists the matched path(s) and explains why `nested-package` cannot select them. Multiple rules may not match the same candidate; make their patterns non-overlapping instead of relying on array order.
 
 ### Why can an excluded package still appear in errors?
 

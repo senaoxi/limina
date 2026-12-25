@@ -7,7 +7,7 @@
 | 目的                             | 使用哪个设置                                                            |
 | -------------------------------- | ----------------------------------------------------------------------- |
 | 一个工作区包由另一套流程负责     | 用 `regions.scope.exclude` 的 `workspace-package` 规则排除该包。        |
-| 外层包不应进入有自己清单的子目录 | 默认会在嵌套清单处停下。需要明确排除时用 `package-scope`。              |
+| 外层包不应进入有自己清单的子目录 | 默认会在嵌套清单处停下。需要明确排除时用 `nested-package`。             |
 | 跳过一个自动入口，保留包和源码   | 使用 [`regions.checkers.auto.exclude`](./checkers.md#skip-auto-entry)。 |
 | 查看覆盖要求或调整入口发现       | 见[必须覆盖的文件](./source-boundary.md)和[检查器配置](./checkers.md)。 |
 
@@ -42,7 +42,7 @@ interface RegionScopeConfig {
 }
 
 interface RegionExcludeConfig {
-  kind: 'workspace-package' | 'package-scope';
+  kind: 'workspace-package' | 'nested-package';
   include: string[];
   reason: string;
 }
@@ -65,18 +65,18 @@ Limina 从每个激活包的根目录开始查找。工作区将 `.tools` 选为
 
 每条规则都必须提供 `kind`、非空 `include` 数组和非空 `reason`。Limina 不会根据路径推断 `kind`。
 
-对于 `workspace-package` 与 `package-scope`，`include` 匹配相对于 `config.rootDir` 的候选根目录路径。`config.rootDir` 外的激活包可以使用 `../`。它不匹配包名、`package.json` 路径、`pnpm-workspace.yaml` 路径、规范化后的物理路径或任意普通文件。
+对于 `workspace-package` 与 `nested-package`，`include` 匹配相对于 `config.rootDir` 的候选根目录路径。`config.rootDir` 外的激活包可以使用 `../`。它不匹配包名、`package.json` 路径、`pnpm-workspace.yaml` 路径、规范化后的物理路径或任意普通文件。
 
-例如，包或包作用域根目录位于 `packages/app/fixtures/local` 时，应使用 `packages/app/fixtures/local`，也可以使用 `packages/**/fixtures/**` 这类根目录通配模式。`**/package.json` 不会命中。
+例如，包或嵌套包根目录位于 `packages/app/fixtures/local` 时，应使用 `packages/app/fixtures/local`，也可以使用 `packages/**/fixtures/**` 这类根目录通配模式。`**/package.json` 不会命中。
 
 两种包类型的 `kind` 各自只对应一种候选：
 
 - `workspace-package` 从治理根的完整原始成员中选择包根，包括单包项目的根。Limina 会在重叠检查前验证这些规则，再让匹配的包退出源码归属、依赖授权、源码与检查器发现以及生成图。匹配父包不会自动排除未匹配的激活后代，需要时必须显式匹配每个后代。如果工作区根目录本身也是激活包，可以用 `include: ['.']` 只排除根包，工作区和其他激活包不会因此被排除。显式配置的 `package.entries` 仍是独立产物条目，不会被这类规则删除。
-- `package-scope` 选择嵌套 `package.json` 的根目录。它既可以选择已扩展的包作用域，也可以选择原本已经停止治理的包作用域。排除后，当前外层包的治理范围在该目录停止，不再向下发现文件。边界下方若另有独立激活的工作区包，它仍从自己的包根启动治理。要让它退出本次运行，须另用 `workspace-package` 排除。
+- `nested-package` 选择激活包内部既不属于工作区成员包（无论激活还是已排除）、也不属于嵌套工作区根的嵌套 `package.json` 根目录。它既可以选择已扩展的包作用域，也可以选择原本已经停止治理的包作用域。排除后，当前外层包的治理范围在该目录停止，不再向下发现文件。边界下方若另有独立激活的工作区包，它仍从自己的包根启动治理。要让它退出本次运行，须另用 `workspace-package` 排除。
 
-规则只与同 `kind` 的候选匹配。因此，同一个目录即使同时是激活包和嵌套包作用域，这两种身份也不会合并。
+规则只与同 `kind` 的候选匹配。因此，位于另一包下的工作区成员包目录只归属 `workspace-package`，不属于 `nested-package` 候选。
 
-每条包类型规则都必须至少命中一个同 `kind` 的候选。`workspace-package` 规则会在激活与重叠检查前，使用完整的原始包候选集合验证；`package-scope` 规则则在嵌套描述文件与输出可见性稳定后验证。描述文件路径、`node_modules`、`.git`、`.limina`、明确配置的输出目录等固定发现忽略项，以及只属于其他 `kind` 的路径，都不能让规则通过匹配验证。同一个候选也不能被多条规则命中；应让模式互不重叠，而不是依赖数组顺序。
+每条规则的每个 `include` 条目都必须至少命中一个同 `kind` 的候选。`workspace-package` 规则会在激活与重叠检查前，使用完整的原始包候选集合验证；`nested-package` 规则则在嵌套描述文件与输出可见性稳定后验证。描述文件路径、`node_modules`、`.git`、`.limina`、明确配置的输出目录等固定发现忽略项，以及只属于其他 `kind` 的路径，都不能让 `include` 条目通过匹配验证。当未命中的 `nested-package` 条目实际匹配到了工作区成员包或嵌套工作区根时，校验错误会列出命中的目录并提示原因或建议改用 `workspace-package`。同一个候选也不能被多条规则命中；应让模式互不重叠，而不是依赖数组顺序。
 
 ### 排除后为什么还有报错
 

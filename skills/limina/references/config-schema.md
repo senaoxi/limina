@@ -94,8 +94,10 @@ may need one compatible declaration checker; contradictory fixed owners fail.
 ## Boundaries and exceptions
 
 - `regions.scope.exclude` entries require `kind`, `include`, and `reason`.
-  Use `workspace-package` for a workspace member or `package-scope` for a nested
-  package boundary. A glob cannot activate an otherwise foreign region.
+  Use `workspace-package` for a workspace member or `nested-package` for a nested
+  package boundary inside an active package. Each `include` entry must match at
+  least one candidate of its declared `kind`. A glob cannot activate an otherwise
+  foreign region.
 - Proof inventories TypeScript implementations and declarations plus the main
   component suffixes of named or inferred framework checkers. It includes
   admitted hidden directories and skips declared output directories. Directly

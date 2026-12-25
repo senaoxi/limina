@@ -1,4 +1,5 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
+import { normalizeAbsolutePath } from '#utils/path';
 import {
   hasWorkspaceDeclaration,
   type WorkspaceRootDescriptor,
@@ -126,10 +127,18 @@ function isProcessOrdinaryPackageScope(options: {
   packageJsonPath: string;
   manifest: PackageManifest | null;
 }): boolean {
+  if (
+    options.context.workspacePackageRoots.has(
+      normalizeAbsolutePath(options.directory),
+    )
+  ) {
+    addPackageBoundary({ ...options, exclusion: undefined });
+    return true;
+  }
   const { manifest } = options;
   const exclusion = findExactExclusions({
     config: options.context.config,
-    kind: 'package-scope',
+    kind: 'nested-package',
     rootDir: options.directory,
     rules: options.context.rules,
   })[0];

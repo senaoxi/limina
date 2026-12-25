@@ -129,14 +129,14 @@ Look for `LIMINA_GRAPH_SOURCE_PACKAGE_SCOPE_MISMATCH` with an `output directory`
 
 ### `regions.scope.exclude[...].kind is required`
 
-Use `workspace-package` for a workspace member or `package-scope` for a nested manifest directory. Limina requires an explicit `kind` for each rule. To skip an automatic TypeScript entry, use [`regions.checkers.auto.exclude`](./config/checkers.md#skip-auto-entry).
+Use `workspace-package` for a workspace member or `nested-package` for a nested manifest directory. Limina requires an explicit `kind` for each rule. To skip an automatic TypeScript entry, use [`regions.checkers.auto.exclude`](./config/checkers.md#skip-auto-entry).
 
-### `regions.scope.exclude[...] does not match an exact governance candidate.` {#regions-exclude-no-match}
+### `regions.scope.exclude[...] does not match an exact governance candidate` {#regions-exclude-no-match}
 
-The diagnostic is `regions.scope.exclude[index] does not match an exact governance candidate.`, where `index` identifies the unmatched rule. Check:
+The diagnostic is `regions.scope.exclude[index].include[entryIndex] ("pattern") does not match an exact governance candidate for kind '<kind>'.`, identifying the unmatched rule and `include` entry. When an unmatched `nested-package` entry matches a workspace package or a nested workspace root, the message also lists the matched path(s). Check:
 
-1. `kind` matches the candidate type.
-2. For `workspace-package` or `package-scope`, `include` selects the candidate root directory relative to `config.rootDir`, including `../` when needed, not its package name or config path.
+1. `kind` matches the candidate type (`workspace-package` for workspace members, `nested-package` for nested manifests inside an active package).
+2. For `workspace-package` or `nested-package`, `include` selects the candidate root directory relative to `config.rootDir`, including `../` when needed, not its package name or config path.
 3. The directory is not a fixed discovery ignore such as `node_modules`, `.git`, `.limina`, or a configured output directory.
 
 For example, select an activated package rooted at `packages/playground` with `kind: 'workspace-package'` and `include: ['packages/playground']`.

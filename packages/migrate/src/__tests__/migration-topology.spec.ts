@@ -1076,7 +1076,7 @@ export default ({ command }) => {
   it('does not read or adopt an outside native reference', async () => {
     const fixture = await createFixture({
       'limina.config.mjs':
-        "export default {regions: {scope: { exclude: [{ kind: 'package-scope', include: ['outside'], reason: 'Independent external fixture' }] }}};",
+        "export default {regions: {scope: { exclude: [{ kind: 'nested-package', include: ['outside'], reason: 'Independent external fixture' }] }}};",
       'outside/package.json': json({ name: 'outside', private: true }),
       'outside/tsconfig.json': '{ invalid external target',
       ...rootLeaf('a', {

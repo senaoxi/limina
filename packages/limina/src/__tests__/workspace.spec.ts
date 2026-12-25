@@ -551,7 +551,7 @@ describe('collectWorkspaceRegionTopology', () => {
       'rejects multiple rules that match the same candidate',
       {
         expectedError:
-          /Multiple regions\.scope\.exclude rules match package-scope packages\/a\/src\/nested/u,
+          /Multiple regions\.scope\.exclude rules match nested-package packages\/a\/src\/nested/u,
         files: {
           ...packageAFiles,
           'packages/a/src/nested/package.json': privateManifest(),
@@ -559,12 +559,12 @@ describe('collectWorkspaceRegionTopology', () => {
         regionScope: {
           exclude: [
             excludeRule(
-              'package-scope',
+              'nested-package',
               ['packages/a/src/**'],
               'All nested scopes.',
             ),
             excludeRule(
-              'package-scope',
+              'nested-package',
               ['packages/a/src/nested'],
               'The nested scope.',
             ),
@@ -576,7 +576,7 @@ describe('collectWorkspaceRegionTopology', () => {
       'validates unmatched workspace-package rules before overlap',
       {
         expectedError:
-          'regions.scope.exclude[0] does not match an exact governance candidate.',
+          'regions.scope.exclude[0].include[0] ("packages/missing") does not match an exact governance candidate for kind \'workspace-package\'.',
         files: overlapAppFiles,
         packages: [['packages/app', '@example/app']],
         regionScope: {
@@ -585,6 +585,94 @@ describe('collectWorkspaceRegionTopology', () => {
               'workspace-package',
               ['packages/missing'],
               'This rule is invalid.',
+            ),
+          ],
+        },
+      },
+    ],
+    [
+      'validates each include entry independently for workspace-package rules',
+      {
+        expectedError:
+          'regions.scope.exclude[0].include[1] ("packages/missing") does not match an exact governance candidate for kind \'workspace-package\'.',
+        files: packageAFiles,
+        regionScope: {
+          exclude: [
+            excludeRule(
+              'workspace-package',
+              ['packages/a', 'packages/missing'],
+              'Second selector does not exist.',
+            ),
+          ],
+        },
+      },
+    ],
+    [
+      'explains when an unmatched nested-package include entry matches a workspace package',
+      {
+        expectedError:
+          "regions.scope.exclude[0].include[1] (\"packages/a\") does not match an exact governance candidate for kind 'nested-package'. Matched workspace package(s): packages/a. Use kind 'workspace-package' to exclude workspace packages.",
+        files: {
+          ...packageAFiles,
+          'packages/a/src/nested/package.json': privateManifest(),
+        },
+        regionScope: {
+          exclude: [
+            excludeRule(
+              'nested-package',
+              ['packages/a/src/nested', 'packages/a'],
+              'Workspace package cannot be matched as a nested package.',
+            ),
+          ],
+        },
+      },
+    ],
+    [
+      'explains when a nested-package rule matches a nested pnpm-workspace root with a package manifest',
+      {
+        expectedError:
+          "regions.scope.exclude[0].include[0] (\"packages/a/nested\") does not match an exact governance candidate for kind 'nested-package'. Matched nested workspace root(s): packages/a/nested. Nested workspace roots are fixed boundaries and cannot be excluded with kind 'nested-package'.",
+        files: {
+          ...packageAFiles,
+          'packages/a/nested/package.json': privateManifest(),
+          'packages/a/nested/pnpm-workspace.yaml': emptyWorkspaceYaml,
+        },
+        regionScope: {
+          exclude: [
+            excludeRule(
+              'nested-package',
+              ['packages/a/nested'],
+              'Nested pnpm workspace roots are fixed boundaries.',
+            ),
+          ],
+        },
+      },
+    ],
+    [
+      'does not expose a workspace-package excluded beneath an active parent as a nested-package candidate',
+      {
+        expectedError:
+          "regions.scope.exclude[1].include[0] (\"packages/excluded\") does not match an exact governance candidate for kind 'nested-package'. Matched workspace package(s): packages/excluded. Use kind 'workspace-package' to exclude workspace packages.",
+        files: {
+          'package.json': privateManifest('root'),
+          'packages/excluded/package.json': privateManifest(),
+          'pnpm-workspace.yaml': workspaceYaml('packages/*'),
+        },
+        packages: [
+          ['.', 'root'],
+          ['packages/excluded', ''],
+        ],
+        regionScope: {
+          exclude: [
+            excludeRule(
+              'workspace-package',
+              ['packages/excluded'],
+              'Excluded as workspace package.',
+            ),
+            excludeRule(
+              'nested-package',
+              ['packages/excluded'],
+              'Should not match an excluded workspace package.',
             ),
           ],
         },
@@ -689,7 +777,7 @@ describe('collectWorkspaceRegionTopology', () => {
       },
     ],
     [
-      'does not let a package-scope rule suppress activated package overlap',
+      'does not let a nested-package rule suppress activated package overlap',
       {
         expectedIssue: { code: 'LIMINA_WORKSPACE_REGION_OVERLAP' },
         files: overlapAppFiles,
@@ -697,9 +785,9 @@ describe('collectWorkspaceRegionTopology', () => {
         regionScope: {
           exclude: [
             excludeRule(
-              'package-scope',
+              'nested-package',
               ['packages/app'],
-              'Package scopes do not remove package identity.',
+              'Nested package rules do not remove package identity.',
             ),
           ],
         },
@@ -831,7 +919,7 @@ describe('collectWorkspaceRegionTopology', () => {
         regionScope: {
           exclude: [
             excludeRule(
-              'package-scope',
+              'nested-package',
               ['packages/a/src/nested/**'],
               'Nested fixture scope is not part of this run.',
             ),
@@ -841,7 +929,7 @@ describe('collectWorkspaceRegionTopology', () => {
       },
     ],
     [
-      'stops traversal below an excluded package-scope candidate',
+      'stops traversal below an excluded nested-package candidate',
       {
         exclusionReason: 'Nested fixtures are checked separately.',
         files: {
@@ -853,7 +941,7 @@ describe('collectWorkspaceRegionTopology', () => {
         regionScope: {
           exclude: [
             excludeRule(
-              'package-scope',
+              'nested-package',
               ['packages/a/src/nested'],
               'Nested fixtures are checked separately.',
             ),
@@ -901,7 +989,7 @@ describe('collectWorkspaceRegionTopology', () => {
       regionScope: {
         exclude: [
           excludeRule(
-            'package-scope',
+            'nested-package',
             ['packages/a/fixtures'],
             'Fixture container is an accepted package boundary.',
           ),
@@ -970,6 +1058,46 @@ describe('collectWorkspaceRegionTopology', () => {
         path.join(fixture.rootDir, 'packages/child/src/index.ts'),
       ),
     ).toBe(true);
+  });
+
+  it('does not extend a nameless excluded workspace package beneath an active parent', async () => {
+    const fixture = await createFixture({
+      'package.json': privateManifest('root'),
+      'packages/excluded/package.json': privateManifest(),
+      'packages/excluded/src/index.ts': 'export const value = 1;\n',
+      'pnpm-workspace.yaml': workspaceYaml('packages/*'),
+    });
+    const topology = await collectTopology(fixture, {
+      packages: [
+        ['.', 'root'],
+        ['packages/excluded', ''],
+      ],
+      regionScope: {
+        exclude: [
+          excludeRule(
+            'workspace-package',
+            ['packages/excluded'],
+            'Excluded workspace package.',
+          ),
+        ],
+        extendNestedPackageScopes: true,
+      },
+    });
+    const pathIndex = new WorkspaceRegionPathIndex(
+      topology as ValidatedWorkspaceContext,
+    );
+
+    expect(topology.extendedPackageScopes).toEqual([]);
+    expectSingleBoundary(topology.boundaries, {
+      excluded: false,
+      kind: 'package-scope',
+      rootDir: fixture.path('packages/excluded'),
+    });
+    expect(
+      pathIndex.isInsideActivatedRegion(
+        fixture.path('packages/excluded/src/index.ts'),
+      ),
+    ).toBe(false);
   });
 
   it('does not list a nested workspace while discovering the parent island', async () => {
