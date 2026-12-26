@@ -1,4 +1,4 @@
-name: Repeat Linux setup with eight concurrent builds
+name: Check Linux setup on the other Node versions
 on:
   push:
     branches: [ci/limina-setup-probe-5e74acb3]
@@ -6,15 +6,15 @@ permissions:
   contents: read
 jobs:
   install:
-    name: ${{ matrix.os }} / ${{ matrix.pair }} / ${{ matrix.store }}
-    runs-on: ${{ matrix.os }}
+    name: Linux ${{ matrix.node }} / ${{ matrix.pair }} / ${{ matrix.store }}
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       max-parallel: 8
       matrix:
-        os: [ubuntu-latest]
-        pair: [6, 7, 8, 9, 10]
+        node: [24.15.0, 24.24.0, 26.0.0]
+        pair: [1, 2, 3, 4, 5]
         store: [hosted, fresh]
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
@@ -36,7 +36,7 @@ jobs:
       - name: Set up the pinned workspace
         uses: ./.github/actions/setup-env
         with:
-          node-version: 22.22.3
+          node-version: ${{ matrix.node }}
       - name: Check the installed tools and both products
         shell: bash
         run: |
