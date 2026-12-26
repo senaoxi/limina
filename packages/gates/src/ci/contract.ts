@@ -84,6 +84,8 @@ export const artifactName = (
   shard = 'all',
 ): string => `ci-${kind}-a${attempt}-${tuple}-${shard}`;
 
+const macArmRunner = 'macos-15';
+const isX64 = (tuple: Tuple) => tuple.os !== macArmRunner;
 export function tuples(rollingNode: string): Tuple[] {
   invariant(
     /^24\.\d+\.\d+$/.test(rollingNode),
@@ -93,20 +95,20 @@ export function tuples(rollingNode: string): Tuple[] {
     key: platform + '-' + node,
     os: {
       linux: 'ubuntu-latest',
-      darwin: 'macos-15',
+      darwin: macArmRunner,
       win32: 'windows-latest',
     }[platform],
     platform,
     node,
   });
   const values = [
+    // List the longest validation lanes first when expanding the matrices.
+    { ...make('darwin', fixedNode), os: 'macos-15-intel' },
+    make('win32', fixedNode),
     make('linux', fixedNode),
     make('linux', '24.15.0'),
     make('linux', '26.0.0'),
     make('linux', rollingNode),
-    // Keep Node 22 builds and consumers on the same Intel runner architecture.
-    { ...make('darwin', fixedNode), os: 'macos-15-intel' },
-    make('win32', fixedNode),
     make('darwin', '24.15.0'),
     make('win32', '24.15.0'),
   ];
@@ -124,9 +126,9 @@ function validationMatrix(rollingNode: string) {
     return shards.map((shard) => ({ ...tuple, shard }));
   });
 }
-const unitShardCounts: Record<Tuple['platform'], 2 | 4> = {
+const unitShardCounts: Record<Tuple['platform'], 2 | 3 | 4> = {
   linux: 2,
-  darwin: 4,
+  darwin: 3,
   win32: 4,
 };
 export function unitMatrix(rollingNode: string): (Tuple & { shard: string })[] {
@@ -367,19 +369,34 @@ export function matrices(plan: Plan): Record<string, string> {
   const enabledValidation = validation.filter(
     ({ key, shard }) => selected(plan, 'validation', key, shard).length > 0,
   );
+  // Only the Arm smoke test consumes the Arm build. Waiting for that pool
+  // before dispatching x64 tests can leave ready Intel runners idle.
+  const builds = plan.nativeTuples.filter(isX64);
+  const arm = tuples(plan.rollingNode).filter((tuple) => !isX64(tuple));
+  const windows = tuples(plan.rollingNode).filter(
+    (tuple) => tuple.platform === 'win32',
+  );
   return {
     mode: plan.mode,
     plan_hash: plan.planHash,
     rolling_node: plan.rollingNode,
     native_matrix: encode(
-      withFallback(plan.nativeTuples, tuples(plan.rollingNode)),
+      withFallback(builds, tuples(plan.rollingNode).filter(isX64)),
     ),
-    native: String(plan.nativeTuples.length > 0),
+    native: String(builds.length > 0),
+    mac_arm_matrix: encode(arm),
+    mac_arm: String(plan.nativeTuples.some((tuple) => !isX64(tuple))),
     unit_matrix: encode(unitMatrix(plan.rollingNode)),
     validation_matrix: encode(withFallback(enabledValidation, validation)),
-    smoke_matrix: encode(smokeTuples(plan.rollingNode)),
+    smoke_matrix: encode(smokeTuples(plan.rollingNode).filter(isX64)),
     windows_matrix: encode(
-      tuples(plan.rollingNode).filter((tuple) => tuple.platform === 'win32'),
+      withFallback(
+        windows.filter(
+          ({ key }) =>
+            selected(plan, 'windows-behavior', key, 'all').length > 0,
+        ),
+        windows,
+      ),
     ),
     validation: String(enabledValidation.length > 0),
     ...Object.fromEntries(

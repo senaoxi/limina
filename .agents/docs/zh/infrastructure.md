@@ -68,11 +68,11 @@ Astro 使用的 SVGO 4.1.0 要求旧版选择器依赖。仅为该版本的 SVGO
 
 [CI](../../../.github/workflows/ci.yml)保留单一工作流。[CI 控制器](../../../packages/gates/src/ci/cli.ts)属于仓库治理，通过 Node 直接运行，不依赖工具 Bootstrap，也不增加 Limina 产品 API。`LIMINA_AFFECTED_CI` 默认为 `shadow`：生成影响计划，但所有领域仍执行；`enabled` 才允许 PR/main 增量调度。`disabled`、schedule 和手动运行保持全量，新合同首次运行也全量。远程 shadow/canary 验收之前不得启用增量模式。
 
-冻结计划逐项列出必需 Job、原生 tuple、shard 和 Step。Plan 完成后，Repository Gates 和原生构建矩阵可以并行启动。Repository Gates 在 Linux 22 上构建私有工具，执行一次 gates、format 和 lint。包括 Linux 22 在内的每个原生构建作业都自行构建工具。消费者等待矩阵完成，并要求与自身精确匹配的生产者成功。仓库检查尚未完成或其他 tuple 失败时，消费者仍可执行。`CI Status` 仍要求 Repository Gates 成功。
+冻结计划逐项列出必需 Job、原生 tuple、shard 和 Step。Plan 完成后，Repository Gates 和两个原生构建矩阵可以并行启动。Repository Gates 在 Linux 22 上构建私有工具，执行一次 gates、format 和 lint。包括 Linux 22 在内的每个原生构建作业都自行构建工具。Arm64 Mac 构建只供对应的冒烟测试使用。它有独立的构建矩阵，等待 Arm64 runner 时不会阻塞 x64 消费者。每个消费者等待所属的矩阵完成，并要求与自身精确匹配的生产者成功。仓库检查尚未完成或其他 tuple 失败时，消费者仍可执行。`CI Status` 仍要求 Repository Gates 成功。
 
-为缩短耗时最长的作业，Windows 和 macOS 上的 Validation 分两组并行调度。`checks` 组运行根 Checker、产物检查、Migrate Unit 和 Tooling。`integration` 组运行两套集成测试。Linux 每个 Node 版本只用一个 `all` 组。只有选中 Step 的组才运行。每组恢复对应 tuple 的原生制品并单独上传收据。每个 Step 独立检查取消状态、环境准备、准入和制品恢复结果。单个领域失败不阻断其他独立 Step。精确相同的 OS/Node tuple 去重。Core 只有在规定的所有原生构建、Checker 和产物检查成功后才能推进。
+为缩短耗时最长的作业，Windows 和 macOS 上的 Validation 分两组并行调度。`checks` 组运行根 Checker、产物检查、Migrate Unit 和 Tooling。`integration` 组运行两套集成测试。Linux 每个 Node 版本只用一个 `all` 组。只有选中 Step 的组才运行。仅选择冒烟测试时，Windows 行为矩阵只调度 Node 22 的打包检查，省去空的 Node 24 行为作业。每组恢复对应 tuple 的原生制品并单独上传收据。每个 Step 独立检查取消状态、环境准备、准入和制品恢复结果。单个领域失败不阻断其他独立 Step。精确相同的 OS/Node tuple 去重。Core 只有在规定的所有原生构建、Checker 和产物检查成功后才能推进。
 
-冻结计划与 Workflow 回退矩阵都为 Node 22 的原生构建、Validation 和四个单测分片使用 `macos-15-intel`。Node 24 的原生构建与冒烟测试使用 `macos-15` Arm64。Node 22 的构建迁到 `macos-15` 后，仍有一个单测分片[未获分配 Arm64 托管 runner](https://github.com/senaoxi/limina/actions/runs/48818403608/job/150105639383)。每个 producer 和它的消费者必须使用相同架构，才能恢复制品。
+冻结计划与 Workflow 回退矩阵都为 Node 22 的原生构建、Validation 和三个单测分片使用 `macos-15-intel`。Node 24 的原生构建与冒烟测试使用 `macos-15` Arm64。Node 22 的构建迁到 `macos-15` 后，仍有一个单测分片[未获分配 Arm64 托管 runner](https://github.com/senaoxi/limina/actions/runs/48818403608/job/150105639383)。每个 producer 和它的消费者必须使用相同架构，才能恢复制品。
 
 Migrate Unit 步骤使用 Vitest 的 `--silent=passed-only`，防止通过的负向用例将预期诊断输出给 `setup-node` 的问题匹配器并生成 TypeScript 错误标注。失败用例仍输出控制台诊断，步骤仍发布 JUnit 结果。
 
@@ -92,13 +92,13 @@ Artifact 绑定仓库、Run、producer attempt、plan/contract hash、目标 SHA
 
 既有 Windows focused job 还选择路径 helper、框架配置收集和 type-evidence 回归，随后执行两个 Svelte 执行准入用例，覆盖已消费输入及受管刷新间的实时 CommonJS 证明。[`ci-workflow.spec.ts`](../../../packages/limina/src/__tests__/ci-workflow.spec.ts)保护这一选择。快速 job 补充完整平台 matrix；macOS 或 Linux 上的合成 Windows 路径不能替代原生 Windows loader、文件系统和进程验收。
 
-完整矩阵的 Unit Tests 步骤通过 `VITEST_MAX_WORKERS` 将 Vitest 限制为两个 worker，为 CLI 子进程和框架宿主留出资源。独立的 integration 步骤不会继承这个步骤级环境，因此 [integration 配置](../../../packages/limina/vitest.integration.config.ts)也直接将 worker 限制为两个。每个 worker 可能启动多个真实编译器进程；本地复现应使用同一上限，不依赖宿主 CPU 数量。这项限制约束进程扇出，不改变测试选择或 invocation 内部的 checker 并发。隔离 CLI 夹具与多进程缓存／迁移／故障注入套件通过 Rolldown 在各套件初始化时将当前 TypeScript 源码预打包一次到包内 `.smoke/test-runners/` 目录，使子进程直接以普通 Node 运行而避免重复 `tsx` 冷启动；隔离 CLI 夹具仍将预打包运行时复制到夹具拥有的包根目录，依赖链接、编译器 shim 和仓库边界仍由夹具自身持有。CLI 测试把包内启动器复制到预打包产物旁。[具名 graph 工作流](../../../packages/limina/src/__tests__/cli-check-contract.spec.ts)还会运行源码启动器，覆盖它通过 tsx 分发命令的路径。故障注入启动器目录删除失败时，测试会收到错误，并保留该目录以便重试。
+单测步骤将 Vitest 限制为两个 worker。Limina 的[集成测试配置](../../../packages/limina/vitest.integration.config.ts)也默认使用两个。CI 传入 `--maxWorkers=3`，让耗时较长的 daemon 和配置套件与其余集成测试文件在同一台 runner 上并行。可用 `pnpm --filter limina run test:integration --maxWorkers=3` 复现。每个 worker 都可能启动真实编译器进程，因此显式限制并发。测试选择和单次命令内部的 Checker 并发保持不变。隔离 CLI 夹具与多进程缓存／迁移／故障注入套件通过 Rolldown 在各套件初始化时将当前 TypeScript 源码预打包一次到包内 `.smoke/test-runners/` 目录，使子进程直接以普通 Node 运行而避免重复 `tsx` 冷启动；隔离 CLI 夹具仍将预打包运行时复制到夹具拥有的包根目录，依赖链接、编译器 shim 和仓库边界仍由夹具自身持有。CLI 测试把包内启动器复制到预打包产物旁。[具名 graph 工作流](../../../packages/limina/src/__tests__/cli-check-contract.spec.ts)还会运行源码启动器，覆盖它通过 tsx 分发命令的路径。故障注入启动器目录删除失败时，测试会收到错误，并保留该目录以便重试。
 
 集成夹具遵循生产者优先的默认计划，以及命名 pipeline 的步骤内准备。[故障 launcher](../../../packages/limina/integration/helpers/fault-injection-launcher.ts)通过真实默认计划覆盖默认物化；命名步骤故障不要求存在该独立支撑任务。[默认工作流授权夹具](../../../packages/limina/integration/tests/default-check-workflow.spec.ts)提供物理可解析但未声明的包，防止编译器失败遮蔽 Source 权限拒绝。[构建缓存夹具](../../../packages/limina/integration/tests/config-process-cache.spec.ts)区分已恢复的完整图与生产者阶段的新 Program，并在 force 和禁用分析缓存时保留精确的 build-info 字节及 mtime 检查。
 
 [Vue 跨项目矩阵夹具](../../../packages/limina/fixtures/vue-semantic-matrix/cross-project.mjs)在临时源码 owner 的开发依赖中声明 `vue`，版本取自已安装的 tuple。即使手写 SFC 没有 bare import，Vue 编译器生成的类型导入也需要这项声明。仅有物理 package link 不授予 Source import authority；保留完整默认检查及所有精确 checker tuple。
 
-Linux 的每个 Node 版本运行两份互补 Limina Unit 分片，Windows 与 macOS 各运行四份，每份均为两个 worker，由 [packages/limina/vitest.config.ts](../../../packages/limina/vitest.config.ts)中的确定性耗时加权分片器划分（由 [vitest-sequencer.spec.ts](../../../packages/limina/src/__tests__/vitest-sequencer.spec.ts)守卫）。[控制器测试](../../../packages/gates/src/ci/ci.spec.ts)与 [Workflow 清单守卫](../../../packages/gates/src/ci/workflow.spec.ts)保护覆盖完整性以及缺失／取消拒绝。Migrate、Tooling 和 Integration 在每个验证环境只执行一次，不再随 Limina 分片重复。原生验收分别测量排队、依赖等待、Step 执行和 Runner 总消耗。
+Linux 的每个 Node 版本运行两份 Limina Unit 分片，Intel macOS 运行三份，Windows 运行四份。Intel 分片数减少后，单测与两组 Validation 对托管 Mac 的竞争随之减少。每片都使用两个 worker。分片器根据各文件在三个平台上占 Node 22 JUnit 总耗时的比例取中位数作为权重，新文件按大小估算。详见 [packages/limina/vitest.config.ts](../../../packages/limina/vitest.config.ts)中的确定性分片器（由 [vitest-sequencer.spec.ts](../../../packages/limina/src/__tests__/vitest-sequencer.spec.ts)守卫）。[控制器测试](../../../packages/gates/src/ci/ci.spec.ts)与 [Workflow 清单守卫](../../../packages/gates/src/ci/workflow.spec.ts)保护覆盖完整性以及缺失／取消拒绝。Migrate、Tooling 和 Integration 在每个验证环境只执行一次，不再随 Limina 分片重复。原生验收分别测量排队、依赖等待、Step 执行和 Runner 总消耗。
 
 Limina Unit 与 Validation Job 用各自的 90 分钟期限限制整个作业。成功及失败运行均保留可用测试报告和执行收据；[开发工作流](./development-workflow.md#验证与交付)说明 Vitest 和 CLI、编译器子进程的等待与取消方式。
 
@@ -219,4 +219,4 @@ Git 自动触发预览和生产部署时，[Vercel](../../../vercel.json) 独立
 
 发布回归还用成功、错误 SHA／branch／event、provenance 事件 SHA 不符、pending、失败／取消／skipped、缺失及查询失败响应执行实际精确 SHA Bash 门禁；获准 CLI 在包操作前拒绝不支持可信 dist-tag 的 npm 版本。本地 HTTP registry 覆盖部分上传／渠道推进后的恢复、tarball 证据保留、上传已被接受但客户端收到失败响应、收到成功响应但渠道缺失、不可变内容不一致，以及 beta 推进时保持 `latest`。这个夹具证明编排行为，不证明 npm 账户授权或真实 registry 发布。
 
-每个 [registry 恢复用例](../../../scripts/release/publication.spec.ts)都使用独立的最小 workspace，两个包保持同一版本。用例通过真实 npm 打包并上传到本地 HTTP registry，检查 tarball 完整性、渠道状态和重试行为。Windows 上的[恢复用例](https://github.com/senaoxi/limina/actions/runs/37103605023/job/111147752777)和[上传命令](https://github.com/senaoxi/limina/actions/runs/48781131340/job/149973015260)都曾因运行时限而中断。遵循[测试运行时限规则](./development-workflow.md#验证与交付)，由发布器执行自身的 registry 请求和可见性时限。[打包消费者测试](../../../smoke/helpers.ts)使用实际构建的产品 tarball。
+每个 [registry 恢复用例](../../../scripts/release/publication.spec.ts)都使用独立的最小 workspace，两个包保持同一版本。最多同时运行两个独立的 registry 用例，各自使用独立的端口、npm 缓存、发布时钟和证据目录。模拟请求挂起的用例单独串行运行，以隔离时限检查。用例通过真实 npm 打包并上传到本地 HTTP registry，检查 tarball 完整性、渠道状态和重试行为。Windows 上的[恢复用例](https://github.com/senaoxi/limina/actions/runs/37103605023/job/111147752777)和[上传命令](https://github.com/senaoxi/limina/actions/runs/48781131340/job/149973015260)都曾因运行时限而中断。遵循[测试运行时限规则](./development-workflow.md#验证与交付)，由发布器执行自身的 registry 请求和可见性时限。[打包消费者测试](../../../smoke/helpers.ts)使用实际构建的产品 tarball。
