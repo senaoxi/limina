@@ -15,6 +15,8 @@ A named [checker](./checkers.md) or [framework inference](./checkers.md#framewor
 
 Coverage requires a checker entry that reaches a source config with the file as a direct input. An import that pulls a file into a TypeScript program is insufficient. If `LIMINA_PROOF_UNCOVERED_SOURCE_FILE` names a file that belongs in the project, check the entry's `references` and the source config's `files`, `include` and `exclude`. Rerun Proof, then run `pnpm exec limina check` for the actual checker diagnostics.
 
+Proof and Graph reject a direct input if it is missing or the project's checker cannot process it with the effective settings. For example, listing `Other.vue` in a Svelte project's `files` fails even if another project uses `vue-tsc`. Move the file's entry to the Vue project. A Proof exception cannot make an invalid input valid.
+
 ## Hidden directories and outputs {#dot-segments}
 
 A hidden directory participates when the governance tree admits a config through it. For example, a selected solution may reference `docs/.vitepress/tsconfig.json`. Proof can then find a missed `docs/.vitepress/theme/panel.ts`. Selecting that config does not open every nested hidden directory. Proof skips dependency trees, managed outputs and VitePress cache and distribution directories.

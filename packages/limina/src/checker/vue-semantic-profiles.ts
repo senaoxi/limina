@@ -120,7 +120,7 @@ function createProfileEntry(options: {
     return null;
   }
   throw new Error(
-    `Unable to classify Vue semantic source profile for ${options.fileName}.`,
+    `Unable to classify Vue semantic source profile for ${options.fileName}. Configure the matching Vue extension or move this root to a project that supports it.`,
   );
 }
 

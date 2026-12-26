@@ -13,6 +13,7 @@ import {
   withTemporaryDirectory,
   writeFiles,
 } from './helpers/fixture-files';
+import { filesConfig, withFixture } from './helpers/generated-graph-fixture';
 import {
   createFixturePathResolver,
   toPortableRelativePath,
@@ -83,7 +84,121 @@ function fixture(
   });
 }
 
+describe.each(['Proof', 'Graph'])('%s direct Checker inputs', (task) => {
+  it('rejects a Vue root assigned to Svelte even when Vue is active', async () => {
+    const checkers = {
+      'svelte-check': { include: ['app/svelte/tsconfig.json'] },
+      'vue-tsc': { include: ['app/vue/tsconfig.json'] },
+    };
+    const options = { ...compilerOptions, noLib: true };
+    const svelte = ['../src/index.ts', '../src/Main.svelte'];
+    const vue = ['../src/Own.vue'];
+    const other = '../src/Other.vue';
+    await withFixture(
+      {
+        'app/tsconfig.json': solution('svelte', 'vue'),
+        'app/svelte/tsconfig.json': filesConfig([...svelte, other], options),
+        'app/vue/tsconfig.json': filesConfig(vue, options),
+        'app/src/index.ts': code,
+        'app/src/Main.svelte': '<p>Main</p>',
+        'app/src/Own.vue': '<template>Own</template>',
+        'app/src/Other.vue': '<template>Other</template>',
+      },
+      async ({ rootDir, prepare, path }) => {
+        const proof = () => run(rootDir, { regions: { checkers } });
+        const invalid = task === 'Proof' ? proof() : prepare(checkers);
+        await expect(invalid).rejects.toThrow('Other.vue');
+        await expect(invalid).rejects.toThrow('svelte-check');
+
+        await writeFiles(rootDir, {
+          'app/svelte/tsconfig.json': filesConfig(svelte, options),
+          'app/vue/tsconfig.json': filesConfig([...vue, other], options),
+        });
+        if (task === 'Proof') {
+          expect(await proof()).toMatchObject({ passed: true, count: 4 });
+        } else {
+          const graph = await prepare(checkers);
+          expect(
+            graph.governedSources
+              .get('vue-tsc')
+              ?.get(path('app/vue/tsconfig.json'))?.ownedFileNames,
+          ).toContain(path('app/src/Other.vue'));
+        }
+      },
+    );
+  });
+
+  it.each([
+    ['vue-tsc', 'disabled.js', { allowJs: false }],
+    ['vue-tsc', 'disabled.json', { resolveJsonModule: false }],
+    ['tsc', 'disabled.js', { allowJs: false }],
+    ['tsc', 'disabled.json', { resolveJsonModule: false }],
+    ['tsc', 'missing.ts', {}],
+  ] as const)('rejects %s direct input %s', async (checker, file, options) => {
+    const checkers = { [checker]: { include: ['app/tsconfig.json'] } };
+    await withFixture(
+      {
+        'app/package.json': packageJson,
+        'app/tsconfig.json': filesConfig(['index.ts', file], {
+          ...compilerOptions,
+          ...options,
+          noLib: true,
+        }),
+        'app/index.ts': code,
+        'app/disabled.js': code,
+        'app/disabled.json': '{}',
+      },
+      async ({ rootDir, prepare }) => {
+        const invalid =
+          task === 'Proof'
+            ? run(rootDir, { regions: { checkers } })
+            : prepare(checkers);
+        await expect(invalid).rejects.toThrow(file);
+        await expect(invalid).rejects.toThrow(
+          checker === 'tsc' ? /\btsc\b/i : checker,
+        );
+      },
+    );
+  });
+});
+
 describe('Checker coverage and entry ancestry', () => {
+  it('keeps Vue roots enabled by checkJs and bundled module resolution', async () => {
+    const checkers = { 'vue-tsc': { include: ['app/tsconfig.json'] } };
+    await withFixture(
+      {
+        'app/package.json': packageJson,
+        'app/tsconfig.json': filesConfig(
+          ['index.ts', 'helper.js', 'data.json'],
+          {
+            ...compilerOptions,
+            checkJs: true,
+            noLib: true,
+          },
+        ),
+        'app/index.ts': code,
+        'app/helper.js': code,
+        'app/data.json': '{}',
+      },
+      async ({ rootDir, prepare, path }) => {
+        expect(await run(rootDir, { regions: { checkers } })).toMatchObject({
+          passed: true,
+          count: 1,
+        });
+        const graph = await prepare(checkers);
+        expect(
+          graph.governedSources.get('vue-tsc')?.get(path('app/tsconfig.json'))
+            ?.ownedFileNames,
+        ).toEqual(
+          expect.arrayContaining([
+            path('app/helper.js'),
+            path('app/data.json'),
+          ]),
+        );
+      },
+    );
+  });
+
   it('counts compound declaration suffixes once and excludes non-required extensions', async () => {
     const files = [
       'a.ts',

@@ -191,6 +191,10 @@ export async function discoverCheckerOwnership(options: {
     }),
   );
   collectionProblems.push(...authorities.problems);
+  const autoChecker = getAutoCheckerConfig(options.config.regions?.checkers)
+    .useTsgo
+    ? 'tsgo'
+    : 'tsc';
   const {
     coverage: sourceCoverage,
     frozenProjectsByConfigPath,
@@ -201,6 +205,7 @@ export async function discoverCheckerOwnership(options: {
   } = prepareSourceConfigProjects({
     ...options,
     activeEntryPaths,
+    autoChecker,
     cache,
     candidates,
     plan,
@@ -284,9 +289,7 @@ export async function discoverCheckerOwnership(options: {
     sourceConfigCoverage: sourceCoverage,
     activatedRegions: options.activatedRegions,
     activeEntryPaths: managedEntryPaths,
-    autoChecker: getAutoCheckerConfig(options.config.regions?.checkers).useTsgo
-      ? 'tsgo'
-      : 'tsc',
+    autoChecker,
     explicitOwnerByEntryPath,
     plan,
     projectByConfigPath,

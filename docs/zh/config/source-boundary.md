@@ -15,6 +15,8 @@
 
 检查器入口必须能到达直接管辖该文件的源码配置。单靠一次传递导入让文件进入 TypeScript 程序，仍然会漏掉这层覆盖。若 `LIMINA_PROOF_UNCOVERED_SOURCE_FILE` 指向应当检查的文件，先检查入口的 `references` 和源码配置的 `files`、`include`、`exclude`。修复后再跑一次 Proof，然后运行 `pnpm exec limina check` 查看检查器实际给出的类型诊断。
 
+直接管辖的文件缺失，或当前项目的检查器按生效配置无法处理它时，Proof 和 Graph 都会报错。例如，即使另一个项目启用了 `vue-tsc`，把 `Other.vue` 写进 Svelte 项目的 `files` 仍会失败。应当把这条记录移到 Vue 项目。添加 Proof 例外无法让无效输入通过检查。
+
 ## 点目录和输出目录 {#dot-segments}
 
 当治理树通过某个点目录接纳了配置，Proof 就能检查该目录里的文件。例如，已选中的解决方案引用了 `docs/.vitepress/tsconfig.json`，Proof 就能找到漏掉的 `docs/.vitepress/theme/panel.ts`。更深层的点目录仍须单独满足准入条件。依赖树、托管产物和 VitePress 缓存及构建目录不参与清点。

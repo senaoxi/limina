@@ -27,11 +27,13 @@ import {
   SourceConfigDiscovery,
 } from './source-config-discovery';
 import { sourcePackageScopeProblems } from './source-package-scope';
+import { sourceRootProblems } from './source-root-admission';
 import type { AutoScope } from './types';
 
 interface PreparationInput {
   activatedRegions: WorkspaceRegionPathIndex;
   activeEntryPaths: readonly string[];
+  autoChecker: 'tsc' | 'tsgo';
   cache?: NativeAnalysisCache;
   candidates: ReadonlyMap<string, SourceConfigCandidate>;
   config: ResolvedLiminaInputs;
@@ -262,11 +264,27 @@ export function prepareSourceConfigProjects(
   );
   if (input.scopes.every((scope) => !scope.collection.incompleteTopology))
     discovery.close();
+  const coverage = bindDeclarationRegions(
+    discovery.snapshot(),
+    input.activatedRegions,
+  );
+  for (const entry of coverage.configurations) {
+    const frozen = frozenProjectsByConfigPath.get(entry.configId);
+    if (!frozen || entry.state !== 'enumerated') continue;
+    const state = input.plan.typeConfigs.get(entry.configId)!;
+    const owner = state.localOwner;
+    const issues = sourceRootProblems({
+      checker: owner.kind === 'resolved' ? owner.checker : input.autoChecker,
+      frozen,
+      members: entry.members,
+      rootDir: input.config.rootDir,
+    });
+    if (issues.length === 0) continue;
+    problems.push(...issues);
+    state.semanticAuthorityUnavailable = 'invalid-source-root';
+  }
   return {
-    coverage: bindDeclarationRegions(
-      discovery.snapshot(),
-      input.activatedRegions,
-    ),
+    coverage,
     frozenProjectsByConfigPath,
     problems,
     preparationFailures,
