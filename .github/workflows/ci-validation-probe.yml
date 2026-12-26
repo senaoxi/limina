@@ -1,4 +1,4 @@
-name: Measure validation tools in reverse order on Node 24
+name: Measure migration tests on the other CI tuples
 on:
   push:
     branches: [ci/limina-validation-probe-5e74acb3]
@@ -6,13 +6,17 @@ permissions:
   contents: read
 jobs:
   compare:
-    name: Compare ${{ matrix.suite }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 65
+    name: Compare ${{ matrix.os }} on ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 105
     strategy:
       fail-fast: false
       matrix:
-        suite: [tooling]
+        include:
+          - { os: ubuntu-latest, node: 26.0.0 }
+          - { os: ubuntu-latest, node: 24.24.0 }
+          - { os: windows-latest, node: 22.22.3 }
+          - { os: macos-15-intel, node: 22.22.3 }
     env:
       NODE_OPTIONS: --max-old-space-size=4096
       FORCE_COLOR: "1"
@@ -23,56 +27,46 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-env
         with:
-          node-version: 24.15.0
+          node-version: ${{ matrix.node }}
       - run: pnpm run build
       - name: Compare fresh process trees with and without a job-local compile cache
-        env:
-          SUITE: ${{ matrix.suite }}
         shell: python
         run: |
-          import json, os, pathlib, re, subprocess, sys, tempfile, time
+          import json, os, pathlib, shutil, subprocess, sys, tempfile, time
           import xml.etree.ElementTree as ET
 
-          suite = os.environ['SUITE']
           assert 'NODE_COMPILE_CACHE' not in os.environ
           assert not os.environ.get('NODE_DISABLE_COMPILE_CACHE')
-          migrate = suite == 'migrate_unit'
+          pnpm = shutil.which('pnpm')
+          assert pnpm
           report = pathlib.Path('.smoke/test-results/migrate-unit.xml')
-          args = (['pnpm', '--filter', 'limina-migrate', 'run', 'test:unit',
-                   '--silent=passed-only', '--reporter=default', '--reporter=junit',
-                   '--outputFile=../../.smoke/test-results/migrate-unit.xml']
-                  if migrate else ['pnpm', 'run', 'test:tooling'])
+          args = [pnpm, '--filter', 'limina-migrate', 'run', 'test:unit',
+                  '--silent=passed-only', '--reporter=default', '--reporter=junit',
+                  '--outputFile=../../.smoke/test-results/migrate-unit.xml']
           expected = None
           for trial in range(1, 6):
-              for enabled in (True, False):
-                  env = dict(os.environ)
-                  if migrate:
-                      env['VITEST_MAX_WORKERS'] = '2'
-                      report.unlink(missing_ok=True)
+              for enabled in ((True, False) if trial % 2 else (False, True)):
+                  env = dict(os.environ, VITEST_MAX_WORKERS='2')
+                  report.unlink(missing_ok=True)
                   with tempfile.TemporaryDirectory(dir=env['RUNNER_TEMP']) as cache:
                       if enabled:
                           env['NODE_COMPILE_CACHE'] = cache
                       start = time.perf_counter()
                       result = subprocess.run(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
                       seconds = round(time.perf_counter() - start, 3)
-                      log = re.sub(r'\x1b\[[0-9;]*[mK]', '', result.stdout.decode(errors='replace'))
                       if result.returncode:
-                          print(log[-3000:])
+                          print(result.stdout.decode(errors='replace')[-2500:])
                           sys.exit(result.returncode)
-                      if migrate:
-                          root = ET.parse(report)
-                          cases = sorted((t.get('classname'), t.get('name'), t.find('skipped') is not None)
-                                         for t in root.iter('testcase'))
-                          assert len(cases) == 175 and not root.findall('.//failure') and not root.findall('.//error')
-                      else:
-                          cases = sorted(re.findall(r'^ *([✔﹣]) (.+?) \([\d.]+ms\)(?: # .*)?$', log, re.M))
-                          assert len(cases) == 157 and log.count('ℹ fail 0') == 3
-                          assert sum(mark == '﹣' for mark, _ in cases) == 1
-                          assert re.search(r'Tests\s+35 passed', log)
+                      root = ET.parse(report)
+                      cases = sorted((t.get('classname'), t.get('name'), t.find('skipped') is not None)
+                                     for t in root.iter('testcase'))
+                      assert len(cases) == 175 and not root.findall('.//failure') and not root.findall('.//error')
+                      skipped = sum(item[2] for item in cases)
+                      assert skipped == (3 if os.name == 'nt' else 0)
                       if expected is None:
                           expected = cases
                       assert cases == expected
                       size = sum(p.stat().st_size for p in pathlib.Path(cache).rglob('*') if p.is_file())
                       assert (size > 0) == enabled
                       print('suite-pair', json.dumps(dict(trial=trial, enabled=enabled, seconds=seconds,
-                            cases=len(cases), bytes=size)), flush=True)
+                            cases=len(cases), skipped=skipped, bytes=size)), flush=True)
