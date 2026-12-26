@@ -689,8 +689,9 @@ jobs:
     timeout-minutes: 90
     needs:
       - plan
-      - native-build-mac-intel
-    if: ${{ !cancelled() && needs.native-build-mac-intel.result == 'success' && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.mac_intel_validation == 'true' || needs.plan.outputs.mode == '') }}
+    # Overlap checkout and setup only. Artifact selection still requires
+    # the matching producer to finish successfully in this run.
+    if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.mac_intel_validation == 'true' || needs.plan.outputs.mode == '') }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.mac_intel_validation_matrix || '{"include":[{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"checks"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"integration"}]}') }}

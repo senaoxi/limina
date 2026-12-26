@@ -6,8 +6,9 @@ import {
   ownUpload,
   restoreArtifact,
   selectArtifact,
+  waitForNativeBuild,
 } from './artifacts.ts';
-import { admitPlan, files, fullPlan, selected } from './contract.ts';
+import { admitPlan, files, fixedNode, fullPlan, selected } from './contract.ts';
 import { assertHead, contractHash } from './git.ts';
 import { GitHub } from './github.ts';
 import {
@@ -129,6 +130,11 @@ async function main(): Promise<void> {
     }
     case 'artifact-select': {
       invariant(arguments_[0] === 'native', 'Unknown artifact kind');
+      // Each GitHub client memoizes its Jobs API responses.
+      if (job === 'validation' && tuple === 'darwin-' + fixedNode)
+        await waitForNativeBuild(tuple, () =>
+          new GitHub(plan.repository).jobs(plan.runId, attempt),
+        );
       await selectArtifact(
         new GitHub(plan.repository),
         plan,

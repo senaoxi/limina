@@ -14,7 +14,7 @@ import { it } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
-import { ownUpload, selectArtifact } from './artifacts.ts';
+import { ownUpload, selectArtifact, waitForNativeBuild } from './artifacts.ts';
 import { classification, classificationBudget } from './classification.ts';
 import {
   admitPlan,
@@ -373,6 +373,60 @@ it('binds a native smoke upload to the planned producer, attempt, tuple and dige
       ),
     /Unexpected native smoke upload/,
   );
+});
+it('waits for the exact Intel producer before attempting artifact selection', async () => {
+  const tuple = 'darwin-22.22.3';
+  const jobs = successfulView().jobs;
+  const producer = jobs.find(
+    (job) => job.name === jobName('native-build', tuple),
+  )!;
+  const waiting = { ...producer, status: 'queued', conclusion: null };
+  const history = [
+    jobs.filter((job) => job !== producer),
+    [waiting],
+    [{ ...waiting, status: 'in_progress' }],
+    [producer],
+  ];
+  const delays: number[] = [];
+  const pause = (ms: number) => {
+    delays.push(ms);
+    return Promise.resolve();
+  };
+  await waitForNativeBuild(
+    tuple,
+    () => Promise.resolve(history.shift()!),
+    pause,
+  );
+  assert.equal(history.length, 0);
+  assert.deepEqual(delays, [5000, 10_000, 15_000]);
+  for (const conclusion of ['failure', 'cancelled', 'skipped'])
+    await assert.rejects(
+      waitForNativeBuild(
+        tuple,
+        () => Promise.resolve([{ ...producer, conclusion }]),
+        pause,
+      ),
+      /did not succeed/,
+    );
+  await assert.rejects(
+    waitForNativeBuild(
+      tuple,
+      () => Promise.resolve([producer, producer]),
+      pause,
+    ),
+    /Ambiguous/,
+  );
+  await assert.rejects(
+    waitForNativeBuild(tuple, () => Promise.resolve([]), pause),
+    /Missing/,
+  );
+  delays.length = 0;
+  await assert.rejects(
+    waitForNativeBuild(tuple, () => Promise.resolve([waiting]), pause),
+    /polling budget/,
+  );
+  assert.equal(delays.length, 59);
+  assert.equal(Math.max(...delays), 60_000);
 });
 it('requires separate validation receipts for checks and integration on the same tuple', () => {
   const view = successfulView();

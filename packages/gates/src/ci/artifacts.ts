@@ -10,6 +10,7 @@ import {
   rmSync,
 } from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   artifactName,
   files,
@@ -181,6 +182,34 @@ export function ownUpload(
     producerJob: job,
     tuple,
   };
+}
+// A validation runner can finish setup before the producer. Wait only for
+// the exact job. Artifact selection below performs a fresh provenance check.
+export async function waitForNativeBuild(
+  tuple: string,
+  readJobs: () => Promise<ApiJob[]>,
+  pause: (ms: number) => Promise<void> = delay,
+): Promise<void> {
+  const name = jobName(nativeJob, tuple);
+  for (let poll = 1; ; poll++) {
+    const jobs = (await readJobs()).filter((job) => job.name === name);
+    invariant(jobs.length <= 1, 'Ambiguous native producer');
+    const job = jobs[0];
+    if (job?.status === 'completed') {
+      invariant(
+        job.conclusion === 'success',
+        'Own native producer did not succeed',
+      );
+      return;
+    }
+    if (!job && poll >= 4) throw new Error('Missing native producer');
+    invariant(
+      poll < 60,
+      'Native producer did not finish within the polling budget',
+    );
+    if (poll === 1) process.stdout.write('Waiting for ' + name + '\n');
+    await pause(Math.min(60_000, 5000 * poll));
+  }
 }
 export async function selectArtifact(
   api: GitHub,

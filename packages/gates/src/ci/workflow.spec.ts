@@ -127,17 +127,17 @@ it('routes every planned execution to a real Job/Step and preserves independent 
       "needs.plan.outputs.mac_intel == 'true'",
     ),
   );
-  for (const name of ['limina-unit-mac-intel', 'validation-mac-intel']) {
-    assert.deepEqual(value.jobs[name]!.needs, [
-      'plan',
-      'native-build-mac-intel',
-    ]);
-    assert.ok(
-      value.jobs[name]!.if?.includes(
-        "!cancelled() && needs.native-build-mac-intel.result == 'success'",
-      ),
-    );
-  }
+  assert.deepEqual(units.needs, ['plan', 'native-build-mac-intel']);
+  assert.ok(
+    units.if?.includes(
+      "!cancelled() && needs.native-build-mac-intel.result == 'success'",
+    ),
+  );
+  assert.deepEqual(value.jobs['validation-mac-intel']!.needs, ['plan']);
+  assert.equal(
+    validation.steps.find((step) => step.id === 'select_artifact')?.run,
+    'node packages/gates/src/ci/cli.ts artifact-select native',
+  );
   assert.ok(
     value.jobs['validation-mac-intel']!.if?.includes(
       "needs.plan.outputs.mac_intel_validation == 'true'",
