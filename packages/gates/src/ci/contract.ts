@@ -64,6 +64,7 @@ export const policy: Record<string, Domain[]> = {
   repository_docs: ['docs'],
 };
 export const fixedNode = '22.22.3';
+export const nativeJob = 'native-build';
 export const controller = 'node packages/gates/src/ci/cli.ts';
 export const files = {
   plan: '.reports/ci/plan.json',
@@ -116,13 +117,24 @@ export function validationTuples(rollingNode: string): Tuple[] {
     (tuple) => tuple.platform === 'linux' || tuple.node === fixedNode,
   );
 }
+const validationGroups = ['checks', 'integration'] as const;
+function validationMatrix(rollingNode: string) {
+  return validationTuples(rollingNode).flatMap((tuple) => {
+    const shards = tuple.platform === 'linux' ? ['all'] : validationGroups;
+    return shards.map((shard) => ({ ...tuple, shard }));
+  });
+}
+const unitShardCounts: Record<Tuple['platform'], 2 | 4> = {
+  linux: 2,
+  darwin: 4,
+  win32: 4,
+};
 export function unitMatrix(rollingNode: string): (Tuple & { shard: string })[] {
   return validationTuples(rollingNode).flatMap((tuple) => {
-    const count =
-      tuple.platform === 'darwin' ? 2 : tuple.platform === 'win32' ? 4 : 1;
+    const count = unitShardCounts[tuple.platform];
     return Array.from({ length: count }, (_, index) => ({
       ...tuple,
-      shard: count === 1 ? 'all' : `${index + 1}-${count}`,
+      shard: `${index + 1}-${count}`,
     }));
   });
 }
@@ -133,12 +145,6 @@ export function smokeTuples(rollingNode: string): Tuple[] {
       : tuple.node === '24.15.0',
   );
 }
-export function nativeJob(tuple: string): string {
-  return tuple === 'linux-' + fixedNode
-    ? 'native-build-linux22'
-    : 'native-build';
-}
-
 export function requirements(rollingNode: string): Record<Domain, Execution[]> {
   const linux = 'linux-' + fixedNode;
   const execution = (
@@ -160,10 +166,14 @@ export function requirements(rollingNode: string): Record<Domain, Execution[]> {
       artifact ? 'restore' : 'bootstrap',
     ],
   });
-  const validation = (step: string) =>
-    validationTuples(rollingNode).map((tuple) =>
-      execution('validation', tuple.key, step),
-    );
+  const rows = validationMatrix(rollingNode);
+  const validation = (
+    step: string,
+    group: (typeof validationGroups)[number] = 'checks',
+  ) =>
+    rows
+      .filter(({ shard }) => shard === 'all' || shard === group)
+      .map(({ key, shard }) => execution('validation', key, step, shard));
   return {
     repository_gates: ['gates', 'format', 'lint'].map((step) =>
       execution('repository-gates', linux, step, 'all', null),
@@ -171,11 +181,11 @@ export function requirements(rollingNode: string): Record<Domain, Execution[]> {
     core: [
       ...tuples(rollingNode).map((tuple) => {
         const item = execution(
-          nativeJob(tuple.key),
+          nativeJob,
           tuple.key,
           'native_build',
           'all',
-          tuple.key === linux ? 'bootstrap' : null,
+          null,
         );
         return {
           ...item,
@@ -191,8 +201,8 @@ export function requirements(rollingNode: string): Record<Domain, Execution[]> {
     migrate_unit: validation('migrate_unit'),
     tooling: validation('tooling'),
     integration: [
-      ...validation('limina_integration'),
-      ...validation('migrate_integration'),
+      ...validation('limina_integration', 'integration'),
+      ...validation('migrate_integration', 'integration'),
     ],
     smoke: [
       ...smokeTuples(rollingNode).map((tuple) =>
@@ -337,23 +347,12 @@ export function selected(
   tuple: string,
   shard: string,
 ): string[] {
-  return [
-    ...new Set(
-      domains.flatMap((domain) => {
-        const entry = plan.domains[domain];
-        return entry.mode === 'run'
-          ? entry.required
-              .filter(
-                (item) =>
-                  item.job === job &&
-                  item.tuple === tuple &&
-                  item.shard === shard,
-              )
-              .map((item) => item.step)
-          : [];
-      }),
-    ),
-  ];
+  return plannedExecutions(plan)
+    .filter(
+      (item) =>
+        item.job === job && item.tuple === tuple && item.shard === shard,
+    )
+    .map((item) => item.step);
 }
 function encode(include: object[]): string {
   return JSON.stringify({ include });
@@ -364,42 +363,25 @@ function withFallback<T>(values: T[], fallback: T[]): T[] {
 }
 export function matrices(plan: Plan): Record<string, string> {
   const isEnabled = (domain: Domain) => plan.domains[domain].mode === 'run';
-  const natives = tuples(plan.rollingNode).filter(
-    (tuple) => nativeJob(tuple.key) === 'native-build',
+  const validation = validationMatrix(plan.rollingNode);
+  const enabledValidation = validation.filter(
+    ({ key, shard }) => selected(plan, 'validation', key, shard).length > 0,
   );
   return {
     mode: plan.mode,
     plan_hash: plan.planHash,
     rolling_node: plan.rollingNode,
     native_matrix: encode(
-      withFallback(
-        plan.nativeTuples.filter(
-          (tuple) => nativeJob(tuple.key) === 'native-build',
-        ),
-        natives,
-      ),
+      withFallback(plan.nativeTuples, tuples(plan.rollingNode)),
     ),
-    native_other: String(
-      plan.nativeTuples.some(
-        (tuple) => nativeJob(tuple.key) === 'native-build',
-      ),
-    ),
-    native_linux: String(
-      plan.nativeTuples.some(
-        (tuple) => nativeJob(tuple.key) === 'native-build-linux22',
-      ),
-    ),
+    native: String(plan.nativeTuples.length > 0),
     unit_matrix: encode(unitMatrix(plan.rollingNode)),
-    validation_matrix: encode(validationTuples(plan.rollingNode)),
+    validation_matrix: encode(withFallback(enabledValidation, validation)),
     smoke_matrix: encode(smokeTuples(plan.rollingNode)),
     windows_matrix: encode(
       tuples(plan.rollingNode).filter((tuple) => tuple.platform === 'win32'),
     ),
-    validation: String(
-      ['core', 'migrate_unit', 'tooling', 'integration'].some((domain) =>
-        isEnabled(domain as Domain),
-      ),
-    ),
+    validation: String(enabledValidation.length > 0),
     ...Object.fromEntries(
       domains.map((domain) => [domain, String(isEnabled(domain))]),
     ),

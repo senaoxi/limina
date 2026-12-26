@@ -41,8 +41,7 @@ jobs:
       plan_hash: ${{ steps.freeze.outputs.plan_hash }}
       rolling_node: ${{ steps.freeze.outputs.rolling_node }}
       native_matrix: ${{ steps.freeze.outputs.native_matrix }}
-      native_other: ${{ steps.freeze.outputs.native_other }}
-      native_linux: ${{ steps.freeze.outputs.native_linux }}
+      native: ${{ steps.freeze.outputs.native }}
       unit_matrix: ${{ steps.freeze.outputs.unit_matrix }}
       validation_matrix: ${{ steps.freeze.outputs.validation_matrix }}
       smoke_matrix: ${{ steps.freeze.outputs.smoke_matrix }}
@@ -291,114 +290,6 @@ jobs:
         id: lint
         run: pnpm run lint:check
         shell: bash
-      - name: ci/manifest
-        id: manifest
-        run: node packages/gates/src/ci/cli.ts artifact-create bootstrap
-        shell: bash
-      - name: ci/upload_artifact
-        id: upload_artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: ${{ steps.manifest.outputs.artifact_name }}
-          path: .reports/ci/upload/
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 30
-      - name: ci/collect_receipt
-        id: collect_receipt
-        run: node packages/gates/src/ci/cli.ts receipt
-        shell: bash
-        env:
-          CI_STEPS: ${{ toJSON(steps) }}
-        if: ${{ always() && steps.admit.outcome == 'success' }}
-      - name: Retain execution receipt
-        if: ${{ always() && steps.collect_receipt.outcome == 'success' }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: ${{ format('ci-receipt-a{0}-{1}-{2}-{3}', github.run_attempt, env.CI_JOB, env.CI_TUPLE, env.CI_SHARD) }}
-          path: .reports/ci/receipt.json
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 90
-      - name: Retain test results
-        if: ${{ always() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: ${{ format('ci-tests-a{0}-{1}-{2}-{3}', github.run_attempt, env.CI_JOB, env.CI_TUPLE, env.CI_SHARD) }}
-          path: ".smoke/test-results/**
-
-            coverage/**"
-          include-hidden-files: true
-          retention-days: 30
-          if-no-files-found: ignore
-  native-build-linux22:
-    name: CI native-build-linux22 / linux-22.22.3 / all
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    needs:
-      - plan
-      - repository-gates
-    if: ${{ !cancelled() && needs.repository-gates.result == 'success' && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.native_linux == 'true' || needs.plan.outputs.mode == '') }}
-    env:
-      CI_JOB: native-build-linux22
-      CI_TUPLE: linux-22.22.3
-      CI_SHARD: all
-      ROLLING_NODE: ${{ needs.plan.outputs.rolling_node || '24.15.0' }}
-    steps:
-      - name: ci/checkout
-        id: checkout
-        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-      - name: ci/setup
-        id: setup
-        uses: ./.github/actions/setup-env
-        with:
-          node-version: 22.22.3
-      - name: ci/load_plan
-        id: load_plan
-        uses: ./.github/actions/ci-plan
-        with:
-          plan-hash: ${{ needs.plan.outputs.plan_hash }}
-      - name: ci/admit
-        id: admit
-        run: node packages/gates/src/ci/cli.ts admit
-        shell: bash
-      - name: ci/select_artifact
-        id: select_artifact
-        run: node packages/gates/src/ci/cli.ts artifact-select bootstrap
-        shell: bash
-      - name: ci/download_native
-        id: download_native
-        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
-        with:
-          github-token: ${{ github.token }}
-          run-id: ${{ github.run_id }}
-          repository: ${{ github.repository }}
-          artifact-ids: ${{ steps.select_artifact.outputs.artifact_id }}
-          path: .reports/ci/restored
-      - name: ci/restore
-        id: restore
-        run: node packages/gates/src/ci/cli.ts artifact-restore
-        shell: bash
-      - name: ci/native_build
-        id: native_build
-        run: pnpm --filter limina run build && pnpm --filter limina-migrate run build
-        shell: bash
-      - name: ci/manifest
-        id: manifest
-        run: node packages/gates/src/ci/cli.ts artifact-create native
-        shell: bash
-      - name: ci/upload_artifact
-        id: upload_artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: ${{ steps.manifest.outputs.artifact_name }}
-          path: .reports/ci/upload/
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 30
       - name: ci/collect_receipt
         id: collect_receipt
         run: node packages/gates/src/ci/cli.ts receipt
@@ -432,10 +323,10 @@ jobs:
     timeout-minutes: 20
     needs:
       - plan
-    if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.native_other == 'true' || needs.plan.outputs.mode == '') }}
+    if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.native == 'true' || needs.plan.outputs.mode == '') }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.native_matrix || '{"include":[{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest"},{"key":"darwin-24.15.0","platform":"darwin","node":"24.15.0","os":"macos-15"},{"key":"win32-24.15.0","platform":"win32","node":"24.15.0","os":"windows-latest"}]}') }}
+      matrix: ${{ fromJSON(needs.plan.outputs.native_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest"},{"key":"darwin-24.15.0","platform":"darwin","node":"24.15.0","os":"macos-15"},{"key":"win32-24.15.0","platform":"win32","node":"24.15.0","os":"windows-latest"}]}') }}
     env:
       CI_JOB: native-build
       CI_TUPLE: ${{ matrix.key }}
@@ -516,10 +407,8 @@ jobs:
     timeout-minutes: 90
     needs:
       - plan
-      - repository-gates
-      - native-build-linux22
       - native-build
-    if: ${{ !cancelled() && needs.repository-gates.result == 'success' && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.limina_unit == 'true' || needs.plan.outputs.mode == '') }}
+    if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.limina_unit == 'true' || needs.plan.outputs.mode == '') }}
     env:
       CI_JOB: limina-unit
       CI_TUPLE: ${{ matrix.key }}
@@ -565,13 +454,7 @@ jobs:
         shell: bash
       - name: ci/limina_unit
         id: limina_unit
-        run: 'shard="${CI_SHARD/-//}"
-
-          args=()
-
-          if [[ "$shard" != all ]]; then args+=("--shard=$shard"); fi
-
-          pnpm --filter limina run test:unit "${args[@]}" --reporter=default --reporter=junit --outputFile=../../.smoke/test-results/limina-unit.xml'
+        run: pnpm --filter limina run test:unit --shard="${CI_SHARD/-//}" --reporter=default --reporter=junit --outputFile=../../.smoke/test-results/limina-unit.xml
         shell: bash
         env:
           VITEST_MAX_WORKERS: "2"
@@ -605,21 +488,19 @@ jobs:
           if-no-files-found: ignore
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.unit_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest","shard":"all"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest","shard":"all"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest","shard":"all"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"1-2"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"2-2"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"1-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"2-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"3-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"4-4"}]}') }}
+      matrix: ${{ fromJSON(needs.plan.outputs.unit_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest","shard":"1-2"},{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest","shard":"2-2"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest","shard":"1-2"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest","shard":"2-2"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest","shard":"1-2"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest","shard":"2-2"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"1-4"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"2-4"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"3-4"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"4-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"1-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"2-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"3-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"4-4"}]}') }}
   validation:
-    name: ${{ format('CI validation / {0} / {1}', matrix.key, 'all') }}
+    name: ${{ format('CI validation / {0} / {1}', matrix.key, matrix.shard) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     needs:
       - plan
-      - repository-gates
-      - native-build-linux22
       - native-build
-    if: ${{ !cancelled() && needs.repository-gates.result == 'success' && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.validation == 'true' || needs.plan.outputs.mode == '') }}
+    if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.validation == 'true' || needs.plan.outputs.mode == '') }}
     env:
       CI_JOB: validation
       CI_TUPLE: ${{ matrix.key }}
-      CI_SHARD: all
+      CI_SHARD: ${{ matrix.shard }}
       ROLLING_NODE: ${{ needs.plan.outputs.rolling_node || '24.15.0' }}
     steps:
       - name: ci/checkout
@@ -721,17 +602,15 @@ jobs:
           if-no-files-found: ignore
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.validation_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest"}]}') }}
+      matrix: ${{ fromJSON(needs.plan.outputs.validation_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest","shard":"all"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest","shard":"all"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest","shard":"all"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"checks"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"integration"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"checks"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"integration"}]}') }}
   platform-smoke:
     name: ${{ format('CI platform-smoke / {0} / {1}', matrix.key, 'all') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     needs:
       - plan
-      - repository-gates
-      - native-build-linux22
       - native-build
-    if: ${{ !cancelled() && needs.repository-gates.result == 'success' && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.smoke == 'true' || needs.plan.outputs.mode == '') }}
+    if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.smoke == 'true' || needs.plan.outputs.mode == '') }}
     env:
       CI_JOB: platform-smoke
       CI_TUPLE: ${{ matrix.key }}
@@ -816,10 +695,8 @@ jobs:
     timeout-minutes: 90
     needs:
       - plan
-      - repository-gates
-      - native-build-linux22
       - native-build
-    if: ${{ !cancelled() && needs.repository-gates.result == 'success' && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.windows == 'true' || needs.plan.outputs.smoke == 'true' || needs.plan.outputs.mode == '') }}
+    if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.windows == 'true' || needs.plan.outputs.smoke == 'true' || needs.plan.outputs.mode == '') }}
     env:
       CI_JOB: windows-behavior
       CI_TUPLE: ${{ matrix.key }}
@@ -919,9 +796,8 @@ jobs:
     timeout-minutes: 90
     needs:
       - plan
-      - repository-gates
-      - native-build-linux22
-    if: ${{ !cancelled() && needs.repository-gates.result == 'success' && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.checker_compatibility == 'true' || needs.plan.outputs.mode == '') }}
+      - native-build
+    if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.checker_compatibility == 'true' || needs.plan.outputs.mode == '') }}
     env:
       CI_JOB: vue-compatibility
       CI_TUPLE: linux-22.22.3
@@ -1003,9 +879,8 @@ jobs:
     timeout-minutes: 90
     needs:
       - plan
-      - repository-gates
-      - native-build-linux22
-    if: ${{ !cancelled() && needs.repository-gates.result == 'success' && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.docs == 'true' || needs.plan.outputs.mode == '') }}
+      - native-build
+    if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.docs == 'true' || needs.plan.outputs.mode == '') }}
     env:
       CI_JOB: docs
       CI_TUPLE: linux-22.22.3
@@ -1099,7 +974,6 @@ jobs:
       - plan
       - evals-offline
       - repository-gates
-      - native-build-linux22
       - native-build
       - limina-unit
       - validation

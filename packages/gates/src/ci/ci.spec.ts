@@ -26,9 +26,11 @@ import {
   policy,
   requirements,
   seal,
+  selected,
   stepName,
   tuples,
   unitMatrix,
+  validationTuples,
 } from './contract.ts';
 import {
   actualResult,
@@ -284,8 +286,25 @@ it('rejects cancelled macOS shards even when the enclosing aggregate reports suc
   assert.equal(view.run.conclusion, 'success'); // the misleading aggregate is deliberately unchanged
   const result = audit(view.plan, view, 1);
   assert.equal(result.state, 'failure');
-  assert.equal(result.domains.limina_unit.errors.length, 2);
+  assert.equal(result.domains.limina_unit.errors.length, 4);
   assert.equal(result.domains.integration.status, 'success');
+});
+it('requires separate validation receipts for checks and integration on the same tuple', () => {
+  const view = successfulView();
+  const tuple = 'win32-22.22.3';
+  assert.equal(view.audit.state, 'candidate');
+  view.receipts = view.receipts.filter(
+    (receipt) =>
+      !(
+        receipt.job === 'validation' &&
+        receipt.tuple === tuple &&
+        receipt.shard === 'integration'
+      ),
+  );
+  const result = audit(view.plan, view, 1);
+  assert.equal(result.state, 'failure');
+  assert.equal(result.domains.integration.status, 'failure');
+  assert.equal(result.domains.core.status, 'success');
 });
 it('rejects a missing tuple, shard, step, receipt and masked continue-on-error independently', () => {
   const mutations = [
@@ -313,6 +332,22 @@ it('rejects a missing tuple, shard, step, receipt and masked continue-on-error i
     const view = successfulView();
     mutate(view);
     assert.equal(audit(view.plan, view, 1).state, 'failure');
+  }
+});
+it('keeps repository gates mandatory when independent product checks succeed', () => {
+  const missing = successfulView();
+  missing.jobs = missing.jobs.filter(
+    (job) => job.name !== jobName('repository-gates', 'linux-22.22.3'),
+  );
+  assert.equal(audit(missing.plan, missing, 1).state, 'failure');
+  for (const step of ['gates', 'format', 'lint']) {
+    const view = successfulView();
+    fail(view, step);
+    view.run.conclusion = 'failure';
+    const result = audit(view.plan, view, 1);
+    assert.equal(result.state, 'failure');
+    assert.equal(result.domains.repository_gates.status, 'failure');
+    assert.equal(actualResult(view, 'core')?.status, 'success');
   }
 });
 it('keeps independent successful domains after Core, Migrate and Tooling failures', () => {
@@ -482,14 +517,34 @@ it('does not let skipped runs hide a later actual failure or overwrite independe
 });
 it('seals complete physical coverage and rejects plan inventory tampering', () => {
   const value = plan();
+  const checks = [
+    'core_checker',
+    'package_validation',
+    'migrate_unit',
+    'tooling',
+  ];
+  const integration = ['limina_integration', 'migrate_integration'];
+  for (const tuple of ['win32-22.22.3', 'darwin-22.22.3']) {
+    assert.deepEqual(selected(value, 'validation', tuple, 'checks'), checks);
+    assert.deepEqual(
+      selected(value, 'validation', tuple, 'integration'),
+      integration,
+    );
+    assert.deepEqual(selected(value, 'validation', tuple, 'all'), []);
+  }
+  assert.deepEqual(selected(value, 'validation', 'linux-22.22.3', 'all'), [
+    ...checks,
+    ...integration,
+  ]);
   assert.equal(tuples(value.rollingNode).length, 8);
-  assert.equal(unitMatrix(value.rollingNode).length, 10);
-  assert.deepEqual(
-    unitMatrix(value.rollingNode)
-      .filter((tuple) => tuple.platform === 'win32')
-      .map((tuple) => tuple.shard),
-    ['1-4', '2-4', '3-4', '4-4'],
-  );
+  const units = Map.groupBy(unitMatrix(value.rollingNode), (row) => row.key);
+  assert.equal(units.size, 6);
+  for (const [key, rows] of units)
+    assert.deepEqual(
+      rows.map((row) => row.shard),
+      key.startsWith('linux-') ? ['1-2', '2-2'] : ['1-4', '2-4', '3-4', '4-4'],
+      key,
+    );
   assert.equal(new Set(tuples('24.15.0').map((tuple) => tuple.key)).size, 7);
   assert.equal(admitPlan(value).mode, 'full');
   const altered = structuredClone(value);
@@ -1195,7 +1250,7 @@ it('freezes a docs-only plan but normalizes Action failures and unknown paths to
       plan: value,
       slots: [{ sha: base, ...changed }],
       checkpoints,
-      mustRun: [],
+      mustRun: [] as (keyof Plan['domains'])[],
     };
     prepared.plan.diffs = [{ baseSha: base, ...changed }];
     const reportDirectory = path.join(directory, '.reports', 'ci');
@@ -1237,6 +1292,26 @@ it('freezes a docs-only plan but normalizes Action failures and unknown paths to
       ['linux-22.22.3'],
     );
     assert.equal(incremental.analysis?.docs?.paths[0], 'docs/a.md');
+    const documentationJobs = matrices(incremental);
+    assert.equal(documentationJobs.native, 'true');
+    assert.deepEqual(
+      JSON.parse(documentationJobs.native_matrix!).include,
+      incremental.nativeTuples,
+    );
+    assert.deepEqual(
+      selected(incremental, 'native-build', 'linux-22.22.3', 'all'),
+      ['native_build'],
+    );
+    const view = successfulView(incremental);
+    assert.equal(view.audit.state, 'candidate');
+    view.jobs = view.jobs.filter(
+      (job) => job.name !== jobName('native-build', 'linux-22.22.3'),
+    );
+    assert.equal(audit(incremental, view, 1).state, 'failure');
+    assert.equal(documentationJobs.validation, 'false');
+    assert.ok(
+      JSON.parse(documentationJobs.validation_matrix!).include.length > 0,
+    );
     for (const value of [
       invoke('shadow'),
       invoke('enabled', 'failure'),
@@ -1247,6 +1322,37 @@ it('freezes a docs-only plan but normalizes Action failures and unknown paths to
         Object.values(value.domains).every((domain) => domain.mode === 'run'),
       );
     }
+    for (const [domain, group] of [
+      ['integration', 'integration'],
+      ['tooling', 'checks'],
+    ] as const) {
+      prepared.mustRun = [domain];
+      const output = matrices(invoke('enabled'));
+      assert.equal(output.validation, 'true');
+      assert.deepEqual(
+        JSON.parse(output.validation_matrix!).include,
+        validationTuples(value.rollingNode).map((tuple) => ({
+          ...tuple,
+          shard: tuple.platform === 'linux' ? 'all' : group,
+        })),
+      );
+    }
+    prepared.mustRun = [];
+    const unchanged = diff(target, target, directory);
+    prepared.slots = [{ sha: target, ...unchanged }];
+    prepared.plan.diffs = [{ baseSha: target, ...unchanged }];
+    for (const checkpoint of Object.values(checkpoints))
+      checkpoint.successfulSha = target;
+    const gatesOnly = invoke('enabled', 'success', actionOutputs([], {}));
+    assert.deepEqual(gatesOnly.nativeTuples, []);
+    assert.equal(matrices(gatesOnly).native, 'false');
+    assert.ok(
+      JSON.parse(matrices(gatesOnly).native_matrix!).include.length > 0,
+    );
+    assert.deepEqual(
+      selected(gatesOnly, 'native-build', 'linux-22.22.3', 'all'),
+      [],
+    );
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
