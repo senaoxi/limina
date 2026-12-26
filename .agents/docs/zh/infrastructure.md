@@ -68,9 +68,11 @@ Astro 使用的 SVGO 4.1.0 要求旧版选择器依赖。仅为该版本的 SVGO
 
 [CI](../../../.github/workflows/ci.yml)保留单一工作流。[CI 控制器](../../../packages/gates/src/ci/cli.ts)属于仓库治理，通过 Node 直接运行，不依赖工具 Bootstrap，也不增加 Limina 产品 API。`LIMINA_AFFECTED_CI` 默认为 `shadow`：生成影响计划，但所有领域仍执行；`enabled` 才允许 PR/main 增量调度。`disabled`、schedule 和手动运行保持全量，新合同首次运行也全量。远程 shadow/canary 验收之前不得启用增量模式。
 
-冻结计划逐项列出必需 Job、原生 tuple、shard 和 Step。Repository Gates 在 Linux 22 Bootstrap 私有工具后只执行一次 gates/format/lint，其 Bootstrap Artifact 供 Linux 22 Native Build 使用；其他原生 tuple 独立 Bootstrap。每个 Validation 环境分别运行根 Checker、产物检查、Migrate Unit、Tooling 和两套 Integration；显式检查取消状态、Setup 和 Artifact 前置条件，单个领域失败不阻断其他独立 Step。消费者等待 Native Matrix 完成后只准入自己的 producer，不以其他 tuple 的聚合成功为条件。精确相同的 OS/Node tuple 去重。Core 只有在规定的所有原生构建、Checker 和产物检查成功后才能推进。
+冻结计划逐项列出必需 Job、原生 tuple、shard 和 Step。Plan 完成后，Repository Gates 和原生构建矩阵可以并行启动。Repository Gates 在 Linux 22 上构建私有工具，执行一次 gates、format 和 lint。包括 Linux 22 在内的每个原生构建作业都自行构建工具。消费者等待矩阵完成，并要求与自身精确匹配的生产者成功。仓库检查尚未完成或其他 tuple 失败时，消费者仍可执行。`CI Status` 仍要求 Repository Gates 成功。
 
-冻结计划与 Workflow 回退矩阵都为 Node 22 的原生构建、Validation 和两个单测分片使用 `macos-15-intel`。Node 24 的原生构建与冒烟测试使用 `macos-15` Arm64。Node 22 的构建迁到 `macos-15` 后，仍有一个单测分片[未获分配 Arm64 托管 runner](https://github.com/senaoxi/limina/actions/runs/48818403608/job/150105639383)。每个 producer 和它的消费者必须使用相同架构，才能恢复制品。
+为缩短耗时最长的作业，Windows 和 macOS 上的 Validation 分两组并行调度。`checks` 组运行根 Checker、产物检查、Migrate Unit 和 Tooling。`integration` 组运行两套集成测试。Linux 每个 Node 版本只用一个 `all` 组。只有选中 Step 的组才运行。每组恢复对应 tuple 的原生制品并单独上传收据。每个 Step 独立检查取消状态、环境准备、准入和制品恢复结果。单个领域失败不阻断其他独立 Step。精确相同的 OS/Node tuple 去重。Core 只有在规定的所有原生构建、Checker 和产物检查成功后才能推进。
+
+冻结计划与 Workflow 回退矩阵都为 Node 22 的原生构建、Validation 和四个单测分片使用 `macos-15-intel`。Node 24 的原生构建与冒烟测试使用 `macos-15` Arm64。Node 22 的构建迁到 `macos-15` 后，仍有一个单测分片[未获分配 Arm64 托管 runner](https://github.com/senaoxi/limina/actions/runs/48818403608/job/150105639383)。每个 producer 和它的消费者必须使用相同架构，才能恢复制品。
 
 Migrate Unit 步骤使用 Vitest 的 `--silent=passed-only`，防止通过的负向用例将预期诊断输出给 `setup-node` 的问题匹配器并生成 TypeScript 错误标注。失败用例仍输出控制台诊断，步骤仍发布 JUnit 结果。
 
@@ -96,7 +98,7 @@ Artifact 绑定仓库、Run、producer attempt、plan/contract hash、目标 SHA
 
 [Vue 跨项目矩阵夹具](../../../packages/limina/fixtures/vue-semantic-matrix/cross-project.mjs)在临时源码 owner 的开发依赖中声明 `vue`，版本取自已安装的 tuple。即使手写 SFC 没有 bare import，Vue 编译器生成的类型导入也需要这项声明。仅有物理 package link 不授予 Source import authority；保留完整默认检查及所有精确 checker tuple。
 
-Windows 保留四份互补 Limina Unit 分片，macOS 保留两份，每份均为两个 worker，由 [packages/limina/vitest.config.ts](../../../packages/limina/vitest.config.ts)中的确定性耗时加权分片器划分（由 [vitest-sequencer.spec.ts](../../../packages/limina/src/__tests__/vitest-sequencer.spec.ts)守卫）。[控制器测试](../../../packages/gates/src/ci/ci.spec.ts)与 [Workflow 清单守卫](../../../packages/gates/src/ci/workflow.spec.ts)保护覆盖完整性以及缺失／取消拒绝。Migrate、Tooling 和 Integration 在每个验证环境只执行一次，不再随 Limina 分片重复。Linux 保持不分片。原生验收分别测量排队、依赖等待、Step 执行和 Runner 总消耗。
+Linux 的每个 Node 版本运行两份互补 Limina Unit 分片，Windows 与 macOS 各运行四份，每份均为两个 worker，由 [packages/limina/vitest.config.ts](../../../packages/limina/vitest.config.ts)中的确定性耗时加权分片器划分（由 [vitest-sequencer.spec.ts](../../../packages/limina/src/__tests__/vitest-sequencer.spec.ts)守卫）。[控制器测试](../../../packages/gates/src/ci/ci.spec.ts)与 [Workflow 清单守卫](../../../packages/gates/src/ci/workflow.spec.ts)保护覆盖完整性以及缺失／取消拒绝。Migrate、Tooling 和 Integration 在每个验证环境只执行一次，不再随 Limina 分片重复。原生验收分别测量排队、依赖等待、Step 执行和 Runner 总消耗。
 
 Limina Unit 与 Validation Job 用各自的 90 分钟期限限制整个作业。成功及失败运行均保留可用测试报告和执行收据；[开发工作流](./development-workflow.md#验证与交付)说明 Vitest 和 CLI、编译器子进程的等待与取消方式。
 
