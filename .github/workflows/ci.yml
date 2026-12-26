@@ -674,6 +674,7 @@ jobs:
         run: pnpm --filter limina-migrate run test:unit --silent=passed-only --reporter=default --reporter=junit --outputFile=../../.smoke/test-results/migrate-unit.xml
         shell: bash
         env:
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/limina-migrate-compile-cache
           VITEST_MAX_WORKERS: "2"
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' && steps.admit.outcome == 'success' && steps.restore.outcome == 'success' && steps.admit.outputs.run_migrate_unit == 'true' }}
       - name: ci/tooling
