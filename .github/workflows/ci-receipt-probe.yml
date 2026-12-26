@@ -1,0 +1,70 @@
+name: Compare serial and parallel CI audits
+on:
+  push:
+    branches: [ci/limina-receipt-probe-5e74acb3]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    name: Replay 34 receipts on Node 24
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+          path: probe
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: 5e74acb3f811448822b721b7e8d2b83b2ac645e4
+          persist-credentials: false
+          path: original
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: 24.15.0
+          package-manager-cache: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50726136644
+          name: ci-plan-a1-all-all
+          path: original
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          github-token: ${{ github.token }}
+          run-id: 50726136644
+          name: ci-audit-a1-all-all
+          path: original
+      - name: Run five alternating pairs against the archived audit
+        working-directory: original
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cp -R packages/gates/src/ci baseline
+          git apply --unidiff-zero ../probe/.github/ci/receipt-probe.patch
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
+          import { readFileSync } from 'node:fs';
+          import { currentAudit as before } from './baseline/status.ts';
+          import { currentAudit as after } from './packages/gates/src/ci/status.ts';
+          const read = name => JSON.parse(readFileSync(name, 'utf8'));
+          const plan = read('plan.json');
+          const expected = read('audit.json');
+          assert.equal(plan.runId, 50726136644);
+          assert.equal(expected.state, 'candidate');
+          assert.equal(expected.jobs.length, 34);
+          assert.equal(Object.values(expected.domains).flatMap(d => d.executions).length, 71);
+          process.env.GITHUB_RUN_ATTEMPT = String(plan.originAttempt);
+          for (let trial = 1; trial <= 5; trial++) {
+            for (const [variant, audit] of Object.entries({ before, after })) {
+              const start = performance.now();
+              const actual = await audit(plan);
+              const ms = Math.round(performance.now() - start);
+              actual.createdAt = expected.createdAt;
+              assert.deepEqual(actual, expected);
+              console.log('verified-replay', JSON.stringify({trial, variant, ms, receipts: actual.jobs.length}));
+            }
+          }
+          JS
