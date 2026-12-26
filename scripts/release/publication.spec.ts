@@ -674,7 +674,12 @@ it('rejects invalid channels before uploading either member', async () => {
 
 // Each transaction has a private workspace, registry port, npm cache and
 // publication clock. Keep the deliberately stalled queries outside this pool.
-describe('registry publication', { concurrency: 2 }, () => {
+const registryConcurrency =
+  process.env.CI_JOB === 'validation' &&
+  process.env.CI_TUPLE?.startsWith('darwin-')
+    ? 4
+    : 2;
+describe('registry publication', { concurrency: registryConcurrency }, () => {
   it('removes only the shared candidate tag after both channels are verified', async () => {
     const fixture = await createPublicationFixture();
     try {
