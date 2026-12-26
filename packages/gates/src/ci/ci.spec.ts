@@ -17,6 +17,7 @@ import { selectArtifact } from './artifacts.ts';
 import { classification, classificationBudget } from './classification.ts';
 import {
   admitPlan,
+  artifactName,
   domains,
   fullPlan,
   jobName,
@@ -46,7 +47,7 @@ import {
 import { GitHub } from './github.ts';
 import { History } from './history.ts';
 import { finalize, prepare } from './planner.ts';
-import { validatePublication } from './status.ts';
+import { currentAudit, validatePublication } from './status.ts';
 import type { ApiJob, ApiRun, JobReceipt, Plan, RunView } from './types.ts';
 
 const identity = {
@@ -899,8 +900,10 @@ it('requires the gate-selected successful push attempt and its complete publicat
   const previous = process.cwd();
   const token = process.env.GH_TOKEN;
   const repo = process.env.GITHUB_REPOSITORY;
+  const attempt = process.env.GITHUB_RUN_ATTEMPT;
   process.env.GH_TOKEN = 'local-fixture';
   process.env.GITHUB_REPOSITORY = 'example/ci';
+  process.env.GITHUB_RUN_ATTEMPT = '1';
   try {
     execFileSync('git', ['init', '-q'], { cwd: directory });
     writeFileSync(path.join(directory, 'source'), 'release fixture');
@@ -932,6 +935,7 @@ it('requires the gate-selected successful push attempt and its complete publicat
       { ...source, id: 500, name: 'Plan' },
       { ...source, id: 501, name: 'CI Status' },
     );
+    const firstReceiptId = 3;
     const artifacts = [
       {
         id: 1,
@@ -945,9 +949,23 @@ it('requires the gate-selected successful push attempt and its complete publicat
         expired: false,
         created_at: value.createdAt,
       },
+      ...view.receipts.map((item, index) => ({
+        id: index + firstReceiptId,
+        name: artifactName(
+          'receipt',
+          1,
+          item.job + '-' + item.tuple,
+          item.shard,
+        ),
+        expired: false,
+        created_at: value.createdAt,
+      })),
     ];
     let selectedRun = view.run;
     let receipt = view.audit;
+    let active = 0;
+    let peak = 0;
+    context.mock.method(GitHub.prototype, 'run', async () => view.run);
     context.mock.method(GitHub.prototype, 'get', async () => ({
       workflow_runs: [selectedRun],
     }));
@@ -956,8 +974,20 @@ it('requires the gate-selected successful push attempt and its complete publicat
     context.mock.method(
       GitHub.prototype,
       'jsonArtifact',
-      async (artifact: { id: number }) => (artifact.id === 1 ? value : receipt),
+      async ({ id }: { id: number }) => {
+        if (id === 1) return value;
+        if (id === 2) return receipt;
+        peak = Math.max(peak, ++active);
+        if (id === firstReceiptId)
+          await new Promise<void>((done) => setImmediate(done));
+        else await Promise.resolve();
+        active--;
+        return view.receipts[id - firstReceiptId];
+      },
     );
+    receipt = await currentAudit(value);
+    assert.ok(peak > 1 && peak <= 4, 'Expected bounded parallel receipt reads');
+    assert.deepEqual(receipt.jobs, view.receipts);
     await validatePublication(view.run, targetSha);
     selectedRun = { ...view.run, id: 99, conclusion: 'cancelled' };
     await assert.rejects(
@@ -998,6 +1028,8 @@ it('requires the gate-selected successful push attempt and its complete publicat
     else process.env.GH_TOKEN = token;
     if (repo === undefined) delete process.env.GITHUB_REPOSITORY;
     else process.env.GITHUB_REPOSITORY = repo;
+    if (attempt === undefined) delete process.env.GITHUB_RUN_ATTEMPT;
+    else process.env.GITHUB_RUN_ATTEMPT = attempt;
     rmSync(directory, { recursive: true, force: true });
   }
 });

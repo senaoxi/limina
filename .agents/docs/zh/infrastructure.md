@@ -72,6 +72,8 @@ main push 验证事件 SHA；普通提交首次执行已过期时不能产生成
 
 Artifact 绑定仓库、Run、producer attempt、plan/contract hash、目标 SHA、OS、架构、精确 Node、pnpm、lockfile 和文件摘要。消费者先核对，再恢复明确列出的 dist 文件及 producer 权限模式；不共享 node_modules、`.limina`、`.tsbuild` 或测试缓存。构建与测试产物保留 30 天，计划和审计收据保留 90 天，受仓库保留策略约束；缺失或过期时恢复失败。`CI Status` 用 Jobs API 与收据逐项核对完整计划，保留独立 Step 的成功和失败结果，并重新核实 unaffected 证明。缺失、取消、失败和非法跳过均失败。候选收据只有在 Status 与对应 Run attempt 最终成功后有效，上传后被取消不能准入发布。Planner 无法查询 API 时可以冻结数字 Workflow ID 未解析的 Full Plan，但 Status 必须再绑定当前仓库、CI workflow 路径与 Run 才能接受。
 
+[CI Status](../../../packages/gates/src/ci/status.ts) 每批并行读取最多四份执行收据压缩包，以限制缓冲区占用。所有批次共用当前 Run 的 180 秒 API 预算。每批读取全部结束后才会开始下一批。即使下载完成的顺序不同，Status 仍按计划顺序处理收据并报告首个读取错误。
+
 [发布](../../../.github/workflows/publish-npm.yml)保留最新精确 SHA 的 main push CI/Security/CodeQL 查询，只增加 CI 收据校验。所选 Run、当前 attempt、SHA、合同、完整执行清单和 unaffected 历史证明必须一致；收据缺失、过期或出现较新实际失败时拒绝。手动 CI 不替代 push 证据。本地控制器、真实 Git 与固定 Action 测试不证明 GitHub Matrix 取消、rerun 分组、排队时间或原生 Windows/Linux 行为。远程 canary、shadow/full 对照及 wall-clock/runner 时间测量仍是启用增量模式的验收条件，不预设性能收益已实现。
 
 既有 Windows focused job 还选择路径 helper、框架配置收集和 type-evidence 回归，随后执行两个 Svelte 执行准入用例，覆盖已消费输入及受管刷新间的实时 CommonJS 证明。[`ci-workflow.spec.ts`](../../../packages/limina/src/__tests__/ci-workflow.spec.ts)保护这一选择。快速 job 补充完整平台 matrix；macOS 或 Linux 上的合成 Windows 路径不能替代原生 Windows loader、文件系统和进程验收。
