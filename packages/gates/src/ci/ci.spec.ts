@@ -1364,6 +1364,8 @@ it('freezes a docs-only plan but normalizes Action failures and unknown paths to
     assert.equal(audit(incremental, view, 1).state, 'failure');
     assert.equal(documentationJobs.validation, 'false');
     assert.equal(documentationJobs.mac_arm, 'false');
+    assert.equal(documentationJobs.mac_intel, 'false');
+    assert.equal(documentationJobs.mac_intel_validation, 'false');
     assert.ok(
       JSON.parse(documentationJobs.validation_matrix!).include.length > 0,
     );
@@ -1384,8 +1386,13 @@ it('freezes a docs-only plan but normalizes Action failures and unknown paths to
       prepared.mustRun = [domain];
       const output = matrices(invoke('enabled'));
       assert.equal(output.validation, 'true');
+      assert.equal(output.mac_intel, 'true');
+      assert.equal(output.mac_intel_validation, 'true');
       assert.deepEqual(
-        JSON.parse(output.validation_matrix!).include,
+        [
+          ...JSON.parse(output.mac_intel_validation_matrix!).include,
+          ...JSON.parse(output.validation_matrix!).include,
+        ],
         validationTuples(value.rollingNode).map((tuple) => ({
           ...tuple,
           shard: tuple.platform === 'linux' ? 'all' : group,
@@ -1403,7 +1410,11 @@ it('freezes a docs-only plan but normalizes Action failures and unknown paths to
     const intel = validationTuples(value.rollingNode).find(
       (tuple) => tuple.platform === 'darwin',
     )!;
-    assert.deepEqual(JSON.parse(migrationJobs.unit_matrix!).include, [
+    assert.equal(migrationJobs.mac_intel, 'true');
+    assert.equal(migrationJobs.mac_intel_validation, 'false');
+    assert.equal(migrationJobs.limina_unit, 'false');
+    assert.equal(migrationJobs.migrate_unit, 'true');
+    assert.deepEqual(JSON.parse(migrationJobs.mac_intel_unit_matrix!).include, [
       { ...intel, shard: '3-3' },
     ]);
     assert.ok(
@@ -1414,6 +1425,7 @@ it('freezes a docs-only plan but normalizes Action failures and unknown paths to
     prepared.mustRun = ['smoke'];
     const smoke = matrices(invoke('enabled'));
     assert.equal(smoke.mac_arm, 'true');
+    assert.equal(smoke.mac_intel, 'false');
     assert.deepEqual(
       JSON.parse(smoke.windows_matrix!).include.map((row: Tuple) => row.key),
       ['win32-22.22.3'],
@@ -1436,6 +1448,7 @@ it('freezes a docs-only plan but normalizes Action failures and unknown paths to
     const gatesOnly = invoke('enabled', 'success', actionOutputs([], {}));
     assert.deepEqual(gatesOnly.nativeTuples, []);
     assert.equal(matrices(gatesOnly).mac_arm, 'false');
+    assert.equal(matrices(gatesOnly).mac_intel, 'false');
     assert.equal(matrices(gatesOnly).native, 'false');
     assert.ok(
       JSON.parse(matrices(gatesOnly).native_matrix!).include.length > 0,
