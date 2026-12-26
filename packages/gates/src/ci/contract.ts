@@ -215,9 +215,25 @@ export function requirements(rollingNode: string): Record<Domain, Execution[]> {
       ...validation('migrate_integration', 'integration'),
     ],
     smoke: [
-      ...smokeTuples(rollingNode).map((tuple) =>
-        execution('platform-smoke', tuple.key, 'smoke'),
-      ),
+      ...smokeTuples(rollingNode).map((tuple) => {
+        if (!isMacArm(tuple))
+          return execution('platform-smoke', tuple.key, 'smoke');
+        // Only this producer has a single consumer. Keep both on one runner
+        // and require the uploaded artifact to complete the same round trip.
+        const item = execution(nativeJob, tuple.key, 'smoke');
+        return {
+          ...item,
+          prerequisites: [
+            ...item.prerequisites,
+            'bootstrap',
+            'native_build',
+            'manifest',
+            'upload_artifact',
+            'select_artifact',
+            'download_native',
+          ],
+        };
+      }),
       execution('windows-behavior', 'win32-' + fixedNode, 'packed_smoke'),
     ],
     windows: [fixedNode, '24.15.0'].flatMap((node) =>

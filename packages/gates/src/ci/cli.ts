@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { ArtifactSource } from './artifacts.ts';
 import {
   createArtifact,
+  ownUpload,
   restoreArtifact,
   selectArtifact,
 } from './artifacts.ts';
@@ -109,6 +110,20 @@ async function main(): Promise<void> {
     case 'artifact-create': {
       invariant(arguments_[0] === 'native', 'Unknown artifact kind');
       createArtifact(plan, arguments_[0], job, tuple, attempt);
+
+      break;
+    }
+    case 'artifact-select-upload': {
+      const source = ownUpload(
+        plan,
+        job,
+        tuple,
+        attempt,
+        requiredEnvironment('CI_UPLOADED_ID'),
+        requiredEnvironment('CI_UPLOADED_NAME'),
+      );
+      writeJson('.reports/ci/artifact-source.json', source);
+      outputs({ artifact_id: String(source.id) });
 
       break;
     }

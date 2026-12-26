@@ -121,17 +121,6 @@ it('routes every planned execution to a real Job/Step and preserves independent 
       "needs.plan.outputs.mac_arm == 'true'",
     ),
   );
-  assert.deepEqual(value.jobs['platform-smoke-mac-arm']!.needs, [
-    'plan',
-    'native-build-mac-arm',
-  ]);
-  assert.equal(
-    value.jobs['platform-smoke-mac-arm']!.if,
-    value.jobs['platform-smoke']!.if!.replace(
-      '!cancelled()',
-      "!cancelled() && needs.native-build-mac-arm.result == 'success'",
-    ),
-  );
   assert.deepEqual(value.jobs['native-build-mac-intel']!.needs, ['plan']);
   assert.ok(
     value.jobs['native-build-mac-intel']!.if?.includes(
@@ -156,7 +145,6 @@ it('routes every planned execution to a real Job/Step and preserves independent 
   );
   for (const [name, suffix] of [
     ['native-build', '-mac-arm'],
-    ['platform-smoke', '-mac-arm'],
     ['native-build', '-mac-intel'],
     ['limina-unit', '-mac-intel'],
     ['validation', '-mac-intel'],
@@ -187,6 +175,32 @@ it('routes every planned execution to a real Job/Step and preserves independent 
       !value.jobs[name]!.if?.includes("needs.native-build.result == 'success'"),
     );
   }
+});
+it('smokes the uploaded Arm artifact before collecting the producer receipt', () => {
+  const { jobs } = workflow();
+  const arm = jobs['native-build-mac-arm']!.steps;
+  const smoke = jobs['platform-smoke']!.steps;
+  const start = arm.findIndex((step) => step.id === 'upload_artifact');
+  const steps = arm.slice(start + 1, start + 5);
+  assert.deepEqual(
+    steps.map((step) => step.id),
+    ['select_artifact', 'download_native', 'restore', 'smoke'],
+  );
+  assert.equal(arm[start + 5]?.id, 'collect_receipt');
+  assert.deepEqual(steps[0]!.env, {
+    CI_UPLOADED_ID: '${{ steps.upload_artifact.outputs.artifact-id }}',
+    CI_UPLOADED_NAME: '${{ steps.manifest.outputs.artifact_name }}',
+  });
+  for (const step of steps) {
+    assert.equal(
+      step.if,
+      "${{ success() && steps.admit.outputs.run_smoke == 'true' }}",
+    );
+    if (step.id === 'select_artifact') continue;
+    const original = smoke.find((other) => other.id === step.id);
+    assert.deepEqual(step, { ...original, if: step.if });
+  }
+  assert.ok(!jobs['platform-smoke-mac-arm']);
 });
 it('never removes CI from the trigger, keeps Status stable and fails matrix expansion safely', () => {
   const value = workflow();
@@ -287,7 +301,6 @@ it('never removes CI from the trigger, keeps Status stable and fails matrix expa
       ],
     ],
     ['platform-smoke', 'smoke_matrix', []],
-    ['platform-smoke-mac-arm', 'mac_arm_matrix', [macNode24]],
   ] as const) {
     const job = value.jobs[jobId]!;
     assert.equal(job['runs-on'], '${{ matrix.os }}');

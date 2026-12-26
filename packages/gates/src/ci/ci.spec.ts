@@ -14,7 +14,7 @@ import { it } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
-import { selectArtifact } from './artifacts.ts';
+import { ownUpload, selectArtifact } from './artifacts.ts';
 import { classification, classificationBudget } from './classification.ts';
 import {
   admitPlan,
@@ -299,21 +299,80 @@ it('rejects cancelled macOS shards even when the enclosing aggregate reports suc
 it('rejects missing Arm smoke coverage after a cancelled build', () => {
   const view = successfulView();
   const tuple = 'darwin-24.15.0';
-  for (const job of view.jobs) {
-    if (job.name === jobName('native-build', tuple)) {
-      job.conclusion = 'cancelled';
-      job.steps = [];
-    } else if (job.name === jobName('platform-smoke', tuple)) {
-      job.conclusion = 'skipped';
-      job.steps = [];
-    }
-  }
+  const job = view.jobs.find(
+    (entry) => entry.name === jobName('native-build', tuple),
+  )!;
+  job.conclusion = 'cancelled';
+  job.steps = [];
   view.receipts = view.receipts.filter((receipt) => receipt.tuple !== tuple);
   const result = audit(view.plan, view, 1);
   assert.equal(result.state, 'failure');
   assert.equal(result.domains.core.status, 'failure');
   assert.equal(result.domains.smoke.status, 'failure');
   assert.equal(result.domains.limina_unit.status, 'success');
+});
+it('rejects a missing download or a different producer attempt even if the Arm build passed', () => {
+  const tuple = 'darwin-24.15.0';
+  for (const key of ['download_native', 'smoke', 'attempt']) {
+    const view = successfulView();
+    const receipt = view.receipts.find(
+      (item) => item.tuple === tuple && item.job === 'native-build',
+    )!;
+    if (key === 'attempt') receipt.artifacts[0]!.producerAttempt++;
+    else delete receipt.steps[key];
+    const result = audit(view.plan, view, 1);
+    assert.equal(result.domains.core.status, 'success', key);
+    assert.equal(result.domains.smoke.status, 'failure', key);
+    assert.equal(result.state, 'failure', key);
+  }
+});
+it('binds a native smoke upload to the planned producer, attempt, tuple and digest', () => {
+  const value = plan();
+  const tuple = 'darwin-24.15.0';
+  const name = artifactName('native', 2, tuple) + '-' + 'c'.repeat(64);
+  const select = (
+    job = 'native-build',
+    key = tuple,
+    attempt = 2,
+    id = '87',
+    upload = name,
+  ) => ownUpload(value, job, key, attempt, id, upload);
+  assert.deepEqual(select(), {
+    id: 87,
+    manifestDigest: 'c'.repeat(64),
+    producerAttempt: 2,
+    producerJob: 'native-build',
+    tuple,
+    kind: 'native',
+  });
+  assert.throws(
+    () => select('platform-smoke'),
+    /Unexpected native smoke upload/,
+  );
+  assert.throws(
+    () => select('native-build', tuple, 1),
+    /Unexpected native smoke upload/,
+  );
+  assert.throws(
+    () => select('native-build', tuple, 2, '0'),
+    /Invalid uploaded artifact ID/,
+  );
+  assert.throws(
+    () => select('native-build', tuple, 2, '87', name.slice(0, -1)),
+    /Unexpected native smoke upload/,
+  );
+  const intel = 'darwin-22.22.3';
+  assert.throws(
+    () =>
+      select(
+        'native-build',
+        intel,
+        2,
+        '87',
+        artifactName('native', 2, intel) + '-' + 'c'.repeat(64),
+      ),
+    /Unexpected native smoke upload/,
+  );
 });
 it('requires separate validation receipts for checks and integration on the same tuple', () => {
   const view = successfulView();
@@ -1423,7 +1482,29 @@ it('freezes a docs-only plan but normalizes Action failures and unknown paths to
       ),
     );
     prepared.mustRun = ['smoke'];
-    const smoke = matrices(invoke('enabled'));
+    const isolated = invoke('enabled');
+    const smoke = matrices(isolated);
+    assert.deepEqual(
+      new Set(selected(isolated, 'native-build', 'darwin-24.15.0', 'all')),
+      new Set(['native_build', 'smoke']),
+    );
+    prepared.mustRun = ['core'];
+    const core = invoke('enabled');
+    assert.deepEqual(selected(core, 'native-build', 'darwin-24.15.0', 'all'), [
+      'native_build',
+    ]);
+    assert.throws(
+      () =>
+        ownUpload(
+          core,
+          'native-build',
+          'darwin-24.15.0',
+          1,
+          '87',
+          'ci-native-a1-darwin-24.15.0-all-' + 'c'.repeat(64),
+        ),
+      /Unexpected native smoke upload/,
+    );
     assert.equal(smoke.mac_arm, 'true');
     assert.equal(smoke.mac_intel, 'false');
     assert.deepEqual(

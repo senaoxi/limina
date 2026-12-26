@@ -381,6 +381,34 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 30
+      - name: ci/select_artifact
+        id: select_artifact
+        if: &own-smoke ${{ success() && steps.admit.outputs.run_smoke == 'true' }}
+        run: node packages/gates/src/ci/cli.ts artifact-select-upload
+        shell: bash
+        env:
+          CI_UPLOADED_ID: ${{ steps.upload_artifact.outputs.artifact-id }}
+          CI_UPLOADED_NAME: ${{ steps.manifest.outputs.artifact_name }}
+      - name: ci/download_native
+        id: download_native
+        if: *own-smoke
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          repository: ${{ github.repository }}
+          artifact-ids: ${{ steps.select_artifact.outputs.artifact_id }}
+          path: .reports/ci/restored
+      - name: ci/restore
+        id: restore
+        if: *own-smoke
+        run: node packages/gates/src/ci/cli.ts artifact-restore
+        shell: bash
+      - name: ci/smoke
+        id: smoke
+        if: *own-smoke
+        run: pnpm run test:smoke
+        shell: bash
       - name: ci/collect_receipt
         id: collect_receipt
         run: node packages/gates/src/ci/cli.ts receipt
@@ -427,7 +455,7 @@ jobs:
     needs:
       - plan
     if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.mac_arm == 'true' || needs.plan.outputs.mode == '') }}
-    strategy: &mac-arm-strategy
+    strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan.outputs.mac_arm_matrix || '{"include":[{"key":"darwin-24.15.0","platform":"darwin","node":"24.15.0","os":"macos-15"}]}') }}
     env: *native-env
@@ -676,12 +704,12 @@ jobs:
       - plan
       - native-build
     if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.smoke == 'true' || needs.plan.outputs.mode == '') }}
-    env: &smoke-env
+    env:
       CI_JOB: platform-smoke
       CI_TUPLE: ${{ matrix.key }}
       CI_SHARD: all
       ROLLING_NODE: ${{ needs.plan.outputs.rolling_node || '24.15.0' }}
-    steps: &smoke-steps
+    steps:
       - name: ci/checkout
         id: checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
@@ -755,17 +783,6 @@ jobs:
       fail-fast: false
       max-parallel: ${{ needs.plan.outputs.mode == 'full' && 2 || 4 }}
       matrix: ${{ fromJSON(needs.plan.outputs.smoke_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest"},{"key":"win32-24.15.0","platform":"win32","node":"24.15.0","os":"windows-latest"}]}') }}
-  platform-smoke-mac-arm:
-    name: ${{ format('CI platform-smoke / {0} / {1}', matrix.key, 'all') }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    needs:
-      - plan
-      - native-build-mac-arm
-    if: ${{ !cancelled() && needs.native-build-mac-arm.result == 'success' && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.smoke == 'true' || needs.plan.outputs.mode == '') }}
-    strategy: *mac-arm-strategy
-    env: *smoke-env
-    steps: *smoke-steps
   windows-behavior:
     name: ${{ format('CI windows-behavior / {0} / {1}', matrix.key, 'all') }}
     runs-on: ${{ matrix.os }}
@@ -1060,7 +1077,6 @@ jobs:
       - validation
       - validation-mac-intel
       - platform-smoke
-      - platform-smoke-mac-arm
       - windows-behavior
       - vue-compatibility
       - docs
