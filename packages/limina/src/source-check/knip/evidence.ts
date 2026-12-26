@@ -472,7 +472,10 @@ export function captureKnipEvidence(
       ignoredModuleKeys,
     ]);
     const isReusable =
-      rootInputs.reusable && local.reusable && !hasOutsidePattern(item);
+      item.cacheEnabled &&
+      rootInputs.reusable &&
+      local.reusable &&
+      !hasOutsidePattern(item);
     const digest = hashGovernanceInput([
       plan,
       version,

@@ -623,7 +623,7 @@ export async function isRunDaemonSourceCheck(
               namespace: preflight.artifactNamespace,
               packageDirectory: plan.directory,
             });
-            if (!canCache) {
+            if (!canCache || !plan.cacheEnabled) {
               await clearKnipPackageCacheDirectory({
                 cacheDirectory,
                 namespace: preflight.artifactNamespace,
@@ -648,7 +648,7 @@ export async function isRunDaemonSourceCheck(
           knip.checks.add(outcome.checks);
           if (outcome.issues.length > 0) {
             sourceIssues.push(...outcome.issues);
-          } else {
+          } else if (outcome.cacheEnabled) {
             completed.push({
               checks: outcome.checks,
               packageDirectory: outcome.directory,

@@ -394,6 +394,17 @@ export class KnipGovernanceTracker {
 
     for (const target of options.targets) {
       const packageDirectory = normalizeAbsolutePath(target.directory);
+      if (!target.cacheEnabled) {
+        // Packages opting out of Knip caching never reuse completion state or
+        // Knip's persistent cache. Clear any prior state before rerunning.
+        this.invalidatePackage(packageDirectory, { clearCache: true });
+        pendingPackages.push({
+          clearKnipCache: true,
+          ownerIdentity: target.target,
+          packageDirectory,
+        });
+        continue;
+      }
       // Resolve fan-out in the existing target walk. A shared file costs one
       // observation and affects only the packages that declared it.
       if (target.cacheDependencies) {

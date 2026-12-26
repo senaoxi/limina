@@ -14,7 +14,10 @@ import {
 } from './invocation-data';
 import type { ResolvedLiminaConfig } from './root-types';
 import { isSourceKnipEnabled } from './runtime';
-import type { SourceKnipCheckConfig } from './source-types';
+import type {
+  SourceKnipCheckConfig,
+  SourceKnipWorkspaceConfig,
+} from './source-types';
 
 interface Transfer {
   data: ResolvedLiminaConfig;
@@ -30,20 +33,32 @@ export interface TransferConfigOptions {
   readonly effectiveVersion?: string;
 }
 
+function daemonKnipOwnerCache(
+  owner: SourceKnipWorkspaceConfig | undefined,
+): Pick<SourceKnipWorkspaceConfig, 'cache'> | undefined {
+  if (owner?.cache === false) return { cache: false };
+  return typeof owner?.cache === 'object' && owner.cache.dependencies.length > 0
+    ? { cache: { dependencies: owner.cache.dependencies } }
+    : undefined;
+}
+
 function daemonKnipConfig(
   config: ResolvedLiminaConfig,
 ): boolean | SourceKnipCheckConfig {
   const knip = config.source?.knip;
   if (typeof knip !== 'object') return isSourceKnipEnabled(config);
-  const dependencies = knip.root?.dependencies;
-  const root = dependencies?.length ? { root: { dependencies } } : undefined;
-  const workspaces = new Map<string, { dependencies: string[] }>();
+  const rootCache = daemonKnipOwnerCache(knip.root);
+  const root = rootCache ? { root: rootCache } : undefined;
+  const workspaces = new Map<
+    string,
+    Pick<SourceKnipWorkspaceConfig, 'cache'>
+  >();
   const entries = Object.entries(knip.workspaces ?? {});
   for (const [key, owner] of entries) {
     // Owner selection trims package names and the last declaration wins.
     const name = key.trim();
-    if (owner.dependencies?.length)
-      workspaces.set(name, { dependencies: owner.dependencies });
+    const ownerCache = daemonKnipOwnerCache(owner);
+    if (ownerCache) workspaces.set(name, ownerCache);
     else workspaces.delete(name);
   }
   return workspaces.size > 0

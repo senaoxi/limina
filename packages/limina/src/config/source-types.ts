@@ -13,11 +13,18 @@ export interface SourceKnipEntryConfig {
   reason: string;
 }
 
-export interface SourceKnipWorkspaceConfig {
+export interface SourceKnipCacheOptions {
   /**
   Exact Knip cache inputs, relative to this package's directory.
   */
-  dependencies?: string[];
+  dependencies: string[];
+}
+
+export interface SourceKnipWorkspaceConfig {
+  /**
+  Per-package Knip cache policy. Defaults to true, respecting Limina's cache setting.
+  */
+  cache?: boolean | SourceKnipCacheOptions;
   entry?: SourceKnipEntryConfig[];
   ignoreDependencies?: SourceKnipIgnoredDependencyConfig[];
   ignoreFiles?: SourceKnipIgnoredFileConfig[];

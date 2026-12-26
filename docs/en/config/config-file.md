@@ -164,7 +164,7 @@ For previously observed source whose path still refers to the same file, Limina 
 
 With caching enabled, a warm run can reuse a validated analysis model; a cold run analyzes the current inputs again. Both evaluate the configuration in a fresh CLI process. Declare local files that affect configuration or checking but are read outside Node's module system.
 
-`cache.dependencies` applies to the entire configuration. For files that affect only specific packages' Knip results, use [per-package Knip dependencies](./source-checks.md#knip-dependencies). Those paths are relative to each package's directory.
+`cache.dependencies` applies to the entire configuration. For per-package Knip caching (disabling Knip cache or declaring extra files that affect only specific packages' Knip results), use [per-package Knip cache settings](./source-checks.md#knip-cache). Those dependency paths are relative to each package's directory.
 
 For example, create a `rules.json` file beside the Limina config:
 

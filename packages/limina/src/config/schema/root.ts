@@ -9,7 +9,7 @@ import {
   addConfigIssue,
   addUnknownFieldIssues,
   type ConfigValidationContext,
-  exactFileDependenciesSchema,
+  createCacheConfigShapeSchema,
   isPlainConfigRecord,
 } from './shared';
 import { validateSourceImportAuthorityConfig } from './source-authority';
@@ -24,40 +24,8 @@ const sourceConfigKeys = new Set([
   'rules',
   'runtimeModules',
 ]);
-const cacheConfigKeys = new Set<PropertyKey>(['dependencies']);
-
-const cacheOptionsShapeSchema = z.looseObject({
-  dependencies: exactFileDependenciesSchema('cache.dependencies'),
-});
-
-function validateCacheFields(
-  value: object,
-  context: ConfigValidationContext,
-): void {
-  // Validate original keys; Zod object copies omit hidden and symbol fields.
-  for (const key of Reflect.ownKeys(value)) {
-    if (cacheConfigKeys.has(key)) continue;
-    addConfigIssue(context, [String(key)], 'unknown cache config field.');
-  }
-}
-
-function validateCacheOptions(
-  value: unknown,
-  context: ConfigValidationContext,
-): void {
-  const result = cacheOptionsShapeSchema.safeParse(value);
-  if (result.success) {
-    validateCacheFields(value as object, context);
-    return;
-  }
-  for (const issue of result.error.issues)
-    addConfigIssue(context, issue.path, issue.message);
-}
-
-const cacheConfigShapeSchema = z.unknown().superRefine((value, context) => {
-  if (typeof value === 'boolean') return;
-  validateCacheOptions(value, context);
-});
+const cacheConfigShapeSchema =
+  createCacheConfigShapeSchema('cache.dependencies');
 
 function validateSourceConfig(
   value: unknown,

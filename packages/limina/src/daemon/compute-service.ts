@@ -613,6 +613,7 @@ interface ActiveCommand {
   readonly pending: Map<string, GovernanceTaskMemoEntry | null>;
   readonly issued: Map<string, IssuedRule | null>;
   knipRead?: {
+    readonly cacheableTargetDirectories: ReadonlySet<string>;
     readonly checkId: string;
     readonly dependencyStamps: ReadonlyMap<string, string>;
     readonly graphVersion: number;
@@ -3901,6 +3902,11 @@ export class DaemonComputeService {
       });
       if (this.#command) {
         this.#command.knipRead = {
+          cacheableTargetDirectories: new Set(
+            targets
+              .filter((target) => target.cacheEnabled)
+              .map((target) => normalizeAbsolutePath(target.directory)),
+          ),
           checkId: request.checkId,
           dependencyStamps: selection.dependencyStamps,
           graphVersion: request.graphVersion,
@@ -4215,11 +4221,19 @@ export class DaemonComputeService {
       return false;
     }
     command.pendingKnipReport = {
-      cacheRefreshed: [...report.cacheRefreshed],
-      completed: report.completed.map((entry) => ({
-        checks: entry.checks,
-        packageDirectory: normalizeAbsolutePath(entry.packageDirectory),
-      })),
+      cacheRefreshed: report.cacheRefreshed
+        .map((directory) => normalizeAbsolutePath(directory))
+        .filter((directory) =>
+          knipRead.cacheableTargetDirectories.has(directory),
+        ),
+      completed: report.completed
+        .map((entry) => ({
+          checks: entry.checks,
+          packageDirectory: normalizeAbsolutePath(entry.packageDirectory),
+        }))
+        .filter((entry) =>
+          knipRead.cacheableTargetDirectories.has(entry.packageDirectory),
+        ),
     };
     return true;
   }
