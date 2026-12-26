@@ -34,6 +34,7 @@ runs:
           pnpm --version
         fi
     - name: Resolve pnpm store path
+      if: ${{ !(github.workflow == 'CI' && github.event_name == 'pull_request' && runner.arch == 'X64' && (runner.os == 'Linux' || runner.os == 'macOS')) }}
       shell: bash
       run: 'set -euo pipefail
 
@@ -41,6 +42,7 @@ runs:
 
         '
     - name: Cache pnpm store
+      if: ${{ !(github.workflow == 'CI' && github.event_name == 'pull_request' && runner.arch == 'X64' && (runner.os == 'Linux' || runner.os == 'macOS')) }}
       uses: actions/cache@a7833574556fa59680c1b7cb190c1735db73ebf0
       with:
         key: ${{ runner.os }}-pnpm-store-${{ inputs.node-version }}-${{ hashFiles('pnpm-lock.yaml') }}
