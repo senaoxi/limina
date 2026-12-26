@@ -1,0 +1,33 @@
+diff --git a/packages/gates/src/ci/status.ts b/packages/gates/src/ci/status.ts
+index fbbb05c7..72c9e4df 100644
+--- a/packages/gates/src/ci/status.ts
++++ b/packages/gates/src/ci/status.ts
+@@ -114 +113,0 @@ export async function currentAudit(plan: Plan): Promise<Receipt> {
+-  const receipts: JobReceipt[] = [];
+@@ -131,3 +130,13 @@ export async function currentAudit(plan: Plan): Promise<Receipt> {
+-  for (const name of names) {
+-    const matches = artifacts.filter(
+-      (artifact) => artifact.name === name && !artifact.expired,
++  const receipts: JobReceipt[] = [];
++  const pending = [...names];
++  while (pending.length > 0) {
++    const batch = await Promise.allSettled(
++      pending.splice(0, 4).map(async (name) => {
++        const matches = artifacts.filter(
++          (artifact) => artifact.name === name && !artifact.expired,
++        );
++        invariant(matches.length <= 1, 'Ambiguous execution receipt artifact');
++        return matches[0]
++          ? api.jsonArtifact<JobReceipt>(matches[0], 'receipt.json')
++          : undefined;
++      }),
+@@ -135,5 +144,4 @@ export async function currentAudit(plan: Plan): Promise<Receipt> {
+-    invariant(matches.length <= 1, 'Ambiguous execution receipt artifact');
+-    if (matches[0])
+-      receipts.push(
+-        await api.jsonArtifact<JobReceipt>(matches[0], 'receipt.json'),
+-      );
++    for (const result of batch) {
++      if (result.status === 'rejected') throw result.reason;
++      if (result.value !== undefined) receipts.push(result.value);
++    }
