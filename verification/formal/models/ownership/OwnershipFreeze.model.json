@@ -32,6 +32,10 @@
     "packages/limina/src/core/workspace/validated/governance-trie.ts": "classifyGovernancePath",
     "packages/limina/src/core/build-graph/auto-checker-scope.ts": "readSolutionRoleFileNames",
     "packages/limina/src/core/build-graph/source-config-projects.ts": "prepareSourceConfigProjects",
+    "packages/limina/src/core/build-graph/source-root-admission.ts": "sourceRootProblems",
+    "packages/limina/src/checker/extensions.ts": "getCompilerExtensions",
+    "packages/limina/src/core/project-dependencies/preparation-source.ts": "requiresGeneratedInput",
+    "packages/limina/src/__tests__/proof.spec.ts": "direct Checker inputs",
     "packages/limina/src/core/build-graph/analysis-outcome.ts": "hasObservedPartition",
     "packages/limina/src/core/build-graph/source-package-scope.ts": "sourcePackageScopeProblems",
     "packages/limina/src/core/build-graph/checker-ownership-resolution.ts": "finalizeLockedOwnership",
@@ -175,11 +179,11 @@
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
   "counterexamples": "Last-wins makes implicit authority depend on order. Inherited intent changes a leaf's authority. A failed role probe drops an unenumerated scope. Generic pending collection duplicates locked collection. Detached companion analysis loses its owning framework. A shared solution can consume multiple exact checkers. Bypassing the source seal allows ownership publication after an issued source receipt is missing.",
-  "empiricalVerification": "Run generated-graph.spec.ts (direct and ambiguous intent, solution discovery, Vue promotion and shared solutions), typecheck.spec.ts (inherited named ownership), analysis-observation.spec.ts (source and companion purposes), independent-core-governance.spec.ts (scoped failure), and analysis-completion.spec.ts (Core outcome and admission boundaries). Exercise standalone Stage B1 ownership in core-facts-and-subscriptions.spec.ts. Run active-completeness.spec.ts for a missing source receipt and generated-graph.spec.ts for mixed automatic solutions after promotion and named source leaves. Run astro-semantic-toolchain.spec.ts for post-eviction fact/read replay and framework-analysis-cache.spec.ts for live Astro execution inputs. Compare owners after a component split against forced analysis in producer-handoff-reuse.spec.ts. Compare wildcard selection with TypeScript in checker-entry-selection.spec.ts. Use workspace-validation.spec.ts to check that a referenced hidden config gains authority without admitting its siblings, and that withdrawing a producer revokes its output authority even when a shared directory remains excluded.",
+  "empiricalVerification": "Run proof.spec.ts for direct root admission in Proof and Graph, including mismatched frameworks, disabled compiler inputs and missing roots. Run generated-graph.spec.ts (direct and ambiguous intent, solution discovery, Vue promotion and shared solutions), typecheck.spec.ts (inherited named ownership), analysis-observation.spec.ts (source and companion purposes), independent-core-governance.spec.ts (scoped failure), and analysis-completion.spec.ts (Core outcome and admission boundaries). Exercise standalone Stage B1 ownership in core-facts-and-subscriptions.spec.ts. Run active-completeness.spec.ts for a missing source receipt and generated-graph.spec.ts for mixed automatic solutions after promotion and named source leaves. Run astro-semantic-toolchain.spec.ts for post-eviction fact/read replay and framework-analysis-cache.spec.ts for live Astro execution inputs. Compare owners after a component split against forced analysis in producer-handoff-reuse.spec.ts. Compare wildcard selection with TypeScript in checker-entry-selection.spec.ts. Use workspace-validation.spec.ts to check that a referenced hidden config gains authority without admitting its siblings, and that withdrawing a producer revokes its output authority even when a shared directory remains excluded.",
   "driftReview": {
-    "baseline": "eb9c112faafaa2cf2a21e720c6529d6709b72021",
+    "baseline": "94024baff24d4c1ead60c58b24ada48215a8e279",
     "committedSourceHash": "b1af2207f2457f01dc95c3911ab3b140e553f6c929e12da068135ae6bba926af",
-    "sourceHash": "b1af2207f2457f01dc95c3911ab3b140e553f6c929e12da068135ae6bba926af",
+    "sourceHash": "596720f9f585560504390382c3f7a0e11008b60068b82a23a715b3890326a21e",
     "modelHash": "f29b2d7aaf7a171641c1467070b8d5f38fb4bcac936ccc9ddf8bc57a7a95a9a9"
   }
 }

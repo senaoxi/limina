@@ -24,8 +24,10 @@ function isTypeScriptExtensionApi(
   );
 }
 
-function getTypeScriptExtensionApi(): TypeScriptExtensionApi {
-  const api = ts as typeof ts & Partial<TypeScriptExtensionApi>;
+function getTypeScriptExtensionApi(
+  compiler: typeof ts,
+): TypeScriptExtensionApi {
+  const api = compiler as typeof ts & Partial<TypeScriptExtensionApi>;
   if (isTypeScriptExtensionApi(api)) return api;
   throw new TypeError(
     'Unable to resolve TypeScript checker extensions: the TypeScript compiler API does not expose supported extension metadata.',
@@ -38,8 +40,11 @@ function flattenTypeScriptExtensionGroups(
   return groups.flatMap((group) => [...group]);
 }
 
-function getCompilerExtensions(options: ts.CompilerOptions): string[] {
-  const api = getTypeScriptExtensionApi();
+export function getCompilerExtensions(
+  options: ts.CompilerOptions,
+  compiler: typeof ts = ts,
+): string[] {
+  const api = getTypeScriptExtensionApi(compiler);
   const extensionGroups = api.getSupportedExtensionsWithJsonIfResolveJsonModule(
     options,
     api.getSupportedExtensions(options),

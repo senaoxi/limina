@@ -29,6 +29,7 @@ export {
 } from './checker/context';
 export {
   createExtraFileExtensions,
+  getCompilerExtensions,
   getNativeTypeScriptProjectExtensions,
   getTypeScriptCheckerExtensions,
   isNativeTypeScriptProjectInput,

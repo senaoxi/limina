@@ -56,6 +56,8 @@ Path 候选资格使用编译器的有效 `resolveJsonModule` 值，包括随版
 
 提升后的 TypeScript 项目使用自身工具链和冻结的根文件。[Proof 覆盖检查](../../../packages/limina/src/governance/proof-membership.ts)统计由选定入口到达的源码配置直接管辖的文件。提升执行目标不会增加直接成员。提升不能保证 Checker 成功。缺少 Svelte 输入或 Astro 输入超出 `rootDir` 都可能让实际检查失败。纯 TypeScript 项目提升为 Astro 或 Svelte 消费者后，[图准入](../../../packages/limina/src/core/build-graph/reference-imports.ts)仍依据冻结的源码根保留声明选择，并在写入产物前检查活动请求的解析目标是否越过工作区边界。未决的声明选择继续阻止准入。
 
+Proof 和 Graph 都在[源码项目准备阶段](../../../packages/limina/src/core/build-graph/source-config-projects.ts)逐一检查直接根文件。选中的路径必须对应物理文件或虚拟文件，冻结后的项目必须能通过生效的编译选项或自身的框架适配器处理它。归属检查保留原始选择。扩大枚举得到的候选文件和其他项目的适配器都不能提供这份证据。[独立 Proof](../../../packages/limina/src/core/build-graph/direct-members.ts)检查到直接输入为止。进入分析后，框架可以提供生成脚本，未变更的根文件可以复用已校验的事实，无须全部进入本轮 bounded Program。[回归测试](../../../packages/limina/src/__tests__/proof.spec.ts)覆盖两个入口。
+
 [依赖收集](../../../packages/limina/src/core/build-graph/checker-ownership-dependency-facts.ts)按选定的语义确定输入要求与声明关系。修改导入可能改变必要引用或声明构建的执行检查器。
 
 仅发现物理文件不能证明 Native 编译义务存在、接纳 SourceFile 或满足引用。Native 源输入要求、编译器目标的成员关系与框架能力保留各自的合同。
