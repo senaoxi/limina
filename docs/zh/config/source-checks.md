@@ -331,6 +331,7 @@ interface SourceKnipIgnoredFileConfig {
 }
 
 interface SourceKnipWorkspaceConfig {
+  dependencies?: string[];
   entry?: SourceKnipEntryConfig[];
   ignoreDependencies?: SourceKnipIgnoredDependencyConfig[];
   ignoreFiles?: SourceKnipIgnoredFileConfig[];
@@ -376,7 +377,40 @@ Limina 在治理根目录按激活的工作区包分别运行 Knip，保留根�
 
 有效的 `workspaceRootDependencies` 授权会让根包跳过对匹配的工作区依赖声明的未使用检查。子包自己的同名依赖仍要检查，每条导入也仍须获得授权。只要授权还在，即使最后一处使用已经消失，Knip 也可能不会提醒清理这条根依赖。请及时删除过期授权。
 
-只改一个包的源码时，通常只重跑该包。启用工作区 Daemon 后，Limina 会结合增量影响面分析在内存中维护已完成治理的工作区包标记：当仅改动包内普通源码文件时，只重跑该包并复用 `.limina/cache/knip-v1` 下按包隔离的 Knip 缓存；当该包管辖的源码 `tsconfig`（或影响它的包清单）失效时，先清理该包的 Knip 缓存产物再重跑；当根 `knip.json` 发生变更时，清除全部工作区包的 Knip 治理标记与缓存产物。只有完整成功的报告才会标记为已治理。[`concurrency.packageEntries`](./execution.md) 限制并发，Knip 最多同时运行四个进程。
+工作区 Daemon 会在内存中记录哪些包已完整通过 Knip 检查。Limina 会自动跟踪受管源码、源码 `tsconfig` 和相关的 `package.json`。只改包内普通源码时，通常只重跑该包，并复用 `.limina/cache/knip-v1` 下该包的 Knip 缓存。若受管源码 `tsconfig` 或影响它的包清单失效，Limina 会先清理该包的 Knip 缓存再重跑。修改根 `knip.json` 会清除所有包的完成标记和 Knip 缓存。[`concurrency.packageEntries`](./execution.md) 限制并发，Knip 最多同时运行四个进程。
+
+### `root.dependencies` / `workspaces[pkg].dependencies` {#knip-dependencies}
+
+如果额外文件会影响多个包的 Knip 结果，请在每个包里分别声明。`source.knip.root.dependencies` 只对根包生效。具名非根包使用 `source.knip.workspaces[packageName].dependencies`。两个字段的类型都是 `string[]`。省略或写成 `[]` 时，不添加额外文件。
+
+例如，某个插件为根包和位于 `packages/app` 的 `@acme/app` 读取同一份 `tools/entries.json`，Vite 还会读取应用的 `index.html`。两个包都要声明共享文件，只有应用需要声明 HTML 文件。
+
+```js
+import { defineConfig } from 'limina';
+
+export default defineConfig({
+  source: {
+    knip: {
+      root: { dependencies: ['./tools/entries.json'] },
+      workspaces: {
+        '@acme/app': { dependencies: ['./index.html', '../../tools/entries.json'] },
+      },
+    },
+  },
+});
+```
+
+相对路径以**使用该文件的包目录**为起点。请逐一填写确切的文件路径，可以使用绝对路径和 `../`。Limina 会合并重复路径，拒绝目录、通配模式和 URL。也可以预先声明尚不存在的文件。
+
+这样，只改 `packages/app/index.html` 里的模块入口路径，就会让应用的 Knip 结果和缓存失效。创建、修改或删除 `tools/entries.json` 会让两个包的结果和缓存都失效。普通源码改动通常可以复用 Knip 缓存。若把受管源码也列为缓存依赖，修改它就会清理使用方的 Knip 缓存。
+
+启用 `source.knip` 会自动启用 [`source.forbidCrossPackageRelativeImports`](#相对导入)。这条规则只约束 Limina 检查的相对导入。Limina 不会扫描包内的所有额外资源，也不会追踪工具间接读取的文件。即使文件就在同一个包里，也要逐一声明。如果插件在首选文件缺失时会改用备用文件，请把两个候选文件都列出来。
+
+升级时，请检查插件读取的 HTML 入口、JSON 或 YAML 配置和 `.env` 文件。即使始终关闭 Daemon，也需要声明这些输入。独立检查不再把包内的所有资源都计入缓存键。漏配时，修改文件后检查仍可能沿用上一次的成功结果。
+
+这些声明只控制缓存复用，不改变源码归属，不授予导入权限，也不会将文件设为 Knip 入口。若漏配文件导致复用了过期结果，请在每个受影响的包里补上声明，然后从工作区根目录运行 `pnpm exec limina check --force`。
+
+影响整份配置的文件请用 [`cache.dependencies`](./config-file.md#cache-dependencies) 声明，路径相对于 Limina 配置文件所在目录。修改列出的文件也可能让无关包重新检查。
 
 ### 包入口指向 dist，怎样找到原来的源码？
 

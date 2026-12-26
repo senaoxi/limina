@@ -15,6 +15,7 @@ import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-c
 import type { KnipPlans } from '../../governance/verdict-cache';
 import type { SourceFinding } from '../findings';
 import type { KnipOwnerProject, KnipSourceAnalysisGroup } from '../knip';
+import { resolveKnipCacheDependencies } from './cache-dependencies';
 import { createKnipConfigForSourceAnalysis } from './config';
 import {
   collectUnusedDependencyIgnore,
@@ -39,6 +40,7 @@ import { collectUnusedModuleConfig } from './unused/config';
 
 export interface SelectedKnipTarget {
   readonly target: PackageOwnerIdentity;
+  readonly cacheDependencies?: readonly string[];
   readonly directory: string;
   readonly workspace: string;
   readonly modules: OwnerSourceModuleSet[];
@@ -54,6 +56,16 @@ export interface KnipPackagePlan extends SelectedKnipTarget {
   workspaceKeys: readonly string[];
 }
 
+function configuredFields(
+  record: SourceKnipWorkspaceConfigRecord,
+): KnipConfiguredFields {
+  return {
+    hasEntry: hasDefinedProperty(record, 'entry'),
+    hasIgnoreDependencies: hasDefinedProperty(record, 'ignoreDependencies'),
+    hasIgnoreFiles: hasDefinedProperty(record, 'ignoreFiles'),
+  };
+}
+
 function collectConfiguredFieldsByOwner(
   knipWorkspaceConfigs: Map<
     PackageOwnerIdentity,
@@ -61,16 +73,8 @@ function collectConfiguredFieldsByOwner(
   >,
 ): Map<PackageOwnerIdentity, KnipConfiguredFields> {
   const configured = new Map<PackageOwnerIdentity, KnipConfiguredFields>();
-  for (const [ownerIdentity, workspaceConfig] of knipWorkspaceConfigs) {
-    configured.set(ownerIdentity, {
-      hasEntry: hasDefinedProperty(workspaceConfig, 'entry'),
-      hasIgnoreDependencies: hasDefinedProperty(
-        workspaceConfig,
-        'ignoreDependencies',
-      ),
-      hasIgnoreFiles: hasDefinedProperty(workspaceConfig, 'ignoreFiles'),
-    });
-  }
+  for (const [ownerIdentity, workspaceConfig] of knipWorkspaceConfigs)
+    configured.set(ownerIdentity, configuredFields(workspaceConfig));
   return configured;
 }
 
@@ -311,16 +315,22 @@ export function selectRequiredKnipTargets(options: {
     });
     const isIncludeFiles =
       Boolean(owner?.files.length) || hasDefinedProperty(fields, 'project');
-    if (
-      !isIncludeFiles &&
-      !fields &&
-      declarations.length === 0 &&
-      !knipWorkspaceConfigs.has(target)
-    )
-      return [];
+    const record = knipWorkspaceConfigs.get(target);
+    if (!isIncludeFiles && !fields && declarations.length === 0) {
+      // Cache dependencies qualify existing work. They cannot select a package.
+      if (
+        !record ||
+        (record.dependencies !== undefined &&
+          !Object.values(configuredFields(record)).some(Boolean))
+      )
+        return [];
+    }
     return [
       {
         target,
+        ...(record?.dependencies?.length && {
+          cacheDependencies: resolveKnipCacheDependencies(record),
+        }),
         directory: package_.directory,
         workspace,
         modules: owner ? [owner] : [],

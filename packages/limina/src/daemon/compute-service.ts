@@ -165,6 +165,7 @@ import {
   statStamp,
 } from './governance-data';
 import {
+  changedKnipDependency,
   type KnipGovernanceReport,
   KnipGovernanceTracker,
   type KnipPackageFingerprint,
@@ -613,6 +614,7 @@ interface ActiveCommand {
   readonly issued: Map<string, IssuedRule | null>;
   knipRead?: {
     readonly checkId: string;
+    readonly dependencyStamps: ReadonlyMap<string, string>;
     readonly graphVersion: number;
     readonly read: RuleRead;
     readonly targetDirectories: ReadonlySet<string>;
@@ -3320,9 +3322,22 @@ export class DaemonComputeService {
       areFileMetadataStampsEqual(previous, readFileMetadataStamp(file, true))
     )
       return;
+    this.#abortCommand(command, [path.relative(this.#root, file)]);
+  }
+
+  #abortCommand(command: ActiveCommand, files: readonly string[]): void {
     command.phase = 'aborted';
     command.pending.clear();
-    command.notify([path.relative(this.#root, file)]);
+    command.pendingKnipReport = undefined;
+    command.notify(files);
+  }
+
+  #validateKnipDependencies(command: ActiveCommand): boolean {
+    if (!command.knipRead) return true;
+    const file = changedKnipDependency(command.knipRead.dependencyStamps);
+    if (file === undefined) return true;
+    this.#abortCommand(command, [path.relative(this.#root, file)]);
+    return false;
   }
 
   #summarizeBindAnalysis(options: {
@@ -3489,6 +3504,9 @@ export class DaemonComputeService {
   beginFinish(): boolean {
     const command = this.#command;
     if (command?.phase !== 'running') return false;
+    // Fully reused checks send no report. Their inputs must still be current
+    // at the same publication cutoff as packages that actually ran.
+    if (!this.#validateKnipDependencies(command)) return false;
     // A registration error may still publish its diagnostic.
     // No success receipt can cross a gap known at the cutoff.
     if (this.#session.isDegraded) {
@@ -3538,12 +3556,8 @@ export class DaemonComputeService {
     // directory is not itself a file role, but coverage is already broken.
     if (file !== undefined && !this.#session.isDegraded)
       this.#observeRegionChange(file);
-    else if (this.#command?.phase === 'running') {
-      this.#command.phase = 'aborted';
-      this.#command.pending.clear();
-      this.#command.pendingKnipReport = undefined;
-      this.#command.notify([]);
-    }
+    else if (this.#command?.phase === 'running')
+      this.#abortCommand(this.#command, []);
     this.#derivedGraphFastPath.stopIdleWarm();
     this.#prewarm.invalidate();
   }
@@ -3827,6 +3841,10 @@ export class DaemonComputeService {
         request,
         signal,
       );
+      // A second Source step must not replace the first step's observations
+      // while its successful report is still waiting for publication.
+      if (this.#command && !this.#validateKnipDependencies(this.#command))
+        throw new AnalysisInputDriftError(this.#root);
       const registry = knip.read.entry.payload as SourceKnipRegistry;
       const packageFingerprints = new Map<string, KnipPackageFingerprint>();
       for (const [packageDirectory, entry] of registry.byDirectory) {
@@ -3884,6 +3902,7 @@ export class DaemonComputeService {
       if (this.#command) {
         this.#command.knipRead = {
           checkId: request.checkId,
+          dependencyStamps: selection.dependencyStamps,
           graphVersion: request.graphVersion,
           read: knip.read,
           targetDirectories: new Set(
@@ -3896,6 +3915,7 @@ export class DaemonComputeService {
       );
       const payload: SourceKnipPackagesData = {
         generatedKnipDiagnostics: registry.generatedKnipDiagnostics,
+        hasCacheDependencies: selection.dependencyStamps.size > 0,
         pendingPackages: selection.pendingPackages,
         reusedChecks: selection.reusedChecks,
         reusedPackages: selection.reusedPackages,
@@ -4174,7 +4194,8 @@ export class DaemonComputeService {
         (directory) =>
           typeof directory !== 'string' ||
           !knipRead.targetDirectories.has(normalizeAbsolutePath(directory)),
-      )
+      ) ||
+      !this.#validateKnipDependencies(command)
     ) {
       return false;
     }

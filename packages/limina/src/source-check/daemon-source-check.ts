@@ -610,6 +610,8 @@ export async function isRunDaemonSourceCheck(
         workspacePackages,
       });
       if (knip.findings.length === 0) {
+        if (packagesData.hasCacheDependencies && session.completion)
+          session.completion.requiresKnipValidation = true;
         knip.checks.add(packagesData.reusedChecks);
         const outcomes = await executeKnipPackagePlans({
           cacheLocationForPlan: async (plan) => {

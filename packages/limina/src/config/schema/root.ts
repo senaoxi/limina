@@ -9,6 +9,7 @@ import {
   addConfigIssue,
   addUnknownFieldIssues,
   type ConfigValidationContext,
+  exactFileDependenciesSchema,
   isPlainConfigRecord,
 } from './shared';
 import { validateSourceImportAuthorityConfig } from './source-authority';
@@ -26,17 +27,7 @@ const sourceConfigKeys = new Set([
 const cacheConfigKeys = new Set<PropertyKey>(['dependencies']);
 
 const cacheOptionsShapeSchema = z.looseObject({
-  dependencies: z.array(
-    z
-      .string()
-      .refine(
-        (value) =>
-          value.trim().length > 0 &&
-          !/[\0*?[\]{}]/u.test(value) &&
-          !/^[a-z][a-z\d+.-]+:/iu.test(value),
-        'cache.dependencies must contain exact file paths, without globs or URLs.',
-      ),
-  ),
+  dependencies: exactFileDependenciesSchema('cache.dependencies'),
 });
 
 function validateCacheFields(

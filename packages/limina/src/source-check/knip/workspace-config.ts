@@ -1,6 +1,10 @@
-import type { ResolvedLiminaConfig } from '#config/runner';
+import type {
+  ResolvedLiminaConfig,
+  SourceKnipWorkspaceConfig,
+} from '#config/runner';
 import {
   getManifestPackageName,
+  isNamedWorkspacePackage,
   type WorkspacePackage,
 } from '#core/workspace/actions';
 import { formatUnknownValue, isPlainRecord } from '#utils/values';
@@ -14,11 +18,20 @@ import { createSourceKnipConfigFinding, type SourceFinding } from '../findings';
 
 export interface SourceKnipWorkspaceConfigRecord
   extends Record<string, unknown> {
+  readonly dependencies?: readonly string[];
   readonly field: string;
   readonly owner: WorkspacePackage;
   readonly ownerIdentity: PackageOwnerIdentity;
 }
+interface KnipConfigCollection {
+  config: ResolvedLiminaConfig;
+  configs: Map<PackageOwnerIdentity, SourceKnipWorkspaceConfigRecord>;
+  findings: SourceFinding[];
+  workspaceContext: ValidatedWorkspaceContext;
+}
+
 const sourceKnipWorkspaceConfigKeys = new Set([
+  'dependencies',
   'entry',
   'ignoreDependencies',
   'ignoreFiles',
@@ -59,14 +72,13 @@ function configFinding(options: {
   });
 }
 
-function addOwnerConfig(options: {
-  configs: Map<PackageOwnerIdentity, SourceKnipWorkspaceConfigRecord>;
-  field: string;
-  findings: SourceFinding[];
-  owner: WorkspacePackage | undefined;
-  raw: unknown;
-  workspaceContext: ValidatedWorkspaceContext;
-}): void {
+function addOwnerConfig(
+  options: KnipConfigCollection & {
+    field: string;
+    owner: WorkspacePackage | undefined;
+    raw: SourceKnipWorkspaceConfig | undefined;
+  },
+): void {
   if (options.owner === undefined) {
     options.findings.push(
       configFinding({
@@ -118,38 +130,46 @@ function addUnknownOwnerFields(
   }
 }
 
-function addNamedConfigs(options: {
-  config: ResolvedLiminaConfig;
-  configs: Map<PackageOwnerIdentity, SourceKnipWorkspaceConfigRecord>;
-  findings: SourceFinding[];
-  raw: unknown;
-  workspaceContext: ValidatedWorkspaceContext;
-}): void {
-  if (options.raw === undefined) return;
-  if (!isPlainRecord(options.raw)) {
+function addNamedConfigs(
+  options: KnipConfigCollection,
+  workspaces: Record<string, SourceKnipWorkspaceConfig> | undefined,
+): void {
+  if (workspaces === undefined) return;
+  if (!isPlainRecord(workspaces)) {
     options.findings.push(
       configFinding({
         field: 'source.knip.workspaces',
         reason: 'workspaces must be an object keyed by workspace package name.',
-        value: options.raw,
+        value: workspaces,
       }),
     );
     return;
   }
-  addNamedConfigEntries({ ...options, raw: options.raw });
+  const entries = Object.entries(workspaces);
+  if (entries.length === 0) return;
+  const owners = indexNamedOwners(options);
+  for (const [name, raw] of entries)
+    addNamedConfig({ ...options, name, raw, owner: owners.get(name.trim()) });
 }
 
-function addNamedConfigEntries(
-  options: Parameters<typeof addNamedConfigs>[0] & {
-    raw: Record<string, unknown>;
-  },
-): void {
-  for (const [name, raw] of Object.entries(options.raw))
-    addNamedConfig({ ...options, name, raw });
+function indexNamedOwners(options: KnipConfigCollection) {
+  const owners = new Map<string, WorkspacePackage>();
+  for (const owner of options.workspaceContext.packages)
+    if (
+      isNamedWorkspacePackage(owner) &&
+      owner.directory !== options.config.governanceRoot.rootDir &&
+      !owners.has(owner.name)
+    )
+      owners.set(owner.name, owner);
+  return owners;
 }
 
 function addNamedConfig(
-  options: Parameters<typeof addNamedConfigs>[0] & { name: string },
+  options: KnipConfigCollection & {
+    name: string;
+    owner: WorkspacePackage | undefined;
+    raw: SourceKnipWorkspaceConfig;
+  },
 ): void {
   const field = formatSourceKnipWorkspaceField(options.name);
   if (isRootName(options.config, options.name.trim())) {
@@ -162,8 +182,7 @@ function addNamedConfig(
     );
     return;
   }
-  const owner = findNamedOwner(options);
-  if (owner === undefined) {
+  if (options.owner === undefined) {
     options.findings.push(
       configFinding({
         field,
@@ -173,7 +192,7 @@ function addNamedConfig(
     );
     return;
   }
-  addOwnerConfig({ ...options, owner, field });
+  addOwnerConfig({ ...options, field });
 }
 
 function isRootName(config: ResolvedLiminaConfig, name: string): boolean {
@@ -181,23 +200,6 @@ function isRootName(config: ResolvedLiminaConfig, name: string): boolean {
     name === '.' ||
     name === getManifestPackageName(config.governanceRoot.manifest)
   );
-}
-
-function findNamedOwner(
-  options: Parameters<typeof addNamedConfig>[0],
-): WorkspacePackage | undefined {
-  const name = options.name.trim();
-  return name.length === 0
-    ? undefined
-    : options.workspaceContext.packages.find(
-        (entry) =>
-          entry.directory !== options.config.governanceRoot.rootDir &&
-          entry.name === name,
-      );
-}
-
-function getKnipConfig(config: ResolvedLiminaConfig): unknown {
-  return config.source?.knip;
 }
 
 /**
@@ -212,8 +214,8 @@ export function collectSourceKnipWorkspaceConfigs(options: {
     PackageOwnerIdentity,
     SourceKnipWorkspaceConfigRecord
   >();
-  const knip = getKnipConfig(options.config);
-  if (!isPlainRecord(knip)) return configs;
+  const knip = options.config.source?.knip;
+  if (!knip || typeof knip !== 'object' || Array.isArray(knip)) return configs;
   if (Object.hasOwn(knip, 'root'))
     addOwnerConfig({
       ...options,
@@ -224,6 +226,6 @@ export function collectSourceKnipWorkspaceConfigs(options: {
         (entry) => entry.directory === options.config.governanceRoot.rootDir,
       ),
     });
-  addNamedConfigs({ ...options, configs, raw: knip.workspaces });
+  addNamedConfigs({ ...options, configs }, knip.workspaces);
   return configs;
 }

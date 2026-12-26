@@ -1,5 +1,5 @@
 import path from 'pathe';
-import type { z } from 'zod';
+import { z } from 'zod';
 
 export interface ConfigValidationContext {
   addIssue(issue: {
@@ -33,6 +33,22 @@ export function isPlainConfigRecord(
 
 export function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
+}
+
+export function exactFileDependenciesSchema(
+  field: string,
+): z.ZodArray<z.ZodString> {
+  return z.array(
+    z
+      .string()
+      .refine(
+        (value) =>
+          value.trim().length > 0 &&
+          !/[\0*?[\]{}]/u.test(value) &&
+          !/^[a-z][a-z\d+.-]+:/iu.test(value),
+        `${field} must contain exact file paths, without globs or URLs.`,
+      ),
+  );
 }
 
 export function isAbsolutePublicSelector(value: string): boolean {

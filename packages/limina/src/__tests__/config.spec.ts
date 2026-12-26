@@ -436,6 +436,22 @@ describe('source.knip configuration contract', () => {
     { name: 'true', value: true },
     { name: 'empty workspaces', value: { workspaces: {} } },
     {
+      name: 'exact file inputs per Knip owner',
+      value: {
+        root: { dependencies: [] },
+        workspaces: {
+          '@example/app': {
+            dependencies: [
+              './index.html',
+              '../shared/data.json',
+              '/shared/rules.json',
+              'C:/shared/rules.json',
+            ],
+          },
+        },
+      },
+    },
+    {
       name: 'workspace rules',
       value: {
         workspaces: {
@@ -512,11 +528,45 @@ describe('source.knip configuration contract', () => {
       value: { workspaces: {}, unknown: true },
       error: 'unknown source.knip config field',
     },
+    {
+      name: 'file inputs outside an owner',
+      value: { workspaces: {}, dependencies: ['index.html'] },
+      error: 'source.knip.dependencies',
+    },
+    {
+      name: 'non-array file inputs',
+      value: { root: { dependencies: 'index.html' } },
+      error: 'source.knip.root.dependencies',
+    },
   ])('rejects $name', ({ value, error }) => {
     expect(() =>
       validateLiminaConfig({ source: { knip: value } } as never),
     ).toThrow(error);
   });
+
+  it.each([
+    null,
+    42,
+    '',
+    '  ',
+    'pages/*.html',
+    'file:///index.html',
+    'https://example.invalid/index.html',
+    'index\0.html',
+  ])(
+    'rejects an invalid Knip file input at the owner and index (%j)',
+    (file) => {
+      const owner = { dependencies: ['valid.html', file] };
+      expect(() =>
+        validateLiminaConfig({ source: { knip: { root: owner } } } as never),
+      ).toThrow('source.knip.root.dependencies[1]');
+      expect(() =>
+        validateLiminaConfig({
+          source: { knip: { workspaces: { '@example/app': owner } } },
+        } as never),
+      ).toThrow('source.knip.workspaces["@example/app"].dependencies[1]');
+    },
+  );
 
   it('uses one helper for the four enablement states', () => {
     expect(isSourceKnipEnabled({})).toBe(false);

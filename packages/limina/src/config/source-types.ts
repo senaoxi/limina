@@ -14,6 +14,10 @@ export interface SourceKnipEntryConfig {
 }
 
 export interface SourceKnipWorkspaceConfig {
+  /**
+  Exact Knip cache inputs, relative to this package's directory.
+  */
+  dependencies?: string[];
   entry?: SourceKnipEntryConfig[];
   ignoreDependencies?: SourceKnipIgnoredDependencyConfig[];
   ignoreFiles?: SourceKnipIgnoredFileConfig[];

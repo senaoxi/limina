@@ -65,7 +65,7 @@ interface KnipValidationOptions extends PrepareKnipPlansOptions {
   previous?: SuccessTable;
   evidence: KnipMemberEvidence;
   beforeAnalysis?: () => Promise<void>;
-  afterAnalysis?: () => Promise<void>;
+  afterAnalysis?: (cacheDependencies: ReadonlySet<string>) => Promise<void>;
   knipRunner?: KnipCliRunner;
   sourceIssues: SourceCheckIssue[];
   workspaceLookup?: WorkspaceLookupIndex;
@@ -288,8 +288,12 @@ export async function addKnipBackedSourceProblems(
   const prepared: KnipPlans = {};
   const plans = prepareKnipPackagePlans(options, prepared);
   if (plans.length === 0) return result;
+  const cacheDependencies = new Set(
+    plans.flatMap((plan) => plan.cacheDependencies ?? []),
+  );
+  const context = { ...options, cacheDependencies };
   await options.beforeAnalysis?.();
-  const { targets: input, stamps } = captureKnipEvidence(options, plans);
+  const { targets: input, stamps } = captureKnipEvidence(context, plans);
   // A package launches a separate Knip process. Keep a bounded number alive
   // and merge their diagnostics in plan order, independent of completion order.
   const rows = await runPool({
@@ -347,8 +351,8 @@ export async function addKnipBackedSourceProblems(
         digest: inputs.digest,
       };
   }
-  await options.afterAnalysis?.();
-  const final = captureKnipEvidence(options, plans);
+  await options.afterAnalysis?.(cacheDependencies);
+  const final = captureKnipEvidence(context, plans);
   for (const [file, stamp] of stamps) {
     if (final.stamps.get(file) !== stamp)
       throw new AnalysisInputDriftError(file);
