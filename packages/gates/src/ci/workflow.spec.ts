@@ -92,6 +92,27 @@ it('routes every planned execution to a real Job/Step and preserves independent 
   assert.equal(new Set(conditions).size, 1);
   assert.deepEqual(value.jobs['repository-gates']!.needs, ['plan']);
   assert.deepEqual(value.jobs['native-build']!.needs, ['plan']);
+  assert.deepEqual(value.jobs['native-build-mac-arm']!.needs, ['plan']);
+  assert.ok(
+    value.jobs['native-build-mac-arm']!.if?.includes(
+      "needs.plan.outputs.mac_arm == 'true'",
+    ),
+  );
+  assert.deepEqual(value.jobs['platform-smoke-mac-arm']!.needs, [
+    'plan',
+    'native-build-mac-arm',
+  ]);
+  assert.equal(
+    value.jobs['platform-smoke-mac-arm']!.if,
+    value.jobs['platform-smoke']!.if,
+  );
+  for (const name of ['native-build', 'platform-smoke']) {
+    const standalone = value.jobs[name + '-mac-arm']!;
+    const standard = value.jobs[name]!;
+    assert.equal(standalone.name, standard.name);
+    assert.deepEqual(standalone.env, standard.env);
+    assert.deepEqual(standalone.steps, standard.steps);
+  }
   assert.ok(
     value.jobs['native-build']!.if?.includes(
       "needs.plan.outputs.native == 'true'",
@@ -156,9 +177,10 @@ it('never removes CI from the trigger, keeps Status stable and fails matrix expa
   );
   const output = matrices(plan);
   assert.equal(JSON.parse(output.validation_matrix!).include.length, 8);
-  assert.equal(JSON.parse(output.unit_matrix!).include.length, 16);
-  assert.equal(JSON.parse(output.smoke_matrix!).include.length, 5);
-  assert.equal(JSON.parse(output.native_matrix!).include.length, 8);
+  assert.equal(JSON.parse(output.unit_matrix!).include.length, 15);
+  assert.equal(JSON.parse(output.smoke_matrix!).include.length, 4);
+  assert.equal(JSON.parse(output.native_matrix!).include.length, 7);
+  assert.equal(output.mac_arm, 'true');
   const macNode22: Tuple = {
     key: 'darwin-22.22.3',
     platform: 'darwin',
@@ -172,15 +194,15 @@ it('never removes CI from the trigger, keeps Status stable and fails matrix expa
     os: 'macos-15',
   };
   for (const [jobId, outputName, expected] of [
-    ['native-build', 'native_matrix', [macNode22, macNode24]],
+    ['native-build', 'native_matrix', [macNode22]],
+    ['native-build-mac-arm', 'mac_arm_matrix', [macNode24]],
     [
       'limina-unit',
       'unit_matrix',
       [
-        { ...macNode22, shard: '1-4' },
-        { ...macNode22, shard: '2-4' },
-        { ...macNode22, shard: '3-4' },
-        { ...macNode22, shard: '4-4' },
+        { ...macNode22, shard: '1-3' },
+        { ...macNode22, shard: '2-3' },
+        { ...macNode22, shard: '3-3' },
       ],
     ],
     [
@@ -191,10 +213,14 @@ it('never removes CI from the trigger, keeps Status stable and fails matrix expa
         { ...macNode22, shard: 'integration' },
       ],
     ],
-    ['platform-smoke', 'smoke_matrix', [macNode24]],
+    ['platform-smoke', 'smoke_matrix', []],
+    ['platform-smoke-mac-arm', 'mac_arm_matrix', [macNode24]],
   ] as const) {
     const job = value.jobs[jobId]!;
     assert.equal(job['runs-on'], '${{ matrix.os }}');
+    assert.ok(
+      job.strategy?.matrix.includes(`needs.plan.outputs.${outputName} `),
+    );
     const matrixSources = {
       plan: output[outputName],
       fallback: /\|\| '([^']+)'\)/u.exec(job.strategy?.matrix ?? '')?.[1],
@@ -203,6 +229,8 @@ it('never removes CI from the trigger, keeps Status stable and fails matrix expa
       const label = `${jobId} ${source} matrix`;
       assert.ok(json, label);
       const matrix = JSON.parse(json) as { include: Tuple[] };
+      if (outputName === 'mac_arm_matrix')
+        assert.deepEqual(matrix.include, [macNode24], label);
       if (jobId === 'limina-unit' && source === 'fallback')
         assert.deepEqual(matrix.include, unitMatrix('24.15.0'), label);
       if (jobId === 'native-build')

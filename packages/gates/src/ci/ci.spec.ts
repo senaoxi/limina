@@ -52,7 +52,14 @@ import { History } from './history.ts';
 import { digest, hashObject } from './io.ts';
 import { finalize, prepare } from './planner.ts';
 import { currentAudit, validatePublication } from './status.ts';
-import type { ApiJob, ApiRun, JobReceipt, Plan, RunView } from './types.ts';
+import type {
+  ApiJob,
+  ApiRun,
+  JobReceipt,
+  Plan,
+  RunView,
+  Tuple,
+} from './types.ts';
 
 const identity = {
   repository: 'example/ci',
@@ -286,7 +293,7 @@ it('rejects cancelled macOS shards even when the enclosing aggregate reports suc
   assert.equal(view.run.conclusion, 'success'); // the misleading aggregate is deliberately unchanged
   const result = audit(view.plan, view, 1);
   assert.equal(result.state, 'failure');
-  assert.equal(result.domains.limina_unit.errors.length, 4);
+  assert.equal(result.domains.limina_unit.errors.length, 3);
   assert.equal(result.domains.integration.status, 'success');
 });
 it('requires separate validation receipts for checks and integration on the same tuple', () => {
@@ -542,7 +549,11 @@ it('seals complete physical coverage and rejects plan inventory tampering', () =
   for (const [key, rows] of units)
     assert.deepEqual(
       rows.map((row) => row.shard),
-      key.startsWith('linux-') ? ['1-2', '2-2'] : ['1-4', '2-4', '3-4', '4-4'],
+      key.startsWith('linux-')
+        ? ['1-2', '2-2']
+        : key.startsWith('darwin-')
+          ? ['1-3', '2-3', '3-3']
+          : ['1-4', '2-4', '3-4', '4-4'],
       key,
     );
   assert.equal(new Set(tuples('24.15.0').map((tuple) => tuple.key)).size, 7);
@@ -1309,6 +1320,7 @@ it('freezes a docs-only plan but normalizes Action failures and unknown paths to
     );
     assert.equal(audit(incremental, view, 1).state, 'failure');
     assert.equal(documentationJobs.validation, 'false');
+    assert.equal(documentationJobs.mac_arm, 'false');
     assert.ok(
       JSON.parse(documentationJobs.validation_matrix!).include.length > 0,
     );
@@ -1337,6 +1349,22 @@ it('freezes a docs-only plan but normalizes Action failures and unknown paths to
         })),
       );
     }
+    prepared.mustRun = ['smoke'];
+    const smoke = matrices(invoke('enabled'));
+    assert.equal(smoke.mac_arm, 'true');
+    assert.deepEqual(
+      JSON.parse(smoke.windows_matrix!).include.map((row: Tuple) => row.key),
+      ['win32-22.22.3'],
+    );
+    assert.deepEqual(
+      JSON.parse(smoke.mac_arm_matrix!).include.map((row: Tuple) => row.key),
+      ['darwin-24.15.0'],
+    );
+    assert.ok(
+      JSON.parse(smoke.native_matrix!).include.every(
+        (row: Tuple) => row.platform !== 'darwin',
+      ),
+    );
     prepared.mustRun = [];
     const unchanged = diff(target, target, directory);
     prepared.slots = [{ sha: target, ...unchanged }];
@@ -1345,6 +1373,7 @@ it('freezes a docs-only plan but normalizes Action failures and unknown paths to
       checkpoint.successfulSha = target;
     const gatesOnly = invoke('enabled', 'success', actionOutputs([], {}));
     assert.deepEqual(gatesOnly.nativeTuples, []);
+    assert.equal(matrices(gatesOnly).mac_arm, 'false');
     assert.equal(matrices(gatesOnly).native, 'false');
     assert.ok(
       JSON.parse(matrices(gatesOnly).native_matrix!).include.length > 0,
