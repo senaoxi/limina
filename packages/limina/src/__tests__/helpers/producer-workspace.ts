@@ -44,18 +44,21 @@ export async function linkPackages(
   }
 }
 
-export async function createSvelteProducerWorkspace() {
+export async function createSvelteProducerWorkspace(vuePlugin?: string) {
   const fixture = await createSemanticRepairFixture({
     'package.json': JSON.stringify({
       name: 'handoff-workspace',
       private: true,
       type: 'module',
     }),
-    'pnpm-workspace.yaml': 'packages:\n  - shared\n  - app\n',
+    'pnpm-workspace.yaml': `packages:\n  - shared\n  - app\n${vuePlugin ? '  - widget\n' : ''}`,
     'limina.config.json': JSON.stringify({
       regions: {
         checkers: {
           tsc: { include: ['shared/tsconfig.json'] },
+          ...(vuePlugin && {
+            'vue-tsc': { include: ['widget/tsconfig.json'] },
+          }),
           'svelte-check': { include: ['app/tsconfig.json'] },
         },
       },
@@ -81,6 +84,35 @@ export async function createSvelteProducerWorkspace() {
       },
       include: ['src/**/*.ts'],
     }),
+    ...(vuePlugin && {
+      'widget/package.json': JSON.stringify({
+        name: '@fixture/widget',
+        type: 'module',
+        dependencies: { vue: '*' },
+      }),
+      'widget/tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          composite: true,
+          declaration: true,
+          emitDeclarationOnly: true,
+          module: 'ESNext',
+          moduleResolution: 'Bundler',
+          types: [],
+          rootDir: 'src',
+          outDir: 'dist',
+        },
+        include: ['src/**/*.ts', 'src/**/*.vue'],
+        vueCompilerOptions: { plugins: ['fixture-plugin'] },
+      }),
+      'widget/src/index.ts': 'export { default as Comp } from "./Comp.vue";',
+      'widget/src/Comp.vue': '<template><span /></template>',
+      'node_modules/fixture-plugin/package.json': JSON.stringify({
+        name: 'fixture-plugin',
+        version: '1.0.0',
+        main: './plugin.cjs',
+      }),
+      'node_modules/fixture-plugin/plugin.cjs': vuePlugin,
+    }),
     'app/package.json': JSON.stringify({
       name: '@fixture/app',
       private: true,
@@ -103,6 +135,12 @@ export async function createSvelteProducerWorkspace() {
       include: ['src/**/*.ts', 'src/**/*.svelte'],
     }),
   });
+  if (vuePlugin)
+    await linkPackages(fixture.root, [
+      ['vue-tsc', 'vue-tsc'],
+      ['vue', 'vue'],
+      ['typescript', 'typescript'],
+    ]);
   await linkPackages(fixture.path('app'), [
     ['typescript', 'typescript'],
     ['svelte', 'svelte-v4-min'],

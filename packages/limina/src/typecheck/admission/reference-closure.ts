@@ -14,10 +14,7 @@ import type {
 } from '../../core/build-graph/types';
 import { generatedVueExecutionInputs } from '../../core/build-graph/vue-execution-receipt';
 import type { GovernedReference } from '../../graph-check/reference-governance';
-import {
-  collectLeafClassifications,
-  collectTargetLeafConfigs,
-} from '../managed/config';
+import { collectTargetLeafConfigs } from '../managed/config';
 import type { TypecheckTarget } from '../targets';
 
 export interface ProjectKey {
@@ -247,7 +244,7 @@ function nativeClosure(options: {
   config: ResolvedLiminaConfig;
 }): ExecutionReferenceClosure {
   const physical = collectTargetLeafConfigs({
-    classifications: collectLeafClassifications(options.graph),
+    graph: options.graph,
     rootConfigPath: options.target.configPath,
   });
   const result: ExecutionReferenceClosure = {

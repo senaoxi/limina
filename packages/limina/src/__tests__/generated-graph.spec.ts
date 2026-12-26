@@ -268,8 +268,11 @@ describe('prepareGeneratedTsconfigGraph', () => {
     async (noResolve) => {
       await withFixture(
         {
-          'packages/app/src/index.ts':
-            "import Component from '../../view/src/App.vue'; export const value = Component;",
+          'packages/app/src/index.ts': [
+            "import First from '../../view/src/App.vue';",
+            "import Second from '../../view/src/App.vue';",
+            'export const value = [First, Second];',
+          ].join('\n'),
           'packages/app/tsconfig.json': tsConfig(
             ['src/**/*.ts', 'src/**/*.astro', 'src/**/*.vue'],
             { noLib: true, noResolve },
@@ -316,23 +319,29 @@ describe('prepareGeneratedTsconfigGraph', () => {
               checkers: ['astro', 'vue-tsc'],
             },
           ]);
-          expect(caches.supplementalAssessments).toHaveLength(1);
-          const assessment = caches.supplementalAssessments![0]!;
-          expect(assessment.coverage.state).toBe('unique');
-          expect(assessment.context.authority).toMatchObject({
-            phase: 'locked',
-            family: 'typescript',
-          });
-          if (!noResolve)
-            expect(assessment.obligation.existence).toEqual({
-              state: 'unknown',
-              gapIds: ['framework-semantic-authority-required'],
-            });
+          const assessments = caches.supplementalAssessments ?? [];
+          expect(assessments.map(({ occurrence }) => occurrence.line)).toEqual([
+            1, 2,
+          ]);
           expect(
-            caches.supplementalAssessments?.map((assessment) =>
-              summarizeCompilationObligation(assessment.obligation),
-            ),
-          ).toEqual([noResolve ? 'not-required' : 'unknown']);
+            new Set(assessments.map(({ requestId }) => requestId)).size,
+          ).toBe(2);
+          for (const assessment of assessments) {
+            expect(assessment.discovery.requestId).toBe(assessment.requestId);
+            expect(assessment.coverage.state).toBe('unique');
+            expect(assessment.context.authority).toMatchObject({
+              phase: 'locked',
+              family: 'typescript',
+            });
+            if (!noResolve)
+              expect(assessment.obligation.existence).toEqual({
+                state: 'unknown',
+                gapIds: ['framework-semantic-authority-required'],
+              });
+            expect(summarizeCompilationObligation(assessment.obligation)).toBe(
+              noResolve ? 'not-required' : 'unknown',
+            );
+          }
         },
       );
     },

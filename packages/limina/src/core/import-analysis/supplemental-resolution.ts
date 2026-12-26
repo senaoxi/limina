@@ -4,7 +4,7 @@ import {
 } from '#utils/module-specifier';
 import { normalizeAbsolutePath, normalizeSlashes } from '#utils/path';
 import { createRequire } from 'node:module';
-import { ResolverFactory } from 'oxc-resolver';
+import { type ResolveResult, ResolverFactory } from 'oxc-resolver';
 import path from 'pathe';
 import ts from 'typescript';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
@@ -21,7 +21,10 @@ const resolverVersion = (
   }
 ).version;
 
-export type SupplementalResolvers = Map<string, ResolverFactory>;
+export type SupplementalResolvers = Map<
+  string,
+  { factory: ResolverFactory; results: Map<string, ResolveResult> }
+>;
 
 export interface SupplementalResolutionRequest {
   readonly resolvers?: SupplementalResolvers;
@@ -134,31 +137,32 @@ export function discoverSupplementalTarget({
     const key = JSON.stringify(options);
     let resolver = resolvers?.get(key);
     if (!resolver) {
-      resolver = new ResolverFactory(options);
+      resolver = { factory: new ResolverFactory(options), results: new Map() };
       resolvers?.set(key, resolver);
     }
-    const result = resolver.resolveFileSync(input.importer, input.specifier);
-    if (result.path !== undefined)
+    const query = JSON.stringify([input.importer, input.specifier]);
+    const cached = resolver.results.get(query);
+    const result =
+      cached ??
+      resolver.factory.resolveFileSync(input.importer, input.specifier);
+    if (result.path !== undefined) {
+      if (!cached) resolver.results.set(query, result);
       return {
         ...base,
         state: 'resolved',
         target: normalizeAbsolutePath(result.path),
       };
+    }
     // The binding exposes errors as text, not typed lookup failures. Do not
     // claim a completed miss from an arbitrary resolver error.
+    const isUnresolved =
+      result.error === undefined ||
+      result.error === `Cannot find module '${input.specifier}'` ||
+      isWorkspaceSubpathMiss(result.error, input, conditions, activatedRegions);
+    if (!cached && isUnresolved) resolver.results.set(query, result);
     return {
       ...base,
-      state:
-        result.error === undefined ||
-        result.error === `Cannot find module '${input.specifier}'` ||
-        isWorkspaceSubpathMiss(
-          result.error,
-          input,
-          conditions,
-          activatedRegions,
-        )
-          ? 'unresolved'
-          : 'unavailable',
+      state: isUnresolved ? 'unresolved' : 'unavailable',
       reason: result.error ?? 'no-physical-target',
     };
   } catch (error) {

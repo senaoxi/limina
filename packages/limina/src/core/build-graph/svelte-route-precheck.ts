@@ -78,8 +78,7 @@ export async function canExcludeSvelteProjects(options: {
       {
         config: options.config,
         sourceConfigPaths: options.workspaceSourceConfigPaths,
-        packageRootForPath: (configPath) =>
-          options.activatedRegions.findPackageForPath(configPath)?.directory,
+        activatedRegions: options.activatedRegions,
       },
     );
     const explicitOwnerByEntryPath = collectExplicitOwners(namedSelections);

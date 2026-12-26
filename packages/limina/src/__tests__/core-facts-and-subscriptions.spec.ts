@@ -48,7 +48,7 @@ import { isLiveNativeInventory } from '../core/typescript-semantic/native-contex
 import { NativeObservationAdapter } from '../core/typescript-semantic/native-observation-adapter';
 import { parseTypeScriptProjectConfig } from '../core/typescript-semantic/project-references';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
-import { requiresPipelineSemanticFacts } from '../pipeline/steps';
+import { planPipelineSubscriptions } from '../pipeline/steps';
 import { LiminaPreflightManager } from '../preflight';
 import { AnalysisCacheBlocks } from '../preflight/analysis-cache-blocks';
 import { withTemporaryKnipConfig } from '../source-check/knip/temporary';
@@ -294,12 +294,13 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         graph: ['graph:check'],
       },
     });
-    expect(requiresPipelineSemanticFacts(fixture.config, 'pkg')).toBe(false);
-    expect(requiresPipelineSemanticFacts(fixture.config, 'release')).toBe(
-      false,
-    );
-    expect(requiresPipelineSemanticFacts(fixture.config, 'graph')).toBe(true);
-    expect(requiresPipelineSemanticFacts(fixture.config, undefined)).toBe(true);
+    const requiresSemanticFacts = (name?: string) =>
+      planPipelineSubscriptions(fixture.config, name).requiresSemanticFacts;
+    expect(requiresSemanticFacts('pkg')).toBe(false);
+    expect(requiresSemanticFacts('release')).toBe(false);
+    expect(requiresSemanticFacts('graph')).toBe(true);
+    expect(requiresSemanticFacts('missing')).toBe(false);
+    expect(requiresSemanticFacts()).toBe(true);
   });
 
   it('assigns distinct instance-scoped snapshotTokens to separate preflight managers on the same root', () => {
@@ -1019,6 +1020,31 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     expect(preflight.providers.facts.hasWorkspaceSourceBoundary()).toBe(true);
   });
 
+  it('qualifies identical relative literals by their enclosing namespace or ambient module', () => {
+    const text = [
+      'declare namespace N { import A = require("./same"); }',
+      'declare module "pkg" { import B = require("./same"); }',
+      'declare module "other" {}',
+      'declare module "pkg" { import C = require("bare"); }',
+    ].join('\n');
+    const facts = extractFileDependencyFacts('ambient.d.ts', text, 'v1');
+    expect(
+      facts.requests.map(({ occurrence, governance, expansion }) => [
+        occurrence.specifier,
+        occurrence.locator.occurrence,
+        governance,
+        expansion,
+      ]),
+    ).toEqual([
+      ['./same', 0, true, true],
+      ['./same', 1, false, false],
+      ['bare', 0, true, true],
+      ['pkg', 0, true, false],
+      ['other', 0, true, false],
+      ['pkg', 1, true, false],
+    ]);
+  });
+
   it('extracts strictly context-neutral FileDependencyFacts when reusing Bounded Program SourceFiles', () => {
     const cases: Record<string, string> = {
       '/virtual/plain.ts': 'const value = 1;\n',
@@ -1257,9 +1283,13 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         'packages/a/src/index.ts': [
           "import { esm } from './local';",
           '/** @type {import("@example/b").esm} */',
+          'const first = esm;',
+          '/** @type {import("@example/b").esm} */',
+          'const second = esm;',
+          '/** @type {import("@example/b").esm} */',
           "const cjs = require('@example/b');",
           "const maybeVue = require('./Widget');",
-          'export const result = [esm, cjs, maybeVue];',
+          'export const result = [first, second, cjs, maybeVue];',
           '',
         ].join('\n'),
         'packages/a/src/local.ts': 'export const esm = 1;\n',
@@ -1279,12 +1309,12 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
       previous?: ConstructorParameters<typeof NativeAnalysisCache>[1],
     ) => new NativeAnalysisCache(identity, previous, configVersion);
     const expectedDependencies = (cjsTarget: string) => [
-      {
-        importRecord: { kind: 'jsdoc-import', specifier: '@example/b' },
+      ...[2, 4, 6].map((line) => ({
+        importRecord: { kind: 'jsdoc-import', specifier: '@example/b', line },
         resolutionMode: 'import',
         resolvedFilePath: fixture.path('packages/b/dist/esm.d.mts'),
         referenceRequirement: null,
-      },
+      })),
       {
         importRecord: { kind: 'commonjs', specifier: '@example/b' },
         resolutionMode: 'require',
@@ -1355,7 +1385,7 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     expect(liveNativeRuntime.dependencies).toMatchObject(
       expectedDependencies('cjs.d.cts'),
     );
-    expect(cacheWithLiveNative.metrics.runtimeResolverCalls).toBe(3);
+    expect(cacheWithLiveNative.metrics.runtimeResolverCalls).toBe(5);
 
     // Run 1: graph:prepare (no runtime-only subscription) persists Native contexts + FileDependencyFacts.
     const cache1 = createCache();
@@ -1376,13 +1406,13 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     const runtime2 = await runRuntime(cache2);
     expect(cache2.metrics.semanticPrograms ?? 0).toBe(1);
     expect(cache2.metrics.sourceSyntaxParses ?? 0).toBe(0);
-    expect(cache2.metrics.runtimeResolverCalls).toBe(3);
+    expect(cache2.metrics.runtimeResolverCalls).toBe(5);
     expect(runtime2.dependencies).toMatchObject(
       expectedDependencies('cjs.d.cts'),
     );
     const snapshot2 = parseFutureSnapshot(cache2, identity, configVersion);
     expect(snapshot2).toBeDefined();
-    expect(Object.keys(snapshot2!.runtimeQueries)).toHaveLength(3);
+    expect(Object.keys(snapshot2!.runtimeQueries)).toHaveLength(5);
 
     // Run 3: Warm source:check hits persisted runtimeQueries (including .d.cts!) with 0 runtime resolver calls.
     const cache3 = createCache(snapshot2);
@@ -1390,7 +1420,7 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     expect(cache3.metrics.semanticPrograms ?? 0).toBe(0);
     expect(cache3.metrics.sourceSyntaxParses ?? 0).toBe(0);
     expect(cache3.metrics.runtimeResolverCalls ?? 0).toBe(0);
-    expect(cache3.metrics.runtimeQueryHits).toBe(3);
+    expect(cache3.metrics.runtimeQueryHits).toBe(5);
     expect(runtime3.dependencies).toMatchObject(
       expectedDependencies('cjs.d.cts'),
     );

@@ -25,10 +25,7 @@ import {
   runDefaultCheckWithResult,
   runPipelineWithResult,
 } from '../pipeline/runner';
-import {
-  planPipelineSubscriptions,
-  requiresPipelineSemanticFacts,
-} from '../pipeline/steps';
+import { planPipelineSubscriptions } from '../pipeline/steps';
 import { LiminaPreflightManager } from '../preflight';
 import { currentDaemonSession } from '../preflight/daemon-bridge';
 import {
@@ -229,13 +226,16 @@ async function createExecutionContext(options: {
   const { config } = options;
   const command = createCommandLabel(options.pipeline);
   const profile = currentProfile();
+  const session = currentDaemonSession();
   const subscriptionPlan = observeWork(profile, 'cli.subscriptions', () =>
-    planPipelineSubscriptions(config, options.pipeline),
+    session?.config === config &&
+    session.command.name === 'check' &&
+    session.command.pipeline === options.pipeline &&
+    session.subscriptionPlan !== undefined
+      ? session.subscriptionPlan
+      : planPipelineSubscriptions(config, options.pipeline),
   );
-  const requiresSemanticCache = requiresPipelineSemanticFacts(
-    config,
-    options.pipeline,
-  );
+  const requiresSemanticCache = subscriptionPlan.requiresSemanticFacts;
   profile?.setPolicy(
     !requiresSemanticCache || config.cache === false
       ? 'disabled'
@@ -260,7 +260,7 @@ async function createExecutionContext(options: {
     const hasReusableFlow =
       preinitialized !== undefined && !preinitialized.adopted;
     if (hasReusableFlow) preinitialized.adopted = true;
-    const isDaemonBacked = currentDaemonSession() !== undefined;
+    const isDaemonBacked = session !== undefined;
     const planOptions: CheckPlanOptions = {
       checkIssueReport: {
         command,

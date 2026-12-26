@@ -6,6 +6,7 @@ import { currentProfile } from '../../application/analysis/observability';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import type { ArchivedNativeSnapshot } from '../build-graph/native-analysis-payload';
 import type { ImportRecord } from '../import-analysis/records';
+import { getSourceFileKind } from '../import-analysis/typescript-imports';
 import { nativeHostContract } from '../typescript-semantic/compiler-path-key';
 import type {
   TypeScriptSemanticDependencyContext,
@@ -14,6 +15,7 @@ import type {
 import {
   extractFileDependencyFacts,
   type FileDependencyFacts,
+  type FileDependencyFactsReader,
   freezeOwnedFileDependencyFacts,
 } from '../typescript-semantic/file-dependency-facts';
 import {
@@ -78,6 +80,24 @@ import { observePreviousVueBytes } from './vue-toolchain-inputs';
 
 const storedSyntaxFingerprints = new WeakMap<FileDependencyFacts, string>();
 
+// The standalone parser uses Latest and parses all JSDoc. Earlier targets
+// can split Unicode identifiers differently. Module detection and Node format
+// can reparse top-level await in scripts, so only reuse explicit modules.
+function canReuseSourcePreview(file: string, source: ts.SourceFile): boolean {
+  return (
+    canReuseNativeContext(ts) &&
+    source.fileName === file &&
+    source.languageVersion >= ts.ScriptTarget.ES2015 &&
+    source.languageVersion <= ts.ScriptTarget.Latest &&
+    !source.isDeclarationFile &&
+    ts.isExternalModule(source) &&
+    'scriptKind' in source &&
+    source.scriptKind === getSourceFileKind(file) &&
+    'jsDocParsingMode' in source &&
+    source.jsDocParsingMode === ts.JSDocParsingMode.ParseAll
+  );
+}
+
 function measuredSnapshot(cache: NativeAnalysisCache): AnalysisSnapshot {
   const start = performance.now();
   try {
@@ -89,6 +109,7 @@ function measuredSnapshot(cache: NativeAnalysisCache): AnalysisSnapshot {
 }
 export class NativeAnalysisCache {
   readonly #fileSyntax = new Map<string, FileDependencyFacts>();
+  #sourcePreviews?: Map<string, FileDependencyFacts>;
   readonly #invalidatedSources = new Set<string>();
   readonly #hasSourceHistory: boolean;
   readonly #rebuiltSyntax = new Map<string, Map<string, FileDependencyFacts>>();
@@ -481,6 +502,26 @@ export class NativeAnalysisCache {
     );
   }
 
+  withSourcePreviews<T>(compare: (preview: FileDependencyFactsReader) => T): T {
+    const previous = this.#sourcePreviews;
+    const previews = new Map<string, FileDependencyFacts>();
+    this.#sourcePreviews = previews;
+    try {
+      return compare((file, text) => {
+        const facts = extractFileDependencyFacts(
+          file,
+          text,
+          nativeSourceTextVersion(text),
+        );
+        if (facts.externalModule && !facts.declaration)
+          previews.set(file, freezeOwnedFileDependencyFacts(facts));
+        return facts;
+      });
+    } finally {
+      this.#sourcePreviews = previous;
+    }
+  }
+
   captureFileSyntax(
     file: string,
     text: string,
@@ -528,7 +569,16 @@ export class NativeAnalysisCache {
             : witnessed === version;
         if (!isWitnessed) throw new AnalysisInputDriftError(file);
       }
-      facts = extractFileDependencyFacts(file, text, version, sourceFile);
+      const preview = this.#sourcePreviews?.get(file);
+      facts =
+        physicalVersion !== undefined &&
+        memo === this.#fileSyntax &&
+        preview?.sourceVersion === version &&
+        preview.compilerVersion === ts.version &&
+        sourceFile?.text === text &&
+        canReuseSourcePreview(file, sourceFile)
+          ? { ...preview }
+          : extractFileDependencyFacts(file, text, version, sourceFile);
       if (physicalVersion !== undefined)
         facts.physicalVersion = physicalVersion;
       freezeOwnedFileDependencyFacts(facts);

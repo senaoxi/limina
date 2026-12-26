@@ -11,6 +11,7 @@ import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-eviden
 import { freezeOwnedNativeData } from '../../domain/analysis/native-evidence-freeze';
 import { profileSnapshot } from './profile-decisions';
 import { detachResidentData } from './resident-data';
+import { storedProjectReferences } from './shard-codec';
 import { inspectShardContainerHeader } from './shard-container';
 import {
   parseStoredSnapshotRecords,
@@ -220,8 +221,19 @@ export class ResidentPublication {
             .map((key) => [key, table[key]]),
         ) as never;
       }
-      // File and importer DTOs use JSON object fields in the shard codec.
+      // Project, file and importer DTOs use JSON object fields in the shard codec.
       // Opaque tagged payloads elsewhere keep their own undefined semantics.
+      for (const project of Object.values(copy.projects))
+        project.references = storedProjectReferences(project.references);
+      for (const { project } of Object.values(copy.contexts)) {
+        omitUndefinedFields(project);
+        if (project.projectReferences)
+          project.projectReferences = project.projectReferences.map((item) => {
+            const reference = { ...item };
+            omitUndefinedFields(reference);
+            return reference;
+          });
+      }
       for (const file of Object.values(copy.files)) {
         omitUndefinedFields(file);
         for (const request of file.requests) omitUndefinedFields(request);

@@ -32,9 +32,10 @@ import {
   type LoadedRootKnipConfig,
   resolveRootKnipWorkspaceConfig,
 } from './root-config';
-import type { KnipGeneratedGraphSlice } from './routing';
 import {
-  createKnipSourceAnalysisGroups,
+  collectKnipConfigClosure,
+  createKnipConfigReader,
+  type KnipGeneratedGraphSlice,
   type SourceKnipWorkspaceConfigRecord,
 } from './routing';
 import type { KnipConfig } from './types';
@@ -169,7 +170,7 @@ export function knipExecutionConfig({
   return ignoreWorkspaces.length > 0 ? { ...config, ignoreWorkspaces } : config;
 }
 
-function prepareConfig(options: PlanOptions, plans: KnipPlans) {
+function prepareConfig(options: PlanOptions) {
   const {
     config,
     workspacePackages,
@@ -212,6 +213,10 @@ function prepareConfig(options: PlanOptions, plans: KnipPlans) {
       record,
     ]),
   );
+  const readConfig = createKnipConfigReader(
+    options.generatedGraph.generatedFiles,
+  );
+  const closures = new Map<PackageOwnerIdentity, readonly string[]>();
   const ownerProjects: KnipOwnerProject[] = ownerModuleSets.map((moduleSet) => {
     const entry = unused.entryPatternsByOwnerIdentity.get(
       moduleSet.ownerIdentity,
@@ -223,16 +228,19 @@ function prepareConfig(options: PlanOptions, plans: KnipPlans) {
     const isCacheEnabled = isKnipPackageCacheEnabled(
       knipWorkspaceConfigs.get(target),
     );
-    const project = prepareKnipProject({
-      target,
-      moduleSet,
-      generated: generated.get(target),
-      generatedGraph: options.generatedGraph,
-      workspaceContext,
-      configured: useConfigured ? (entry ?? []) : undefined,
-      previous: isCacheEnabled ? options.previousPlans?.[target] : undefined,
-    });
-    if (isCacheEnabled) plans[target] = project;
+    const project = prepareKnipProject(
+      {
+        target,
+        moduleSet,
+        generated: generated.get(target),
+        generatedFiles: options.generatedGraph.generatedFiles,
+        readConfig,
+        configured: useConfigured ? (entry ?? []) : undefined,
+        previous: isCacheEnabled ? options.previousPlans?.[target] : undefined,
+      },
+      isCacheEnabled ? options.plans : undefined,
+    );
+    closures.set(target, project.closure);
     return {
       directory: moduleSet.owner.directory,
       entryFiles: [...project.entryFiles],
@@ -277,10 +285,18 @@ function prepareConfig(options: PlanOptions, plans: KnipPlans) {
         dependencyName,
       ]);
   }
-  return { effective, ignored, ignoredModuleKeys: unused.ignoredKeys };
+  return {
+    effective,
+    ignored,
+    ignoredModuleKeys: unused.ignoredKeys,
+    generated,
+    closures,
+    readConfig,
+  };
 }
 
 export function selectRequiredKnipTargets(options: {
+  readonly selectedPackageDirectories?: ReadonlySet<string>;
   readonly config: ResolvedLiminaConfig;
   readonly declarations: readonly WorkspaceDependencyDeclaration[];
   readonly knipWorkspaceConfigs: ReadonlyMap<
@@ -301,6 +317,8 @@ export function selectRequiredKnipTargets(options: {
   } = options;
   const root = config.governanceRoot.rootDir;
   const isIgnored = createRootKnipIgnoredWorkspaceMatcher(rootKnipConfig);
+  const selected = options.selectedPackageDirectories;
+  if (selected?.size === 0) return [];
   const modules = new Map(
     options.ownerModuleSets.map((set) => [set.ownerIdentity, set]),
   );
@@ -309,6 +327,7 @@ export function selectRequiredKnipTargets(options: {
     (row) => row.importerIdentity,
   );
   return workspacePackages.flatMap((package_) => {
+    if (selected && !selected.has(package_.directory)) return [];
     const workspace = toRelativePath(root, package_.directory);
     if (isIgnored(workspace)) return [];
     const target = getPackageOwnerIdentity(
@@ -353,52 +372,20 @@ export function selectRequiredKnipTargets(options: {
 export function createKnipAnalysisPlan(
   options: PlanOptions,
 ): KnipPackagePlan[] {
-  const {
-    config,
-    workspaceContext,
-    workspacePackages,
-    generatedGraph,
-    rootKnipConfig,
-    selectedPackageDirectories,
-  } = options;
+  const { config, workspaceContext, generatedGraph } = options;
   const start = options.findings.length;
-  const plans = options.plans ?? {};
-  const { effective, ignored, ignoredModuleKeys } = prepareConfig(
-    options,
-    plans,
-  );
+  const {
+    effective,
+    ignored,
+    ignoredModuleKeys,
+    generated,
+    closures,
+    readConfig,
+  } = prepareConfig(options);
   if (options.findings.length > start) return [];
+  const targets = selectRequiredKnipTargets(options);
+  if (targets.length === 0) return [];
   const root = config.governanceRoot.rootDir;
-  const requiredOwnerIdentities = new Set<PackageOwnerIdentity>();
-  const targets = selectRequiredKnipTargets({
-    config,
-    declarations: options.declarations,
-    knipWorkspaceConfigs: options.knipWorkspaceConfigs,
-    ownerModuleSets: options.ownerModuleSets,
-    rootKnipConfig,
-    workspaceContext,
-    workspacePackages,
-  }).filter((target) => {
-    if (
-      selectedPackageDirectories !== undefined &&
-      !selectedPackageDirectories.has(target.directory)
-    ) {
-      return false;
-    }
-    requiredOwnerIdentities.add(target.target);
-    return true;
-  });
-  const groups = createKnipSourceAnalysisGroups({
-    config,
-    generatedGraph,
-    workspaceContext,
-    workspacePackages,
-    requiredOwnerIdentities,
-    plans,
-  });
-  const byWorkspace = new Map(
-    groups.map((group) => [group.workspaceNames[0], group]),
-  );
   const keys = workspaceContext.rawPackages.map((package_) =>
     toRelativePath(root, package_.directory),
   );
@@ -406,12 +393,23 @@ export function createKnipAnalysisPlan(
   const ignoredFiles = groupIgnores(ignoredModuleKeys);
   const ignoredPackages = groupIgnores(ignored);
   return targets.map((target) => {
-    const group = byWorkspace.get(target.workspace);
+    const group: KnipSourceAnalysisGroup = {
+      workspaceNames: [target.workspace],
+    };
+    const entry = generated.get(target.target);
+    if (entry) {
+      group.tsConfigFile = toRelativePath(target.directory, entry.configPath);
+      const closure =
+        closures.get(target.target) ??
+        collectKnipConfigClosure(entry.references, readConfig);
+      group.references = closure.filter(
+        (file) => !generatedGraph.generatedFiles.has(file),
+      );
+    }
     const configs = target.modules.flatMap((set) =>
       set.projects.map((p) => p.configPath),
     );
     if (
-      !group ||
       (group.tsConfigFile && !group.references?.length) ||
       configs.some((file) => !group.references?.includes(file))
     ) {

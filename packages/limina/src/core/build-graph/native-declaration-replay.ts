@@ -63,6 +63,7 @@ interface ReplayScope {
   host: ts.ModuleResolutionHost;
   compiler: SourceFormatApi;
   roots: ReadonlySet<string>;
+  importers: Map<string, ts.SourceFile>;
 }
 interface PendingDeclaration {
   file: string;
@@ -102,6 +103,7 @@ export function replayNativeDeclarationRequests(
     ),
     compiler: compiler as typeof ts & SourceFormatApi,
     roots: new Set(candidate.parsed.fileNames.map(fileKey)),
+    importers: new Map(),
   };
   const inventories = new Map<string, SourceInventory | undefined>();
   const inventory = (config: string): SourceInventory | undefined => {
@@ -115,6 +117,7 @@ export function replayNativeDeclarationRequests(
     input.seeds.some((decision) => !hasQualifiedSeed(replay, local, decision))
   )
     return undefined;
+  replay.importers.clear();
 
   const selected = new Map(
     [...input.selected].map(([file, owner]) => [fileKey(file), owner]),
@@ -217,8 +220,12 @@ function hasQualifiedSeed(
     if (
       sourceFile === undefined ||
       occurrence?.channel !== 'module' ||
-      isDeclarationFile(sourceFile) ||
-      !roots.has(fileKey(sourceFile)) ||
+      isDeclarationFile(sourceFile)
+    )
+      return false;
+    const key = fileKey(sourceFile);
+    if (
+      !roots.has(key) ||
       occurrence.target === undefined ||
       fileKey(occurrence.target) !== declaration ||
       !occurrence.isInput
@@ -226,8 +233,10 @@ function hasQualifiedSeed(
       return false;
     const mapping = input.lookupMapping(sourceFile);
     if (!mapping?.qualified || mapping.referenceConfig !== null) return false;
-    const source = readSource(replay, sourceFile);
+    const source = readSource(replay, sourceFile, replay.importers.get(key));
     if (source === undefined) return false;
+    if ((observed.requestsByFile.get(key)?.length ?? 0) > 1)
+      replay.importers.set(key, source);
     const request = replayOccurrence(
       replay,
       {
@@ -251,6 +260,7 @@ function hasQualifiedSeed(
 function readSource(
   replay: ReplayScope,
   file: string,
+  previous?: ts.SourceFile,
 ): ts.SourceFile | undefined {
   // Source inventories attest to the original physical input.
   if (replay.input.candidate.files.has(normalizeAbsolutePath(file)))
@@ -266,17 +276,24 @@ function readSource(
   );
   const metadata =
     typeof format === 'object' ? format : { impliedNodeFormat: format };
-  const source = ts.createSourceFile(
-    file,
-    text,
-    {
-      languageVersion: replay.compiler.getEmitScriptTarget(options),
-      impliedNodeFormat: metadata.impliedNodeFormat,
-      setExternalModuleIndicator:
-        replay.compiler.getSetExternalModuleIndicator(options),
-    },
-    true,
-  );
+  // Keep physical and package observations live. The exact spelling also
+  // determines ScriptKind and the extension-specific module format.
+  const source =
+    previous?.fileName === file &&
+    previous.text === text &&
+    previous.impliedNodeFormat === metadata.impliedNodeFormat
+      ? previous
+      : ts.createSourceFile(
+          file,
+          text,
+          {
+            languageVersion: replay.compiler.getEmitScriptTarget(options),
+            impliedNodeFormat: metadata.impliedNodeFormat,
+            setExternalModuleIndicator:
+              replay.compiler.getSetExternalModuleIndicator(options),
+          },
+          true,
+        );
   return Object.assign(source, { packageJsonScope: metadata.packageJsonScope });
 }
 
@@ -372,7 +389,17 @@ function staticModuleLiteral(
   position: number,
   specifier: string,
 ): ts.StringLiteral | undefined {
-  for (const statement of source.statements) {
+  const { statements } = source;
+  let low = 0;
+  let high = statements.length;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (statements[mid]!.end < position) low = mid + 1;
+    else high = mid;
+  }
+  for (let index = low; index < statements.length; index++) {
+    const statement = statements[index]!;
+    if (statement.pos > position) break;
     if (
       !ts.isImportDeclaration(statement) &&
       !ts.isExportDeclaration(statement)

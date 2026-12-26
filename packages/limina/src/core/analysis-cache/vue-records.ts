@@ -302,6 +302,10 @@ export class VueAnalysisRecords {
     return result;
   }
 
+  get hasPersistentContexts(): boolean {
+    return this.#qualified.size > 0 || this.#states.size > 0;
+  }
+
   supports(identity: VueProjectSemanticIdentity | undefined): boolean {
     return identity === undefined
       ? this.#reject('vue-identity-missing')

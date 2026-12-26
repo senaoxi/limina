@@ -1,6 +1,8 @@
 {
   "scope": "One pure-compute daemon prepare session, one foreground side-effect boundary, one competing command, one observed generation change and one competing writer. Pure-compute loss falls back safely before foreground effects; a later read can reopen a read-only delta or borrow retained rows until disposal. One snapshot supplies two ordered fact pages in one subscribed domain. A late edit must remain visible to the next computation.",
   "sourceMapping": {
+    "packages/limina/src/daemon/derived-graph-fast-path.ts": "class DerivedGraphFastPath",
+    "packages/limina/src/core/workspace/validated/descriptor-stamp.ts": "function descriptorStamp(",
     ".agents/docs/system-model.md": "Only the foreground reads governance verdicts",
     ".agents/docs/lifecycle.md": "## Workspace daemon",
     ".agents/docs/invariants.md": "I09",
@@ -85,7 +87,7 @@
     "Stay": "packages/limina/src/daemon/server.ts::state.active = false",
     "Stage": "packages/limina/src/core/analysis-cache/resident-block.ts::this.#staged.push",
     "Cancel": "packages/limina/src/daemon/prewarm.ts::active.controller.abort(",
-    "Remember": "packages/limina/src/preflight/analysis-cache-store.ts::remember(cache:",
+    "Remember": "packages/limina/src/preflight/analysis-cache-store.ts::async remember(",
     "Reopen": "packages/limina/src/preflight/analysis-cache-store.ts::candidate.parent !== parent",
     "Borrow": "packages/limina/src/utils/resident-analysis.ts::entry.borrowers++",
     "Evict": "packages/limina/src/utils/resident-analysis.ts::if (!entry.borrowers)",
@@ -168,9 +170,9 @@
   "counterexamples": "Replaying foreground effects after Commit or Reopen duplicates execution. Ignoring invalidation retains obsolete facts. Ignoring a physical change supersedes a concurrent publication. Additional controls retain a cancelled stage, reopen a stale delta or refund an evicted row before the borrower releases it. Releasing the command at Stage admits a second client before the first finishes. Beginning validation before Resolve has delivered both batches accepts incomplete facts. An edit after Begin exposes an acknowledgement that advances past the captured version. A second completion can overtake suspended validation if acceptance is recorded only after the await.",
   "empiricalVerification": "Use daemon-protocol.spec.ts for command admission and cancellation of a queued client. Run daemon.spec.ts with the built CLI for pure-compute disconnect fallback, idle read-only analysis, incremental governance verdict reuse, changed managed declarations, automatic restart after a legacy memory exit and parent replacement. Use daemon-governance-workflow.spec.ts to check reuse of the last complete Proof inventory before notification and rediscovery after a journal gap. Use daemon-batch.spec.ts for collection deadlines, failure and the separation of preemption from post-commit edits. Use daemon-prewarm.spec.ts for real project and validation boundaries, cancellation, high RSS and commitPublication generation guards. Use derived-graph-fast-path.spec.ts to interrupt source preparation after the graph is built and check that the waiting reader observes the merged commit. Use resident-project-scheduling.spec.ts for old lookup paths, ownership changes and comparison with cold collection. Replay cancellation and a single eviction with analysis-cache-paged-reader.spec.ts, late writes and borrower lifetimes with resident-analysis.spec.ts and competing publication with analysis-cache-lifecycle.spec.ts. Run evidence/governance/replay.mjs for two consumers of the same journal, a later edit and a lost notification. In the same replay, stage removal of a consumer before a second edit. Require both projects to remain pending after late completion and only the provider to remain subscribed after a current pass. Challenge missing pages, an unknown signature, a detached generation, an unsubscribed domain and replaced or released fact handles. Try a second completion while validation is suspended and after success. In daemon.spec.ts, check the collection counts after a body edit followed by a new project reference. The batch protocol treats the selected rows as input. Use daemon.spec.ts to advance Source across consecutive edits, relocate repeated imports and retire a generated context before another build. Reject a changed parent block even when the selected project does not read it. Check unreported inputs in native-context-incremental.spec.ts. Exercise declared Knip file changes at report acceptance, repeated reads and final approval in daemon-governance-workflow.spec.ts. Check disconnected publication with and without a declared input. These are implementation witnesses outside the bounded file model.",
   "driftReview": {
-    "baseline": "49f796b5ff79c076763b290ca998b84614f8b8e2",
-    "committedSourceHash": "b21eae82281232abad488334d982f12918681daa28a5ae29be794287bfcf86a9",
-    "sourceHash": "df737b4c6b286cd51b6fc0d113e8125e4d408dc23d9d7262fb39849f76bc72f5",
+    "baseline": "20438213f915f92daef22176dc3c75d4fc77263d",
+    "committedSourceHash": "1ffead3093d7d0da4128cd56f97ce7cbbd58d471bbe567a1d2ae20db891164de",
+    "sourceHash": "a8401b2ced6dd5f2bc6993649b61b8738bcc115cd1f9b9573e60562d2ba10f5d",
     "modelHash": "3c4214ac9b788238ebc2dc7e5c6e22443029a73d9d6bdae69daa7e17ec13ed80"
   }
 }

@@ -425,6 +425,54 @@ describe('declaration configuration governance', () => {
 });
 
 describe('declaration context candidate legality', () => {
+  it('qualifies every declaration request in a shared importer before using the reference map', async () => {
+    const options = { ...bundlerOptions, noLib: true };
+    const first = [
+      'export type Before = "../b/other";',
+      'import type { Value } from /* provider */ "../b/b";',
+      'export const unrelated = "../b/other";',
+      '',
+    ].join('\n');
+    await withFixture(
+      {
+        ...declarationPolicyFiles(),
+        'packages/a/tsconfig.json': filesConfig(['a.ts'], options),
+        'packages/b/tsconfig.json': filesConfig(
+          ['b.d.ts', 'other.d.ts'],
+          options,
+        ),
+        'packages/a/a.ts': `${first}export type { Other } from /* re-export */ "../b/other";`,
+        'packages/b/other.d.ts': 'export interface Other { n: number }',
+      },
+      async (fixture) => {
+        const prepare = async () => {
+          const graph = await fixture.prepare();
+          const receipt =
+            graph.dependencyAnalysis!.declarationValidation!.receipts.find(
+              (item) =>
+                item.sourceConfig === fixture.path('packages/a/tsconfig.json'),
+            )!;
+          expect(
+            receipt.mappings
+              .filter((item) => item.loaded)
+              .map((item) => item.file)
+              .sort(compareCodeUnits),
+          ).toEqual([
+            fixture.path('packages/b/b.d.ts'),
+            fixture.path('packages/b/other.d.ts'),
+          ]);
+          return receipt.authority.adapter;
+        };
+        expect(await prepare()).toBe('typescript-reference-map-v1');
+        await writeText(
+          fixture.path('packages/a/a.ts'),
+          `${first}export type Other = import("../b/other").Other;`,
+        );
+        expect(await prepare()).toBe('typescript-declaration-candidate-v1');
+      },
+    );
+  });
+
   it.each(['configured', 'directive'] as const)(
     'preserves loaded declaration keys and nested requests for %s types',
     async (channel) => {

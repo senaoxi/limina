@@ -1,5 +1,8 @@
 import { compareCodeUnits } from '#utils/collections';
-import { normalizeAbsolutePath } from '#utils/path';
+import {
+  isNormalizedPosixAbsolutePath,
+  normalizeAbsolutePath,
+} from '#utils/path';
 import { isPlainRecord } from '#utils/values';
 import path from 'pathe';
 import type { FileDependencyFacts } from '../typescript-semantic/file-dependency-facts';
@@ -124,7 +127,35 @@ function chooseBaseDirectory(
   return '';
 }
 
-function encodePathValue(base: string, rawPath: string): string {
+function encodePathValue(
+  base: string,
+  baseSegments: readonly string[] | undefined,
+  rawPath: string,
+): string {
+  // A drive-like suffix can make pathe resolve the relative path as absolute.
+  if (
+    baseSegments !== undefined &&
+    isNormalizedPosixAbsolutePath(rawPath) &&
+    !rawPath.includes(':') &&
+    !rawPath.includes('\0')
+  ) {
+    let start = 1;
+    let parents = baseSegments.length;
+    for (const segment of baseSegments) {
+      const end = start + segment.length;
+      if (
+        (end !== rawPath.length && rawPath[end] !== '/') ||
+        !rawPath.startsWith(segment, start)
+      )
+        break;
+      start = end + 1;
+      parents--;
+    }
+    const prefix = '../'.repeat(parents);
+    return start >= rawPath.length
+      ? prefix.slice(0, -1)
+      : prefix + rawPath.slice(start);
+  }
   if (base !== '' && isPortableAbsolutePath(rawPath)) {
     const relative = path.relative(base, rawPath);
     const restored =
@@ -242,6 +273,7 @@ export interface ShardPayloadV6 {
 
 class ShardEncoder implements ShardCodecContext, ShardPathInterner {
   readonly #base: string;
+  readonly #baseSegments: readonly string[] | undefined;
   readonly #pathMap = new Map<string, number>();
   readonly #stringMap = new Map<string, number>();
   readonly #depRunMap = new Map<string, number>();
@@ -257,6 +289,13 @@ class ShardEncoder implements ShardCodecContext, ShardPathInterner {
 
   constructor(base: string) {
     this.#base = base;
+    this.#baseSegments =
+      base !== '/' &&
+      process.platform !== 'win32' &&
+      isNormalizedPosixAbsolutePath(base) &&
+      !base.includes(':')
+        ? base.slice(1).split('/')
+        : undefined;
     this.dataNodes = new DataNodeTableWriter(this);
   }
 
@@ -273,7 +312,7 @@ class ShardEncoder implements ShardCodecContext, ShardPathInterner {
     const prior = this.#pathMap.get(absPath);
     if (prior !== undefined) return prior;
     const id = this.paths.length;
-    this.paths.push(encodePathValue(this.#base, absPath));
+    this.paths.push(encodePathValue(this.#base, this.#baseSegments, absPath));
     this.#pathMap.set(absPath, id);
     return id;
   }
@@ -782,6 +821,10 @@ function decodeFileFactsRecord(value: unknown, decoder: ShardDecoder): unknown {
   };
 }
 
+export function storedProjectReferences(references: unknown): unknown {
+  return canonicalizeValue(references, true);
+}
+
 function encodeProjectRecord(value: unknown, encoder: ShardEncoder): unknown {
   if (
     !isPlainRecord(value) ||
@@ -795,7 +838,7 @@ function encodeProjectRecord(value: unknown, encoder: ShardEncoder): unknown {
     roots: project.roots.map((file) => encoder.internPath(file)),
     members: project.members.map((file) => encoder.internPath(file)),
     environment: project.environment.map((file) => encoder.internPath(file)),
-    references: canonicalizeValue(project.references, true),
+    references: storedProjectReferences(project.references),
   };
 }
 

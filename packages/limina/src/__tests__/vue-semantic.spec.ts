@@ -15,8 +15,10 @@ import {
 import { loadConfig } from '../config/loader';
 import { createImportAnalysisContext } from '../core/import-analysis/context';
 import { collectTypeScriptSourceTextImports } from '../core/import-analysis/typescript-imports';
+import { collectVueCompilerSource } from '../core/vue-semantic/compiler-source';
 import { VueSemanticContextManager } from '../core/vue-semantic/context';
 import { prepareVueSemanticDependencies } from '../core/vue-semantic/preparation';
+import { resolveVueReferenceDirective } from '../core/vue-semantic/reference-directives';
 import { resolveVueSemanticImport } from '../core/vue-semantic/resolution';
 import { isRunGraphCheckImpl, runGraphExportImpl } from '../graph-check/runner';
 import { LiminaPreflightManager } from '../preflight/manager';
@@ -173,6 +175,50 @@ function expectUnsupportedVueToolchainMessage(error: unknown): void {
 }
 
 describe('Vue semantic architecture', () => {
+  it.each([false, true])(
+    'matches path directives against the first host snapshot (changed=%s)',
+    async (changed) => {
+      const source =
+        '/// <reference path="./one.d.ts" />\n/// <reference path="./two.d.ts" />\nexport {};';
+      const { context, fixture, identity, manager } = await setupVueContext({
+        'src/index.ts': source,
+        'src/one.d.ts': 'export type One = 1;',
+        'src/two.d.ts': 'export type Two = 2;',
+        'src/App.vue': '<template />',
+        'tsconfig.json': config(),
+      });
+      const file = fixture.path('src/index.ts');
+      const programFile = context.program.getSourceFile(file)!;
+      const record = collectVueCompilerSource(context, file)!.find(
+        (entry) => entry.specifier === './two.d.ts',
+      )!;
+      const text = changed ? source.replace('two.d.ts', 'one.d.ts') : source;
+      if (changed)
+        vi.spyOn(
+          context.languageServiceHost,
+          'getScriptSnapshot',
+        ).mockReturnValueOnce(ts.ScriptSnapshot.fromString(text));
+      const result = resolveVueReferenceDirective({
+        identity,
+        manager,
+        importRecord: {
+          ...record,
+          locator: { ...record.locator, occurrence: 0 },
+        },
+        oxc: null,
+      });
+      if (changed)
+        expect(result.semanticFailure?.stage).toBe('source-map-mismatch');
+      else
+        expect(result.typescript?.resolvedFileName).toBe(
+          fixture.path('src/two.d.ts'),
+        );
+      const syntax = context.getSemanticSourceFile(file)!;
+      expect(syntax).not.toBe(programFile);
+      expect(syntax.text).toBe(text);
+    },
+  );
+
   it.each<{
     exportTarget: unknown;
     label: string;

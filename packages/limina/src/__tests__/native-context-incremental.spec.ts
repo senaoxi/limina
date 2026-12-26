@@ -33,6 +33,7 @@ import {
 } from '../core/analysis-cache/snapshot-schema';
 import { emptyRecords } from '../core/analysis-cache/snapshot-shards';
 import { validatedSnapshot } from '../core/analysis-cache/snapshot-validation';
+import { compareSourceInputs } from '../core/analysis-cache/source-impact';
 import { createImportAnalysisContext } from '../core/import-analysis/runner';
 import { projectNativeReferenceFacts } from '../core/project-dependencies/native-reference-facts';
 import {
@@ -1174,6 +1175,63 @@ describe('bounded compiler context replacement and incremental inputs', () => {
     expect(cache.metrics.syntaxFactBuilds - priorBuilds).toBe(4);
     expect(cache.metrics.resolverCalls - priorCalls).toBe(4);
   });
+
+  it.each([
+    {
+      edit: 'an ES2022 module body',
+      before: 'export const a = 1;',
+      after: 'export const a = 2;',
+      target: ts.ScriptTarget.ES2022,
+      accepted: true,
+      requests: [],
+    },
+    {
+      edit: 'an ES5 identifier adjacent to require',
+      before: 'export {};',
+      after: 'export {}; 𐀀require("./a");',
+      target: ts.ScriptTarget.ES5,
+      accepted: false,
+      requests: ['./a'],
+    },
+    {
+      edit: 'a forced module with a top-level await regular expression',
+      before: 'require("pkg");',
+      after: 'await /require("pkg")/g;',
+      target: ts.ScriptTarget.ES2022,
+      accepted: false,
+      requests: [],
+    },
+  ])(
+    'compares $edit against the current bounded Program',
+    ({ before, after, target, accepted, requests }) => {
+      const f = fixture({ 'index.ts': before });
+      const file = f.file('index.ts');
+      const project = f.project(['index.ts'], {
+        target,
+        moduleDetection: ts.ModuleDetectionKind.Force,
+      });
+      const { configPath, workspaceSourceBoundary } = project;
+      const { cache } = runClosure([project], undefined, (context) =>
+        context.getFileDependencyFacts!(file),
+      );
+      const snapshot = parseCache(cache, 'test', 60_000);
+      f.write('index.ts', after);
+      const current = newCache(snapshot);
+      current.configClosures.set(configPath, [configPath]);
+      const moves = compareSourceInputs(
+        current,
+        workspaceSourceBoundary!,
+        new Map([[configPath, new Set([file])]]),
+      );
+      expect(moves).toEqual(accepted ? new Map() : undefined);
+      expect(current.metrics.semanticPrograms).toBe(1);
+      const facts = current.files[file]!;
+      expect(facts.sourceVersion).toBe(nativeSourceTextVersion(after));
+      expect(facts.requests.map((item) => item.occurrence.specifier)).toEqual(
+        requests,
+      );
+    },
+  );
 
   it('reuses neutral text facts while Pending and Locked retain independent compiler evidence', () => {
     const f = fixture({

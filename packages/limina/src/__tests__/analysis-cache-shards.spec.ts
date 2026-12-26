@@ -1102,6 +1102,27 @@ it('enforces LMNA container header, codec, zip-bomb maxOutputLength, and Evidenc
   }
 });
 
+it('preserves v6 relative paths and literal escapes across project boundaries', () => {
+  const scope = '/repo/app/tsconfig.json';
+  const paths = [
+    ['/repo/app', ''],
+    ['/repo/app/.pnpm/包/index.ts', '.pnpm/包/index.ts'],
+    ['/repo/app2/index.ts', '../app2/index.ts'],
+    ['/repo/App/index.ts', '../App/index.ts'],
+    ['/repo', '..'],
+    ['/', '../..'],
+    ['/repo/app/C:/file.ts', '\0/repo/app/C:/file.ts'],
+    ['/repo/app/\0name', '\0/repo/app/\0name'],
+    ['/repo/app/./file.ts', '\0/repo/app/./file.ts'],
+  ] as const;
+  const projects = { app: createProjectRecord(paths.map(([file]) => file)) };
+  const payload = encodeShardPayload(scope, 'src', { projects });
+  expect(payload.p).toEqual(paths.map(([, encoded]) => encoded));
+  expect(decodeShardPayload(payload, { scope, kind: 'src' }).projects).toEqual(
+    projects,
+  );
+});
+
 it('interns Vue DataNode DAGs into dn[] and normalizes importer nativeEvidence through $ne without losing non-matching evidence', () => {
   const workspace = createFixture();
   const projectConfig = workspace.file('app', 'tsconfig.json');
@@ -1744,6 +1765,86 @@ function nativeContextRecord(projectConfig: string, sourceFile: string) {
     },
   });
 }
+
+it('keeps project references identical in resident and persisted source blocks', () => {
+  const { file } = createFixture();
+  const scope = file('app', 'tsconfig.json');
+  const parsed = ts.parseJsonConfigFileContent(
+    {
+      files: ['main.ts'],
+      references: [
+        { path: '../lib/tsconfig.json' },
+        { path: '../more/tsconfig.json', prepend: false, circular: true },
+      ],
+    },
+    ts.sys,
+    file('app'),
+    {},
+    scope,
+  );
+  expect(parsed.errors).toEqual([]);
+  const references = parsed.projectReferences!;
+  const context = nativeContextRecord(scope, file('app', 'main.ts'));
+  context.project = {
+    ...context.project,
+    projectReferences: references,
+    sourceConfigPath: undefined,
+    compilationObligationScope: undefined,
+  };
+  const cache = new ResidentAnalysis(() => {});
+  const blocks = cache.run(() => {
+    const publication = stageResidentPublication()!;
+    try {
+      const captured = captureProjectBlocks(
+        {
+          projectScopes: [scope],
+          readScope(key) {
+            const rows = emptyRecords();
+            if (key !== null) {
+              rows.projects.app = { ...createProjectRecord(), references };
+              rows.contexts.app = context;
+            }
+            return rows;
+          },
+        },
+        (block, rows) => {
+          publication.capture(block, rows!);
+          return block;
+        },
+      );
+      publication.commit();
+      return captured;
+    } finally {
+      publication.close();
+    }
+  }, 'publication');
+  const { reference, bytes } = blocks.find((b) => b.reference.kind === 'src')!;
+  checkBlockDigest(reference, bytes);
+  function read() {
+    const rows = readVerifiedRecords(reference, bytes);
+    return {
+      references: rows.projects.app!.references,
+      project: rows.contexts.app!.project,
+    };
+  }
+  const expected = read();
+  expect(expected.references).toStrictEqual([
+    { path: references[0]!.path, originalPath: '../lib/tsconfig.json' },
+    {
+      path: references[1]!.path,
+      originalPath: '../more/tsconfig.json',
+      prepend: false,
+      circular: true,
+    },
+  ]);
+  expect(expected.project.projectReferences).toStrictEqual(expected.references);
+  expect(cache.status().entries).toBe(blocks.length);
+  expect(cache.run(read)).toStrictEqual(expected);
+  expect(cache.run(read)).toStrictEqual(expected);
+  expect(context.project).toHaveProperty('sourceConfigPath');
+  expect(references[0]).toHaveProperty('prepend');
+  expect(references[0]).toHaveProperty('circular');
+});
 
 it.each(['staged', 'decoded'])(
   'shares only equal frozen coverage across %s pages and isolates each receipt root',

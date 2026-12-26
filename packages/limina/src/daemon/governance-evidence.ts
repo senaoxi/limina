@@ -200,7 +200,12 @@ export class GovernanceEvidence {
       cache?.configVersion,
     ]);
     if (this.#cache)
-      this.#context = new GovernanceContext(snapshot, projects, factContext);
+      this.#context = new GovernanceContext(
+        snapshot,
+        projects,
+        isBackground,
+        factContext,
+      );
   }
 
   async #qualify(
@@ -330,16 +335,6 @@ export class GovernanceEvidence {
       this.work.set(path, facts);
       if (this.#isBackground) this.#prewarmed.set(path, serialize(facts));
     }
-  }
-
-  signatureDigest(): string {
-    return hashGovernanceInput(
-      this.#signatures
-        .entries()
-        .toArray()
-        .sort(([left], [right]) => Number(left > right) - Number(left < right))
-        .map(([projectPath, row]) => [projectPath, row.digest]),
-    );
   }
 
   retain(): void {

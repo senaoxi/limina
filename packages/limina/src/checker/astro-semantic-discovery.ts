@@ -1,3 +1,7 @@
+import {
+  liveConfigFileStamp,
+  readStampedConfig,
+} from '#utils/config-file-stamp';
 import { normalizeAbsolutePath } from '#utils/path';
 import { isPlainRecord } from '#utils/values';
 import { readFileSync } from 'node:fs';
@@ -130,13 +134,43 @@ function resolvePackageManifestWithOwnerRequire(options: {
   }
 }
 
-function createMissingPackageError(options: {
+interface PackageOwner {
   ownerManifestPath: string;
-  ownerManifest?: PackageManifest;
+  ownerManifest: PackageManifest;
   ownerScope: string;
-  packageName: string;
-  reason: string;
-}): LiminaDependencyError {
+}
+
+function packageOwner(
+  ownerManifestPath: string,
+  manifest?: PackageManifest,
+  ownerScope = path.dirname(ownerManifestPath),
+): PackageOwner {
+  let snapshot: { value: PackageManifest; configStamp?: string } | undefined;
+  return {
+    ownerManifestPath,
+    ownerScope,
+    get ownerManifest() {
+      if (manifest !== undefined) return manifest;
+      // A resolver hook can rewrite an owner's declarations between lookups.
+      const stamp = liveConfigFileStamp(ownerManifestPath);
+      if (stamp !== undefined && snapshot?.configStamp === stamp)
+        return snapshot.value;
+      snapshot = readStampedConfig(
+        ownerManifestPath,
+        () => readManifest(ownerManifestPath),
+        stamp,
+      );
+      return snapshot.value;
+    },
+  };
+}
+
+function createMissingPackageError(
+  options: PackageOwner & {
+    packageName: string;
+    reason: string;
+  },
+): LiminaDependencyError {
   return new LiminaDependencyError({
     failureKind: 'missing',
     message: [
@@ -160,71 +194,49 @@ function createMissingPackageError(options: {
   });
 }
 
-function getOwnerManifest(options: {
-  ownerManifest?: PackageManifest;
-  ownerManifestPath: string;
-}): PackageManifest {
-  return options.ownerManifest ?? readManifest(options.ownerManifestPath);
-}
-
-function resolveOwnedPackageManifest(options: {
-  ownerManifestPath: string;
-  ownerManifest?: PackageManifest;
-  ownerScope: string;
-  packageName: string;
-}): string {
-  const ownerManifest = getOwnerManifest(options);
-  if (ownerManifest.name === options.packageName) {
-    return normalizeAbsolutePath(options.ownerManifestPath);
+function resolveOwnedPackageManifest(
+  owner: PackageOwner,
+  packageName: string,
+): string {
+  const { ownerManifest, ownerManifestPath } = owner;
+  if (ownerManifest.name === packageName) {
+    return normalizeAbsolutePath(ownerManifestPath);
   }
-  if (!isDeclaresDependency(ownerManifest, options.packageName)) {
+  if (!isDeclaresDependency(ownerManifest, packageName)) {
     throw createMissingPackageError({
-      ...options,
-      reason: `${options.packageName} is not declared by the owner scope; workspace-root fallback is not permitted.`,
+      ...owner,
+      packageName,
+      reason: `${packageName} is not declared by the owner scope; workspace-root fallback is not permitted.`,
     });
   }
   try {
     return resolvePackageManifestWithOwnerRequire({
-      ownerRequire: createRequire(options.ownerManifestPath),
-      packageName: options.packageName,
+      ownerRequire: createRequire(ownerManifestPath),
+      packageName,
     });
   } catch (error) {
     throw createMissingPackageError({
-      ...options,
+      ...owner,
+      packageName,
       reason: formatAstroToolchainError(error),
     });
   }
 }
 
-function resolveLeafManifest(
-  packageRootDirectory: string,
-  manifest?: PackageManifest,
-): string {
-  const manifestPath = normalizeAbsolutePath(
-    path.join(packageRootDirectory, 'package.json'),
-  );
-  if (manifest === undefined) readManifest(manifestPath);
-  return manifestPath;
-}
-
-function resolveLanguageServerTransformPaths(options: {
-  languageServer: string;
-  languageServerRoot: string;
-}): Pick<AstroSemanticToolchainPaths, 'astro2tsx' | 'compiler'> {
-  const languageServerManifest = readManifest(options.languageServer);
+function resolveLanguageServerTransformPaths(
+  owner: PackageOwner,
+): Pick<AstroSemanticToolchainPaths, 'astro2tsx' | 'compiler'> {
   const hasAstro2TsxDependency = isDeclaresDependency(
-    languageServerManifest,
+    owner.ownerManifest,
     '@astrojs/astro2tsx',
   );
   const hasCompilerDependency = isDeclaresDependency(
-    languageServerManifest,
+    owner.ownerManifest,
     '@astrojs/compiler',
   );
   if (!hasAstro2TsxDependency && !hasCompilerDependency) {
     throw createMissingPackageError({
-      ownerManifest: languageServerManifest,
-      ownerManifestPath: options.languageServer,
-      ownerScope: options.languageServerRoot,
+      ...owner,
       packageName: '@astrojs/astro2tsx',
       reason:
         'neither @astrojs/astro2tsx nor @astrojs/compiler is declared by the owner scope; workspace-root fallback is not permitted.',
@@ -232,20 +244,10 @@ function resolveLanguageServerTransformPaths(options: {
   }
   return {
     ...(hasAstro2TsxDependency && {
-      astro2tsx: resolveOwnedPackageManifest({
-        ownerManifestPath: options.languageServer,
-        ownerManifest: languageServerManifest,
-        ownerScope: options.languageServerRoot,
-        packageName: '@astrojs/astro2tsx',
-      }),
+      astro2tsx: resolveOwnedPackageManifest(owner, '@astrojs/astro2tsx'),
     }),
     ...(hasCompilerDependency && {
-      compiler: resolveOwnedPackageManifest({
-        ownerManifestPath: options.languageServer,
-        ownerManifest: languageServerManifest,
-        ownerScope: options.languageServerRoot,
-        packageName: '@astrojs/compiler',
-      }),
+      compiler: resolveOwnedPackageManifest(owner, '@astrojs/compiler'),
     }),
   };
 }
@@ -254,66 +256,31 @@ export function resolveAstroSemanticToolchainPaths(
   packageRootDirectory: string,
   manifest?: PackageManifest,
 ): AstroSemanticToolchainPaths & { kitTypeScript: string } {
-  const leafManifest = resolveLeafManifest(packageRootDirectory, manifest);
-  const astro = resolveOwnedPackageManifest({
-    ownerManifestPath: leafManifest,
-    ownerManifest: manifest,
-    ownerScope: packageRootDirectory,
-    packageName: 'astro',
-  });
-  const check = resolveOwnedPackageManifest({
-    ownerManifestPath: leafManifest,
-    ownerManifest: manifest,
-    ownerScope: packageRootDirectory,
-    packageName: '@astrojs/check',
-  });
-  const leafTypeScript = resolveOwnedPackageManifest({
-    ownerManifestPath: leafManifest,
-    ownerManifest: manifest,
-    ownerScope: packageRootDirectory,
-    packageName: 'typescript',
-  });
-  const checkRoot = path.dirname(check);
-  const languageServer = resolveOwnedPackageManifest({
-    ownerManifestPath: check,
-    ownerScope: checkRoot,
-    packageName: '@astrojs/language-server',
-  });
-  const typeScript = resolveOwnedPackageManifest({
-    ownerManifestPath: check,
-    ownerScope: checkRoot,
-    packageName: 'typescript',
-  });
-  const languageServerRoot = path.dirname(languageServer);
-  const transformPaths = resolveLanguageServerTransformPaths({
-    languageServer,
-    languageServerRoot,
-  });
-  const languageCore = resolveOwnedPackageManifest({
-    ownerManifestPath: languageServer,
-    ownerScope: languageServerRoot,
-    packageName: '@volar/language-core',
-  });
-  const volarKit = resolveOwnedPackageManifest({
-    ownerManifestPath: languageServer,
-    ownerScope: languageServerRoot,
-    packageName: '@volar/kit',
-  });
-  const vscodeUri = resolveOwnedPackageManifest({
-    ownerManifestPath: languageServer,
-    ownerScope: languageServerRoot,
-    packageName: 'vscode-uri',
-  });
-  const volarTypeScript = resolveOwnedPackageManifest({
-    ownerManifestPath: volarKit,
-    ownerScope: path.dirname(volarKit),
-    packageName: '@volar/typescript',
-  });
-  const kitTypeScript = resolveOwnedPackageManifest({
-    ownerManifestPath: volarKit,
-    ownerScope: path.dirname(volarKit),
-    packageName: 'typescript',
-  });
+  const leaf = packageOwner(
+    normalizeAbsolutePath(path.join(packageRootDirectory, 'package.json')),
+    manifest,
+    packageRootDirectory,
+  );
+  const astro = resolveOwnedPackageManifest(leaf, 'astro');
+  const check = resolveOwnedPackageManifest(leaf, '@astrojs/check');
+  const leafTypeScript = resolveOwnedPackageManifest(leaf, 'typescript');
+  const checker = packageOwner(check);
+  const languageServer = resolveOwnedPackageManifest(
+    checker,
+    '@astrojs/language-server',
+  );
+  const typeScript = resolveOwnedPackageManifest(checker, 'typescript');
+  const server = packageOwner(languageServer);
+  const transformPaths = resolveLanguageServerTransformPaths({ ...server });
+  const languageCore = resolveOwnedPackageManifest(
+    server,
+    '@volar/language-core',
+  );
+  const volarKit = resolveOwnedPackageManifest(server, '@volar/kit');
+  const vscodeUri = resolveOwnedPackageManifest(server, 'vscode-uri');
+  const kit = packageOwner(volarKit);
+  const volarTypeScript = resolveOwnedPackageManifest(kit, '@volar/typescript');
+  const kitTypeScript = resolveOwnedPackageManifest(kit, 'typescript');
   return {
     astro,
     ...transformPaths,

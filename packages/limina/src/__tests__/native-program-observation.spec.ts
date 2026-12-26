@@ -509,6 +509,27 @@ describe('compiler-owned Native Program observations', () => {
     expectExplicitReference(evidence, fixture.path('tsconfig.dep.json'));
   });
 
+  it('registers declaration realpath reads in the context capture scope', async () => {
+    const entry = 'node_modules/pkg/index.d.ts';
+    const { adapter, fixture } = await setup({
+      'tsconfig.json': minimalConfig([entry], { preserveSymlinks: true }),
+      [entry]: 'export type X = import("./model.js").X;',
+      'node_modules/pkg/model.d.ts': 'export interface X {}',
+    });
+    const reads = new EpochInputs();
+    const context = reads.collect(
+      () => new NativeDependencyContext(adapter.options, adapter),
+    );
+    expect(context.nativeInventory.modules).toMatchObject([
+      { sourceIsDeclaration: true, options: { preserveSymlinks: true } },
+    ]);
+    expect(reads.snapshot()).toContainEqual(
+      expect.objectContaining({
+        descriptor: { kind: 'realpath', path: fixture.path(entry) },
+      }),
+    );
+  });
+
   it('retains JS compiler require and repeated imports without adopting TS runtime require', async () => {
     const { adapter, fixture } = await setup({
       'tsconfig.json': projectConfig(['main.ts', 'script.js'], {

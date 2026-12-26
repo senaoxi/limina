@@ -8,7 +8,11 @@ import { assertExecutionLibraryProjections } from '../../core/build-graph/librar
 import { withMaterializedPlanReadLease } from '../../core/build-graph/materialization-read-lease';
 import type { PreparedTsconfigGraph } from '../../core/build-graph/types';
 import type { GraphFinding } from '../../graph-check/findings';
-import { adjudicateReferences } from '../../graph-check/reference-governance';
+import {
+  adjudicateReferences,
+  hasReferenceRules,
+  sharedReferenceRuleScope,
+} from '../../graph-check/reference-governance';
 import type { LiminaPreflightManager } from '../../preflight';
 import type { ManagedCheckerMutationCoordinator } from '../managed/coordinator';
 import type { TypecheckTarget } from '../targets';
@@ -230,15 +234,32 @@ export class ExecutionAdmission {
   #govern(
     references: ReturnType<typeof collectExecutionReferenceClosure>['governed'],
   ): Refusal | undefined {
-    if (!this.#enforceReferencePolicy) return undefined;
-    const solutionConfigPaths = new Set(
-      this.graph.ownershipPlan.solutions.keys(),
-    );
-    const sourceConfigPaths = this.graph.ownershipPlan.typeConfigs.keys();
+    if (
+      !this.#enforceReferencePolicy ||
+      references.length === 0 ||
+      !hasReferenceRules(this.preflight.config)
+    )
+      return undefined;
+    const { config } = this.preflight;
+    const { solutions, typeConfigs } = this.graph.ownershipPlan;
+    const solutionConfigPaths = new Set(solutions.keys());
+    const sourceConfigPaths = typeConfigs.keys();
+    const firstAliases = references[0]!.aliases;
+    const sharedScope =
+      references.length > 1 &&
+      typeConfigs.keys().every((source) => firstAliases.has(source))
+        ? sharedReferenceRuleScope({
+            config,
+            aliases: firstAliases,
+            solutionConfigPaths,
+            sourceConfigPaths,
+          })
+        : undefined;
     for (const { reference, aliases } of references) {
       const verdict = adjudicateReferences({
-        config: this.preflight.config,
+        config,
         aliases,
+        scope: sharedScope,
         references: [reference],
         solutionConfigPaths,
         sourceConfigPaths,

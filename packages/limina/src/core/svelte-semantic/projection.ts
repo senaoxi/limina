@@ -1,4 +1,3 @@
-import type { CompilationObligationProof } from '../dependency-semantics';
 import {
   type CompilerCandidate,
   projectCompilerCandidate,
@@ -11,27 +10,28 @@ import {
   type GeneratedSemanticDependency,
 } from '../framework-semantic/generated-dependencies';
 import type { StrictBackprojection } from '../framework-semantic/volar-backprojection';
-import { buildLineStarts, type ImportRecord } from '../import-analysis/records';
+import type { ImportRecord } from '../import-analysis/records';
 import type { GeneratedSemanticScript } from './generated-script';
-import { resolveSvelteModuleOccurrence } from './module-resolution';
+import {
+  observeSvelteModuleOccurrence,
+  resolveSvelteModuleOccurrence,
+} from './module-resolution';
 import { mapGeneratedRange } from './source-mapping';
 import type { SvelteSemanticToolchain } from './toolchain';
 import type { SvelteSemanticProject } from './types';
 
-export interface MappedCandidate {
-  compilationObligation?: CompilationObligationProof;
+interface MappedCandidate {
   candidate: CompilerCandidate;
-  resolutionMode: string;
-  target: ReturnType<typeof resolveSvelteModuleOccurrence>['target'];
+  component?: ReturnType<typeof resolveSvelteModuleOccurrence>;
 }
 
 export function createSvelteProjector(
   generated: GeneratedSemanticScript,
   sourceFilePath: string,
-  sourceText: string,
+  getLineStarts: () => readonly number[],
 ): (dependency: GeneratedSemanticDependency) => StrictBackprojection {
-  const sourceLineStarts = buildLineStarts(sourceText);
   return ({ record }: GeneratedSemanticDependency): StrictBackprojection => {
+    const sourceLineStarts = getLineStarts();
     const mapping = mapGeneratedRange({
       generatedLineStarts: generated.lineStarts,
       generatedRecord: record,
@@ -62,12 +62,16 @@ export function collectSvelteMappedCandidates(options: {
   identity: string;
   project: SvelteSemanticProject;
   sourceFilePath: string;
-  sourceText: string;
+  getLineStarts: () => readonly number[];
   toolchain: SvelteSemanticToolchain;
   unmapped: FrameworkSemanticUnmappedGeneratedDependency[];
 }): ProjectionFailure | { kind: 'supported'; resolved: MappedCandidate[] } {
-  const { generated, sourceFilePath, sourceText } = options;
-  const project = createSvelteProjector(generated, sourceFilePath, sourceText);
+  const { generated, sourceFilePath, getLineStarts } = options;
+  const project = createSvelteProjector(
+    generated,
+    sourceFilePath,
+    getLineStarts,
+  );
   const input: ProjectionInput = {
     directSourceRecords: options.directSourceRecords,
     unmapped: options.unmapped,
@@ -86,16 +90,29 @@ export function collectSvelteMappedCandidates(options: {
     );
     if (candidate === null) continue;
     if ('kind' in candidate) return candidate;
+    const canConsumeComponent =
+      !options.project.options.noResolve &&
+      candidate.sourceRecord.compilerRequest?.role === 'import';
+    const occurrence = {
+      host: generated.resolutionHost,
+      cache: generated.resolutionCache,
+      sourceFile: candidate.containingSourceFile,
+      literal: candidate.literal,
+      project: options.project,
+      tsModule: options.toolchain.tsModule,
+    };
+    if (!canConsumeComponent) {
+      observeSvelteModuleOccurrence(occurrence);
+      resolved.push({ candidate });
+      continue;
+    }
+    const resolution = resolveSvelteModuleOccurrence(occurrence);
     resolved.push({
       candidate,
-      ...resolveSvelteModuleOccurrence({
-        host: generated.resolutionHost,
-        cache: generated.resolutionCache,
-        sourceFile: candidate.containingSourceFile,
-        literal: candidate.literal,
-        project: options.project,
-        tsModule: options.toolchain.tsModule,
-      }),
+      component:
+        resolution.target?.resolvedBy === 'checker-source'
+          ? resolution
+          : undefined,
     });
   }
   return { kind: 'supported', resolved };

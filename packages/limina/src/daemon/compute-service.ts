@@ -32,7 +32,10 @@ import {
   withCallerEnvironmentTracker,
   withRequestSignal,
 } from '#utils/request-signal';
-import { withRawSourceConfigCache } from '#utils/source-config-text';
+import {
+  captureRawSourceConfigs,
+  withRawSourceConfigCache,
+} from '#utils/source-config-text';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync, realpathSync } from 'node:fs';
 import { setImmediate } from 'node:timers/promises';
@@ -59,6 +62,7 @@ import {
   type ProjectVersion,
 } from '../core/analysis-cache/project-batch';
 import type { SourceQueryHistory } from '../core/analysis-cache/source-query-history';
+import { hasMaterializationCompleteness } from '../core/build-graph/candidate-completeness-seal';
 import { resolveOwnershipEntries } from '../core/build-graph/checker-ownership-entries';
 import { FileOwnerLookup } from '../core/build-graph/file-owner-lookup';
 import { readImplicitReferences } from '../core/build-graph/generated/config-readers';
@@ -84,6 +88,7 @@ import {
   type DirectoryReplay,
   type WorkspaceRegionPathIndex,
 } from '../core/workspace/validated-context';
+import { areDescriptorStampsCurrent } from '../core/workspace/validated/source-inventory';
 import { collectDependencyGraph } from '../dependency-graph/runner';
 import {
   LIMINA_ARTIFACT_DIR_NAME,
@@ -105,6 +110,8 @@ import {
 } from '../governance/subscriptions';
 import { LiminaPreflightManager } from '../preflight';
 import type { StagedDetachedPublication } from '../preflight/analysis-cache-store';
+import { AnalysisToolDriftError } from '../preflight/analysis-cache-tools';
+import { compareConfigModules } from '../preflight/config-module-comparison';
 import { materializePreparedGraphArtifacts } from '../preflight/materialization';
 import { projectSourceQueries } from '../preflight/source-query-history';
 import { executionCompilationEvidence } from '../typecheck/admission/compilation';
@@ -168,7 +175,6 @@ import {
   changedKnipDependency,
   type KnipGovernanceReport,
   KnipGovernanceTracker,
-  type KnipPackageFingerprint,
 } from './knip-governance-state';
 import {
   type BatchActivateOutcome,
@@ -248,6 +254,21 @@ export interface ComputedSnapshot {
 type BuildSnapshot = ComputedSnapshot & {
   readonly graph: PreparedTsconfigGraph;
 };
+
+function hasOnlyTypeScriptSources(graph: PreparedTsconfigGraph): boolean {
+  return graph.governedSources
+    .values()
+    .every((units) =>
+      units
+        .values()
+        .every(
+          (unit) =>
+            unit.semanticAuthority.family === 'typescript' &&
+            unit.frameworkCapabilities.length === 0,
+        ),
+    );
+}
+
 function assertBuildSnapshot(
   snapshot: ComputedSnapshot,
 ): asserts snapshot is BuildSnapshot {
@@ -280,7 +301,7 @@ interface LiveSnapshotHandle {
 
 type CachedPrepareResponseTemplate = Omit<
   PrepareResponse,
-  'cachePublication' | 'snapshotId' | 'telemetry'
+  'cachePublication' | 'computeSummary' | 'snapshotId' | 'telemetry'
 >;
 
 interface CachedAnalysisSnapshot {
@@ -309,6 +330,8 @@ function isPreparedSnapshot(
     entry.snapshot.graph.purpose !== 'source'
   );
 }
+
+class IneligibleProducerHandoff extends Error {}
 
 interface CachedConsumerSnapshot extends CachedPreparedSnapshot {
   readonly producerDesiredRevision: string;
@@ -604,7 +627,16 @@ interface IssuedRule {
   readonly versions: readonly GovernanceVersion[];
 }
 
+interface ValidatedDiscovery {
+  readonly binding: Buffer;
+  readonly version: number;
+  readonly replay: DirectoryReplay;
+  readonly configs: ReturnType<typeof captureRawSourceConfigs>;
+}
+
 interface ActiveCommand {
+  firstGraphBatch?: symbol;
+  discovery?: ValidatedDiscovery;
   profile?: boolean;
   batchTelemetry?: DaemonProfileTelemetry;
   failure?: { workspace: boolean; error: unknown };
@@ -622,6 +654,15 @@ interface ActiveCommand {
   };
   pendingKnipReport?: KnipGovernanceReport;
   phase: 'waiting' | 'running' | 'aborted' | 'finishing';
+}
+
+function takeFirstGraphBatch(
+  command: ActiveCommand | undefined,
+): symbol | undefined {
+  if (!command?.firstGraphBatch) return undefined;
+  const token = command.firstGraphBatch;
+  delete command.firstGraphBatch;
+  return token;
 }
 
 interface GovernanceTaskMemoEntry {
@@ -719,6 +760,24 @@ interface CachedHardBoundary {
 
 function isQualifiedConfigHash(hash: string | undefined): hash is string {
   return hash !== undefined && !hash.startsWith('unqualified:');
+}
+
+function hasSameConfigInputs(
+  previous: ResolvedLiminaConfig,
+  current: ResolvedLiminaConfig,
+): boolean {
+  const before = getBoundConfigModuleSnapshot(previous);
+  const after = getBoundConfigModuleSnapshot(current);
+  return (
+    before !== undefined &&
+    after !== undefined &&
+    isDeepStrictEqual(previous, current) &&
+    effectiveConfigVersion(previous) === effectiveConfigVersion(current) &&
+    compareConfigModules(before, after, current.configPath).kind === 'match' &&
+    after.files.every(
+      (file, index) => file.sourceKind === before.files[index].sourceKind,
+    )
+  );
 }
 
 function collectDerivedObservedPaths(
@@ -1532,6 +1591,14 @@ export class DaemonComputeService {
     signal: AbortSignal,
     attempt: BatchAttempt,
   ): Promise<void> {
+    const command = this.#command;
+    const firstGraphBatch =
+      command?.phase === 'waiting' &&
+      attempt.changes.version === 0 &&
+      this.#prewarm.status().attempts === 1 &&
+      isDeepStrictEqual(binding.capabilities, ['graph:prepare'])
+        ? Symbol()
+        : undefined;
     let probe: readonly DaemonProfileMetricEntry[] | undefined;
     try {
       if (
@@ -1566,6 +1633,7 @@ export class DaemonComputeService {
           const snapshot = await this.#computePreparedSnapshot({
             capabilities: binding.capabilities,
             config: receiveConfig(binding.configBuffer),
+            firstGraphBatch,
             force: false,
             prewarm: true,
             replay: directoryReplay,
@@ -1620,8 +1688,9 @@ export class DaemonComputeService {
             next.projects.values().map((project) => project.paths),
             nativeCompilerPathPolicy().key,
           );
-          const batchPathIndex =
-            await snapshot.preflight.ensureWorkspacePathIndex();
+          const knipPathIndex = isSourceKnipEnabled(snapshot.config)
+            ? await snapshot.preflight.ensureWorkspacePathIndex()
+            : undefined;
           await setImmediate(undefined, { signal });
           const replay = new EpochInputReplay();
           await assertObservedGraphInputsStable(snapshot.graph, replay);
@@ -1635,16 +1704,18 @@ export class DaemonComputeService {
               throw new AnalysisInputDriftError(this.#root);
             watches.commit(() => attempt.commit(batch.summary()));
             this.#projects = next;
-            this.#knipGovernance.applyProjectBatchImpact({
-              changedFiles: attempt.changes.files,
-              classified: batch.classifiedConfigs(),
-              config: snapshot.config,
-              directories: attempt.changes.directories,
-              journalVersion: attempt.changes.version,
-              overflow: attempt.changes.overflow,
-              pathIndex: batchPathIndex,
-              sourceConfigPaths: next.projects.keys(),
-            });
+            if (knipPathIndex) {
+              this.#knipGovernance.applyProjectBatchImpact({
+                changedFiles: attempt.changes.files,
+                classified: batch.classifiedConfigs(),
+                config: snapshot.config,
+                directories: attempt.changes.directories,
+                journalVersion: attempt.changes.version,
+                overflow: attempt.changes.overflow,
+                pathIndex: knipPathIndex,
+                sourceConfigPaths: next.projects.keys(),
+              });
+            }
             if (runtimeQueries) this.#runtimeQueries = runtimeQueries;
             this.#missedChange = undefined;
             this.#hardBoundaryCache = boundary.validation;
@@ -1652,6 +1723,8 @@ export class DaemonComputeService {
             if (boundary.regions) this.#setRegions(boundary.regions);
             this.#directoryListings = directoryReplay.current;
             publish?.();
+            if (command?.phase === 'waiting' && command === this.#command)
+              command.firstGraphBatch = firstGraphBatch;
             for (const entry of this.#preparedSnapshotCache.values())
               entry.sourceCheckpoint =
                 entry.snapshot === snapshot ? checkpoint : undefined;
@@ -1686,7 +1759,23 @@ export class DaemonComputeService {
     }
   }
 
+  #takeValidatedDiscovery(config: Buffer): ValidatedDiscovery | undefined {
+    const command = this.#command;
+    if (!command?.discovery) return undefined;
+    const discovery = command.discovery;
+    delete command.discovery;
+    return command.phase === 'running' &&
+      !this.#session.isDegraded &&
+      discovery.version === this.#session.changes.version &&
+      discovery.binding === this.#boundConfigBuffer &&
+      discovery.binding.equals(config)
+      ? discovery
+      : undefined;
+  }
+
   async #computePreparedSnapshot(options: {
+    discovery?: ValidatedDiscovery | undefined;
+    firstGraphBatch?: symbol;
     prewarm?: boolean;
     replay?: DirectoryReplay;
     detached?: boolean;
@@ -1695,7 +1784,8 @@ export class DaemonComputeService {
     config: ResolvedLiminaConfig;
     force: boolean;
     consumer?: {
-      readonly preflight: LiminaPreflightManager;
+      readonly producer: LiminaPreflightManager;
+      readonly retainedRevision?: string;
       readonly receipt: ProducerBuildReceipt;
       readonly finishPhase?: (phase: string) => void;
     };
@@ -1703,7 +1793,8 @@ export class DaemonComputeService {
     purpose: 'auto' | AnalyzedTsconfigGraph['purpose'];
     signal: AbortSignal;
   }): Promise<ComputedSnapshot> {
-    const { config, force, signal } = options;
+    const { config, discovery, force, signal } = options;
+    const replay = discovery?.replay ?? options.replay;
     const finishPhase = options.consumer?.finishPhase;
     const subscriptionPlan = planCapabilitySubscriptions(options.capabilities);
     const observer = options.profile
@@ -1720,21 +1811,24 @@ export class DaemonComputeService {
             ? 'prewarm'
             : (options.owner ?? 'prepare');
     const callerTracker = { accessed: false };
+    const withConfigReads = (operation: () => Promise<ComputedSnapshot>) =>
+      withRawSourceConfigCache(operation, discovery?.configs);
     const runCore = () =>
       withCallerEnvironmentTracker(callerTracker, () =>
         withRequestSignal(signal, () =>
           withCheckFileDigests(() =>
-            withRawSourceConfigCache(() =>
+            withConfigReads(() =>
               this.#session.cache.run(async () => {
                 signal.throwIfAborted();
                 const generation = this.#session.cache.generation;
                 const changeVersion = this.#session.changes.version;
-                const existingController =
-                  options.consumer === undefined
-                    ? undefined
-                    : this.#preflightControllers.get(
-                        options.consumer.preflight,
-                      );
+                const existingPreflight =
+                  options.consumer?.retainedRevision === undefined
+                    ? options.consumer?.producer
+                    : undefined;
+                const existingController = existingPreflight
+                  ? this.#preflightControllers.get(existingPreflight)
+                  : undefined;
                 // Bind each LiminaPreflightManager to its own AbortController
                 // forwarded only while the request is computing, so a finished
                 // client closing its socket cannot abort a cached snapshot.
@@ -1749,7 +1843,7 @@ export class DaemonComputeService {
                   signal.addEventListener('abort', onAbort, { once: true });
                 }
                 const preflight =
-                  options.consumer?.preflight ??
+                  existingPreflight ??
                   new LiminaPreflightManager({
                     analysisCache:
                       config.cache !== false &&
@@ -1768,7 +1862,7 @@ export class DaemonComputeService {
                     signal: preflightController.signal,
                     subscriptionPlan,
                   });
-                if (options.consumer === undefined) {
+                if (existingPreflight === undefined) {
                   this.#preflightControllers.set(
                     preflight,
                     preflightController,
@@ -1776,15 +1870,19 @@ export class DaemonComputeService {
                 }
                 try {
                   if (options.consumer !== undefined) {
-                    await preflight.prepareConsumerFromMirrors(
-                      options.consumer.receipt,
-                      finishPhase,
-                    );
+                    const wasAdopted =
+                      await preflight.prepareConsumerFromMirrors(
+                        options.consumer.receipt,
+                        finishPhase,
+                        options.consumer.producer,
+                        options.consumer.retainedRevision,
+                      );
+                    if (!wasAdopted) throw new IneligibleProducerHandoff();
                   }
                   if (options.prewarm)
                     preflight.assertExecutionConfigurationStable();
                   const workspaceContext =
-                    await preflight.ensureWorkspaceValidated(options.replay);
+                    await preflight.ensureWorkspaceValidated(replay);
                   if (options.prewarm)
                     await setImmediate(undefined, { signal });
                   signal.throwIfAborted();
@@ -1864,7 +1962,7 @@ export class DaemonComputeService {
                   }
 
                   const storePath = preflight.getAnalysisCache()?.storePath;
-                  const snapshot: ComputedSnapshot = {
+                  const snapshot = {
                     capabilities: subscriptionPlan.capabilities,
                     changeVersion,
                     config,
@@ -1879,7 +1977,7 @@ export class DaemonComputeService {
                     workspaceContext,
                     workspaceDependencyDeclarations,
                     workspacePackages,
-                  };
+                  } satisfies ComputedSnapshot;
                   if (options.prewarm) {
                     if (
                       graph.purpose !== 'producer-build' &&
@@ -1890,16 +1988,23 @@ export class DaemonComputeService {
                         options.capabilities,
                         signal,
                       );
-                    await preflight.getAnalysisCache()?.rememberBatch();
+                    await preflight
+                      .getAnalysisCache()
+                      ?.rememberBatch(
+                        options.firstGraphBatch &&
+                          graph.purpose === 'complete' &&
+                          hasOnlyTypeScriptSources(graph)
+                          ? options.firstGraphBatch
+                          : undefined,
+                      );
                   }
                   const telemetry =
                     observer && captureDaemonProfileTelemetry(observer);
                   finishPhase?.('telemetry');
-                  return {
-                    ...snapshot,
+                  return Object.assign(snapshot, {
                     telemetry,
                     usedCallerEnvironment: callerTracker.accessed,
-                  };
+                  });
                 } catch (error) {
                   preflight.dispose();
                   throw error;
@@ -1918,10 +2023,15 @@ export class DaemonComputeService {
   }
 
   #registerSnapshot(
-    computed: ComputedSnapshot,
+    input: {
+      readonly snapshot: ComputedSnapshot;
+      readonly responseTemplate?: CachedPrepareResponseTemplate;
+      readonly firstGraphBatch?: symbol;
+    },
     request: PrepareRequest,
     finishPhase?: (phase: string) => void,
   ): PrepareResponse {
+    const { snapshot: computed, responseTemplate } = input;
     assertBuildSnapshot(computed);
     const { config } = computed;
     const snapshotId = randomUUID();
@@ -1933,7 +2043,7 @@ export class DaemonComputeService {
         computed.graph.purpose === 'complete'
       ) {
         stagedPublication = this.#session.cache.run(() =>
-          computed.preflight.stageDetachedAnalysisCache(),
+          computed.preflight.stageDetachedAnalysisCache(input.firstGraphBatch),
         );
         finishPhase?.('stage-publication');
         if (finishPhase && stagedPublication)
@@ -1945,7 +2055,7 @@ export class DaemonComputeService {
           );
       }
       const response: PrepareResponse = {
-        ...buildPrepareResponseTemplate(computed),
+        ...(responseTemplate ?? buildPrepareResponseTemplate(computed)),
         cachePublication: publicationForTransfer(stagedPublication?.payload),
         snapshotId,
         telemetry: computed.telemetry,
@@ -2141,6 +2251,116 @@ export class DaemonComputeService {
       : undefined;
   }
 
+  async #projectCheckerSnapshot(
+    cached: CachedPreparedSnapshot,
+    capabilities: readonly GovernanceCapabilityId[],
+    configHash: string,
+    signal: AbortSignal,
+  ): Promise<CachedPreparedSnapshot | undefined> {
+    const { snapshot, responseTemplate } = cached;
+    const { graph, preflight } = snapshot;
+    const hasTypecheck = isDeepStrictEqual(capabilities, [
+      'checker:build',
+      'checker:typecheck',
+    ]);
+    if (
+      !cached.batch ||
+      !(hasTypecheck || isDeepStrictEqual(capabilities, ['checker:build'])) ||
+      capabilities.some(
+        (capability) => !snapshot.capabilities.includes(capability),
+      ) ||
+      graph.purpose !== 'complete' ||
+      snapshot.hasSvelteCheckProjects ||
+      snapshot.usedCallerEnvironment ||
+      graph.producerBuildReceipt ||
+      graph.auxiliaryArtifacts?.length ||
+      (!snapshot.materialized &&
+        graph.artifactPlan.baseRevision !==
+          graph.artifactPlan.desiredRevision) ||
+      !responseTemplate.graph ||
+      !responseTemplate.graphRoute ||
+      !snapshot.graphRoute
+    )
+      return undefined;
+
+    const command = this.#command;
+    const binding = this.#boundConfigBuffer;
+    const isCurrent = () => {
+      signal.throwIfAborted();
+      if (
+        command !== this.#command ||
+        command?.phase === 'aborted' ||
+        this.#boundConfigBuffer !== binding
+      )
+        throw new AnalysisInputDriftError(snapshot.config.configPath);
+      return (
+        this.#liveHandles.size === 0 &&
+        this.#preflightRefCount(preflight) === 1 &&
+        this.#preparedSnapshotCache.get('complete') === cached &&
+        snapshot.generation === this.#session.cache.generation &&
+        this.#session.covers(cached.changeVersion)
+      );
+    };
+    const controller = preflight.getAnalysisCache();
+    if (
+      !isCurrent() ||
+      !controller?.cache.allowResidentReuse ||
+      controller.cache.hasIncompleteNativeCollection ||
+      controller.cache.inputs.toolchainChanged ||
+      !getObservedGraphInputPaths(graph)?.size ||
+      !graph.dependencyAnalysis?.complete ||
+      graph.dependencyAnalysis.declarationValidation?.state !== 'admitted' ||
+      !hasOnlyTypeScriptSources(graph) ||
+      !hasMaterializationCompleteness(graph.artifactPlan, graph.artifactPlan)
+    )
+      return undefined;
+
+    const isReusable = await this.#isCachedSnapshotReusable(cached, {
+      canPublish: false,
+      capabilities: snapshot.capabilities,
+      configHash,
+      usedCallerEnvironment: snapshot.usedCallerEnvironment,
+    });
+    const isStillCurrent = isCurrent();
+    if (!isStillCurrent || !isReusable) return undefined;
+    const descriptors = snapshot.workspaceContext.descriptorStamps;
+    if (!descriptors || !areDescriptorStampsCurrent(descriptors))
+      return undefined;
+    const replay = new EpochInputReplay();
+    try {
+      await assertObservedGraphInputsStable(graph, replay);
+      await controller.validateRemainingInputs(new Set(), replay);
+    } catch (error) {
+      if (
+        !(error instanceof AnalysisInputDriftError) &&
+        !(error instanceof AnalysisToolDriftError)
+      )
+        throw error;
+      isCurrent();
+      return undefined;
+    }
+    if (!isCurrent()) return undefined;
+
+    const { graphRoute, ...template } = responseTemplate;
+    return {
+      ...cached,
+      snapshot: {
+        ...snapshot,
+        capabilities,
+        graphRoute: hasTypecheck ? snapshot.graphRoute : undefined,
+      },
+      responseTemplate: {
+        ...template,
+        ...(hasTypecheck && { graphRoute }),
+        graph: {
+          ...responseTemplate.graph,
+          generatedKnipConfigs: [],
+          generatedKnipDiagnostics: [],
+        },
+      },
+    };
+  }
+
   #registerReusedSnapshot(options: {
     readonly cached: CachedPreparedSnapshot;
     readonly producerRequest?: PrepareRequest;
@@ -2253,7 +2473,7 @@ export class DaemonComputeService {
             'Missing analysis inputs for managed output validation.',
           );
         await assertRemainingGraphInputsStable(graph, outputs, replay);
-        await controller.validateRemainingInputs(outputs);
+        await controller.validateRemainingInputs(outputs, replay);
         return { ok: true };
       }
       if (request.mode === 'graph') {
@@ -2404,6 +2624,9 @@ export class DaemonComputeService {
       return;
     }
 
+    const command = this.#command;
+    const version = this.#session.changes.version;
+    let replay: DirectoryReplay | undefined;
     let ownedPreflight: LiminaPreflightManager | undefined;
     try {
       let workspaceContext = existing?.workspaceContext;
@@ -2415,7 +2638,10 @@ export class DaemonComputeService {
           config,
           signal,
         });
-        workspaceContext = await ownedPreflight.ensureWorkspaceValidated();
+        if (!draft && command?.phase === 'running' && !this.#session.isDegraded)
+          replay = { current: new Map(), nestedManifests: new Map() };
+        workspaceContext =
+          await ownedPreflight.ensureWorkspaceValidated(replay);
         pathIndex = await ownedPreflight.ensureWorkspacePathIndex();
       }
       const rawObserved: string[] = [
@@ -2431,8 +2657,7 @@ export class DaemonComputeService {
         try {
           const entries = await resolveOwnershipEntries({
             config,
-            packageRootForPath: (configPath) =>
-              pathIndex.findPackageForPath(configPath)?.directory,
+            activatedRegions: pathIndex,
             sourceConfigPaths: workspaceContext.sourceConfigPaths,
           });
           entryConfigPaths = entries.activeEntryPaths;
@@ -2490,6 +2715,23 @@ export class DaemonComputeService {
           'User tsconfig reference graph validation failed.',
           validation.issues,
         );
+      }
+      if (
+        replay &&
+        command &&
+        config === this.#boundConfig &&
+        this.#boundConfigBuffer
+      ) {
+        command.discovery = {
+          binding: this.#boundConfigBuffer,
+          version,
+          replay: {
+            previous: replay.current,
+            current: new Map(),
+            nestedManifests: replay.nestedManifests,
+          },
+          configs: captureRawSourceConfigs(),
+        };
       }
     } finally {
       ownedPreflight?.dispose();
@@ -2855,6 +3097,7 @@ export class DaemonComputeService {
         // Materialize a fresh config object per request so WeakMap-keyed caches
         // (such as framework config loads) never alias across CLI invocations.
         snapshot = await this.#computePreparedSnapshot({
+          discovery: this.#takeValidatedDiscovery(configBuffer),
           capabilities: [requiredCapability],
           config: receiveConfig(configBuffer),
           force: false,
@@ -3692,6 +3935,24 @@ export class DaemonComputeService {
       this.#boundConfigHash === request.configHash &&
       !request.analysis?.force
     ) {
+      const previous = this.#boundConfigBuffer!;
+      if (!previous.equals(request.config)) {
+        const buffer = Buffer.from(request.config);
+        const config = receiveConfig(buffer);
+        if (
+          !isQualifiedConfigHash(request.configHash) ||
+          !hasSameConfigInputs(this.#boundConfig!, config)
+        ) {
+          throw new Error(
+            'Configuration transfer does not match the bound configuration.',
+          );
+        }
+        if (this.#prewarm.status().active) await this.#prewarm.suspend(signal);
+        signal.throwIfAborted();
+        this.#prewarm.refreshConfig(previous, buffer);
+        this.#boundConfig = config;
+        this.#boundConfigBuffer = buffer;
+      }
       this.#monitor?.refreshConfigClosure();
       const activateOutcome = await this.#awaitBinding(request, signal);
       return {
@@ -3847,13 +4108,6 @@ export class DaemonComputeService {
       if (this.#command && !this.#validateKnipDependencies(this.#command))
         throw new AnalysisInputDriftError(this.#root);
       const registry = knip.read.entry.payload as SourceKnipRegistry;
-      const packageFingerprints = new Map<string, KnipPackageFingerprint>();
-      for (const [packageDirectory, entry] of registry.byDirectory) {
-        packageFingerprints.set(packageDirectory, {
-          membersDigest: entry.membersDigest,
-          structureDigest: entry.structureDigest,
-        });
-      }
       const canCache =
         request.cache &&
         this.#boundConfig.cache !== false &&
@@ -3868,7 +4122,7 @@ export class DaemonComputeService {
         currentStamps: knip.read.entry.stamps,
         isDegraded: this.#session.isDegraded,
         journal: this.#session.changes,
-        packageFingerprints,
+        packageFingerprints: registry.byDirectory,
         pathIndex: registry.pathIndex,
         sourceConfigPaths: registry.sourceConfigPaths,
       });
@@ -4262,6 +4516,8 @@ export class DaemonComputeService {
     request: PrepareRequest,
     signal: AbortSignal,
   ): Promise<PrepareResponse> {
+    const command = this.#command;
+    const firstGraphBatch = takeFirstGraphBatch(command);
     this.#derivedGraphFastPath.stopIdleWarm();
     if (this.#command?.failure) throw this.#command.failure.error;
     const capabilities = request.subscriptionCapabilities;
@@ -4300,6 +4556,7 @@ export class DaemonComputeService {
                 const generation = this.#session.cache.generation;
                 const preflight = new LiminaPreflightManager({
                   analysisCache: config.cache !== false && 'read-only',
+                  forceAnalysisCache: request.force,
                   workspaceSelection: request.force
                     ? undefined
                     : this.#selection,
@@ -4314,6 +4571,14 @@ export class DaemonComputeService {
                   const index = await preflight.ensureWorkspacePathIndex();
                   await this.#observeRegions(workspace, index);
                   this.#setRegions(index);
+                  if (
+                    this.#isCachedSnapshotConfigEligible(
+                      config,
+                      request.force,
+                      configBuffer,
+                    )
+                  )
+                    await preflight.ensureGeneratedGraph();
                   const dependencyGraph = await collectDependencyGraph(config, {
                     providers: preflight.providers,
                     view,
@@ -4349,23 +4614,37 @@ export class DaemonComputeService {
     );
     const configHash = this.#boundConfigHash;
     if (isCacheEligible && configHash !== undefined) {
-      const candidate = this.#selectPreparedCacheCandidate(request.purpose);
+      let candidate = this.#selectPreparedCacheCandidate(request.purpose);
       // Do not share a producer-build snapshot across concurrent live handles,
       // because a prepareConsumer miss mutates its preflight in place.
       const isProducerExclusive =
         candidate?.snapshot.graph.purpose !== 'producer-build' ||
         this.#preflightRefCount(candidate.snapshot.preflight) <= 1;
       if (
-        candidate !== undefined &&
-        isProducerExclusive &&
-        (await this.#isCachedSnapshotReusable(candidate, {
-          canPublish: request.canPublish,
-          readOnly: true,
-          capabilities: subscriptionPlan.capabilities,
-          configHash,
-          usedCallerEnvironment: candidate.snapshot.usedCallerEnvironment,
-        }))
+        candidate &&
+        !request.canPublish &&
+        capabilities.length < candidate.snapshot.capabilities.length
       ) {
+        candidate = await this.#projectCheckerSnapshot(
+          candidate,
+          subscriptionPlan.capabilities,
+          configHash,
+          signal,
+        );
+      } else if (
+        candidate &&
+        (!isProducerExclusive ||
+          !(await this.#isCachedSnapshotReusable(candidate, {
+            canPublish: request.canPublish,
+            readOnly: true,
+            capabilities: subscriptionPlan.capabilities,
+            configHash,
+            usedCallerEnvironment: candidate.snapshot.usedCallerEnvironment,
+          })))
+      ) {
+        candidate = undefined;
+      }
+      if (candidate) {
         signal.throwIfAborted();
         if (
           candidate.batch &&
@@ -4373,7 +4652,27 @@ export class DaemonComputeService {
           candidate.publishedStoreRevision === undefined &&
           candidate.snapshot.graph.purpose === 'complete'
         ) {
-          const response = this.#registerSnapshot(candidate.snapshot, request);
+          const response = this.#registerSnapshot(
+            {
+              ...candidate,
+              firstGraphBatch:
+                firstGraphBatch &&
+                command?.phase === 'running' &&
+                command === this.#command &&
+                isDeepStrictEqual(capabilities, ['graph:prepare']) &&
+                candidate.storeRevision === undefined &&
+                this.#session.changes.version === 0 &&
+                !this.#session.isDegraded &&
+                candidate.snapshot.generation ===
+                  this.#session.cache.generation &&
+                this.#preparedSnapshotCache.get('complete') === candidate &&
+                this.#liveHandles.size === 0 &&
+                this.#preflightRefCount(candidate.snapshot.preflight) === 1
+                  ? firstGraphBatch
+                  : undefined,
+            },
+            request,
+          );
           candidate.publishedStoreRevision =
             resolveInitialPublishedStoreRevision(
               this.#liveHandles.get(response.snapshotId)?.stagedPublication,
@@ -4422,6 +4721,7 @@ export class DaemonComputeService {
 
     const computeStartedAt = performance.now();
     const computed = await this.#computePreparedSnapshot({
+      discovery: this.#takeValidatedDiscovery(configBuffer),
       capabilities,
       config,
       detached: request.canPublish,
@@ -4435,7 +4735,7 @@ export class DaemonComputeService {
       computed.graph.governedSources.values().flatMap((units) => units.keys()),
     ).size;
     this.#prewarm.bind(request, config, configBuffer, capabilities, version);
-    const response = this.#registerSnapshot(computed, request);
+    const response = this.#registerSnapshot({ snapshot: computed }, request);
     if (
       isCacheEligible &&
       configHash !== undefined &&
@@ -4560,25 +4860,77 @@ export class DaemonComputeService {
       finishPhase?.('compare-receipt');
       if (!isMatches)
         throw new Error('Producer receipt does not match daemon observations.');
-      // Detach from the prepared snapshot cache before prepareConsumerFromMirrors
-      // mutates preflight in place.
-      this.#evictCachedPreparedForPreflight(preflight);
-      if (this.#preflightRefCount(preflight) > 1) {
-        releaseProducerReference();
-        return { unavailable: true };
+      const prepared = this.#preparedSnapshotCache.get('producer-build');
+      const hasSameReceiptAfterMaterialization =
+        cachedConsumer?.receiptIdentity === receipt.identity &&
+        cachedConsumer.producerDesiredRevision !==
+          graph.artifactPlan.desiredRevision &&
+        cachedConsumer.snapshot.graph.artifactPlan.desiredRevision ===
+          graph.artifactPlan.baseRevision;
+      const canRetainProducer =
+        isCacheEligible &&
+        configHash !== undefined &&
+        original.canPublish &&
+        hasSameReceiptAfterMaterialization &&
+        prepared?.snapshot === handle.snapshot &&
+        prepared.configHash === configHash &&
+        handle.generation === this.#session.cache.generation &&
+        this.#preflightRefCount(preflight) === 2 &&
+        prepared.storeRevision !== undefined &&
+        prepared.storeRevision === cachedConsumer.publishedStoreRevision &&
+        preflight.canRetainProducer(graph, prepared.storeRevision) &&
+        prepared.storeRevision ===
+          readPhysicalRevision(handle.snapshot.storePath);
+      const computeConsumer = (
+        consumerConfig: ResolvedLiminaConfig,
+        retainedRevision?: string,
+      ) =>
+        this.#computePreparedSnapshot({
+          capabilities: original.subscriptionCapabilities,
+          config: consumerConfig,
+          consumer: {
+            producer: preflight,
+            retainedRevision,
+            receipt,
+            finishPhase,
+          },
+          detached: original.canPublish,
+          force: original.force,
+          profile: original.profile,
+          purpose: 'complete',
+          signal,
+        });
+      let computed: ComputedSnapshot | undefined;
+      if (canRetainProducer) {
+        const consumerConfig = receiveConfig(Buffer.from(original.config));
+        try {
+          if (hasSameConfigInputs(config, consumerConfig))
+            computed = await computeConsumer(
+              consumerConfig,
+              prepared.storeRevision,
+            );
+        } catch (error) {
+          if (!(error instanceof IneligibleProducerHandoff)) throw error;
+          signal.throwIfAborted();
+        }
       }
-      const computed = await this.#computePreparedSnapshot({
-        capabilities: original.subscriptionCapabilities,
-        config,
-        consumer: { preflight, receipt, finishPhase },
-        force: original.force,
-        profile: original.profile,
-        purpose: 'complete',
-        signal,
-      });
+      if (!computed) {
+        this.#evictCachedPreparedForPreflight(preflight);
+        if (this.#preflightRefCount(preflight) > 1) {
+          releaseProducerReference();
+          return { unavailable: true };
+        }
+        computed = await computeConsumer(config);
+      }
+      if (signal.aborted && computed.preflight !== preflight)
+        computed.preflight.dispose();
       signal.throwIfAborted();
       assertBuildSnapshot(computed);
-      const response = this.#registerSnapshot(computed, original, finishPhase);
+      const response = this.#registerSnapshot(
+        { snapshot: computed },
+        original,
+        finishPhase,
+      );
       releaseProducerReference();
       const nextHandle = this.#liveHandles.get(response.snapshotId);
       const hasUsedCallerEnvironment =

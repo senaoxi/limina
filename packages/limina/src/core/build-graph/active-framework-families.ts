@@ -102,8 +102,7 @@ export async function discoverActiveFrameworkFamilies(options: {
       {
         config: options.config,
         sourceConfigPaths: options.workspaceContext.sourceConfigPaths,
-        packageRootForPath: (configPath) =>
-          activatedRegions.findPackageForPath(configPath)?.directory,
+        activatedRegions,
       },
     );
     const explicitOwnerByEntryPath = collectExplicitOwners(namedSelections);

@@ -26,6 +26,7 @@ export interface SourceConfigUniverse {
   readonly absoluteToRelative: ReadonlyMap<string, string>;
   readonly dtsToSource: ReadonlyMap<string, string>;
   readonly entries: readonly SourceConfigUniverseEntry[];
+  readonly globMatches?: Map<string, readonly string[]>;
   readonly solutionConfigPaths: ReadonlySet<string>;
 }
 
@@ -180,7 +181,7 @@ export function matchSourceConfigPattern(options: {
   rawPattern: string;
   universe: SourceConfigUniverse;
   warnOnUnmatched: boolean;
-}): { readonly matched: string[]; readonly valid: boolean } {
+}): { readonly matched: readonly string[]; readonly valid: boolean } {
   const { config, field, universe } = options;
   const trimmed = options.rawPattern.trim();
   const reportInvalid = (reason: string) => {
@@ -208,21 +209,25 @@ export function matchSourceConfigPattern(options: {
     });
   }
 
-  let isMatch: (value: string) => boolean;
-  try {
-    isMatch = picomatch(normalized, {
-      dot: false,
-      posix: true,
-      posixSlashes: true,
-    });
-  } catch (error) {
-    return reportInvalid(
-      `invalid glob pattern: ${error instanceof Error ? error.message : String(error)}`,
-    );
+  let matched = universe.globMatches?.get(normalized);
+  if (matched === undefined) {
+    let isMatch: (value: string) => boolean;
+    try {
+      isMatch = picomatch(normalized, {
+        dot: false,
+        posix: true,
+        posixSlashes: true,
+      });
+    } catch (error) {
+      return reportInvalid(
+        `invalid glob pattern: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    matched = universe.entries
+      .filter((entry) => isMatch(entry.relativePath))
+      .map((entry) => entry.absolutePath);
+    universe.globMatches?.set(normalized, matched);
   }
-  const matched = universe.entries
-    .filter((entry) => isMatch(entry.relativePath))
-    .map((entry) => entry.absolutePath);
   if (matched.length === 0 && options.warnOnUnmatched) {
     options.onUnmatched?.({ field, pattern: trimmed });
   }

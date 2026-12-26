@@ -80,6 +80,8 @@ function indexFields({
     ([config, entry]) =>
       [config, { ...entry, inputPaths: entry.inputPaths.map(index) }] as const,
   );
+  if (artifactPlan.changes.length === 0)
+    return { paths, generated, vue, rest, files: generatedFiles };
   // Match V8's native Map view. Iterating the virtual overlay would read
   // lazy manifests that already travel in the artifact plan.
   const files = new Map<string, string | number>(

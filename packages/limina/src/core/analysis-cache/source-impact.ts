@@ -4,14 +4,13 @@ import { currentProfile } from '../../application/analysis/observability';
 import type { NativeCompilationObligation } from '../../domain/analysis/native-obligation';
 import type { ImportRecord } from '../import-analysis/records';
 import type { TypeScriptSemanticProject } from '../typescript-semantic/contracts';
-import {
-  extractFileDependencyFacts,
-  type FileDependencyFacts,
+import type {
+  FileDependencyFacts,
+  FileDependencyFactsReader,
 } from '../typescript-semantic/file-dependency-facts';
 import { createNativeDependencyContext } from '../typescript-semantic/native-context-factory';
 import {
   nativeFingerprint,
-  nativeSourceTextVersion,
   withNativeFingerprintRecords,
 } from '../typescript-semantic/native-file-identity';
 import type { WorkspaceSourceBoundary } from '../typescript-semantic/workspace-source-boundary';
@@ -235,17 +234,14 @@ function syntaxInput(facts: FileDependencyFacts): string {
 function hasSameSyntax(
   cache: NativeAnalysisCache,
   files: ReadonlySet<string>,
+  preview: FileDependencyFactsReader,
 ): boolean {
   for (const file of files) {
     if (!cache.inputs.changedPaths.has(file)) continue;
     const prior = cache.previous?.files[file];
     const text = ts.sys.readFile(file);
     if (!prior || text === undefined) return false;
-    const fresh = extractFileDependencyFacts(
-      file,
-      text,
-      nativeSourceTextVersion(text),
-    );
+    const fresh = preview(file, text);
     if (syntaxInput(prior) !== syntaxInput(fresh)) return false;
   }
   return true;
@@ -435,20 +431,20 @@ export function compareSourceInputs(
       );
       continue;
     }
-    if (!hasSameSyntax(cache, roots)) return undefined;
     const moves: SourceImportMove[] = [];
-    currentProfile()?.metric(
-      'snapshot.source-projects-observed',
-      ['invocation'],
-      'calls',
-      1,
-    );
-    if (
-      !withNativeFingerprintRecords(() =>
+    const isEquivalent = cache.withSourcePreviews((preview) => {
+      if (!hasSameSyntax(cache, roots, preview)) return false;
+      currentProfile()?.metric(
+        'snapshot.source-projects-observed',
+        ['invocation'],
+        'calls',
+        1,
+      );
+      return withNativeFingerprintRecords(() =>
         isProjectEquivalent(cache, project, record, roots, moves),
-      )
-    )
-      return undefined;
+      );
+    });
+    if (!isEquivalent) return undefined;
     if (moves.length > 0) relocations.set(config, moves);
   }
   return remaining.size === 0 ? relocations : undefined;

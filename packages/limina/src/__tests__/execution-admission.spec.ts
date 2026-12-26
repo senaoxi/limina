@@ -1,3 +1,4 @@
+import type { GraphConfig } from '#config/runner';
 import { readAnalysisFileDigest } from '#utils/analysis-input';
 import { workflowMode } from '#utils/workflow-mode';
 import { execFileSync } from 'node:child_process';
@@ -628,6 +629,7 @@ async function createAdmissionScopeFixture(
   isImplicit: boolean,
   isLabeled = true,
   isTransitive = false,
+  extraRules: GraphConfig['rules'] = [],
 ) {
   const options = { module: 'NodeNext', types: [], noEmit: true };
   const files = Object.fromEntries(
@@ -707,6 +709,7 @@ async function createAdmissionScopeFixture(
               },
             ]
           : []),
+        ...extraRules,
       ],
     },
   });
@@ -922,6 +925,39 @@ describe('managed execution admission', () => {
     expect(result.failedTargets[0]?.message).toContain('transitive denial');
     expect(result.failedTargets[0]?.admission?.decision).toBe('denied');
   });
+
+  it.each([
+    ['b', 'private provider'],
+    ['c', 'transitive denial'],
+  ])(
+    'reports all reasons for the first denied reference to %s',
+    async (target, reason) => {
+      const input = await createAdmissionScopeFixture(
+        true,
+        target === 'b',
+        true,
+        [
+          {
+            from: 'tsconfig.*.json',
+            deny: {
+              refs: [
+                { path: `tsconfig.${target}*.json`, reason: 'shared boundary' },
+              ],
+            },
+          },
+        ],
+      );
+      const result = await executeAdmissionScope(input);
+      expect(input.started).toEqual([input.fixture.path('tsconfig.d.json')]);
+      expect(result.failedTargets[0]?.admission).toMatchObject({
+        decision: 'denied',
+        diagnostics: [
+          { finding: { presentation: { reason } } },
+          { finding: { presentation: { reason: 'shared boundary' } } },
+        ],
+      });
+    },
+  );
 
   it.each([false, true])(
     'rejects the applicable reference and continues an independent target (isImplicit=%s)',

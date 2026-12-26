@@ -188,25 +188,43 @@ export function createAutoEntrySelectionOptions(
   };
 }
 
+export interface WorkspaceEntrySelectors {
+  rootDir: string;
+  checkers: ResolvedCheckerConfig[];
+  auto: CheckerEntrySelectionOptions;
+}
+
+export function workspaceEntrySelectors(
+  config: ResolvedLiminaInputs,
+): WorkspaceEntrySelectors {
+  const checkers = getActiveCheckers(config);
+  const auto = createAutoEntrySelectionOptions(config);
+  return {
+    rootDir: config.rootDir,
+    checkers,
+    auto: { ...auto, exclude: [...auto.exclude] },
+  };
+}
+
 // Visibility can still change during workspace discovery. Validate named
 // selectors only against the stable candidate set used by the Checker.
-export function selectWorkspaceEntries(context: CheckerEntrySelectionContext): {
+export function selectWorkspaceEntries(
+  context: CheckerEntrySelectionContext,
+  selectors: WorkspaceEntrySelectors = workspaceEntrySelectors(context.config),
+): {
   autoSelection: CheckerEntrySelection;
   namedSelections: {
     checker: ResolvedCheckerConfig;
     selection: CheckerEntrySelection;
   }[];
 } {
-  const namedSelections = getActiveCheckers(context.config).map((checker) => ({
+  const namedSelections = selectors.checkers.map((checker) => ({
     checker,
     selection: selectCheckerEntryPaths(
       context,
       createCheckerEntrySelectionOptions(checker),
     ),
   }));
-  const autoSelection = selectCheckerEntryPaths(
-    context,
-    createAutoEntrySelectionOptions(context.config),
-  );
+  const autoSelection = selectCheckerEntryPaths(context, selectors.auto);
   return { autoSelection, namedSelections };
 }

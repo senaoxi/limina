@@ -42,7 +42,6 @@ export class LiveFactSet {
 
   readonly manifest: FactManifest;
   readonly validate: Validate;
-  readonly digest: string;
   readonly observedPaths: () => Iterable<string>;
   validatedChangeVersion = -1;
   constructor(
@@ -50,17 +49,13 @@ export class LiveFactSet {
     manifest: FactManifest,
     validate: Validate,
     rows: ProjectFacts[] = [],
-    options?: {
-      readonly digest?: string;
-      readonly observedPaths?: () => Iterable<string>;
-    },
+    observedPaths: () => Iterable<string> = () => [],
   ) {
     this.#snapshot = snapshot;
     this.manifest = manifest;
     this.#rows = rows;
     this.validate = validate;
-    this.digest = options?.digest ?? '';
-    this.observedPaths = options?.observedPaths ?? (() => []);
+    this.observedPaths = observedPaths;
   }
 
   read(offset: number): GovernanceFactsResponse {
@@ -92,6 +87,31 @@ export class LiveFactSet {
 
 function elapsedUs(start: number): number {
   return Math.round(1000 * (performance.now() - start));
+}
+
+interface SourceProjectInputs {
+  readonly entries: readonly SourceProjectEntry[];
+  readonly inputs: EpochInputs;
+}
+
+const prewarmedSources = new WeakMap<ComputedSnapshot, SourceProjectInputs>();
+
+export function takePrewarmedSource(
+  snapshot: ComputedSnapshot,
+  inputs: EpochInputs,
+): readonly SourceProjectEntry[] | undefined {
+  const source = prewarmedSources.get(snapshot);
+  if (!source) return undefined;
+  prewarmedSources.delete(snapshot);
+  const { generation } = snapshot.preflight.providers.projectConfigs;
+  if (
+    source.entries.some(
+      ({ project }) => project.analysisGeneration !== generation,
+    )
+  )
+    return undefined;
+  inputs.append(source.inputs);
+  return source.entries;
 }
 
 export class SnapshotFacts {
@@ -141,9 +161,7 @@ export class SnapshotFacts {
     request: FactRequest,
     signal: AbortSignal,
     isBackground = false,
-    source?: {
-      readonly entries: readonly SourceProjectEntry[];
-      readonly inputs: EpochInputs;
+    source?: SourceProjectInputs & {
       readonly targetPaths: ReadonlySet<string>;
     },
   ): Promise<LiveFactSet> {
@@ -197,6 +215,7 @@ export class SnapshotFacts {
             domain: 'source' as const,
             entries:
               source?.entries ??
+              takePrewarmedSource(snapshot, inputs) ??
               (await inputs.run(async () =>
                 prepareSourceProjectEntries({
                   generatedGraph: graph,
@@ -338,22 +357,26 @@ export class SnapshotFacts {
     if (isBackground) await validate();
     signal.throwIfAborted();
     if (!isPartial) evidence.retain();
+    if (
+      isBackground &&
+      context.domain === 'source' &&
+      context.entries.every((entry) => entry.governingProject !== undefined)
+    ) {
+      prewarmedSources.set(snapshot, { entries: context.entries, inputs });
+    }
     if (!isBackground) {
       this.#stats.requests++;
       this.#stats.collected += metrics.collected;
       this.#stats.reused += metrics.reused;
       this.#stats.adopted += metrics.adopted;
     }
-    return new LiveFactSet(snapshot, manifest, validate, rows, {
-      digest: evidence.signatureDigest(),
-      *observedPaths() {
-        yield* evidence.reads.paths;
-        yield* inputs.paths;
-        for (const entry of boundary) {
-          yield entry.path;
-          yield entry.project.resolverConfigPath;
-        }
-      },
+    return new LiveFactSet(snapshot, manifest, validate, rows, function* () {
+      yield* evidence.reads.paths;
+      yield* inputs.paths;
+      for (const entry of boundary) {
+        yield entry.path;
+        yield entry.project.resolverConfigPath;
+      }
     });
   }
 }

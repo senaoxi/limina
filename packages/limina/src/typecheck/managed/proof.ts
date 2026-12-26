@@ -5,7 +5,7 @@ import ts from 'typescript';
 import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-context';
 import type { LiminaArtifactNamespace } from '../../domain/artifacts/namespace';
 import type { TypecheckTarget } from '../targets';
-import { collectLeafClassifications, collectTargetLeafConfigs } from './config';
+import { collectTargetLeafConfigs } from './config';
 import { getCheckerImplementationFingerprint, hashValue } from './identity';
 import { proveLeafMutation } from './leaf';
 import {
@@ -174,9 +174,8 @@ export async function proveManagedCheckerMutationContext(options: {
   target: TypecheckTarget;
   workspaceContext: ValidatedWorkspaceContext;
 }): Promise<ProvenManagedCheckerMutationContext> {
-  const classifications = collectLeafClassifications(options.generatedGraph);
   const closure = collectTargetLeafConfigs({
-    classifications,
+    graph: options.generatedGraph,
     rootConfigPath: options.target.configPath,
   });
   const checker = checkerForTarget(options);
@@ -195,7 +194,7 @@ export async function proveManagedCheckerMutationContext(options: {
     });
   }
   const leaves = closure.leafPaths.map((configPath) => {
-    const classification = classifications.get(configPath);
+    const classification = closure.classifications.get(configPath);
     if (classification === undefined)
       throw new ManagedCheckerEmitBoundaryError(
         `Managed checker leaf classification disappeared: ${configPath}.`,

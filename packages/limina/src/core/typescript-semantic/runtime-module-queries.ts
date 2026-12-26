@@ -2,7 +2,10 @@ import { normalizeAbsolutePath } from '#utils/path';
 import type ts from 'typescript';
 import type { ResolutionQueryBinding } from '../analysis-cache/resolution-queries';
 import type { ImportRecord } from '../import-analysis/records';
-import { findImportRecordLiteral } from './import-record';
+import {
+  findImportRecordLiteral,
+  indexImportRecordLiterals,
+} from './import-record';
 import { NativeObservationError } from './native-observation-failure';
 import type { NativeProgramHost } from './native-program-host';
 import { getCompilerReferenceForModuleQuery } from './reference-redirect';
@@ -24,6 +27,25 @@ export function createNativeRuntimeModuleQuery(
   referenceConfigPaths: readonly string[],
 ): NativeRuntimeModuleQuery {
   const effective = program.getCompilerOptions();
+  const lookups = new WeakMap<
+    ts.SourceFile,
+    ReturnType<typeof indexImportRecordLiterals> | null
+  >();
+  function literalFor(sourceFile: ts.SourceFile, importRecord: ImportRecord) {
+    const lookup = lookups.get(sourceFile);
+    if (lookup) return lookup(importRecord);
+    if (lookup === undefined) {
+      lookups.set(sourceFile, null);
+      return findImportRecordLiteral({
+        sourceFile,
+        tsModule: compiler,
+        importRecord,
+      });
+    }
+    const index = indexImportRecordLiterals({ sourceFile, tsModule: compiler });
+    lookups.set(sourceFile, index);
+    return index(importRecord);
+  }
   const configPaths = [
     ...new Set([
       ...((effective.configFile as ts.TsConfigSourceFile | undefined)
@@ -62,11 +84,7 @@ export function createNativeRuntimeModuleQuery(
           literal:
             explicitMode === undefined &&
             !['commonjs', 'require-resolve'].includes(occurrence.kind)
-              ? findImportRecordLiteral({
-                  importRecord: occurrence,
-                  sourceFile: source,
-                  tsModule: compiler,
-                })
+              ? literalFor(source, occurrence)
               : undefined,
         });
         return {

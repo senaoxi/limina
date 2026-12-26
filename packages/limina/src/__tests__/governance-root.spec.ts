@@ -33,6 +33,16 @@ afterEach(async () => {
 const json = JSON.stringify;
 
 describe('execution governance stability', () => {
+  it('distinguishes the selected manifest from a later module-load anchor', async () => {
+    const f = await fixture();
+    const config = await loadConfig({ cwd: f.rootDir }, () => {
+      fs.writeFileSync(f.path('package.json'), json({ name: 'replacement' }));
+    });
+    expect(() => new ConfigObservation(config)).toThrow(
+      /governance root binding changed/,
+    );
+  });
+
   it('reads each pnpm anchor once per guard and rejects backdated edits', async () => {
     const yaml = 'pnpm-workspace.yaml';
     const manifest = 'package.json';

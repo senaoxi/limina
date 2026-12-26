@@ -3,6 +3,7 @@ import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import ts from 'typescript';
+import { canReuseConfigProjection } from '../../checker/project-base';
 import { captureConfigDependencyIdentity } from './identity';
 import {
   type ConfigDependencyIdentity,
@@ -25,6 +26,122 @@ function createParseHost(
       if (content !== undefined) reads.add(normalizeAbsolutePath(fileName));
       return content;
     },
+  };
+}
+
+type ConfigProbe =
+  | { method: 'getCurrentDirectory'; path?: never }
+  | { method: 'readFile' | 'fileExists'; path: string };
+
+interface ConfigRead {
+  probe: ConfigProbe;
+  value: string | boolean | undefined;
+  error?: unknown;
+}
+
+interface ParseTrace {
+  inputs: ConfigRead[];
+  reusable: boolean;
+}
+
+interface CachedCommandLine {
+  inputs: readonly ConfigRead[];
+  parsed: ts.ParsedCommandLine;
+}
+
+const graphParses = new WeakMap<
+  PreparedTsconfigGraph,
+  Map<string, CachedCommandLine>
+>();
+
+function managedParses(
+  graph: PreparedTsconfigGraph,
+): Map<string, CachedCommandLine> | undefined {
+  if (!canReuseConfigProjection(ts)) return undefined;
+  let entries = graphParses.get(graph);
+  if (!entries) {
+    entries = new Map();
+    graphParses.set(graph, entries);
+  }
+  return entries;
+}
+
+function readInput(
+  host: ts.ParseConfigFileHost,
+  probe: ConfigProbe,
+): ConfigRead['value'] {
+  return probe.method === 'getCurrentDirectory'
+    ? host.getCurrentDirectory()
+    : host[probe.method](probe.path);
+}
+
+// Reissue every probe in compiler order, including failed extends lookups.
+// On drift the compiler must see this prefix even if a retry would succeed.
+function hasMatchingInputs(
+  host: ts.ParseConfigFileHost,
+  previous: readonly ConfigRead[],
+  trace: ParseTrace,
+): boolean {
+  for (const input of previous) {
+    let value: ConfigRead['value'];
+    try {
+      value = readInput(host, input.probe);
+    } catch (error) {
+      trace.reusable = false;
+      trace.inputs.push({ ...input, error });
+      return false;
+    }
+    if (value !== input.value) {
+      trace.inputs.push({ probe: input.probe, value });
+      return false;
+    }
+    trace.inputs.push(input);
+  }
+  return true;
+}
+
+function observeHost(
+  host: ts.ParseConfigFileHost,
+  trace: ParseTrace,
+): ts.ParseConfigFileHost {
+  let cursor = 0;
+  function read(probe: ConfigProbe): ConfigRead['value'] {
+    const replayed = trace.inputs[cursor++];
+    if (replayed) {
+      if (
+        replayed.probe.method === probe.method &&
+        replayed.probe.path === probe.path
+      ) {
+        if ('error' in replayed) throw replayed.error;
+        return replayed.value;
+      }
+      trace.reusable = false;
+      trace.inputs.length = cursor - 1;
+    }
+    const value = readInput(host, probe);
+    trace.inputs.push({ probe, value });
+    return value;
+  }
+  return new Proxy(host, {
+    get(target, method) {
+      if (method === 'useCaseSensitiveFileNames') return target[method];
+      if (method === 'getCurrentDirectory') return () => read({ method });
+      if (method === 'readFile' || method === 'fileExists')
+        return (path: string) => read({ method, path });
+      trace.reusable = false;
+      return Reflect.get(target, method);
+    },
+  });
+}
+
+function copyCommandLine(parsed: ts.ParsedCommandLine): ts.ParsedCommandLine {
+  return {
+    errors: [],
+    fileNames: parsed.fileNames.slice(),
+    ...structuredClone({
+      options: parsed.options,
+      projectReferences: parsed.projectReferences,
+    }),
   };
 }
 
@@ -103,22 +220,52 @@ function assertNoParseErrors(options: {
   throwConfigDiagnostics(options.configPath, errors);
 }
 
+function readCommandLine(
+  configPath: string,
+  reads: Set<string>,
+  cache?: Map<string, CachedCommandLine>,
+): ts.ParsedCommandLine {
+  const diagnostics: ts.Diagnostic[] = [];
+  const host = createParseHost(reads, diagnostics);
+  const trace: ParseTrace = { inputs: [], reusable: true };
+  const previous = cache?.get(configPath);
+  const reusable = previous && hasMatchingInputs(host, previous.inputs, trace);
+  if (previous && !reusable) cache?.delete(configPath);
+  const parsed = reusable
+    ? copyCommandLine(previous.parsed)
+    : requireParsedConfig(
+        configPath,
+        ts.getParsedCommandLineOfConfigFile(
+          configPath,
+          {},
+          cache ? observeHost(host, trace) : host,
+        ),
+      );
+  assertNoOutFile(configPath, parsed);
+  assertNoParseErrors({ configPath, diagnostics, parsed });
+  if (cache && !reusable && trace.reusable && parsed.errors.length === 0) {
+    let detached: ts.ParsedCommandLine;
+    try {
+      detached = copyCommandLine(parsed);
+    } catch {
+      return parsed;
+    }
+    cache.set(configPath, { inputs: trace.inputs, parsed: detached });
+  }
+  return parsed;
+}
+
 export function parseConfigWithDependencyProof(
   configPath: string,
   identityCache?: Map<string, ConfigDependencyIdentity>,
+  graph?: PreparedTsconfigGraph,
 ): ParsedConfigProof {
   const reads = new Set<string>();
-  const diagnostics: ts.Diagnostic[] = [];
-  const parsed = requireParsedConfig(
+  const parsed = readCommandLine(
     configPath,
-    ts.getParsedCommandLineOfConfigFile(
-      configPath,
-      {},
-      createParseHost(reads, diagnostics),
-    ),
+    reads,
+    graph?.generatedFiles.has(configPath) ? managedParses(graph) : undefined,
   );
-  assertNoOutFile(configPath, parsed);
-  assertNoParseErrors({ configPath, diagnostics, parsed });
   reads.add(normalizeAbsolutePath(configPath));
   return {
     configDependencies: [...reads].sort(compareCodeUnits).map((filePath) => {
@@ -176,7 +323,7 @@ function addInternalDtsClassifications(
   }
 }
 
-export function collectLeafClassifications(
+function collectLeafClassifications(
   graph: PreparedTsconfigGraph,
 ): Map<string, ManagedLeafClassification> {
   const classifications = new Map<string, ManagedLeafClassification>();
@@ -186,6 +333,7 @@ export function collectLeafClassifications(
 }
 
 interface LeafClosureState {
+  graph: PreparedTsconfigGraph;
   dependencies: Map<string, ConfigDependencyIdentity>;
   identityCache: Map<string, ConfigDependencyIdentity>;
   leafPaths: Set<string>;
@@ -221,7 +369,11 @@ function visitConfig(
 ): void {
   if (state.seen.has(configPath)) return;
   state.seen.add(configPath);
-  const proof = parseConfigWithDependencyProof(configPath, state.identityCache);
+  const proof = parseConfigWithDependencyProof(
+    configPath,
+    state.identityCache,
+    state.graph,
+  );
   addConfigDependencies(state, proof.configDependencies);
   if (classifications.has(configPath)) {
     state.leafPaths.add(configPath);
@@ -231,16 +383,19 @@ function visitConfig(
 }
 
 export function collectTargetLeafConfigs(options: {
-  classifications: ReadonlyMap<string, ManagedLeafClassification>;
+  graph: PreparedTsconfigGraph;
   rootConfigPath: string;
 }): {
+  classifications: ReadonlyMap<string, ManagedLeafClassification>;
   dependencies: ConfigDependencyIdentity[];
   configPaths: string[];
   parsedProofs: Map<string, ParsedConfigProof>;
   references: { from: string; to: string }[];
   leafPaths: string[];
 } {
+  const classifications = collectLeafClassifications(options.graph);
   const state: LeafClosureState = {
+    graph: options.graph,
     dependencies: new Map(),
     identityCache: new Map(),
     leafPaths: new Set(),
@@ -252,10 +407,11 @@ export function collectTargetLeafConfigs(options: {
   while (state.queue.length > 0) {
     const configPath = state.queue.shift();
     if (configPath !== undefined) {
-      visitConfig(configPath, options.classifications, state);
+      visitConfig(configPath, classifications, state);
     }
   }
   return {
+    classifications,
     configPaths: [...state.seen],
     parsedProofs: state.parsedProofs,
     references: state.references,

@@ -387,6 +387,11 @@ export class BatchScheduler {
     }
   }
 
+  refreshConfig(previous: Buffer, current: Buffer): void {
+    if (this.#binding?.configBuffer.equals(previous))
+      this.#binding = { ...this.#binding, configBuffer: current };
+  }
+
   // A standalone preparation can establish the initial subscription too.
   bind(
     request: Pick<PrepareRequest, 'force'>,

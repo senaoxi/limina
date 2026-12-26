@@ -31,7 +31,7 @@ export interface KnipBatchClassification {
   readonly invalidated: readonly string[];
 }
 
-export interface KnipPackageFingerprint {
+interface KnipPackageFingerprint {
   readonly membersDigest: string;
   readonly structureDigest: string;
 }
@@ -276,7 +276,6 @@ export class KnipGovernanceTracker {
     readonly journal: ChangeJournal;
     readonly packageFingerprints: ReadonlyMap<string, KnipPackageFingerprint>;
     readonly pathIndex: WorkspaceRegionPathIndex;
-    readonly rootKnipDigest?: string;
     readonly sourceConfigPaths: Iterable<string>;
   }): void {
     const {
@@ -290,8 +289,7 @@ export class KnipGovernanceTracker {
     } = options;
     const previousStamps = this.#lastSyncedStamps;
     const rootKnipPath = getRootKnipConfigPath(config);
-    const currentRootKnipDigest =
-      options.rootKnipDigest ?? readRootKnipConfigDigest(rootKnipPath);
+    const currentRootKnipDigest = readRootKnipConfigDigest(rootKnipPath);
 
     if (
       isDegraded ||

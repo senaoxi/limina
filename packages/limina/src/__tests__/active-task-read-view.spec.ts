@@ -1,10 +1,13 @@
+import childProcess from 'node:child_process';
 import { mkdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readSourceIssueSnapshot } from '../check-reporting/snapshot';
 import { isRunGraphCheck } from '../commands/graph';
 import { isRunProofCheck } from '../commands/proof';
 import { isRunSourceCheck } from '../commands/source';
+import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { runPipelineWithResult } from '../pipeline/runner';
 import { LiminaPreflightManager } from '../preflight';
 import { createPreflightGenerationController } from './helpers/preflight-generation';
@@ -154,6 +157,68 @@ describe('active governance task reads', () => {
       expect(assertResult).not.toHaveBeenCalled();
     },
   );
+
+  it('shares only package ESM probes during collection and rechecks every importer', async () => {
+    for (const file of ['index.ts', 'other.ts'])
+      await fixture.write(
+        `src/${file}`,
+        "import 'asset/theme.css'; require('asset/theme.css');",
+      );
+    await fixture.write('src/third.ts', "import 'asset/theme.css';");
+    await fixture.write('src/env.d.ts', "declare module '*.css';");
+    await fixture.write(
+      'node_modules/asset/package.json',
+      JSON.stringify({
+        name: 'asset',
+        exports: {
+          './theme.css': {
+            import: './esm.css',
+            require: './cjs.css',
+            default: null,
+          },
+        },
+      }),
+    );
+    const esm = fixture.path('node_modules/asset/esm.css');
+    const cjs = fixture.path('node_modules/asset/cjs.css');
+    writeFileSync(esm, '');
+    writeFileSync(cjs, '');
+    const routes = await preflight.ensureSourceGraphProjectExtensions();
+    const inputs = new EpochInputs();
+    const launch = vi.spyOn(childProcess, 'execFileSync');
+    syncBuiltinESMExports();
+    const nodeOptions = process.env.NODE_OPTIONS;
+    delete process.env.NODE_OPTIONS;
+    try {
+      const { projectFacts } = await inputs.run(() =>
+        preflight.ensureSourceGovernanceFacts(routes),
+      );
+      const targets = Array.from(projectFacts.values()).flatMap(
+        ({ resources }) =>
+          Array.from(resources.values(), (facts) => facts[0]!.physical),
+      );
+      const file = (filePath: string) => ({
+        kind: 'file',
+        authority: 'package-export',
+        filePath,
+      });
+      expect(targets).toEqual([
+        file(esm),
+        file(cjs),
+        file(esm),
+        file(cjs),
+        file(esm),
+      ]);
+      expect(launch).toHaveBeenCalledTimes(3);
+      launch.mockClear();
+      await inputs.assertStable();
+      expect(launch).toHaveBeenCalledTimes(5);
+    } finally {
+      if (nodeOptions !== undefined) process.env.NODE_OPTIONS = nodeOptions;
+      launch.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
 
   it('retains the negative physical resource read through cache publication', async () => {
     await fixture.write('src/index.ts', "import './theme.css';\n");

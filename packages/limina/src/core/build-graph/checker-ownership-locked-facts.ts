@@ -290,11 +290,9 @@ function resumeLockedProjectFacts(
   const handoff = options.verifiedHandoff;
   if (handoff) {
     handoff.vueExecutionInputs?.publish();
-    if (context.vueSemanticIdentity && handoff.vueIdentity) {
-      appendVueExecutionInputs(
-        handoff.vueIdentity,
-        context.vueSemanticIdentity,
-      );
+    const vueSource = handoff.vueIdentity ?? handoff.vueExecutionInputs;
+    if (vueSource && context.vueSemanticIdentity) {
+      appendVueExecutionInputs(vueSource, context.vueSemanticIdentity);
       recordCacheHit(
         'vue-context',
         'invocation-memory',

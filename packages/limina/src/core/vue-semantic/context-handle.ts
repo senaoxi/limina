@@ -39,6 +39,8 @@ import {
   createMeasuredProgram,
   getCachedSemanticSourceFile,
   type ProgramCreationObserver,
+  type VueDirectiveSource,
+  type VueSemanticSource,
 } from './context-lazy-state';
 import { resolveModuleNameLiteralMap } from './context-resolution';
 import { vueProfileConfigPath, vueProjectConfigFiles } from './output-identity';
@@ -168,7 +170,7 @@ export class VueSemanticContext {
 
   #program: ts.Program | undefined;
 
-  readonly #semanticSourceFiles = new Map<string, ts.SourceFile>();
+  readonly #semanticSourceFiles = new Map<string, VueSemanticSource>();
 
   readonly #scriptRegistry: Map<string, VolarSourceScript>;
 
@@ -360,6 +362,18 @@ export class VueSemanticContext {
     );
   }
 
+  #semanticSource(fileName: string, directiveProgram?: ts.Program) {
+    this.assertActive();
+    return getCachedSemanticSourceFile({
+      cache: this.#semanticSourceFiles,
+      directiveProgram,
+      fileName: path.resolve(fileName),
+      host: this.languageServiceHost,
+      identity: this.identity,
+      tsModule: this.tsModule,
+    });
+  }
+
   #createProgram(): ts.Program {
     const observer = currentProfile();
     const scope = this.profileScope(observer);
@@ -437,15 +451,11 @@ export class VueSemanticContext {
   }
 
   getSemanticSourceFile(fileName: string): ts.SourceFile | undefined {
-    this.assertActive();
-    const normalizedFileName = path.resolve(fileName);
-    return getCachedSemanticSourceFile({
-      cache: this.#semanticSourceFiles,
-      fileName: normalizedFileName,
-      host: this.languageServiceHost,
-      identity: this.identity,
-      tsModule: this.tsModule,
-    });
+    return this.#semanticSource(fileName)?.file;
+  }
+
+  getDirectiveSource(fileName: string): VueDirectiveSource | undefined {
+    return this.#semanticSource(fileName, this.#program)?.directives;
   }
 
   assertActive(): void {

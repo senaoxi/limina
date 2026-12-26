@@ -1,4 +1,5 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
+import type { PackageManifest } from '../../actions';
 import type {
   ExtendedPackageScope,
   PackageScopeRegionBoundary,
@@ -20,6 +21,9 @@ interface StampedListing {
 }
 
 export interface DirectoryReplay {
+  readonly nestedManifests?:
+    | Map<string, { text: string; manifest: PackageManifest }>
+    | undefined;
   // Available only to a healthy daemon generation for covered directories.
   readonly coveredDirectory?: (directory: string) => string | undefined;
   readonly previous?: ReadonlyMap<string, StampedListing>;

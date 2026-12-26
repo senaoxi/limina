@@ -92,24 +92,42 @@ function explicitUsageMode(
     ? ts.ModuleKind.CommonJS
     : undefined;
 }
-function template(
+function requestTemplates(
   file: ts.SourceFile,
   filePath: string,
   isExternalModule: boolean,
-  occurrence: ImportRecord,
-  literal: ts.StringLiteralLike | null,
-): DependencyRequestTemplate {
-  const reference = file.typeReferenceDirectives.filter(
-    (item) => item.fileName === occurrence.specifier,
-  )[occurrence.locator.occurrence];
-  return {
-    occurrence,
-    explicitMode: reference?.resolutionMode ?? explicitUsageMode(literal),
-    ...requestEligibility(file, occurrence, ts, {
-      externalModule: isExternalModule,
-      filePath,
-    }),
-  };
+): DependencyRequestTemplate[] {
+  const records = collectTypeScriptSourceFileImports({
+    filePath,
+    sourceFile: file,
+  });
+  const literals = findImportRecordLiterals({
+    records,
+    sourceFile: file,
+    tsModule: ts,
+  });
+  const references =
+    file.typeReferenceDirectives.length === 0
+      ? undefined
+      : Map.groupBy(
+          file.typeReferenceDirectives,
+          (reference) => reference.fileName,
+        );
+  return records.map((occurrence) => {
+    const literal = literals.get(occurrence) ?? null;
+    const reference = references?.get(occurrence.specifier)?.[
+      occurrence.locator.occurrence
+    ];
+    return {
+      occurrence,
+      explicitMode: reference?.resolutionMode ?? explicitUsageMode(literal),
+      ...requestEligibility(file, occurrence, ts, {
+        externalModule: isExternalModule,
+        filePath,
+        literal,
+      }),
+    };
+  });
 }
 
 function isExternalModuleIndicatorStatement(node: ts.Statement): boolean {
@@ -186,24 +204,7 @@ function extractFactsFromNormalizedSourceFile(
   scriptKind: ts.ScriptKind,
 ): FileDependencyFacts {
   const isExternalModule = isNeutralExternalModule(file);
-  const records = collectTypeScriptSourceFileImports({
-    filePath,
-    sourceFile: file,
-  });
-  const literals = findImportRecordLiterals({
-    records,
-    sourceFile: file,
-    tsModule: ts,
-  });
-  const requests = records.map((record) =>
-    template(
-      file,
-      filePath,
-      isExternalModule,
-      record,
-      literals.get(record) ?? null,
-    ),
-  );
+  const requests = requestTemplates(file, filePath, isExternalModule);
   requests.push(
     ...potentialAugmentations(file, ts, filePath).map((occurrence) => ({
       occurrence,

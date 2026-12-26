@@ -33,6 +33,7 @@ import {
   type AnalysisBlockReference,
   type AnalysisSnapshotIndex,
   captureProjectBlocks,
+  type EncodedBlock,
 } from '../core/analysis-cache/snapshot-shards';
 import {
   assertArtifactPathLexicallyContained,
@@ -301,6 +302,7 @@ export class AnalysisCacheBlocks {
     snapshot: SnapshotPublication,
     staged?: ResidentPublication,
     verified?: WeakMap<AnalysisBlockReference, string>,
+    remembered?: readonly EncodedBlock[],
   ): {
     index: AnalysisSnapshotIndex;
     blocks: Map<string, Buffer>;
@@ -308,14 +310,27 @@ export class AnalysisCacheBlocks {
     const header = structuredClone(snapshot.header);
     const configModules = structuredClone(snapshot.configModules);
     const pendingBlocks = new Map<string, Buffer>();
-    const blocks = captureProjectBlocks(snapshot, (block, rows) => {
-      const { reference, bytes } = block;
-      if (rows) staged?.capture(block, rows);
-      if (!this.#hasContent(reference, verified)) {
-        pendingBlocks.set(reference.digest, Buffer.from(bytes));
-      }
-      return reference;
-    });
+    const blocks = captureProjectBlocks(
+      snapshot,
+      (block, rows) => {
+        const { reference, bytes } = block;
+        if (rows) staged?.capture(block, rows);
+        if (!this.#hasContent(reference, verified)) {
+          pendingBlocks.set(reference.digest, Buffer.from(bytes));
+        }
+        return reference;
+      },
+      remembered,
+    );
+    if (remembered)
+      currentProfile()?.metric(
+        'daemon.consumer.publication.reused-blocks',
+        ['invocation'],
+        'items',
+        blocks.filter(
+          (reference, index) => reference === remembered[index]?.reference,
+        ).length,
+      );
     return {
       index: {
         header,

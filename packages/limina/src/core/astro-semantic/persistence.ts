@@ -13,6 +13,7 @@ import {
   type EpochInputReplay,
   EpochInputs,
 } from '../analysis-cache/epoch-inputs';
+import { previousAstroToolInputs } from '../analysis-cache/framework-execution-inputs';
 import {
   type FrameworkTools,
   observeFrameworkTools,
@@ -239,6 +240,7 @@ export function tryRestorePersistedAstroProject(options: {
 function resolveAstroToolsMemo(
   packageRootDirectory: string,
   memo: Map<string, AstroToolsMemoEntry | null>,
+  epoch: EpochInputs,
 ): AstroToolsMemoEntry | undefined {
   const root = normalizeAbsolutePath(packageRootDirectory);
   const existing = memo.get(root);
@@ -254,7 +256,9 @@ function resolveAstroToolsMemo(
   }
   const reads = new EpochInputs();
   try {
-    reads.run(() => observeFrameworkTools(tools));
+    reads.run(() =>
+      observeFrameworkTools(tools, previousAstroToolInputs(epoch, root, tools)),
+    );
   } catch {
     memo.set(root, null);
     return undefined;
@@ -371,7 +375,11 @@ export function capturePersistedAstroProject(options: {
   const snapshot = cache.getProjectSnapshot(project.seed.id);
   const payload = buildPersistedPayload(snapshot);
   if (payload === undefined) return undefined;
-  const tools = resolveAstroToolsMemo(project.seed.packageRootDir, toolsMemo);
+  const tools = resolveAstroToolsMemo(
+    project.seed.packageRootDir,
+    toolsMemo,
+    analysisCache.epoch,
+  );
   if (tools === undefined) return undefined;
   const combined = new EpochInputs(analysisCache.inputs);
   const seen = new Set<EpochInputs>();

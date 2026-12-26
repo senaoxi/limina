@@ -95,25 +95,36 @@ function normalizeRule(options: {
   });
 }
 
-export function normalizeGraphRules(options: {
+interface GraphRuleOptions {
   config: ResolvedLiminaConfig;
   denyReferencesOnly?: boolean;
   findings: GraphFinding[];
-  packages: WorkspacePackage[];
-  projectPathAliases?: ReadonlyMap<string, string | readonly string[]>;
-  projectPaths: string[];
   selectedSourceConfigPaths?: ReadonlySet<string>;
-  solutionConfigPaths?: ReadonlySet<string>;
-  sourceConfigPaths?: Iterable<string>;
   warnOnUnmatched?: boolean;
-}): NormalizedGraphRules {
-  const { allowRawProjectPaths, universe } = buildSourceConfigUniverse({
-    config: options.config,
-    projectPathAliases: options.projectPathAliases,
-    projectPaths: options.projectPaths,
-    solutionConfigPaths: options.solutionConfigPaths,
-    sourceConfigPaths: options.sourceConfigPaths,
-  });
+}
+
+export function normalizeGraphRules(
+  options: GraphRuleOptions & {
+    packages: WorkspacePackage[];
+    projectPathAliases?: ReadonlyMap<string, string | readonly string[]>;
+    projectPaths: string[];
+    solutionConfigPaths?: ReadonlySet<string>;
+    sourceConfigPaths?: Iterable<string>;
+  },
+): NormalizedGraphRules {
+  return normalizeGraphRulesInScope(
+    options,
+    buildSourceConfigUniverse(options),
+  );
+}
+
+export function normalizeGraphRulesInScope(
+  options: GraphRuleOptions,
+  {
+    allowRawProjectPaths,
+    universe,
+  }: ReturnType<typeof buildSourceConfigUniverse>,
+): NormalizedGraphRules {
   const state: NormalizationState = {
     allowRawProjectPaths,
     config: options.config,

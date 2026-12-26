@@ -25,6 +25,7 @@ import type { NativeReferenceObservation } from './reference-redirect';
 
 interface ObligationInput {
   sourceLoadGap?: string;
+  premises?: ModuleProjection['premises'];
   compiler: typeof ts;
   context: NativeEvidenceContext;
   frontier: NativeProgramFrontier;
@@ -58,7 +59,8 @@ export function createNativeModuleObligation(
     requestId: observation.requestId,
     options: program.getCompilerOptions(),
     premises: {
-      ...observeModulePremises(observation, program, compiler),
+      ...(input.premises ??
+        observeModulePremises(observation, program, compiler)),
       sourceLoadGap: input.sourceLoadGap,
     },
     target,

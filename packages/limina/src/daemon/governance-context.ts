@@ -16,11 +16,19 @@ export interface GovernanceProject extends ProjectBoundary {
 }
 
 interface SnapshotContext {
+  readonly workspace: string;
   readonly shared: string;
   readonly projects?: ReadonlyMap<string, string>;
 }
 
 const contexts = new WeakMap<ComputedSnapshot, SnapshotContext>();
+
+export function snapshotWorkspaceDigest(snapshot: ComputedSnapshot): string {
+  const context = contexts.get(snapshot);
+  return context && snapshot.workspaceContext.extendedPackageScopes.length === 0
+    ? context.workspace
+    : computeWorkspaceDigest(snapshot);
+}
 
 function snapshotContext(snapshot: ComputedSnapshot): SnapshotContext {
   const { graph, capabilities } = snapshot;
@@ -28,6 +36,7 @@ function snapshotContext(snapshot: ComputedSnapshot): SnapshotContext {
   const { sourceConfigCoverage: coverage, dependencyEdges } = graph;
   const workspace = computeWorkspaceDigest(snapshot);
   const fallback = () => ({
+    workspace,
     shared: hashGovernanceInput([
       workspace,
       topology,
@@ -99,6 +108,7 @@ function snapshotContext(snapshot: ComputedSnapshot): SnapshotContext {
   const { scopeFingerprint, selectionEvidenceId, sourceConfigIds } =
     coverage.universe;
   return {
+    workspace,
     shared: hashGovernanceInput([
       workspace,
       capabilities,
@@ -124,11 +134,16 @@ export class GovernanceContext {
   constructor(
     snapshot: ComputedSnapshot,
     projects: readonly GovernanceProject[],
+    isBackground: boolean,
     graph?: GraphFactContext,
   ) {
     this.#graph = graph;
     const context = contexts.get(snapshot) ?? snapshotContext(snapshot);
-    contexts.set(snapshot, context);
+    if (
+      !isBackground ||
+      snapshot.workspaceContext.extendedPackageScopes.length === 0
+    )
+      contexts.set(snapshot, context);
     const owners = new Set(
       projects.map(({ project }) => project.resolverConfigPath),
     );

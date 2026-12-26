@@ -393,8 +393,7 @@ export function createWorkspaceValidationTask(options: {
           try {
             const entries = await resolveOwnershipEntries({
               config: options.config,
-              packageRootForPath: (configPath) =>
-                pathIndex.findPackageForPath(configPath)?.directory,
+              activatedRegions: pathIndex,
               sourceConfigPaths,
             });
             entryConfigPaths = entries.activeEntryPaths;

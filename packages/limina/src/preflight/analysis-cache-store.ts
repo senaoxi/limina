@@ -35,6 +35,7 @@ import {
   captureProjectScopes,
   captureSourceUpdate,
   checkBlockDigest,
+  type EncodedBlock,
 } from '../core/analysis-cache/snapshot-shards';
 import {
   assertArtifactPathOperationSafe,
@@ -70,6 +71,7 @@ type SnapshotSource =
   | ({ kind: 'session' } & MemoryCandidate);
 
 interface MemoryCandidate {
+  readonly batchToken?: symbol;
   parent: string | undefined;
   baseBlocks: readonly AnalysisBlockReference[];
   references: readonly AnalysisBlockReference[];
@@ -136,6 +138,7 @@ export class AnalysisCacheStore {
   #baseBlocks: readonly AnalysisBlockReference[] | undefined;
   #storedRevision: string | undefined;
   #selectedRevision: string | undefined;
+  readonly #batchTokens = new WeakMap<NativeAnalysisCache, symbol>();
   // Only the exact reference objects from a complete, verified parent can
   // reuse an identity. No stamp is serialized or shared with a writer.
   readonly #parentStamps = new WeakMap<AnalysisBlockReference, string>();
@@ -723,7 +726,69 @@ export class AnalysisCacheStore {
     };
   }
 
-  async remember(cache: NativeAnalysisCache): Promise<void> {
+  #rememberedBlocks(
+    cache: NativeAnalysisCache,
+    snapshot: SnapshotPublication,
+    token: symbol,
+  ): EncodedBlock[] | undefined {
+    if (
+      this.#batchTokens.get(cache) !== token ||
+      this.#baseline.kind !== 'absent' ||
+      !this.#selectedRevision ||
+      cache.previous ||
+      !cache.configModules.complete ||
+      cache.inputs.changedPaths.size > 0 ||
+      cache.inputs.toolchainChanged ||
+      requestSignal()?.aborted
+    )
+      return undefined;
+    this.#batchTokens.delete(cache);
+    const candidate = residentAnalysis()?.borrow<MemoryCandidate>(
+      this.#candidateKey(),
+      (entry) => entry.batchToken === token,
+    );
+    if (
+      !candidate ||
+      candidate.parent !== undefined ||
+      candidate.baseBlocks.length > 0
+    )
+      return undefined;
+    const { references, blocks, index } = candidate;
+    const scopes = new Set(references.map(({ scope }) => scope));
+    scopes.delete(null);
+    if (
+      scopes.size !== snapshot.projectScopes.length ||
+      snapshot.projectScopes.some((scope) => !scopes.has(scope))
+    )
+      return undefined;
+    const expected = JSON.stringify({
+      header: {
+        ...snapshot.header,
+        revision: this.#selectedRevision,
+        baselineTime: undefined,
+      },
+      configModules: snapshot.configModules,
+      storage: { version: ANALYSIS_STORAGE, blocks: references },
+    });
+    if (!index.equals(Buffer.from(expected))) return undefined;
+    const encoded: EncodedBlock[] = [];
+    try {
+      for (const reference of references) {
+        const bytes = blocks.get(reference.digest);
+        if (!bytes) return undefined;
+        checkBlockDigest(reference, bytes);
+        encoded.push({ reference: { ...reference }, bytes });
+      }
+    } catch {
+      return undefined;
+    }
+    return encoded;
+  }
+
+  async remember(
+    cache: NativeAnalysisCache,
+    firstBatch?: symbol,
+  ): Promise<void> {
     const resident = residentAnalysis();
     const base = this.#baseline;
     if (
@@ -785,6 +850,16 @@ export class AnalysisCacheStore {
         }),
       );
       const candidate: MemoryCandidate = {
+        batchToken:
+          firstBatch &&
+          batch &&
+          !previous &&
+          base.kind === 'absent' &&
+          !cache.previous &&
+          baseBlocks.length === 0 &&
+          cache.allowResidentReuse
+            ? firstBatch
+            : undefined,
         parent: base.kind === 'present' ? base.revision : undefined,
         baseBlocks,
         references: blocks,
@@ -797,6 +872,8 @@ export class AnalysisCacheStore {
         this.#selectedRevision = snapshot.header.revision;
         for (const release of reservations) release();
         this.#retainCandidate(candidate, written);
+        if (candidate.batchToken)
+          this.#batchTokens.set(cache, candidate.batchToken);
       }
     } catch {
       // A non-publishable read-only projection cannot fail a completed analysis.
@@ -804,6 +881,13 @@ export class AnalysisCacheStore {
       for (const release of reservations) release();
       staged?.close();
     }
+  }
+
+  get publishedBaselineRevision(): string | undefined {
+    return this.#storedRevision !== undefined &&
+      this.#baseline.kind === 'present'
+      ? this.#baseline.revision
+      : undefined;
   }
 
   canReuseUnanalyzedBaseline(): boolean {
@@ -969,6 +1053,7 @@ export class AnalysisCacheStore {
 
   stageDetachedPublication(
     cache: NativeAnalysisCache,
+    firstBatch?: symbol,
   ): StagedDetachedPublication {
     const candidateKey = this.#candidateKey();
     const blocker = this.#publicationBlocker(cache);
@@ -1000,6 +1085,7 @@ export class AnalysisCacheStore {
         snapshot,
         staged,
         this.#parentStamps,
+        firstBatch && this.#rememberedBlocks(cache, snapshot, firstBatch),
       );
       return {
         candidateKey,
