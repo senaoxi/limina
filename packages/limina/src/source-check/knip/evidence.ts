@@ -20,13 +20,18 @@ import { AnalysisInputDriftError } from '../../core/analysis-cache/contracts';
 import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-context';
 import { hashGovernanceInput } from '../../governance/digests';
 import type { KnipPackagePlan } from './analysis-plan';
+import { assertKnipCacheDependencyFile } from './cache-dependencies';
 import { resolveKnipCliPath } from './cli';
-import { collectPackageManifestEntryTargets } from './manifest-entries';
+import {
+  collectPackageManifestEntryTargets,
+  normalizeManifestTargetPath,
+} from './manifest-entries';
 import { type KnipMemberEvidence, knipPackageVersion } from './member-evidence';
 import { getRootKnipConfigPath, readRootKnipConfigDigest } from './root-config';
 import type { OwnerSourceModuleSet } from './unused/types';
 
 interface KnipEvidenceContext {
+  cacheDependencies: ReadonlySet<string>;
   config: ResolvedLiminaConfig;
   workspaceContext: ValidatedWorkspaceContext;
   ownerModuleSets: OwnerSourceModuleSet[];
@@ -58,9 +63,11 @@ class KnipObservation {
     return info;
   }
 
-  content(files: Iterable<string>) {
-    return sorted([...files]).map((file) => {
+  content(files: Iterable<string>, kind?: 'cache-dependency') {
+    return sorted(files).map((file) => {
       const info = this.observe(file);
+      if (kind === 'cache-dependency')
+        assertKnipCacheDependencyFile(file, info);
       if (!info) return [file, null];
       return info.isFile()
         ? [file, realpathSync.native(file), stampedDigestFile(file).hash]
@@ -166,16 +173,15 @@ function dynamicInputs(manifest: PackageManifest, files: string[]) {
   // Executable plugin configs can read arbitrary files and environment values.
   const scripts = Object.values(manifest.scripts ?? {});
   return (
-    files.some((file) =>
-      /(?:^|\/)(?:[^/]+\.config\.[cm]?[jt]s|\.env(?:\..*)?)$/u.test(file),
-    ) || scripts.some((command) => /(?:^|\s)\.\.\//u.test(command))
+    files.some((file) => /\.config\.[cm]?[jt]s$/u.test(file)) ||
+    scripts.some((command) => /(?:^|\s)\.\.\//u.test(command))
   );
 }
 
 // Do not turn every file found by Proof into an input to Knip. A default
 // project is the exact set of governed implementations. When an unowned TS
 // file cannot be reached by a script, plugin, entry or source request it is
-// irrelevant. Unknown entry mechanisms keep the complete package inventory.
+// irrelevant. Unknown entry mechanisms keep the full source inventory.
 function extraFiles(
   directory: string,
   files: string[],
@@ -243,11 +249,6 @@ function extraFiles(
   for (const file of files) {
     if (candidates.has(file)) continue;
     if (/\.[cm]?[jt]sx?$|\.vue$|\.svelte$|\.astro$/u.test(file)) return files;
-    if (!/\.html?$/iu.test(file)) continue;
-    const page = readFileSync(file, 'utf8');
-    if (/\bimport\b/u.test(page)) return files;
-    for (const candidate of candidates)
-      if (page.includes(path.parse(candidate).name)) return files;
   }
   return files.filter((file) => !candidates.has(file));
 }
@@ -307,19 +308,28 @@ function packageInputs(
       throw error;
     }
   };
-  // Include non-TS entry candidates (e.g. Vite HTML) and track the set itself.
-  // The root Knip file and Limina policy are compared by effective fields.
-  const files = globSync('**/*', {
-    cwd: directory,
-    absolute: true,
-    onlyFiles: true,
-    dot: true,
-    followSymbolicLinks: false,
-    // fdir always requests UTF-8 Dirents. The adapter type exposes all
-    // Node overloads, including Buffer names that this walk never requests.
-    fs: { readdirSync: entries as unknown as typeof readdirSync },
-    ignore,
-  })
+  // Keep the automatic inventory narrow. An arbitrary resource under the
+  // root would otherwise change the shared digest for every package.
+  const files = globSync(
+    [
+      '**/*.{ts,tsx,cts,mts,js,jsx,cjs,mjs,vue,svelte,astro}',
+      '**/package.json',
+      '**/tsconfig.json',
+      '**/tsconfig.*.json',
+    ],
+    {
+      cwd: directory,
+      absolute: true,
+      onlyFiles: true,
+      caseSensitiveMatch: false,
+      dot: true,
+      followSymbolicLinks: false,
+      // fdir always requests UTF-8 Dirents. The adapter type exposes all
+      // Node overloads, including Buffer names that this walk never requests.
+      fs: { readdirSync: entries as unknown as typeof readdirSync },
+      ignore,
+    },
+  )
     .map(normalizeAbsolutePath)
     .filter(
       (file) =>
@@ -341,6 +351,11 @@ function packageInputs(
     files.length,
   );
   const manifest = package_?.manifest ?? {};
+  const entriesFromManifest = collectPackageManifestEntryTargets(manifest)
+    .map(normalizeManifestTargetPath)
+    .filter((target) => target !== null)
+    .map((target) => normalizeAbsolutePath(path.join(directory, target)))
+    .filter((file) => !members.has(file));
   const tracked = [...files, ...members].filter(
     (file) => file !== context.config.configPath,
   );
@@ -348,7 +363,10 @@ function packageInputs(
   const digest = hashGovernanceInput([
     package_?.name,
     manifest,
-    observation.content(extraFiles(directory, files, members, manifest, plan)),
+    observation.content([
+      ...extraFiles(directory, files, members, manifest, plan),
+      ...entriesFromManifest,
+    ]),
     package_ &&
       dependencyInputs(package_, index.internal, context, observation),
   ]);
@@ -407,6 +425,13 @@ export function captureKnipEvidence(
     (set) => set.owner.directory === root,
   );
   const rootMembers = knipPackageVersion(root, rootSets, context.evidence);
+  // A file can have several consumers, including the root. Observe it once
+  // per snapshot and keep this extra evidence out of the shared root inputs.
+  const cacheDependencies = new Map(
+    observation
+      .content(context.cacheDependencies, 'cache-dependency')
+      .map((row) => [row[0], row]),
+  );
   const identities = new Map(
     context.workspaceContext.packageIdentities.map((item) => [
       item.package.name,
@@ -455,6 +480,8 @@ export function captureKnipEvidence(
       local.digest,
       rootInputs.digest,
       rootMembers,
+      ...(item.cacheDependencies?.map((file) => cacheDependencies.get(file)) ??
+        []),
     ]);
     result.set(target, { plan, version, digest, reusable: isReusable });
   }

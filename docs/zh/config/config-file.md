@@ -166,6 +166,8 @@ pnpm exec limina check --force
 
 如果配置通过 Node 模块系统之外的方式读取本地文件，并且文件内容会影响配置或检查结果，请在 `cache.dependencies` 中声明它。
 
+`cache.dependencies` 作用于整份配置。若文件只影响特定包的 Knip 结果，请[按包声明 Knip 缓存依赖](./source-checks.md#knip-dependencies)，路径相对于各自的包目录。
+
 例如，在 Limina 配置文件旁创建 `rules.json`：
 
 ```json

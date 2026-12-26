@@ -14,6 +14,7 @@ import {
 } from './invocation-data';
 import type { ResolvedLiminaConfig } from './root-types';
 import { isSourceKnipEnabled } from './runtime';
+import type { SourceKnipCheckConfig } from './source-types';
 
 interface Transfer {
   data: ResolvedLiminaConfig;
@@ -27,6 +28,27 @@ export interface TransferConfigOptions {
   readonly configHash?: string;
   readonly configModules?: ConfigModuleSnapshot;
   readonly effectiveVersion?: string;
+}
+
+function daemonKnipConfig(
+  config: ResolvedLiminaConfig,
+): boolean | SourceKnipCheckConfig {
+  const knip = config.source?.knip;
+  if (typeof knip !== 'object') return isSourceKnipEnabled(config);
+  const dependencies = knip.root?.dependencies;
+  const root = dependencies?.length ? { root: { dependencies } } : undefined;
+  const workspaces = new Map<string, { dependencies: string[] }>();
+  const entries = Object.entries(knip.workspaces ?? {});
+  for (const [key, owner] of entries) {
+    // Owner selection trims package names and the last declaration wins.
+    const name = key.trim();
+    if (owner.dependencies?.length)
+      workspaces.set(name, { dependencies: owner.dependencies });
+    else workspaces.delete(name);
+  }
+  return workspaces.size > 0
+    ? { ...root, workspaces: Object.fromEntries(workspaces) }
+    : (root ?? true);
 }
 
 /**
@@ -47,7 +69,7 @@ export function extractDaemonConfigSlice(
   if (config.cache === false) slice.cache = false;
   if (config.package !== undefined) slice.package = config.package;
   if (config.source !== undefined) {
-    slice.source = { knip: isSourceKnipEnabled(config) };
+    slice.source = { knip: daemonKnipConfig(config) };
   }
   return slice;
 }

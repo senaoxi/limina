@@ -1,12 +1,16 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { formatConfigFileStamp } from '#utils/config-file-stamp';
+import { digestFile } from '#utils/file-digest';
 import {
   isInsideNodeModules,
   isPathInsideDirectory,
   normalizeAbsolutePath,
 } from '#utils/path';
+import { realpathSync, statSync } from 'node:fs';
 import path from 'pathe';
 import type { WorkspaceRegionPathIndex } from '../core/workspace/validated-context';
 import type { SelectedKnipTarget } from '../source-check/knip/analysis-plan';
+import { assertKnipCacheDependencyFile } from '../source-check/knip/cache-dependencies';
 import {
   getRootKnipConfigPath,
   readRootKnipConfigDigest,
@@ -40,6 +44,30 @@ export interface KnipGovernanceReport {
   }[];
 }
 
+// These files need no Source role or watcher coverage. Observe only exact
+// declarations, including absent files and inputs outside the workspace.
+function dependencyStamp(file: string): string {
+  const stat = statSync(file, { bigint: true, throwIfNoEntry: false });
+  if (stat === undefined) return 'missing';
+  assertKnipCacheDependencyFile(file, stat);
+  const identity = formatConfigFileStamp(stat) ?? digestFile(file).hash;
+  return `${identity}\0${realpathSync.native(file)}`;
+}
+
+export function changedKnipDependency(
+  stamps: ReadonlyMap<string, string>,
+): string | undefined {
+  for (const [file, stamp] of stamps) {
+    try {
+      if (dependencyStamp(file) !== stamp) return file;
+    } catch {
+      // An input that became unreadable cannot approve a previously read result.
+      return file;
+    }
+  }
+  return undefined;
+}
+
 function isIgnoredKnipPath(filePath: string): boolean {
   if (isInsideNodeModules(filePath)) return true;
   const segments = filePath.split('/');
@@ -70,6 +98,7 @@ function collectChangedStampedFiles(
 
 export class KnipGovernanceTracker {
   #rootKnipDigest: string | undefined;
+  #dependencyStamps: ReadonlyMap<string, string> | undefined;
   #journalVersion = 0;
   #lastSyncedStamps: ReadonlyMap<string, string> | undefined;
   readonly #packages = new Map<string, KnipPackageGovernanceRecord>();
@@ -155,6 +184,7 @@ export class KnipGovernanceTracker {
 
   resetAll(journalVersion?: number): void {
     this.#packages.clear();
+    this.#dependencyStamps = undefined;
     this.#configOwners.clear();
     this.#rootKnipDigest = undefined;
     this.#lastSyncedStamps = undefined;
@@ -351,17 +381,32 @@ export class KnipGovernanceTracker {
     readonly canCache: boolean;
     readonly targets: readonly SelectedKnipTarget[];
   }): {
+    readonly dependencyStamps: ReadonlyMap<string, string>;
     readonly pendingPackages: PendingKnipWorkspacePackage[];
     readonly reusedChecks: number;
     readonly reusedPackages: number;
     readonly totalTargets: number;
   } {
+    const dependencyStamps = new Map<string, string>();
     const pendingPackages: PendingKnipWorkspacePackage[] = [];
     let reusedChecks = 0;
     let reusedPackages = 0;
 
     for (const target of options.targets) {
       const packageDirectory = normalizeAbsolutePath(target.directory);
+      // Resolve fan-out in the existing target walk. A shared file costs one
+      // observation and affects only the packages that declared it.
+      if (target.cacheDependencies) {
+        for (const file of target.cacheDependencies) {
+          let stamp = dependencyStamps.get(file);
+          if (stamp === undefined) {
+            stamp = dependencyStamp(file);
+            dependencyStamps.set(file, stamp);
+          }
+          if (this.#dependencyStamps?.get(file) !== stamp)
+            this.invalidatePackage(packageDirectory, { clearCache: true });
+        }
+      }
       const record = this.#packages.get(packageDirectory);
       if (options.canCache && record?.completed) {
         reusedPackages++;
@@ -375,7 +420,9 @@ export class KnipGovernanceTracker {
       }
     }
 
+    this.#dependencyStamps = dependencyStamps;
     return {
+      dependencyStamps,
       pendingPackages,
       reusedChecks,
       reusedPackages,

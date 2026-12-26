@@ -3,6 +3,7 @@ import {
   addConfigIssue,
   addUnknownFieldIssues,
   type ConfigValidationContext,
+  exactFileDependenciesSchema,
   isPlainConfigRecord,
   validateGovernanceShape,
 } from './shared';
@@ -17,6 +18,7 @@ const entryShape = z.strictObject({
 const dependencyShape = z.strictObject({ dep: z.string(), reason: z.string() });
 const fileShape = z.strictObject({ file: z.string(), reason: z.string() });
 const workspaceShape = z.strictObject({
+  dependencies: exactFileDependenciesSchema('Knip dependencies').optional(),
   entry: z.array(entryShape).optional(),
   ignoreDependencies: z.array(dependencyShape).optional(),
   ignoreFiles: z.array(fileShape).optional(),

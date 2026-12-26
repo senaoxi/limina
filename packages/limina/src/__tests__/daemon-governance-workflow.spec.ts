@@ -58,7 +58,11 @@ import { runDefaultCheckWithResult } from '../pipeline/runner';
 import { LiminaPreflightManager } from '../preflight';
 import { publishDetachedAnalysisCache } from '../preflight/analysis-cache-store';
 import { computeDaemonConfigHash } from '../preflight/config-observation';
-import { withDaemonSession } from '../preflight/daemon-bridge';
+import {
+  beginDaemonFinish,
+  DaemonComputeDisconnectedError,
+  withDaemonSession,
+} from '../preflight/daemon-bridge';
 import { materializeProducerDeclarationMirrors } from '../preflight/materialization';
 import { proofPolicy } from '../proof/plan';
 import { isRunProofCheckImpl } from '../proof/runner';
@@ -228,6 +232,63 @@ function publishCommand(service: DaemonComputeService): void {
 
 describe('daemon governance workflow', () => {
   describe('configHash gate and slim transfer', () => {
+    it('transfers only Knip file declarations and keeps file edits out of configHash', async () => {
+      const workspace = createWorkspace({
+        'package.json': JSON.stringify({ name: 'root', private: true }),
+        'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+        'packages/app/package.json': JSON.stringify({ name: '@example/app' }),
+        'packages/other/package.json': JSON.stringify({ name: 'other' }),
+        'index.html': 'initial',
+        'limina.config.mjs': `export default {
+  source: {
+    runtimeModules: ['runtime-only'],
+    knip: {
+      root: { dependencies: ['index.html'], ignoreFiles: [] },
+      workspaces: {
+        ' @example/app ': { dependencies: ['../shared.json'], entry: [] },
+        other: { ignoreDependencies: [] },
+      },
+    },
+  },
+};`,
+      });
+      const initial = await captureCliTransfer(workspace.root);
+      expect(initial.qualified).toBe(true);
+      expect(receiveConfig(initial.payload).source).toEqual({
+        knip: {
+          root: { dependencies: ['index.html'] },
+          workspaces: { '@example/app': { dependencies: ['../shared.json'] } },
+        },
+      });
+      workspace.write('index.html', 'changed');
+      workspace.write('packages/shared.json', '{}');
+      expect((await captureCliTransfer(workspace.root)).configHash).toBe(
+        initial.configHash,
+      );
+    });
+
+    it('keeps the boolean Knip slice when the final owner declarations have no file inputs', () => {
+      const workspace = createWorkspace({
+        'package.json': JSON.stringify({ name: 'root', private: true }),
+        'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+        'packages/app/package.json': JSON.stringify({ name: 'app' }),
+      });
+      const config = makeConfig(workspace.root, {
+        source: {
+          knip: {
+            root: { dependencies: [], entry: [] },
+            workspaces: {
+              app: { dependencies: ['old.html'] },
+              ' app ': { ignoreDependencies: [] },
+            },
+          },
+        },
+      });
+      expect(receiveConfig(transferConfig(config)!).source).toEqual({
+        knip: true,
+      });
+    });
+
     it('strips client-only fields, ignores concurrency, tolerates plugin functions, and rejects opaque values outside plugins', () => {
       const workspace = createWorkspace({
         'package.json': JSON.stringify({ name: 'root', private: true }),
@@ -1033,13 +1094,12 @@ export default {
         'a/index.ts': 'export const a = 1;\n',
         'b/index.ts': 'export const b = 2;\n',
       });
-      const config = transferConfig(
-        makeConfig(workspace.root, {
-          cache: undefined,
-          regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
-          ...overrides,
-        }),
-      )!;
+      const activeConfig = makeConfig(workspace.root, {
+        cache: undefined,
+        regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+        ...overrides,
+      });
+      const config = transferConfig(activeConfig)!;
       const { service, session } = startService(workspace.root);
       const signal = new AbortController().signal;
       await service.bindWorkspace(
@@ -1052,7 +1112,15 @@ export default {
         subtaskId: 'graph:project-references',
         taskId: 'graph:check',
       } as const;
-      return { config, request, service, session, signal, workspace };
+      return {
+        activeConfig,
+        config,
+        request,
+        service,
+        session,
+        signal,
+        workspace,
+      };
     }
 
     it('updates resident Proof coverage when a solution stops reaching an auto-excluded output producer', async () => {
@@ -1097,6 +1165,38 @@ export default {
       expect(await coverage('restored')).toMatchObject(covered);
     });
 
+    async function readKnipPackages(
+      service: DaemonComputeService,
+      signal: AbortSignal,
+      checkId: string,
+    ) {
+      const { payload: manifest } = await service.readGovernanceData(
+        { checkId, kind: 'source-projects-manifest', cache: true },
+        signal,
+      );
+      if (!('projects' in manifest))
+        throw new Error('Missing Source directory.');
+      const { graphVersion } = manifest;
+      const { payload } = await service.readGovernanceData(
+        { checkId, kind: 'source-knip-packages', graphVersion, cache: true },
+        signal,
+      );
+      if (!('pendingPackages' in payload))
+        throw new Error('Missing Knip package selection.');
+      const report = {
+        checkId,
+        graphVersion,
+        completed: payload.pendingPackages.map(({ packageDirectory }) => ({
+          checks: 1,
+          packageDirectory,
+        })),
+        cacheRefreshed: payload.pendingPackages.map(
+          (item) => item.packageDirectory,
+        ),
+      };
+      return { graphVersion, payload, report };
+    }
+
     it('rejects conflicting output ownership before dropping a member from a warm Knip plan', async () => {
       const { service, session, signal, workspace } = await graphPair({
         source: { knip: true },
@@ -1113,30 +1213,18 @@ export default {
       );
       const queryKnip = async (checkId: string, shouldComplete = true) => {
         service.admitCommand(vi.fn());
-        const { payload: manifest } = await service.readGovernanceData(
-          { checkId, kind: 'source-projects-manifest', cache: true },
+        const { graphVersion, payload, report } = await readKnipPackages(
+          service,
           signal,
+          checkId,
         );
-        if (!('projects' in manifest))
-          throw new Error('Missing Source directory.');
-        const { payload } = await service.readGovernanceData(
-          {
-            checkId,
-            kind: 'source-knip-packages',
-            graphVersion: manifest.graphVersion,
-            cache: true,
-          },
-          signal,
-        );
-        if (!('pendingPackages' in payload))
-          throw new Error('Missing Knip package selection.');
         const modules = [];
         for (const pending of payload.pendingPackages) {
           const { payload: filesPayload } = await service.readGovernanceData(
             {
               checkId,
               kind: 'source-knip-package-files',
-              graphVersion: manifest.graphVersion,
+              graphVersion,
               packageDirectory: pending.packageDirectory,
             },
             signal,
@@ -1148,19 +1236,7 @@ export default {
           }
         }
         if (shouldComplete && payload.pendingPackages.length > 0) {
-          expect(
-            service.reportKnipPackages({
-              checkId,
-              graphVersion: manifest.graphVersion,
-              completed: payload.pendingPackages.map((item) => ({
-                checks: 1,
-                packageDirectory: item.packageDirectory,
-              })),
-              cacheRefreshed: payload.pendingPackages.map(
-                (item) => item.packageDirectory,
-              ),
-            }),
-          ).toBe(true);
+          expect(service.reportKnipPackages(report)).toBe(true);
         }
         publishCommand(service);
         return {
@@ -2546,6 +2622,32 @@ export default {
       expect(openFactsSpy).toHaveBeenCalledTimes(0);
     });
 
+    function sourceClient(service: DaemonComputeService, signal: AbortSignal) {
+      const outsideSession = AsyncLocalStorage.snapshot();
+      const client = {
+        isClosed: false,
+        governanceSignal: signal,
+        close() {
+          client.isClosed = true;
+        },
+        openFacts: (request: Parameters<DaemonComputeClient['openFacts']>[0]) =>
+          outsideSession(() => service.openFacts(request, signal)),
+        prepare: (request: Parameters<DaemonComputeClient['prepare']>[0]) =>
+          outsideSession(() => service.prepare(request, signal)),
+        readGovernanceData: (request: ReadGovernanceDataRequest) =>
+          outsideSession(() => service.readGovernanceData(request, signal)),
+        reportGovernanceTask: (request: ReportGovernanceTask) =>
+          Promise.resolve(
+            outsideSession(() => service.reportGovernanceTask(request)),
+          ),
+        requestGovernanceTask: (request: RequestGovernanceTask) =>
+          outsideSession(() => service.requestGovernanceTask(request, signal)),
+        validateWorkspace: () =>
+          outsideSession(() => service.validateWorkspace(signal)),
+      };
+      return client as unknown as DaemonComputeClient;
+    }
+
     it('evaluates source:check via manifest, batched project facts, and Knip plan without prepare/openFacts while sharing derived-reference-graph', async () => {
       const workspace = createWorkspace({
         'limina.config.mjs': 'export default {};\n',
@@ -2619,24 +2721,7 @@ export default {
       const openFactsSpy = vi.spyOn(service, 'openFacts');
       const requestSpy = vi.spyOn(service, 'requestGovernanceTask');
       const readSpy = vi.spyOn(service, 'readGovernanceData');
-      const outsideSession = AsyncLocalStorage.snapshot();
-      const client = {
-        isClosed: false,
-        openFacts: (request: Parameters<DaemonComputeClient['openFacts']>[0]) =>
-          outsideSession(() => service.openFacts(request, signal)),
-        prepare: (request: Parameters<DaemonComputeClient['prepare']>[0]) =>
-          outsideSession(() => service.prepare(request, signal)),
-        readGovernanceData: (request: ReadGovernanceDataRequest) =>
-          outsideSession(() => service.readGovernanceData(request, signal)),
-        reportGovernanceTask: (request: ReportGovernanceTask) =>
-          Promise.resolve(
-            outsideSession(() => service.reportGovernanceTask(request)),
-          ),
-        requestGovernanceTask: (request: RequestGovernanceTask) =>
-          outsideSession(() => service.requestGovernanceTask(request, signal)),
-        validateWorkspace: () =>
-          outsideSession(() => service.validateWorkspace(signal)),
-      } as unknown as DaemonComputeClient;
+      const client = sourceClient(service, signal);
 
       const runSource = async (options?: { runGraphFirst?: boolean }) => {
         let stats: LiminaCheckRunTaskStats | undefined;
@@ -2819,26 +2904,8 @@ export default {
       await rebind('source-h2', { knip: true });
       const packageA = workspace.file('packages/pkg-a');
       const packageB = workspace.file('packages/pkg-b');
-      const openKnip = async (checkId: string) => {
-        const { payload: manifest } = await service.readGovernanceData(
-          { checkId, kind: 'source-projects-manifest', cache: true },
-          signal,
-        );
-        if (!('projects' in manifest))
-          throw new Error('Missing Source directory.');
-        const { payload } = await service.readGovernanceData(
-          {
-            checkId,
-            kind: 'source-knip-packages',
-            graphVersion: manifest.graphVersion,
-            cache: true,
-          },
-          signal,
-        );
-        if (!('pendingPackages' in payload))
-          throw new Error('Missing Knip packages payload.');
-        return { graphVersion: manifest.graphVersion, payload };
-      };
+      const openKnip = (checkId: string) =>
+        readKnipPackages(service, signal, checkId);
 
       service.admitCommand(vi.fn());
       const coldKnip = await openKnip('knip-cold');
@@ -2883,17 +2950,7 @@ export default {
       const transientTsbuild = workspace.file('packages/pkg-a/.tsbuild');
       mkdirSync(transientTsbuild, { recursive: true });
       rmSync(transientTsbuild, { force: true, recursive: true });
-      expect(
-        service.reportKnipPackages({
-          checkId: 'knip-cold',
-          graphVersion: coldKnip.graphVersion,
-          completed: [
-            { checks: 1, packageDirectory: packageA },
-            { checks: 1, packageDirectory: packageB },
-          ],
-          cacheRefreshed: [packageA, packageB],
-        }),
-      ).toBe(true);
+      expect(service.reportKnipPackages(coldKnip.report)).toBe(true);
       publishCommand(service);
 
       service.admitCommand(vi.fn());
@@ -2940,14 +2997,7 @@ export default {
         { packageDirectory: packageB, clearKnipCache: false },
       ]);
       expect(fileProbeKnip.payload.reusedPackages).toBe(1);
-      expect(
-        service.reportKnipPackages({
-          checkId: 'knip-file-child-probe',
-          graphVersion: fileProbeKnip.graphVersion,
-          completed: [{ checks: 1, packageDirectory: packageB }],
-          cacheRefreshed: [packageB],
-        }),
-      ).toBe(true);
+      expect(service.reportKnipPackages(fileProbeKnip.report)).toBe(true);
       publishCommand(service);
 
       // If syncBeforeQuery fails mid-flight (e.g. ELOOP) after source-knip-plan
@@ -2986,17 +3036,7 @@ export default {
           { packageDirectory: packageB, clearKnipCache: false },
         ]);
         expect(recoveredKnip.payload.reusedPackages).toBe(0);
-        expect(
-          service.reportKnipPackages({
-            checkId: 'knip-recovered',
-            graphVersion: recoveredKnip.graphVersion,
-            completed: [
-              { checks: 1, packageDirectory: packageA },
-              { checks: 1, packageDirectory: packageB },
-            ],
-            cacheRefreshed: [packageA, packageB],
-          }),
-        ).toBe(true);
+        expect(service.reportKnipPackages(recoveredKnip.report)).toBe(true);
         publishCommand(service);
       }
 
@@ -3014,14 +3054,7 @@ export default {
         { packageDirectory: packageB, clearKnipCache: false },
       ]);
       expect(editedSource.payload.reusedPackages).toBe(1);
-      expect(
-        service.reportKnipPackages({
-          checkId: 'knip-source-edit',
-          graphVersion: editedSource.graphVersion,
-          completed: [{ checks: 1, packageDirectory: packageB }],
-          cacheRefreshed: [packageB],
-        }),
-      ).toBe(true);
+      expect(service.reportKnipPackages(editedSource.report)).toBe(true);
       publishCommand(service);
 
       // Source tsconfig edit invalidates pkg-b with clearKnipCache: true, leaving pkg-a clean.
@@ -3044,14 +3077,7 @@ export default {
         { packageDirectory: packageB, clearKnipCache: true },
       ]);
       expect(editedTsconfig.payload.reusedPackages).toBe(1);
-      expect(
-        service.reportKnipPackages({
-          checkId: 'knip-tsconfig-edit',
-          graphVersion: editedTsconfig.graphVersion,
-          completed: [{ checks: 1, packageDirectory: packageB }],
-          cacheRefreshed: [packageB],
-        }),
-      ).toBe(true);
+      expect(service.reportKnipPackages(editedTsconfig.report)).toBe(true);
       publishCommand(service);
 
       // Root knip.json edit clears all packages' governance state and Knip caches.
@@ -3067,6 +3093,240 @@ export default {
       expect(prepareSpy).toHaveBeenCalledTimes(0);
       expect(openFactsSpy).toHaveBeenCalledTimes(0);
     });
+
+    it('clears Knip caches only for consumers of changed file dependencies', async () => {
+      const external = createWorkspace({});
+      const tsconfig = JSON.stringify({
+        compilerOptions: tsOptions({ noLib: true }),
+        include: ['*.ts'],
+      });
+      const workspace = createWorkspace({
+        'package.json': JSON.stringify({ name: 'root', private: true }),
+        'pnpm-workspace.yaml': 'packages:\n  - .\n  - packages/*\n',
+        'tsconfig.json': tsconfig,
+        'index.ts': 'export const root = 1;\n',
+        'packages/app/package.json': JSON.stringify({ name: '@ws/app' }),
+        'packages/app/tsconfig.json': tsconfig,
+        'packages/app/index.ts': 'export const app = 1;\n',
+        'packages/app/vite.config.ts': 'export default {};\n',
+        'packages/app/other.json': '{}',
+        'packages/assets/package.json': JSON.stringify({ name: '@ws/assets' }),
+        'packages/assets/tsconfig.json': tsconfig,
+        'packages/assets/index.ts': 'export const assets = 1;\n',
+        'packages/assets/index.html': '<main></main>',
+        'packages/assets/other.html': '<aside></aside>',
+      });
+      const config = makeConfig(workspace.root, {
+        cache: undefined,
+        source: {
+          knip: {
+            root: { dependencies: ['packages/assets/index.html'] },
+            workspaces: {
+              '@ws/app': {
+                dependencies: [
+                  '../assets/index.html',
+                  'vite.config.ts',
+                  external.file('plugin.json'),
+                ],
+              },
+            },
+          },
+        },
+      });
+      const { service, session } = startService(workspace.root);
+      const recordChange = manualChanges(session);
+      const signal = new AbortController().signal;
+      await service.bindWorkspace(
+        {
+          config: transferConfig(config)!,
+          configHash: 'knip-dependencies',
+          rootDir: workspace.root,
+        },
+        signal,
+      );
+      const run = async (checkId: string) => {
+        service.admitCommand(vi.fn());
+        const { payload, report } = await readKnipPackages(
+          service,
+          signal,
+          checkId,
+        );
+        if (payload.pendingPackages.length > 0) {
+          expect(service.reportKnipPackages(report)).toBe(true);
+        }
+        publishCommand(service);
+        expect(payload.reusedPackages + payload.pendingPackages.length).toBe(3);
+        return Object.fromEntries(
+          payload.pendingPackages.map(
+            ({ packageDirectory, clearKnipCache }) => [
+              packageDirectory,
+              { clearKnipCache },
+            ],
+          ),
+        );
+      };
+      const app = workspace.file('packages/app');
+      const clear = { clearKnipCache: true };
+      expect(await run('cold')).toEqual({
+        [workspace.root]: clear,
+        [app]: clear,
+        [workspace.file('packages/assets')]: clear,
+      });
+
+      workspace.write('packages/app/other.json', '{"unrelated":true}');
+      workspace.write('packages/assets/other.html', '<div></div>');
+      expect(await run('unrelated')).toEqual({});
+      workspace.write('packages/assets/index.html', '<main>updated</main>');
+      expect(await run('shared')).toEqual({
+        [workspace.root]: clear,
+        [app]: clear,
+      });
+
+      const plugin = external.write('plugin.json', '{}');
+      expect(await run('created')).toEqual({ [app]: clear });
+      rmSync(plugin);
+      expect(await run('deleted')).toEqual({ [app]: clear });
+
+      recordChange(
+        workspace.write('packages/app/index.ts', 'export const app = 222;\n'),
+      );
+      expect(await run('source')).toEqual({ [app]: { clearKnipCache: false } });
+      recordChange(
+        workspace.write(
+          'packages/app/vite.config.ts',
+          'export default { base: "/" };\n',
+        ),
+      );
+      expect(await run('source-input')).toEqual({ [app]: clear });
+    });
+
+    it('rejects stale Knip reports and publication when an external dependency changes without a watch event', async () => {
+      const external = createWorkspace({ 'plugin.json': '{}' });
+      const { service, session, signal, workspace } = await graphPair({
+        source: {
+          knip: { root: { dependencies: [external.file('plugin.json')] } },
+        },
+      });
+      manualChanges(session);
+      const notify = vi.fn();
+      const open = (checkId: string) => {
+        service.admitCommand(notify);
+        return readKnipPackages(service, signal, checkId);
+      };
+      const pending = [
+        { packageDirectory: workspace.root, clearKnipCache: true },
+      ];
+      const cold = await open('cold');
+      expect(cold.payload.pendingPackages).toMatchObject(pending);
+      external.write('plugin.json', '{"mode":"first"}');
+      expect(service.reportKnipPackages(cold.report)).toBe(false);
+      service.endCommand(false);
+
+      notify.mockClear();
+      const retry = await open('retry');
+      expect(retry.payload.pendingPackages).toMatchObject(pending);
+      expect(service.reportKnipPackages(retry.report)).toBe(true);
+      external.write('plugin.json', '{"mode":"second"}');
+      expect(service.beginFinish()).toBe(false);
+      expect(notify).toHaveBeenCalledTimes(1);
+      service.endCommand(false);
+
+      const earlier = await open('earlier');
+      expect(service.reportKnipPackages(earlier.report)).toBe(true);
+      external.write('plugin.json', '{"mode":"third"}');
+      await expect(
+        readKnipPackages(service, signal, 'same-command'),
+      ).rejects.toMatchObject({ name: 'AnalysisInputDriftError' });
+      expect(service.beginFinish()).toBe(false);
+      service.endCommand(false);
+
+      const stable = await open('stable');
+      expect(stable.payload.pendingPackages).toMatchObject(pending);
+      expect(service.reportKnipPackages(stable.report)).toBe(true);
+      publishCommand(service);
+
+      notify.mockClear();
+      const warm = await open('warm');
+      expect(warm.payload.reusedPackages).toBe(1);
+      rmSync(external.file('plugin.json'));
+      expect(service.beginFinish()).toBe(false);
+      expect(notify).toHaveBeenCalledTimes(1);
+      service.endCommand(false);
+      expect(
+        (await open('after-delete')).payload.pendingPackages,
+      ).toMatchObject(pending);
+      publishCommand(service);
+    });
+
+    it.each([false, true])(
+      'blocks disconnected publication only when a reused Knip result needs validation (declared input %s)',
+      async (hasDependency) => {
+        const { activeConfig, config, service, session, signal } =
+          await graphPair({
+            source: {
+              knip: !hasDependency || {
+                root: { dependencies: ['index.html'] },
+              },
+            },
+          });
+        manualChanges(session);
+        service.admitCommand(vi.fn());
+        const cold = await readKnipPackages(service, signal, 'seed');
+        expect(cold.payload.pendingPackages).toHaveLength(1);
+        expect(service.reportKnipPackages(cold.report)).toBe(true);
+        publishCommand(service);
+
+        const client = sourceClient(service, signal);
+        service.admitCommand(vi.fn());
+        await withDaemonSession(
+          {
+            capabilitiesForPrepare: () => ['source:check'],
+            client,
+            command: { action: 'check', flags: {}, name: 'source' },
+            completion: { state: 'pending', verdicts: [] },
+            config: activeConfig,
+            configHash: 'graph',
+            configPayload: config,
+            connectUs: 1,
+            force: false,
+            profile: false,
+            rehydratePreparedGraph,
+            rehydrateValidatedWorkspace,
+            replayProfileTelemetry: () => {},
+          },
+          async () => {
+            const profile = new AnalysisObserver(
+              'source check',
+              performance.now(),
+            );
+            const isPassed = await runWithProfile(profile, () =>
+              isRunSourceCheckImpl(activeConfig, {
+                deferSnapshot: true,
+                logSuccess: false,
+                report: { defer: true },
+              }),
+            );
+            profile.stop(isPassed);
+            expect(isPassed).toBe(true);
+            expect(profile.snapshot().metrics).toContainEqual(
+              expect.objectContaining({
+                key: 'governance.source.knip.reused',
+                value: 1,
+              }),
+            );
+            client.close();
+            if (hasDependency) {
+              await expect(beginDaemonFinish()).rejects.toBeInstanceOf(
+                DaemonComputeDisconnectedError,
+              );
+            } else {
+              await expect(beginDaemonFinish()).resolves.toBeUndefined();
+            }
+          },
+        );
+        service.endCommand(false);
+      },
+    );
 
     it('returns immediately from workspace:validate after daemon validate-workspace without calling prepare', async () => {
       const workspace = createWorkspace({

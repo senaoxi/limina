@@ -1,6 +1,7 @@
 import { isSourceKnipEnabled } from '#config/runner';
 import { EpochInputReplay } from '../../core/analysis-cache/epoch-inputs';
 import { assertObservedGraphInputsStable } from '../../core/analysis-cache/execution-inputs';
+import { observeFile } from '../../governance/observed-content';
 import {
   assertGovernanceInputsStable,
   getHydratedGraphBinding,
@@ -72,7 +73,14 @@ export async function runKnipSourcePhase(
       previousPlans: state.incremental.previousCache?.knipPlans,
       ...(view?.queries !== undefined && {
         beforeAnalysis: () => assertKnipInputsStable(state),
-        afterAnalysis: () => assertKnipInputsStable(state),
+        afterAnalysis: async (files) => {
+          await assertKnipInputsStable(state);
+          if (files.size === 0) return;
+          // Source still runs ownership and import checks before publication.
+          view.runWithInputs(() => {
+            for (const file of files) observeFile(file, view);
+          });
+        },
       }),
       checks: state.checks,
       config: state.config,

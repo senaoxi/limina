@@ -1707,6 +1707,45 @@ it.each([false, true])(
   },
 );
 
+it.each([false, true])(
+  'rechecks only the consumer of a declared Vite HTML entry (daemon %s)',
+  async (isDaemonEnabled) => {
+    const workspace = verdictWorkspace();
+    const { file } = workspace;
+    const run = governanceRun(workspace, isDaemonEnabled);
+    writeFileSync(
+      file('limina.config.mjs'),
+      "export default {source:{knip:{workspaces:{'@verdict/pkg-a':{dependencies:['./index.html']}}}}};",
+    );
+    const vite = createRequire(import.meta.url).resolve('vite/package.json');
+    symlinkSync(path.dirname(vite), file('node_modules', 'vite'), 'junction');
+    const manifest = file('packages', 'pkg-a', 'package.json');
+    const app = JSON.parse(readFileSync(manifest, 'utf8'));
+    writeFileSync(
+      manifest,
+      JSON.stringify({ ...app, devDependencies: { vite: '*' } }),
+    );
+    writeFileSync(
+      file('packages', 'pkg-b', 'src', 'index.ts'),
+      "export * from './reader.js';",
+    );
+    const html = file('packages', 'pkg-a', 'index.html');
+    writeFileSync(html, '<script type="module" src="/src/reader.ts"></script>');
+    expect((await run('cold', 'source'))('knip.processes')).toBe(2);
+    writeFileSync(file('packages', 'pkg-a', 'notes.json'), '{}');
+    expect((await run('unrelated', 'source'))('knip.reused')).toBe(2);
+    writeFileSync(html, '<script type="module" src="/src/local.ts"></script>');
+    const changed = await run(
+      'changed',
+      'source',
+      'LIMINA_SOURCE_UNUSED_MODULE',
+    );
+    expect(changed('knip.processes')).toBe(1);
+    expect(changed('knip.reused')).toBe(1);
+    expect(changed('scope.checked')).toBe(0);
+  },
+);
+
 it('retains package Knip cache invalidation across an intervening graph check with prewarm enabled', async () => {
   const workspace = verdictWorkspace();
   const { file } = workspace;

@@ -93,6 +93,7 @@ export interface DaemonSessionContext {
   readonly completion?: {
     state: 'pending' | 'attempt-started' | 'published';
     readonly verdicts: PendingVerdict[];
+    requiresKnipValidation?: boolean;
     exportPaths?: readonly string[];
   };
   cachedGraph?: DerivedReferenceGraphData;
@@ -147,7 +148,13 @@ export async function beginDaemonFinish(): Promise<void> {
   const session = currentDaemonSession();
   if (!session?.completion) return;
   session.client.governanceSignal.throwIfAborted();
-  if (session.client.isClosed) return;
+  if (session.client.isClosed) {
+    if (session.completion.requiresKnipValidation)
+      throw new DaemonComputeDisconnectedError(
+        'Daemon disconnected before validating Knip cache dependencies. Rerun the command.',
+      );
+    return;
+  }
   await session.client.beginFinish();
 }
 

@@ -151,6 +151,7 @@ export interface PendingKnipWorkspacePackage {
 
 export interface SourceKnipPackagesData {
   readonly generatedKnipDiagnostics: GeneratedTsconfigGraphResult['generatedKnipDiagnostics'];
+  readonly hasCacheDependencies: boolean;
   readonly pendingPackages: readonly PendingKnipWorkspacePackage[];
   readonly reusedChecks: number;
   readonly reusedPackages: number;
