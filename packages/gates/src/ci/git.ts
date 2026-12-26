@@ -154,7 +154,21 @@ function isControl(name: string): boolean {
     ].includes(name)
   );
 }
-export function contractHash(target: string, rollingNode: string): string {
+function contractFiles(target: string): [string, string][] {
+  const readOne = (name: string): [string, string] => [
+    name,
+    digest(git(['show', target + ':' + name])),
+  ];
+  let tree: Buffer;
+  try {
+    tree = git(['ls-tree', '-r', '-l', '-z', target]);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== 'ENOBUFS' && code !== 'ETIMEDOUT') throw error;
+    return nul(git(['ls-tree', '-r', '--name-only', '-z', target]))
+      .filter(isControl)
+      .map(readOne);
+  }
   const files: [string, string][] = [];
   const batch: { name: string; oid: string; size: number; header: Buffer }[] =
     [];
@@ -181,8 +195,7 @@ export function contractHash(target: string, rollingNode: string): string {
     batch.length = 0;
     bytes = 0;
   }
-  const entries = nul(git(['ls-tree', '-r', '-l', '-z', sha(target)]));
-  for (const entry of entries) {
+  for (const entry of nul(tree)) {
     const match =
       /^[0-7]{6} (blob|commit) ([a-f0-9]{40}) +(\d+|-)\t(.+)$/su.exec(entry);
     invariant(match, 'Malformed Git tree entry');
@@ -197,7 +210,7 @@ export function contractHash(target: string, rollingNode: string): string {
     const recordBytes = header.length + size + 1;
     if (type === 'commit' || recordBytes > maxGitOutput) {
       flush();
-      files.push([name, digest(git(['show', target + ':' + name]))]);
+      files.push(readOne(name));
       continue;
     }
     if (bytes + recordBytes > maxGitOutput) flush();
@@ -205,7 +218,14 @@ export function contractHash(target: string, rollingNode: string): string {
     bytes += recordBytes;
   }
   flush();
-  return hashObject({ version: 1, rollingNode, files });
+  return files;
+}
+export function contractHash(target: string, rollingNode: string): string {
+  return hashObject({
+    version: 1,
+    rollingNode,
+    files: contractFiles(sha(target)),
+  });
 }
 export function lockHash(): string {
   return digest(readFileSync('pnpm-lock.yaml'));
