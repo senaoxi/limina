@@ -16,7 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
         with:
@@ -27,7 +27,7 @@ jobs:
         run: |
           set -euo pipefail
           base=5e74acb3f811448822b721b7e8d2b83b2ac645e4
-          test "$(git rev-parse HEAD^)" = "$base"
+          test "$(git rev-parse HEAD~2)" = "$base"
           git show "$base:packages/gates/src/ci/git.ts" >packages/gates/src/ci/serial.ts
           node --input-type=module - "$base" <<'JS'
           import assert from 'node:assert/strict';
