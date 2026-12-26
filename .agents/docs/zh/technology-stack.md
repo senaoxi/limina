@@ -16,6 +16,10 @@ pnpm 12 使用原生可执行文件，发布包中的 Node wrapper 继续作为 
 
 CI 保留 Linux、macOS 和 Windows 的测试、构建与 smoke 职责，以及独立 Vue semantic matrix。required status 拒绝被跳过的验证任务。所有 Logaria 消费者均通过 dev catalog 使用 registry 0.0.4。setup action 使用 `pnpm install --frozen-lockfile` 安装锁定的依赖，不需要构建 Logaria 源码。Corepack 可用时继续使用；否则通过 npm 安装既有 `packageManager` 固定版本，覆盖不附带 Corepack 的 Node 发行版。使用 Corepack 时最多尝试三次准备并启动固定版本的 pnpm，两次重试分别等待五秒和十秒，以应对准备阶段和首次 `pnpm --version` 遇到的临时 registry 故障。冷启动 runner 会在首次执行 `pnpm --version` 时下载原生可执行文件。三次均失败时停止设置。2026-09-30 的替换证据和远程／平台限制保留在归档的 Logaria 报告中；[迁移历史](./migration.md#历史证据)说明如何从 Git 获取。历史证据不证明当前 checkout 已通过验收。
 
+[环境设置动作](../../../.github/actions/setup-env/action.yml)仅在名为 `CI` 的工作流由 `pull_request` 触发时，对 Linux x64 和 Intel macOS 跳过 pnpm store 路径查询和缓存。工作流名称的比较不区分大小写。[CodSpeed](../../../.github/workflows/codspeed.yml) 和 [Ecosystem CI](../../../.github/workflows/ecosystem-ci.yml) 保留默认的 store 缓存。
+
+在托管 Linux x64 runner 上，[Node 22 试验](https://github.com/senaoxi/limina/actions/runs/51902165964)、[复测](https://github.com/senaoxi/limina/actions/runs/51902641993)和 [Node 24 与 26 试验](https://github.com/senaoxi/limina/actions/runs/51902901687)共覆盖 25 组配对。跳过 store 缓存后，环境设置耗时中位数从 20 秒降至 16 秒。在 Intel macOS 上，[首次试验](https://github.com/senaoxi/limina/actions/runs/51893340020)和[复测](https://github.com/senaoxi/limina/actions/runs/51896065710)共覆盖 10 组配对，中位数从 124 秒降至 96.5 秒。冷安装可能需要从 registry 下载更多数据。
+
 ## Astro 测试基线与兼容性下限
 
 test catalog 的 `astro` 条目选择经审查的 Astro 7 基线；`astro-v7-min` 继续固定为 7.0.0 兼容性下限。两者均为 Limina 的开发依赖。基线改用规范包名不改变其发布包版本或产物。生产发现仍从所属消费者 leaf 解析 `astro`；测试命名不改变 semantic admission，也不允许 workspace-root fallback。
