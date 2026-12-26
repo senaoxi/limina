@@ -296,6 +296,25 @@ it('rejects cancelled macOS shards even when the enclosing aggregate reports suc
   assert.equal(result.domains.limina_unit.errors.length, 3);
   assert.equal(result.domains.integration.status, 'success');
 });
+it('rejects missing Arm smoke coverage after a cancelled build', () => {
+  const view = successfulView();
+  const tuple = 'darwin-24.15.0';
+  for (const job of view.jobs) {
+    if (job.name === jobName('native-build', tuple)) {
+      job.conclusion = 'cancelled';
+      job.steps = [];
+    } else if (job.name === jobName('platform-smoke', tuple)) {
+      job.conclusion = 'skipped';
+      job.steps = [];
+    }
+  }
+  view.receipts = view.receipts.filter((receipt) => receipt.tuple !== tuple);
+  const result = audit(view.plan, view, 1);
+  assert.equal(result.state, 'failure');
+  assert.equal(result.domains.core.status, 'failure');
+  assert.equal(result.domains.smoke.status, 'failure');
+  assert.equal(result.domains.limina_unit.status, 'success');
+});
 it('requires separate validation receipts for checks and integration on the same tuple', () => {
   const view = successfulView();
   const tuple = 'win32-22.22.3';

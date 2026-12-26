@@ -68,10 +68,26 @@ it('routes every planned execution to a real Job/Step and preserves independent 
   const unit = value.jobs['limina-unit']!.steps.find(
     (step) => step.id === 'limina_unit',
   )!;
-  assert.equal(unit.env?.VITEST_MAX_WORKERS, '2');
+  assert.equal(
+    unit.env?.VITEST_MAX_WORKERS,
+    "${{ matrix.os == 'macos-15-intel' && '3' || '2' }}",
+  );
+  assert.equal(
+    value.jobs['limina-unit']!.steps.find((step) => step.id === 'migrate_unit')
+      ?.env?.VITEST_MAX_WORKERS,
+    '2',
+  );
   const validation = value.jobs.validation!;
   assert.ok(validation.name.includes('matrix.shard'));
   assert.equal(validation.env?.CI_SHARD, '${{ matrix.shard }}');
+  const integration = validation.steps.find(
+    (step) => step.id === 'limina_integration',
+  )!;
+  assert.ok(
+    integration.run?.includes(
+      "--maxWorkers=${{ matrix.os == 'macos-15-intel' && '4' || '3' }} ",
+    ),
+  );
   const units = value.jobs['limina-unit']!;
   assert.ok(units.if?.includes("needs.plan.outputs.migrate_unit == 'true'"));
   assert.deepEqual(
@@ -110,7 +126,10 @@ it('routes every planned execution to a real Job/Step and preserves independent 
   ]);
   assert.equal(
     value.jobs['platform-smoke-mac-arm']!.if,
-    value.jobs['platform-smoke']!.if,
+    value.jobs['platform-smoke']!.if!.replace(
+      '!cancelled()',
+      "!cancelled() && needs.native-build-mac-arm.result == 'success'",
+    ),
   );
   for (const name of ['native-build', 'platform-smoke']) {
     const standalone = value.jobs[name + '-mac-arm']!;

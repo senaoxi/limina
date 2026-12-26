@@ -471,7 +471,7 @@ jobs:
         run: pnpm --filter limina run test:unit --shard="${CI_SHARD/-//}" --reporter=default --reporter=junit --outputFile=../../.smoke/test-results/limina-unit.xml
         shell: bash
         env:
-          VITEST_MAX_WORKERS: "2"
+          VITEST_MAX_WORKERS: ${{ matrix.os == 'macos-15-intel' && '3' || '2' }}
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' && steps.admit.outcome == 'success' && steps.restore.outcome == 'success' && steps.admit.outputs.run_limina_unit == 'true' }}
       - &migrate-unit
         name: ci/migrate_unit
@@ -583,7 +583,7 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' && steps.admit.outcome == 'success' && steps.restore.outcome == 'success' && steps.admit.outputs.run_tooling == 'true' }}
       - name: ci/limina_integration
         id: limina_integration
-        run: pnpm --filter limina run test:integration --maxWorkers=3 --reporter=default --reporter=junit --outputFile=../../.smoke/test-results/limina-integration.xml
+        run: pnpm --filter limina run test:integration --maxWorkers=${{ matrix.os == 'macos-15-intel' && '4' || '3' }} --reporter=default --reporter=junit --outputFile=../../.smoke/test-results/limina-integration.xml
         shell: bash
         env:
           NODE_COMPILE_CACHE: ${{ runner.temp }}/limina-integration-compile-cache
@@ -716,7 +716,7 @@ jobs:
     needs:
       - plan
       - native-build-mac-arm
-    if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.smoke == 'true' || needs.plan.outputs.mode == '') }}
+    if: ${{ !cancelled() && needs.native-build-mac-arm.result == 'success' && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.smoke == 'true' || needs.plan.outputs.mode == '') }}
     strategy: *mac-arm-strategy
     env: *smoke-env
     steps: *smoke-steps
