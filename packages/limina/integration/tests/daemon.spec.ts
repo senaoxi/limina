@@ -152,11 +152,19 @@ it.each(['export.json', 'reports/graphs/export.json'])(
     const { run, file, status } = fixture();
     await run('graph', 'prepare');
     const first = await status();
-    const [graph] = await Promise.all([
+    const clients = [
       run('graph', 'export'),
       run('graph', 'export', '--output', file(output)),
       run('graph', 'check'),
-    ]);
+    ] as const;
+    let graph: string;
+    try {
+      [graph] = await Promise.all(clients);
+    } catch (error) {
+      // Let every CLI release its workspace before fixture teardown.
+      await Promise.allSettled(clients);
+      throw error;
+    }
     const exported = readFileSync(file(output), 'utf8');
     expect(JSON.parse(graph)).toEqual(JSON.parse(exported));
     expect(await status()).toMatchObject({

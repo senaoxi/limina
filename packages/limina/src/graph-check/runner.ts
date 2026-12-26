@@ -3,6 +3,7 @@ import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import { workflowMode } from '#utils/workflow-mode';
 import { writeFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
+import nativePath from 'node:path';
 import path from 'pathe';
 import { currentProfile } from '../application/analysis/observability';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
@@ -191,6 +192,20 @@ export async function runGraphPrepareImpl(
   });
 }
 
+export function graphExportPaths(output: string, created?: string): string[] {
+  if (!created) return [output];
+  if (!created.startsWith('\\\\?\\')) return [output, created];
+  // Windows mkdir returns a namespaced path. Use the spelling seen by
+  // the watcher, but only for the exact ancestor that mkdir created.
+  let directory = nativePath.win32.dirname(output);
+  while (nativePath.win32.toNamespacedPath(directory) !== created) {
+    const parent = nativePath.win32.dirname(directory);
+    if (parent === directory) return [output];
+    directory = parent;
+  }
+  return [output, directory];
+}
+
 export async function runGraphExportImpl(
   config: ResolvedLiminaConfig,
   options: RunGraphExportOptions = {},
@@ -206,9 +221,10 @@ export async function runGraphExportImpl(
     // mkdir returns the first directory it actually created. Never exempt an
     // existing parent or its other children from region change detection.
     if (daemonSession?.completion)
-      daemonSession.completion.exportPaths = created
-        ? [options.outputPath, created]
-        : [options.outputPath];
+      daemonSession.completion.exportPaths = graphExportPaths(
+        options.outputPath,
+        created,
+      );
   };
   if (
     daemonSession !== undefined &&
