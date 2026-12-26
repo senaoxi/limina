@@ -111,7 +111,6 @@ export async function currentAudit(plan: Plan): Promise<Receipt> {
     'Frozen Plan source mismatch',
   );
   const artifacts = await api.artifacts(run.id);
-  const receipts: JobReceipt[] = [];
   const names = new Set<string>();
   for (const item of plannedExecutions(plan)) {
     const matches = jobs.filter(
@@ -128,15 +127,24 @@ export async function currentAudit(plan: Plan): Promise<Receipt> {
       ),
     );
   }
-  for (const name of names) {
-    const matches = artifacts.filter(
-      (artifact) => artifact.name === name && !artifact.expired,
+  const receipts: JobReceipt[] = [];
+  const pending = [...names];
+  while (pending.length > 0) {
+    const batch = await Promise.allSettled(
+      pending.splice(0, 4).map(async (name) => {
+        const matches = artifacts.filter(
+          (artifact) => artifact.name === name && !artifact.expired,
+        );
+        invariant(matches.length <= 1, 'Ambiguous execution receipt artifact');
+        return matches[0]
+          ? api.jsonArtifact<JobReceipt>(matches[0], 'receipt.json')
+          : undefined;
+      }),
     );
-    invariant(matches.length <= 1, 'Ambiguous execution receipt artifact');
-    if (matches[0])
-      receipts.push(
-        await api.jsonArtifact<JobReceipt>(matches[0], 'receipt.json'),
-      );
+    for (const result of batch) {
+      if (result.status === 'rejected') throw result.reason;
+      if (result.value !== undefined) receipts.push(result.value);
+    }
   }
   const receipt = audit(plan, { jobs, attempts, receipts }, run.run_attempt);
   receipt.workflowId = run.workflow_id;
