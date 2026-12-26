@@ -8,12 +8,14 @@ import {
   matrices,
   requirements,
   stepName,
+  unitMatrix,
 } from './contract.ts';
 import type { Tuple } from './types.ts';
 
 interface Step {
   id?: string;
   name?: string;
+  env?: Record<string, string>;
   run?: string;
   uses?: string;
   if?: string;
@@ -22,6 +24,7 @@ interface Step {
 }
 interface Job {
   name: string;
+  env?: Record<string, string>;
   'runs-on'?: string;
   needs?: string[];
   if?: string;
@@ -62,7 +65,13 @@ it('routes every planned execution to a real Job/Step and preserves independent 
         assert.notEqual(matches[0]!['continue-on-error'], true);
       }
     }
+  const unit = value.jobs['limina-unit']!.steps.find(
+    (step) => step.id === 'limina_unit',
+  )!;
+  assert.equal(unit.env?.VITEST_MAX_WORKERS, '2');
   const validation = value.jobs.validation!;
+  assert.ok(validation.name.includes('matrix.shard'));
+  assert.equal(validation.env?.CI_SHARD, '${{ matrix.shard }}');
   for (const key of [
     'core_checker',
     'package_validation',
@@ -83,18 +92,22 @@ it('routes every planned execution to a real Job/Step and preserves independent 
   assert.equal(new Set(conditions).size, 1);
   assert.deepEqual(value.jobs['repository-gates']!.needs, ['plan']);
   assert.deepEqual(value.jobs['native-build']!.needs, ['plan']);
-  assert.deepEqual(value.jobs['native-build-linux22']!.needs, [
-    'plan',
-    'repository-gates',
-  ]);
+  assert.ok(
+    value.jobs['native-build']!.if?.includes(
+      "needs.plan.outputs.native == 'true'",
+    ),
+  );
   for (const name of [
     'limina-unit',
     'validation',
     'platform-smoke',
     'windows-behavior',
+    'vue-compatibility',
+    'docs',
   ]) {
-    assert.ok(value.jobs[name]!.needs?.includes('native-build'));
+    assert.deepEqual(value.jobs[name]!.needs, ['plan', 'native-build']);
     assert.ok(value.jobs[name]!.if?.includes('!cancelled()'));
+    assert.ok(!value.jobs[name]!.if?.includes('needs.repository-gates'));
     assert.ok(
       !value.jobs[name]!.if?.includes("needs.native-build.result == 'success'"),
     );
@@ -142,10 +155,10 @@ it('never removes CI from the trigger, keeps Status stable and fails matrix expa
     'fixture',
   );
   const output = matrices(plan);
-  assert.equal(JSON.parse(output.validation_matrix!).include.length, 6);
-  assert.equal(JSON.parse(output.unit_matrix!).include.length, 10);
+  assert.equal(JSON.parse(output.validation_matrix!).include.length, 8);
+  assert.equal(JSON.parse(output.unit_matrix!).include.length, 16);
   assert.equal(JSON.parse(output.smoke_matrix!).include.length, 5);
-  assert.equal(JSON.parse(output.native_matrix!).include.length, 7);
+  assert.equal(JSON.parse(output.native_matrix!).include.length, 8);
   const macNode22: Tuple = {
     key: 'darwin-22.22.3',
     platform: 'darwin',
@@ -164,11 +177,20 @@ it('never removes CI from the trigger, keeps Status stable and fails matrix expa
       'limina-unit',
       'unit_matrix',
       [
-        { ...macNode22, shard: '1-2' },
-        { ...macNode22, shard: '2-2' },
+        { ...macNode22, shard: '1-4' },
+        { ...macNode22, shard: '2-4' },
+        { ...macNode22, shard: '3-4' },
+        { ...macNode22, shard: '4-4' },
       ],
     ],
-    ['validation', 'validation_matrix', [macNode22]],
+    [
+      'validation',
+      'validation_matrix',
+      [
+        { ...macNode22, shard: 'checks' },
+        { ...macNode22, shard: 'integration' },
+      ],
+    ],
     ['platform-smoke', 'smoke_matrix', [macNode24]],
   ] as const) {
     const job = value.jobs[jobId]!;
@@ -181,6 +203,21 @@ it('never removes CI from the trigger, keeps Status stable and fails matrix expa
       const label = `${jobId} ${source} matrix`;
       assert.ok(json, label);
       const matrix = JSON.parse(json) as { include: Tuple[] };
+      if (jobId === 'limina-unit' && source === 'fallback')
+        assert.deepEqual(matrix.include, unitMatrix('24.15.0'), label);
+      if (jobId === 'native-build')
+        assert.deepEqual(
+          matrix.include.filter(({ key }) => key === 'linux-22.22.3'),
+          [
+            {
+              key: 'linux-22.22.3',
+              platform: 'linux',
+              node: '22.22.3',
+              os: 'ubuntu-latest',
+            },
+          ],
+          label,
+        );
       assert.deepEqual(
         matrix.include.filter(({ platform }) => platform === 'darwin'),
         expected,

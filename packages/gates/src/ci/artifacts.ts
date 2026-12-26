@@ -10,14 +10,7 @@ import {
   rmSync,
 } from 'node:fs';
 import path from 'node:path';
-import {
-  artifactName,
-  files,
-  fixedNode,
-  jobName,
-  nativeJob,
-  tuples,
-} from './contract.ts';
+import { artifactName, files, jobName, nativeJob } from './contract.ts';
 import { executionOrigin } from './evidence.ts';
 import { assertHead, lockHash } from './git.ts';
 import type { GitHub } from './github.ts';
@@ -66,11 +59,8 @@ function inventory(
   }
   return result;
 }
-function isAllowed(name: string, kind: ArtifactManifest['kind']): boolean {
-  const packages =
-    kind === 'bootstrap'
-      ? ['gates', 'build-tools']
-      : ['gates', 'build-tools', 'limina', 'migrate'];
+const nativePackages = ['gates', 'build-tools', 'limina', 'migrate'];
+function isAllowed(name: string): boolean {
   return (
     name
       .split('/')
@@ -78,7 +68,7 @@ function isAllowed(name: string, kind: ArtifactManifest['kind']): boolean {
         (part) =>
           !(!part || part === '.' || part === '..' || part.includes('\\')),
       ) &&
-    packages.some((package_) =>
+    nativePackages.some((package_) =>
       name.startsWith('packages/' + package_ + '/dist/'),
     )
   );
@@ -103,29 +93,22 @@ export function createArtifact(
   attempt: number,
 ): void {
   assertHead(plan.targetSha);
-  const runtime =
-    plan.nativeTuples.find((item) => item.key === tuple) ||
-    (tuple === 'linux-' + fixedNode
-      ? { platform: 'linux', node: fixedNode }
-      : undefined);
+  const runtime = plan.nativeTuples.find((item) => item.key === tuple);
   invariant(
-    runtime &&
+    job === nativeJob &&
+      runtime &&
       process.platform === runtime.platform &&
       process.versions.node === runtime.node,
     'Producer runtime mismatch',
   );
-  const packages =
-    kind === 'bootstrap'
-      ? ['gates', 'build-tools']
-      : ['gates', 'build-tools', 'limina', 'migrate'];
-  const entries = packages.flatMap((package_) =>
+  const entries = nativePackages.flatMap((package_) =>
     inventory('packages/' + package_ + '/dist').map((entry) => ({
       ...entry,
       path: 'packages/' + package_ + '/dist/' + entry.path,
     })),
   );
   invariant(
-    entries.length > 0 && entries.every((entry) => isAllowed(entry.path, kind)),
+    entries.length > 0 && entries.every((entry) => isAllowed(entry.path)),
     'Invalid artifact inventory',
   );
   rmSync(files.stage, { recursive: true, force: true });
@@ -179,10 +162,9 @@ export async function selectArtifact(
     attempt++
   )
     attempts.set(attempt, await api.jobs(run.id, attempt));
-  const producer = kind === 'bootstrap' ? 'repository-gates' : nativeJob(tuple);
   const matches = attempts
     .get(run.run_attempt)!
-    .filter((job) => job.name === jobName(producer, tuple));
+    .filter((job) => job.name === jobName(nativeJob, tuple));
   invariant(
     matches.length === 1 && matches[0]!.conclusion === 'success',
     'Own native producer did not succeed',
@@ -202,7 +184,7 @@ export async function selectArtifact(
     manifestDigest: artifact.name.slice(prefix.length),
     kind,
     producerAttempt: origin.attempt,
-    producerJob: producer,
+    producerJob: nativeJob,
     tuple,
   };
   writeJson('.reports/ci/artifact-source.json', source);
@@ -219,8 +201,10 @@ export function restoreArtifact(
   );
   invariant(
     manifest.schema === 1 &&
+      manifest.kind === 'native' &&
       manifest.kind === source.kind &&
       manifest.producerAttempt === source.producerAttempt &&
+      manifest.producerJob === nativeJob &&
       manifest.producerJob === source.producerJob &&
       manifest.tuple === source.tuple,
     'Artifact producer mismatch',
@@ -233,9 +217,7 @@ export function restoreArtifact(
       manifest.targetSha === plan.targetSha,
     'Artifact plan identity mismatch',
   );
-  const tuple = tuples(plan.rollingNode).find(
-    (item) => item.key === source.tuple,
-  );
+  const tuple = plan.nativeTuples.find((item) => item.key === source.tuple);
   invariant(
     tuple && manifest.node === tuple.node && manifest.os === tuple.platform,
     'Artifact planned tuple mismatch',
@@ -259,7 +241,7 @@ export function restoreArtifact(
         manifest.files.length &&
       manifest.files.every(
         (entry) =>
-          isAllowed(entry.path, manifest.kind) &&
+          isAllowed(entry.path) &&
           Number.isSafeInteger(entry.mode) &&
           entry.mode >= 0 &&
           entry.mode <= 0o777,
