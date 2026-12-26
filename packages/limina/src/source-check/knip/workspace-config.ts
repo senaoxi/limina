@@ -1,5 +1,6 @@
 import type {
   ResolvedLiminaConfig,
+  SourceKnipCacheOptions,
   SourceKnipWorkspaceConfig,
 } from '#config/runner';
 import {
@@ -18,7 +19,7 @@ import { createSourceKnipConfigFinding, type SourceFinding } from '../findings';
 
 export interface SourceKnipWorkspaceConfigRecord
   extends Record<string, unknown> {
-  readonly dependencies?: readonly string[];
+  readonly cache?: boolean | SourceKnipCacheOptions;
   readonly field: string;
   readonly owner: WorkspacePackage;
   readonly ownerIdentity: PackageOwnerIdentity;
@@ -31,7 +32,7 @@ interface KnipConfigCollection {
 }
 
 const sourceKnipWorkspaceConfigKeys = new Set([
-  'dependencies',
+  'cache',
   'entry',
   'ignoreDependencies',
   'ignoreFiles',

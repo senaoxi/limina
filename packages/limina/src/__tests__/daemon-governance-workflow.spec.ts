@@ -232,21 +232,28 @@ function publishCommand(service: DaemonComputeService): void {
 
 describe('daemon governance workflow', () => {
   describe('configHash gate and slim transfer', () => {
-    it('transfers only Knip file declarations and keeps file edits out of configHash', async () => {
+    it('transfers only Knip cache settings and keeps file edits out of configHash', async () => {
       const workspace = createWorkspace({
         'package.json': JSON.stringify({ name: 'root', private: true }),
         'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
         'packages/app/package.json': JSON.stringify({ name: '@example/app' }),
+        'packages/uncached/package.json': JSON.stringify({
+          name: '@example/uncached',
+        }),
         'packages/other/package.json': JSON.stringify({ name: 'other' }),
         'index.html': 'initial',
         'limina.config.mjs': `export default {
   source: {
     runtimeModules: ['runtime-only'],
     knip: {
-      root: { dependencies: ['index.html'], ignoreFiles: [] },
+      root: { cache: { dependencies: ['index.html'] }, ignoreFiles: [] },
       workspaces: {
-        ' @example/app ': { dependencies: ['../shared.json'], entry: [] },
-        other: { ignoreDependencies: [] },
+        ' @example/app ': {
+          cache: { dependencies: ['../shared.json'] },
+          entry: [],
+        },
+        '@example/uncached': { cache: false, ignoreFiles: [] },
+        other: { cache: true, ignoreDependencies: [] },
       },
     },
   },
@@ -256,8 +263,11 @@ describe('daemon governance workflow', () => {
       expect(initial.qualified).toBe(true);
       expect(receiveConfig(initial.payload).source).toEqual({
         knip: {
-          root: { dependencies: ['index.html'] },
-          workspaces: { '@example/app': { dependencies: ['../shared.json'] } },
+          root: { cache: { dependencies: ['index.html'] } },
+          workspaces: {
+            '@example/app': { cache: { dependencies: ['../shared.json'] } },
+            '@example/uncached': { cache: false },
+          },
         },
       });
       workspace.write('index.html', 'changed');
@@ -267,19 +277,22 @@ describe('daemon governance workflow', () => {
       );
     });
 
-    it('keeps the boolean Knip slice when the final owner declarations have no file inputs', () => {
+    it('keeps the boolean Knip slice when the final owner declarations default to cached without file inputs', () => {
       const workspace = createWorkspace({
         'package.json': JSON.stringify({ name: 'root', private: true }),
         'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
         'packages/app/package.json': JSON.stringify({ name: 'app' }),
+        'packages/uncached/package.json': JSON.stringify({ name: 'uncached' }),
       });
       const config = makeConfig(workspace.root, {
         source: {
           knip: {
-            root: { dependencies: [], entry: [] },
+            root: { cache: { dependencies: [] }, entry: [] },
             workspaces: {
-              app: { dependencies: ['old.html'] },
+              app: { cache: { dependencies: ['old.html'] } },
               ' app ': { ignoreDependencies: [] },
+              uncached: { cache: false },
+              ' uncached ': { cache: true },
             },
           },
         },
@@ -3120,14 +3133,16 @@ export default {
         cache: undefined,
         source: {
           knip: {
-            root: { dependencies: ['packages/assets/index.html'] },
+            root: { cache: { dependencies: ['packages/assets/index.html'] } },
             workspaces: {
               '@ws/app': {
-                dependencies: [
-                  '../assets/index.html',
-                  'vite.config.ts',
-                  external.file('plugin.json'),
-                ],
+                cache: {
+                  dependencies: [
+                    '../assets/index.html',
+                    'vite.config.ts',
+                    external.file('plugin.json'),
+                  ],
+                },
               },
             },
           },
@@ -3204,7 +3219,9 @@ export default {
       const external = createWorkspace({ 'plugin.json': '{}' });
       const { service, session, signal, workspace } = await graphPair({
         source: {
-          knip: { root: { dependencies: [external.file('plugin.json')] } },
+          knip: {
+            root: { cache: { dependencies: [external.file('plugin.json')] } },
+          },
         },
       });
       manualChanges(session);
@@ -3265,7 +3282,7 @@ export default {
           await graphPair({
             source: {
               knip: !hasDependency || {
-                root: { dependencies: ['index.html'] },
+                root: { cache: { dependencies: ['index.html'] } },
               },
             },
           });
@@ -3327,6 +3344,91 @@ export default {
         service.endCommand(false);
       },
     );
+
+    it('keeps cache: false Knip packages pending with cache clearing while reusing cached siblings', async () => {
+      const tsconfig = JSON.stringify({
+        compilerOptions: { module: 'NodeNext', noLib: true, types: [] },
+        include: ['index.ts'],
+      });
+      const workspace = createWorkspace({
+        'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+        'package.json': JSON.stringify({ name: 'root', private: true }),
+        'tsconfig.json': tsconfig,
+        'index.ts': 'export const root = 1;\n',
+        'packages/app/package.json': JSON.stringify({ name: '@ws/app' }),
+        'packages/app/tsconfig.json': tsconfig,
+        'packages/app/index.ts': 'export const app = 1;\n',
+        'packages/lib/package.json': JSON.stringify({ name: '@ws/lib' }),
+        'packages/lib/tsconfig.json': tsconfig,
+        'packages/lib/index.ts': 'export const lib = 1;\n',
+      });
+      const config = makeConfig(workspace.root, {
+        cache: undefined,
+        source: {
+          knip: {
+            root: { cache: false },
+            workspaces: {
+              '@ws/app': { cache: false },
+              '@ws/lib': { cache: true },
+            },
+          },
+        },
+      });
+      const { service, session } = startService(workspace.root);
+      manualChanges(session);
+      const signal = new AbortController().signal;
+      await service.bindWorkspace(
+        {
+          config: transferConfig(config)!,
+          configHash: 'knip-cache-false',
+          rootDir: workspace.root,
+        },
+        signal,
+      );
+      const run = async (checkId: string) => {
+        service.admitCommand(vi.fn());
+        const { payload, report } = await readKnipPackages(
+          service,
+          signal,
+          checkId,
+        );
+        if (payload.pendingPackages.length > 0) {
+          expect(service.reportKnipPackages(report)).toBe(true);
+        }
+        publishCommand(service);
+        return {
+          pending: Object.fromEntries(
+            payload.pendingPackages.map(
+              ({ packageDirectory, clearKnipCache }) => [
+                packageDirectory,
+                { clearKnipCache },
+              ],
+            ),
+          ),
+          reusedPackages: payload.reusedPackages,
+        };
+      };
+      const app = workspace.file('packages/app');
+      const library = workspace.file('packages/lib');
+      const clear = { clearKnipCache: true };
+      expect(await run('cold')).toEqual({
+        pending: {
+          [workspace.root]: clear,
+          [app]: clear,
+          [library]: clear,
+        },
+        reusedPackages: 0,
+      });
+      // Even after reporting all pending packages, cache: false owners stay
+      // pending with clearKnipCache: true while the cached sibling is reused.
+      expect(await run('warm')).toEqual({
+        pending: {
+          [workspace.root]: clear,
+          [app]: clear,
+        },
+        reusedPackages: 1,
+      });
+    });
 
     it('returns immediately from workspace:validate after daemon validate-workspace without calling prepare', async () => {
       const workspace = createWorkspace({

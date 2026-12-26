@@ -4,11 +4,19 @@ import type { Stats } from 'node:fs';
 import path from 'pathe';
 import type { SourceKnipWorkspaceConfigRecord } from './workspace-config';
 
+export function isKnipPackageCacheEnabled(
+  record: Pick<SourceKnipWorkspaceConfigRecord, 'cache'> | undefined,
+): boolean {
+  return record?.cache !== false;
+}
+
 export function resolveKnipCacheDependencies(
   record: SourceKnipWorkspaceConfigRecord,
 ): readonly string[] {
+  const dependencies =
+    typeof record.cache === 'object' ? record.cache.dependencies : undefined;
   return uniqueCodeUnitSortedStrings(
-    (record.dependencies ?? []).map((file) =>
+    (dependencies ?? []).map((file) =>
       normalizeAbsolutePath(path.resolve(record.owner.directory, file)),
     ),
   );
@@ -20,6 +28,6 @@ export function assertKnipCacheDependencyFile(
 ): void {
   if (info && !info.isFile())
     throw new Error(
-      `Invalid source.knip dependencies entry. Expected a file at ${file}.`,
+      `Invalid source.knip cache.dependencies entry. Expected a file at ${file}.`,
     );
 }

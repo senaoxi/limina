@@ -1,8 +1,18 @@
 import { loadConfig } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
-import { writeFileSync } from 'node:fs';
-import { readFile, rename, symlink, unlink, writeFile } from 'node:fs/promises';
+import { existsSync, writeFileSync } from 'node:fs';
+import {
+  mkdir,
+  readFile,
+  rename,
+  symlink,
+  unlink,
+  writeFile,
+} from 'node:fs/promises';
+import path from 'pathe';
 import { expect, it, vi } from 'vitest';
+import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
+import { resolveKnipPackageCacheDirectory } from '../source-check/knip/cache-location';
 import * as knip from '../source-check/knip/cli';
 import { isRunSourceCheckImpl } from '../source-check/runner';
 import { withTemporaryDirectory, writeFiles } from './helpers/fixture-files';
@@ -23,16 +33,18 @@ it('rechecks only the declared Knip consumers and independent source owners', as
       'workspace/limina.config.mjs': `export default ${JSON.stringify({
         source: {
           knip: {
-            root: { dependencies: [file('linked/root.txt')] },
+            root: { cache: { dependencies: [file('linked/root.txt')] } },
             workspaces: {
               app: {
-                dependencies: [
-                  '../../../app.txt',
-                  '../../tools/entries.yaml',
-                  '../lib/src/index.ts',
-                ],
+                cache: {
+                  dependencies: [
+                    '../../../app.txt',
+                    '../../tools/entries.yaml',
+                    '../lib/src/index.ts',
+                  ],
+                },
               },
-              empty: { dependencies: ['../../../app.txt'] },
+              empty: { cache: { dependencies: ['../../../app.txt'] } },
             },
           },
         },
@@ -123,7 +135,7 @@ it('rejects a declared file replaced during Knip even when its bytes are restore
       'input.txt': 'same bytes',
       'replacement.txt': 'same bytes',
       'workspace/limina.config.mjs':
-        "export default { source: { knip: { root: { dependencies: ['../input.txt'] } } } };",
+        "export default { source: { knip: { root: { cache: { dependencies: ['../input.txt'] } } } } };",
       'workspace/package.json': '{"name":"root","private":true}',
       'workspace/tsconfig.json': project,
       'workspace/src/index.ts': 'export const root = 1;',
@@ -135,6 +147,7 @@ it('rejects a declared file replaced during Knip even when its bytes are restore
         onSourceSnapshot,
         knipRunner: async ({ configPath }) => {
           const native = JSON.parse(await readFile(configPath, 'utf8'));
+          expect(native.workspaces['.']).not.toHaveProperty('cache');
           expect(native.workspaces['.']).not.toHaveProperty('dependencies');
           await rename(file('replacement.txt'), file('input.txt'));
           return '{"issues":[]}';
@@ -145,5 +158,141 @@ it('rejects a declared file replaced during Knip even when its bytes are restore
       inputPath: file('input.txt'),
     });
     expect(onSourceSnapshot).not.toHaveBeenCalled();
+  });
+});
+
+it('clears package Knip caches and skips reuse for cache: false while respecting top-level cache: false', async () => {
+  await withTemporaryDirectory('limina-knip-cache-false-', async (root) => {
+    const file = createFixturePathResolver(root);
+    await writeFiles(root, {
+      'workspace/pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+      'workspace/limina.config.mjs': `export default ${JSON.stringify({
+        source: {
+          knip: {
+            root: { cache: false },
+            workspaces: {
+              app: { cache: false },
+              lib: { cache: true },
+              empty: { cache: false },
+            },
+          },
+        },
+      })};`,
+      'workspace/package.json': '{"name":"root","private":true}',
+      'workspace/tsconfig.json': project,
+      'workspace/src/index.ts': 'export const root = 1;',
+      'workspace/packages/app/package.json': '{"name":"app","private":true}',
+      'workspace/packages/app/tsconfig.json': project,
+      'workspace/packages/app/src/index.ts': 'export const app = 1;',
+      'workspace/packages/lib/package.json': '{"name":"lib","private":true}',
+      'workspace/packages/lib/tsconfig.json': project,
+      'workspace/packages/lib/src/index.ts': 'export const lib = 1;',
+      'workspace/packages/empty/package.json':
+        '{"name":"empty","private":true}',
+    });
+    const config = await loadConfig({ cwd: file('workspace') });
+    const namespace = createLiminaArtifactNamespace({
+      generation: 0,
+      rootDir: config.governanceRoot.rootDir,
+    });
+    const rootCacheDirectory = resolveKnipPackageCacheDirectory({
+      configPath: config.configPath,
+      namespace,
+      packageDirectory: file('workspace'),
+    });
+    const appCacheDirectory = resolveKnipPackageCacheDirectory({
+      configPath: config.configPath,
+      namespace,
+      packageDirectory: file('workspace/packages/app'),
+    });
+    const libraryCacheDirectory = resolveKnipPackageCacheDirectory({
+      configPath: config.configPath,
+      namespace,
+      packageDirectory: file('workspace/packages/lib'),
+    });
+    for (const directory of [
+      rootCacheDirectory,
+      appCacheDirectory,
+      libraryCacheDirectory,
+    ]) {
+      await mkdir(directory, { recursive: true });
+      await writeFile(path.join(directory, 'stale.json'), '{}');
+    }
+
+    const cacheDirectoriesByWorkspace: Record<string, string> = {
+      '.': rootCacheDirectory,
+      'packages/app': appCacheDirectory,
+      'packages/lib': libraryCacheDirectory,
+    };
+    const originalRunKnipCli = knip.runKnipCli;
+    const cli = vi.spyOn(knip, 'runKnipCli');
+    const seenCachePresence: Record<string, boolean> = {};
+    cli.mockImplementation(async (invocation) => {
+      const workspaceName = invocation.workspaceNames?.[0] ?? '';
+      const directory = cacheDirectoriesByWorkspace[workspaceName];
+      if (directory !== undefined) {
+        seenCachePresence[workspaceName] = existsSync(directory);
+      }
+      return originalRunKnipCli(invocation);
+    });
+    const run = async (activeConfig = config) => {
+      cli.mockClear();
+      expect(await isRunSourceCheckImpl(activeConfig)).toBe(true);
+      return cli.mock.calls
+        .flatMap(([call]) => call.workspaceNames ?? [])
+        .sort(compareCodeUnits);
+    };
+    try {
+      expect(await run()).toEqual(['.', 'packages/app', 'packages/lib']);
+      expect(seenCachePresence).toEqual({
+        '.': false,
+        'packages/app': false,
+        'packages/lib': true,
+      });
+      expect(existsSync(rootCacheDirectory)).toBe(false);
+      expect(existsSync(appCacheDirectory)).toBe(false);
+      expect(existsSync(libraryCacheDirectory)).toBe(true);
+
+      // Re-seeding stale cache files on disk for cache: false packages must be
+      // cleared again before running Knip, while cached siblings stay reused.
+      await mkdir(appCacheDirectory, { recursive: true });
+      await writeFile(path.join(appCacheDirectory, 'stale.json'), '{}');
+      expect(await run()).toEqual(['.', 'packages/app']);
+      expect(existsSync(appCacheDirectory)).toBe(false);
+
+      // Top-level cache: false still disables reuse even when a package sets cache: true.
+      const disabledConfigPath = file('workspace/limina.disabled.config.mjs');
+      await writeFile(
+        disabledConfigPath,
+        `export default ${JSON.stringify({
+          cache: false,
+          source: {
+            knip: {
+              root: { cache: true },
+              workspaces: {
+                app: { cache: { dependencies: ['./package.json'] } },
+                lib: { cache: true },
+              },
+            },
+          },
+        })};`,
+      );
+      const disabledConfig = await loadConfig({
+        configPath: disabledConfigPath,
+        cwd: file('workspace'),
+      });
+      expect(await run(disabledConfig)).toEqual([
+        '.',
+        'packages/app',
+        'packages/lib',
+      ]);
+      expect(await run(disabledConfig)).toEqual([
+        '.',
+        'packages/app',
+        'packages/lib',
+      ]);
+    } finally {
+      cli.mockRestore();
+    }
   });
 });

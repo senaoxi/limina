@@ -15,7 +15,10 @@ import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-c
 import type { KnipPlans } from '../../governance/verdict-cache';
 import type { SourceFinding } from '../findings';
 import type { KnipOwnerProject, KnipSourceAnalysisGroup } from '../knip';
-import { resolveKnipCacheDependencies } from './cache-dependencies';
+import {
+  isKnipPackageCacheEnabled,
+  resolveKnipCacheDependencies,
+} from './cache-dependencies';
 import { createKnipConfigForSourceAnalysis } from './config';
 import {
   collectUnusedDependencyIgnore,
@@ -40,6 +43,7 @@ import { collectUnusedModuleConfig } from './unused/config';
 
 export interface SelectedKnipTarget {
   readonly target: PackageOwnerIdentity;
+  readonly cacheEnabled: boolean;
   readonly cacheDependencies?: readonly string[];
   readonly directory: string;
   readonly workspace: string;
@@ -216,6 +220,9 @@ function prepareConfig(options: PlanOptions, plans: KnipPlans) {
       moduleSet.ownerIdentity,
     )?.hasEntry;
     const target = moduleSet.ownerIdentity;
+    const isCacheEnabled = isKnipPackageCacheEnabled(
+      knipWorkspaceConfigs.get(target),
+    );
     const project = prepareKnipProject({
       target,
       moduleSet,
@@ -223,9 +230,9 @@ function prepareConfig(options: PlanOptions, plans: KnipPlans) {
       generatedGraph: options.generatedGraph,
       workspaceContext,
       configured: useConfigured ? (entry ?? []) : undefined,
-      previous: options.previousPlans?.[target],
+      previous: isCacheEnabled ? options.previousPlans?.[target] : undefined,
     });
-    plans[target] = project;
+    if (isCacheEnabled) plans[target] = project;
     return {
       directory: moduleSet.owner.directory,
       entryFiles: [...project.entryFiles],
@@ -317,20 +324,22 @@ export function selectRequiredKnipTargets(options: {
       Boolean(owner?.files.length) || hasDefinedProperty(fields, 'project');
     const record = knipWorkspaceConfigs.get(target);
     if (!isIncludeFiles && !fields && declarations.length === 0) {
-      // Cache dependencies qualify existing work. They cannot select a package.
+      // Cache settings qualify existing work. They cannot select a package.
       if (
         !record ||
-        (record.dependencies !== undefined &&
+        (record.cache !== undefined &&
           !Object.values(configuredFields(record)).some(Boolean))
       )
         return [];
     }
+    const isCacheEnabled = isKnipPackageCacheEnabled(record);
+    const cacheDependencies =
+      isCacheEnabled && record ? resolveKnipCacheDependencies(record) : [];
     return [
       {
         target,
-        ...(record?.dependencies?.length && {
-          cacheDependencies: resolveKnipCacheDependencies(record),
-        }),
+        cacheEnabled: isCacheEnabled,
+        ...(cacheDependencies.length > 0 && { cacheDependencies }),
         directory: package_.directory,
         workspace,
         modules: owner ? [owner] : [],

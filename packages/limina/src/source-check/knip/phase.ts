@@ -69,6 +69,7 @@ export async function runKnipSourcePhase(
     const outcome = await addKnipBackedSourceProblems({
       evidence,
       enabled: state.incremental.scope.enabled,
+      namespace: state.incremental.scope.namespace,
       previous: state.incremental.previousCache?.knip,
       previousPlans: state.incremental.previousCache?.knipPlans,
       ...(view?.queries !== undefined && {

@@ -26,6 +26,8 @@ import { createFixturePathResolver } from '../../src/__tests__/helpers/path';
 import type { AnalysisSnapshotIndex } from '../../src/core/analysis-cache/snapshot-shards';
 import { endpoint, newToken, readOwner } from '../../src/daemon/endpoint';
 import { type Message, messages, send } from '../../src/daemon/protocol';
+import { createLiminaArtifactNamespace } from '../../src/domain/artifacts/namespace';
+import { resolveKnipPackageCacheDirectory } from '../../src/source-check/knip/cache-location';
 import {
   profileMetric,
   readAnalysisProfile,
@@ -1715,7 +1717,7 @@ it.each([false, true])(
     const run = governanceRun(workspace, isDaemonEnabled);
     writeFileSync(
       file('limina.config.mjs'),
-      "export default {source:{knip:{workspaces:{'@verdict/pkg-a':{dependencies:['./index.html']}}}}};",
+      "export default {source:{knip:{workspaces:{'@verdict/pkg-a':{cache:{dependencies:['./index.html']}}}}}};",
     );
     const vite = createRequire(import.meta.url).resolve('vite/package.json');
     symlinkSync(path.dirname(vite), file('node_modules', 'vite'), 'junction');
@@ -1743,6 +1745,63 @@ it.each([false, true])(
     expect(changed('knip.processes')).toBe(1);
     expect(changed('knip.reused')).toBe(1);
     expect(changed('scope.checked')).toBe(0);
+  },
+);
+
+it.each([false, true])(
+  'clears Knip cache and reruns packages with cache: false while reusing siblings (daemon %s)',
+  async (isDaemonEnabled) => {
+    const workspace = verdictWorkspace();
+    const { file } = workspace;
+    const run = governanceRun(workspace, isDaemonEnabled);
+    for (const name of ['pkg-a', 'pkg-b']) {
+      writeFileSync(
+        file('packages', name, 'src', 'index.ts'),
+        "export * from './reader.js';",
+      );
+    }
+    const configPath = file('limina.config.mjs');
+    writeFileSync(configPath, 'export default {source:{knip:true}};');
+    expect((await run('seed', 'source'))('knip.processes')).toBe(2);
+
+    const namespace = createLiminaArtifactNamespace({
+      generation: 0,
+      rootDir: workspace.root,
+    });
+    const packageACacheDirectory = resolveKnipPackageCacheDirectory({
+      configPath,
+      namespace,
+      packageDirectory: file('packages', 'pkg-a'),
+    });
+    const packageBCacheDirectory = resolveKnipPackageCacheDirectory({
+      configPath,
+      namespace,
+      packageDirectory: file('packages', 'pkg-b'),
+    });
+    if (isDaemonEnabled) {
+      expect(existsSync(packageACacheDirectory)).toBe(true);
+      expect(existsSync(packageBCacheDirectory)).toBe(true);
+    } else {
+      mkdirSync(packageACacheDirectory, { recursive: true });
+      writeFileSync(path.join(packageACacheDirectory, 'stale.json'), '{}');
+    }
+
+    writeFileSync(
+      configPath,
+      "export default {source:{knip:{workspaces:{'@verdict/pkg-a':{cache:false}}}}};",
+    );
+    const firstUncached = await run('uncached-first', 'source');
+    expect(firstUncached('knip.processes')).toBe(isDaemonEnabled ? 2 : 1);
+    expect(firstUncached('knip.reused')).toBe(isDaemonEnabled ? 0 : 1);
+    expect(existsSync(packageACacheDirectory)).toBe(false);
+    if (isDaemonEnabled) {
+      expect(existsSync(packageBCacheDirectory)).toBe(true);
+    }
+
+    const secondUncached = await run('uncached-second', 'source');
+    expect(secondUncached('knip.processes')).toBe(1);
+    expect(secondUncached('knip.reused')).toBe(1);
+    expect(existsSync(packageACacheDirectory)).toBe(false);
   },
 );
 

@@ -51,6 +51,37 @@ export function exactFileDependenciesSchema(
   );
 }
 
+const cacheConfigKeys = new Set<PropertyKey>(['dependencies']);
+
+function validateCacheFields(
+  value: object,
+  context: ConfigValidationContext,
+): void {
+  // Validate original keys; Zod object copies omit hidden and symbol fields.
+  for (const key of Reflect.ownKeys(value)) {
+    if (cacheConfigKeys.has(key)) continue;
+    addConfigIssue(context, [String(key)], 'unknown cache config field.');
+  }
+}
+
+export function createCacheConfigShapeSchema(
+  dependenciesField: string,
+): z.ZodType {
+  const optionsShape = z.looseObject({
+    dependencies: exactFileDependenciesSchema(dependenciesField),
+  });
+  return z.unknown().superRefine((value, context) => {
+    if (typeof value === 'boolean') return;
+    const result = optionsShape.safeParse(value);
+    if (result.success) {
+      validateCacheFields(value as object, context);
+      return;
+    }
+    for (const issue of result.error.issues)
+      addConfigIssue(context, issue.path, issue.message);
+  });
+}
+
 export function isAbsolutePublicSelector(value: string): boolean {
   const selector = value.trim().replace(/^!+/u, '');
   return path.isAbsolute(selector) || /^[A-Za-z]:[\\/]/u.test(selector);

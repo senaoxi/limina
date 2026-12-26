@@ -326,8 +326,12 @@ interface SourceKnipIgnoredFileConfig {
   reason: string;
 }
 
+interface SourceKnipCacheOptions {
+  dependencies: string[];
+}
+
 interface SourceKnipWorkspaceConfig {
-  dependencies?: string[];
+  cache?: boolean | SourceKnipCacheOptions;
   entry?: SourceKnipEntryConfig[];
   ignoreDependencies?: SourceKnipIgnoredDependencyConfig[];
   ignoreFiles?: SourceKnipIgnoredFileConfig[];
@@ -375,11 +379,18 @@ A valid `workspaceRootDependencies` grant exempts matching workspace dependencie
 
 The workspace daemon remembers which packages completed Knip successfully. Limina automatically tracks governed source files, source `tsconfig` files, and the relevant `package.json` files. An ordinary source edit normally reruns only the affected package and reuses its Knip cache under `.limina/cache/knip-v1`. If a governed source `tsconfig` or a package manifest affecting it becomes invalid, Limina clears that package's Knip cache before rerunning it. Changing the root `knip.json` clears completion records and Knip caches for all packages. [`concurrency.packageEntries`](./execution.md) limits parallelism to at most four Knip processes.
 
-### root.dependencies / workspaces[pkg].dependencies {#knip-dependencies}
+### root.cache / workspaces[pkg].cache {#knip-cache}
 
-List each extra file under every package whose Knip result depends on it. `source.knip.root.dependencies` applies only to the root package. For a named non-root package, use `source.knip.workspaces[packageName].dependencies`. Both fields accept `string[]`. Omitting the field or setting it to `[]` adds no files.
+- **Type:** `boolean | { dependencies: string[] }`
+- **Default:** `true` (respects Limina's top-level `cache` setting and `--force`, with no extra file dependencies)
 
-For example, suppose a plugin reads `tools/entries.json` for both the root package and `@acme/app` in `packages/app`. Vite also reads the app's `index.html`. Declare the shared file in both packages and the HTML file in the app.
+`source.knip.root.cache` applies only to the governance root package. For a named non-root package, use `source.knip.workspaces[packageName].cache`.
+
+Set `cache: false` when a package's Knip plugins depend on dynamic, glob-discovered, or non-enumerable inputs. Before running Knip for a package configured with `cache: false`, Limina clears that package's Knip cache directory under `.limina/cache/knip-v1`, skips verdict and daemon completion reuse for that package, and invokes Knip without `--cache`. Sibling packages continue reusing their caches normally.
+
+Explicit `cache: true` or `cache: { dependencies: [...] }` participates in caching only when caching is enabled globally. Neither overrides top-level `cache: false` or `pnpm exec limina check --force`. In object form, `dependencies` is required (`cache: {}` is invalid); `dependencies: []` adds no extra files.
+
+To keep caching enabled while tracking extra files that plugins read, list each exact file under every package whose Knip result depends on it. For example, suppose a plugin reads `tools/entries.json` for both the root package and `@acme/app` in `packages/app`, Vite reads the app's `index.html`, and `@acme/docs` discovers files dynamically so it opts out of caching:
 
 ```js
 import { defineConfig } from 'limina';
@@ -387,26 +398,29 @@ import { defineConfig } from 'limina';
 export default defineConfig({
   source: {
     knip: {
-      root: { dependencies: ['./tools/entries.json'] },
+      root: { cache: { dependencies: ['./tools/entries.json'] } },
       workspaces: {
-        '@acme/app': { dependencies: ['./index.html', '../../tools/entries.json'] },
+        '@acme/app': {
+          cache: { dependencies: ['./index.html', '../../tools/entries.json'] },
+        },
+        '@acme/docs': { cache: false },
       },
     },
   },
 });
 ```
 
-Relative paths start in **the directory of the package that uses the file**. Use exact file paths. Absolute paths and `../` are valid. Limina combines duplicates and rejects directories, globs, and URLs. You can list a file before it exists.
+Relative paths in `cache.dependencies` start in **the directory of the package that uses the file**. Use exact file paths. Absolute paths and `../` are valid. Limina combines duplicates and rejects directories, globs, and URLs. You can list a file before it exists.
 
 Changing the module script path in `packages/app/index.html` now invalidates the app's Knip result and cache. Creating, editing, or deleting `tools/entries.json` does the same for both packages. If you list a governed source file, editing it clears the consuming package's Knip cache even when ordinary source edits would allow reuse.
 
-Enabling `source.knip` automatically enables [`source.forbidCrossPackageRelativeImports`](#relative-imports). That rule covers relative imports that Limina checks. Limina does not scan the package for extra resources or trace files that a tool reads indirectly. List each such file, even inside the same package. If a plugin looks for one file before falling back to another, list both candidates.
+Enabling `source.knip` automatically enables [`source.forbidCrossPackageRelativeImports`](#relative-imports). That rule covers relative imports that Limina checks. Limina does not scan the package for extra resources or trace files that a tool reads indirectly. List each such file, even inside the same package, or set `cache: false` for that package. If a plugin looks for one file before falling back to another, list both candidates.
 
-When upgrading, check for HTML entries, JSON or YAML settings, and `.env` files that plugins read. Declare these inputs even if you always run without a Daemon. Standalone checks no longer include every resource in a package's cache key. A change to an undeclared file can leave a stale success.
+When upgrading, check for HTML entries, JSON or YAML settings, and `.env` files that plugins read. Declare these inputs (or disable caching for affected packages) even if you always run without a Daemon. Standalone checks no longer include every resource in a package's cache key. A change to an undeclared file can leave a stale success.
 
-These declarations only control cache reuse. They do not change Source ownership, grant import permission, or make a file a Knip entry. If an omitted file leaves a stale result, add it to each affected package and run `pnpm exec limina check --force` from the workspace root.
+These settings only control cache reuse. They do not select an empty package, change Source ownership, grant import permission, or make a file a Knip entry. If an omitted file leaves a stale result, declare it (or set `cache: false`) on each affected package and run `pnpm exec limina check --force` from the workspace root.
 
-Use [`cache.dependencies`](./config-file.md#cache-dependencies) for files that affect the entire configuration. Its paths are relative to the Limina config file. Changing a listed file can also rerun checks for unrelated packages.
+Use top-level [`cache.dependencies`](./config-file.md#cache-dependencies) for files that affect the entire configuration. Its paths are relative to the Limina config file. Changing a listed file can also rerun checks for unrelated packages.
 
 ### How does Knip find the source behind a dist entry?
 

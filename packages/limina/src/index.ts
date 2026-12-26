@@ -62,6 +62,7 @@ export type {
   SourceCheckConfig,
   SourceImportAuthorityConfig,
   SourceImportAuthorityWorkspaceRootGrant,
+  SourceKnipCacheOptions,
   SourceKnipCheckConfig,
   SourceKnipEntryConfig,
   SourceKnipIgnoredDependencyConfig,

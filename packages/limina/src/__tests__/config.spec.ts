@@ -436,17 +436,21 @@ describe('source.knip configuration contract', () => {
     { name: 'true', value: true },
     { name: 'empty workspaces', value: { workspaces: {} } },
     {
-      name: 'exact file inputs per Knip owner',
+      name: 'boolean and exact file cache options per Knip owner',
       value: {
-        root: { dependencies: [] },
+        root: { cache: true },
         workspaces: {
+          '@example/uncached': { cache: false },
+          '@example/empty-deps': { cache: { dependencies: [] } },
           '@example/app': {
-            dependencies: [
-              './index.html',
-              '../shared/data.json',
-              '/shared/rules.json',
-              'C:/shared/rules.json',
-            ],
+            cache: {
+              dependencies: [
+                './index.html',
+                '../shared/data.json',
+                '/shared/rules.json',
+                'C:/shared/rules.json',
+              ],
+            },
           },
         },
       },
@@ -529,14 +533,44 @@ describe('source.knip configuration contract', () => {
       error: 'unknown source.knip config field',
     },
     {
-      name: 'file inputs outside an owner',
-      value: { workspaces: {}, dependencies: ['index.html'] },
-      error: 'source.knip.dependencies',
+      name: 'cache option outside an owner',
+      value: { workspaces: {}, cache: false },
+      error: 'source.knip.cache',
     },
     {
-      name: 'non-array file inputs',
-      value: { root: { dependencies: 'index.html' } },
+      name: 'legacy flat dependencies field on owner',
+      value: { root: { dependencies: ['index.html'] } },
       error: 'source.knip.root.dependencies',
+    },
+    {
+      name: 'empty cache object without dependencies',
+      value: { root: { cache: {} } },
+      error: 'source.knip.root.cache.dependencies',
+    },
+    {
+      name: 'non-array cache dependencies',
+      value: { root: { cache: { dependencies: 'index.html' } } },
+      error: 'source.knip.root.cache.dependencies',
+    },
+    {
+      name: 'unknown cache option field',
+      value: { root: { cache: { dependencies: [], extra: true } } },
+      error: 'source.knip.root.cache.extra',
+    },
+    {
+      name: 'null cache option',
+      value: { root: { cache: null } },
+      error: 'source.knip.root.cache',
+    },
+    {
+      name: 'string cache option',
+      value: { workspaces: { '@example/app': { cache: 'false' } } },
+      error: 'source.knip.workspaces["@example/app"].cache',
+    },
+    {
+      name: 'array cache option',
+      value: { root: { cache: [] } },
+      error: 'source.knip.root.cache',
     },
   ])('rejects $name', ({ value, error }) => {
     expect(() =>
@@ -554,17 +588,17 @@ describe('source.knip configuration contract', () => {
     'https://example.invalid/index.html',
     'index\0.html',
   ])(
-    'rejects an invalid Knip file input at the owner and index (%j)',
+    'rejects an invalid Knip cache file input at the owner and index (%j)',
     (file) => {
-      const owner = { dependencies: ['valid.html', file] };
+      const owner = { cache: { dependencies: ['valid.html', file] } };
       expect(() =>
         validateLiminaConfig({ source: { knip: { root: owner } } } as never),
-      ).toThrow('source.knip.root.dependencies[1]');
+      ).toThrow('source.knip.root.cache.dependencies[1]');
       expect(() =>
         validateLiminaConfig({
           source: { knip: { workspaces: { '@example/app': owner } } },
         } as never),
-      ).toThrow('source.knip.workspaces["@example/app"].dependencies[1]');
+      ).toThrow('source.knip.workspaces["@example/app"].cache.dependencies[1]');
     },
   );
 

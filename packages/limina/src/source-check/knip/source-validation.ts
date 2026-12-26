@@ -9,6 +9,7 @@ import type {
   ValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
 } from '../../core/workspace/validated-context';
+import type { LiminaArtifactNamespace } from '../../domain/artifacts/namespace';
 import { resolvePackageEntryConcurrency } from '../../execution/config';
 import { runPool } from '../../execution/pool';
 import { type CheckCounter, createCheckCounter } from '../../execution/stats';
@@ -24,6 +25,10 @@ import {
   knipExecutionConfig,
   type KnipPackagePlan,
 } from './analysis-plan';
+import {
+  clearKnipPackageCacheDirectory,
+  resolveKnipPackageCacheDirectory,
+} from './cache-location';
 import { addGeneratedKnipDiagnostics } from './diagnostics';
 import { captureKnipEvidence, type KnipPackageEvidence } from './evidence';
 import type { KnipMemberEvidence } from './member-evidence';
@@ -53,6 +58,7 @@ export interface PrepareKnipPlansOptions {
 }
 
 export interface ExecutedKnipPackageOutcome {
+  readonly cacheEnabled: boolean;
   readonly cacheRefreshed: boolean;
   readonly checks: number;
   readonly directory: string;
@@ -62,6 +68,7 @@ export interface ExecutedKnipPackageOutcome {
 
 interface KnipValidationOptions extends PrepareKnipPlansOptions {
   enabled: boolean;
+  namespace?: LiminaArtifactNamespace;
   previous?: SuccessTable;
   evidence: KnipMemberEvidence;
   beforeAnalysis?: () => Promise<void>;
@@ -158,6 +165,7 @@ async function runPackage(options: {
     });
   }
   return {
+    cacheEnabled: plan.cacheEnabled,
     cacheRefreshed: options.cacheLocation !== undefined,
     checks: checks.value,
     directory: plan.directory,
@@ -265,12 +273,14 @@ interface KnipOutcome {
 
 function checkCount(
   options: KnipValidationOptions,
-  target: string,
+  plan: KnipPackagePlan,
   inputs: KnipPackageEvidence,
 ) {
-  const canReuse = options.enabled && inputs.reusable;
-  const cached = canReuse && options.previous?.[target];
-  return cached && cached.target === target && cached.digest === inputs.digest
+  const canReuse = options.enabled && plan.cacheEnabled && inputs.reusable;
+  const cached = canReuse && options.previous?.[plan.target];
+  return cached &&
+    cached.target === plan.target &&
+    cached.digest === inputs.digest
     ? cached.checks
     : undefined;
 }
@@ -308,7 +318,18 @@ export async function addKnipBackedSourceProblems(
     run: async (plan) => {
       const { target } = plan;
       const inputs = input.get(target)!;
-      const cached = checkCount(options, target, inputs);
+      const cached = checkCount(options, plan, inputs);
+      if (!plan.cacheEnabled && options.namespace !== undefined) {
+        const cacheDirectory = resolveKnipPackageCacheDirectory({
+          configPath: options.config.configPath,
+          namespace: options.namespace,
+          packageDirectory: plan.directory,
+        });
+        await clearKnipPackageCacheDirectory({
+          cacheDirectory,
+          namespace: options.namespace,
+        });
+      }
       const outcome =
         cached === undefined
           ? await runPackage({
@@ -320,12 +341,12 @@ export async function addKnipBackedSourceProblems(
               workspacePackages: options.workspacePackages,
             })
           : undefined;
-      return { target, inputs, cached, outcome };
+      return { plan, target, inputs, cached, outcome };
     },
   });
   let matched = 0;
   let reusedPlans = 0;
-  for (const { target, inputs, cached, outcome } of rows) {
+  for (const { plan, target, inputs, cached, outcome } of rows) {
     const project = prepared[target];
     if (project) {
       result.plans[target] = project;
@@ -335,6 +356,7 @@ export async function addKnipBackedSourceProblems(
     const checks = outcome?.checks ?? cached!;
     const isCacheable =
       options.enabled &&
+      plan.cacheEnabled &&
       inputs.reusable &&
       (!outcome || outcome.issues.length === 0);
     if (outcome) {
