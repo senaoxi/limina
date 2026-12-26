@@ -22,7 +22,7 @@ export interface Execution {
   shard: string;
   step: string;
   prerequisites: string[];
-  artifact: 'native' | 'bootstrap' | null;
+  artifact: 'native' | null;
 }
 export interface Origin {
   jobKey: string;
@@ -136,7 +136,7 @@ export interface StepState {
 }
 export interface ArtifactManifest {
   schema: 1;
-  kind: 'bootstrap' | 'native';
+  kind: 'native';
   repository: string;
   runId: number;
   producerAttempt: number;
