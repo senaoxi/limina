@@ -1,4 +1,4 @@
-name: Measure the validation tools on Node 22
+name: Measure validation tools in reverse order on Node 24
 on:
   push:
     branches: [ci/limina-validation-probe-5e74acb3]
@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-env
         with:
-          node-version: 22.22.3
+          node-version: 24.15.0
       - run: pnpm run build
       - name: Compare fresh process trees with and without a job-local compile cache
         env:
@@ -44,7 +44,7 @@ jobs:
                   if migrate else ['pnpm', 'run', 'test:tooling'])
           expected = None
           for trial in range(1, 6):
-              for enabled in (False, True):
+              for enabled in (True, False):
                   env = dict(os.environ)
                   if migrate:
                       env['VITEST_MAX_WORKERS'] = '2'
