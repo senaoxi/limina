@@ -1,0 +1,49 @@
+name: Measure macOS dependency setup
+on:
+  push:
+    branches: [ci/limina-setup-probe-5e74acb3]
+permissions:
+  contents: read
+jobs:
+  install:
+    name: ${{ matrix.os }} / ${{ matrix.pair }} / ${{ matrix.store }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        os: [macos-15-intel, macos-15]
+        pair: [1, 2, 3, 4, 5]
+        store: [hosted, fresh]
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: 5e74acb3f811448822b721b7e8d2b83b2ac645e4
+          persist-credentials: false
+      - name: Omit only the pnpm store cache in the fresh group
+        if: matrix.store == 'fresh'
+        shell: bash
+        run: |
+          set -euo pipefail
+          file=.github/actions/setup-env/action.yml
+          awk '/^    - name: Resolve pnpm store path$/ { skip=1 }
+               /^    - name: Install dependencies$/ { skip=0 }
+               !skip' "$file" > "$RUNNER_TEMP/fresh.yml"
+          grep -q 'pnpm install --frozen-lockfile' "$RUNNER_TEMP/fresh.yml"
+          if grep -q 'actions/cache' "$RUNNER_TEMP/fresh.yml"; then exit 1; fi
+          cp "$RUNNER_TEMP/fresh.yml" "$file"
+      - name: Set up the pinned workspace
+        uses: ./.github/actions/setup-env
+        with:
+          node-version: ${{ matrix.os == 'macos-15-intel' && '22.22.3' || '24.15.0' }}
+      - name: Check the installed tools and both products
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -p "process.version + ' ' + process.arch"
+          test "$(pnpm -v)" = 12.10.1
+          git diff --exit-code -- pnpm-lock.yaml
+          pnpm run build
+          test -s packages/limina/dist/package.json
+          test -s packages/migrate/dist/package.json
