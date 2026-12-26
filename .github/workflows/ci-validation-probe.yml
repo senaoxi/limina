@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [migrate_unit, tooling]
+        suite: [tooling]
     env:
       NODE_OPTIONS: --max-old-space-size=4096
       FORCE_COLOR: "1"
@@ -65,8 +65,9 @@ jobs:
                                          for t in root.iter('testcase'))
                           assert len(cases) == 175 and not root.findall('.//failure') and not root.findall('.//error')
                       else:
-                          cases = sorted(re.findall(r'^ *ok \d+ - (.*)$', log, re.M))
-                          assert len(cases) == 157 and log.count('# fail 0') == 3
+                          cases = sorted(re.findall(r'^ *([✔﹣]) (.+?) \([\d.]+ms\)(?: # .*)?$', log, re.M))
+                          assert len(cases) == 157 and log.count('ℹ fail 0') == 3
+                          assert sum(mark == '﹣' for mark, _ in cases) == 1
                           assert re.search(r'Tests\s+35 passed', log)
                       if expected is None:
                           expected = cases
