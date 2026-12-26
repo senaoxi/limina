@@ -1,0 +1,77 @@
+name: Measure the validation tools on Node 22
+on:
+  push:
+    branches: [ci/limina-validation-probe-5e74acb3]
+permissions:
+  contents: read
+jobs:
+  compare:
+    name: Compare ${{ matrix.suite }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [migrate_unit, tooling]
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+      FORCE_COLOR: "1"
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: 5e74acb3f811448822b721b7e8d2b83b2ac645e4
+          persist-credentials: false
+      - uses: ./.github/actions/setup-env
+        with:
+          node-version: 22.22.3
+      - run: pnpm run build
+      - name: Compare fresh process trees with and without a job-local compile cache
+        env:
+          SUITE: ${{ matrix.suite }}
+        shell: python
+        run: |
+          import json, os, pathlib, re, subprocess, sys, tempfile, time
+          import xml.etree.ElementTree as ET
+
+          suite = os.environ['SUITE']
+          assert 'NODE_COMPILE_CACHE' not in os.environ
+          assert not os.environ.get('NODE_DISABLE_COMPILE_CACHE')
+          migrate = suite == 'migrate_unit'
+          report = pathlib.Path('.smoke/test-results/migrate-unit.xml')
+          args = (['pnpm', '--filter', 'limina-migrate', 'run', 'test:unit',
+                   '--silent=passed-only', '--reporter=default', '--reporter=junit',
+                   '--outputFile=../../.smoke/test-results/migrate-unit.xml']
+                  if migrate else ['pnpm', 'run', 'test:tooling'])
+          expected = None
+          for trial in range(1, 6):
+              for enabled in (False, True):
+                  env = dict(os.environ)
+                  if migrate:
+                      env['VITEST_MAX_WORKERS'] = '2'
+                      report.unlink(missing_ok=True)
+                  with tempfile.TemporaryDirectory(dir=env['RUNNER_TEMP']) as cache:
+                      if enabled:
+                          env['NODE_COMPILE_CACHE'] = cache
+                      start = time.perf_counter()
+                      result = subprocess.run(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                      seconds = round(time.perf_counter() - start, 3)
+                      log = re.sub(r'\x1b\[[0-9;]*[mK]', '', result.stdout.decode(errors='replace'))
+                      if result.returncode:
+                          print(log[-3000:])
+                          sys.exit(result.returncode)
+                      if migrate:
+                          root = ET.parse(report)
+                          cases = sorted((t.get('classname'), t.get('name'), t.find('skipped') is not None)
+                                         for t in root.iter('testcase'))
+                          assert len(cases) == 175 and not root.findall('.//failure') and not root.findall('.//error')
+                      else:
+                          cases = sorted(re.findall(r'^ *ok \d+ - (.*)$', log, re.M))
+                          assert len(cases) == 157 and log.count('# fail 0') == 3
+                          assert re.search(r'Tests\s+35 passed', log)
+                      if expected is None:
+                          expected = cases
+                      assert cases == expected
+                      size = sum(p.stat().st_size for p in pathlib.Path(cache).rglob('*') if p.is_file())
+                      assert (size > 0) == enabled
+                      print('suite-pair', json.dumps(dict(trial=trial, enabled=enabled, seconds=seconds,
+                            cases=len(cases), bytes=size)), flush=True)
