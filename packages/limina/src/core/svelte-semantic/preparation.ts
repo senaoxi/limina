@@ -7,20 +7,30 @@ import type {
   FrameworkSemanticUnmappedGeneratedDependency,
   PreparedDependencyFact,
 } from '../framework-semantic/contracts';
-import { enumerateGeneratedSemanticDependencies } from '../framework-semantic/generated-dependencies';
+import {
+  createGeneratedImportCollector,
+  enumerateGeneratedSemanticDependencies,
+  type GeneratedImportCollector,
+} from '../framework-semantic/generated-dependencies';
 import {
   createPreparationFailure as createFailure,
   mergePreparedDirectSourceRecords,
   mergePreparedRuntimeFacts,
   prepareResolvedFrameworkCandidates,
 } from '../framework-semantic/prepared-dependency';
-import { requiresReferenceStructure } from '../framework-semantic/prepared-type-evidence';
+import {
+  requiresReferenceStructure,
+  type ResolvedFrameworkCandidate,
+} from '../framework-semantic/prepared-type-evidence';
 import { collectGeneratedRuntimeFacts } from '../framework-semantic/runtime-dependencies';
 import {
   collectFrameworkSupportContributions,
   type SupportContributionObserver,
 } from '../framework-semantic/support-contributions';
-import type { ImportRecord } from '../import-analysis/records';
+import {
+  createLineStartsGetter,
+  type ImportRecord,
+} from '../import-analysis/records';
 import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
 import type { WorkspaceSourceBoundary } from '../typescript-semantic';
 import type { DeclarationEntry } from '../typescript-semantic/declaration-closure';
@@ -39,7 +49,6 @@ import { svelteVirtualFilesIdentity } from './project';
 import {
   collectSvelteMappedCandidates,
   createSvelteProjector,
-  type MappedCandidate,
 } from './projection';
 import type { SvelteSemanticToolchain } from './toolchain';
 import {
@@ -75,7 +84,7 @@ function createIdentity(options: {
 function getStructuralProgram(options: {
   bounded: SvelteBoundedProgram;
   supportInputBoundary?: WorkspaceSourceBoundary;
-  resolved: MappedCandidate[];
+  resolved: ResolvedFrameworkCandidate[];
 }): ts.Program | undefined {
   return options.supportInputBoundary !== undefined ||
     options.resolved.some((item) => requiresReferenceStructure(item.target))
@@ -91,7 +100,7 @@ function prepareProjectedCandidates(options: {
   managedOutputLookup?: ManagedOutputDeclarationLookup;
   project: SvelteSemanticProject;
   identity: string;
-  resolved: MappedCandidate[];
+  resolved: ResolvedFrameworkCandidate[];
   supportSnapshot?: SvelteSupportSnapshot;
   toolchain: SvelteSemanticToolchain;
   unmapped: FrameworkSemanticUnmappedGeneratedDependency[];
@@ -184,14 +193,32 @@ interface SveltePreparationOptions {
   transforms?: SvelteTransformCache;
 }
 
-function projectGeneratedComponent(options: {
-  bounded: SvelteBoundedProgram;
-  filePath: string;
-  generated: GeneratedSemanticScript;
-  project: SvelteSemanticProject;
-  sourceText: string;
-  toolchain: SvelteSemanticToolchain;
-}): Omit<SvelteComponentProjection, 'reads' | 'sourceText'> {
+interface ProjectionInputs {
+  collectImports: GeneratedImportCollector;
+  getLineStarts: () => readonly number[];
+}
+
+function generatedImports(
+  collect: GeneratedImportCollector,
+  generated: GeneratedSemanticScript,
+): GeneratedImportCollector {
+  return (input) =>
+    collect(
+      input.sourceFile === generated.sourceFile
+        ? { ...input, getLineStarts: () => generated.lineStarts }
+        : input,
+    );
+}
+
+function projectGeneratedComponent(
+  options: ProjectionInputs & {
+    bounded: SvelteBoundedProgram;
+    filePath: string;
+    generated: GeneratedSemanticScript;
+    project: SvelteSemanticProject;
+    toolchain: SvelteSemanticToolchain;
+  },
+): Omit<SvelteComponentProjection, 'reads' | 'sourceText'> {
   const requests = options.bounded.compilerRequests.collect(
     options.bounded.program,
     options.generated.sourceFile,
@@ -199,6 +226,10 @@ function projectGeneratedComponent(options: {
   const dependencies = [
     ...requests,
     ...enumerateGeneratedSemanticDependencies({
+      collectImports: generatedImports(
+        options.collectImports,
+        options.generated,
+      ),
       generatedFilePath: options.generated.filePath,
       sourceFile: options.generated.sourceFile,
       tsModule: options.toolchain.tsModule,
@@ -214,7 +245,7 @@ function projectGeneratedComponent(options: {
     identity,
     project: options.project,
     sourceFilePath: options.filePath,
-    sourceText: options.sourceText,
+    getLineStarts: options.getLineStarts,
     toolchain: options.toolchain,
     unmapped,
   });
@@ -225,6 +256,7 @@ function getOrCreateSharedBase(
   filePath: string,
   options: SveltePreparationOptions,
   prepared: SveltePreparedComponentInput,
+  projection: ProjectionInputs,
 ): {
   base: SvelteComponentProjection;
   bounded: SvelteBoundedProgram;
@@ -245,11 +277,11 @@ function getOrCreateSharedBase(
   const reads = new EpochInputs();
   const projected = reads.collect(() =>
     projectGeneratedComponent({
+      ...projection,
       bounded: prepared.bounded,
       filePath,
       generated: prepared.generated,
       project: options.project,
-      sourceText: options.sourceText,
       toolchain: options.toolchain,
     }),
   );
@@ -270,6 +302,7 @@ function getOrCreateSharedBase(
 function getOrCreateSingleBase(
   filePath: string,
   options: SveltePreparationOptions,
+  projection: ProjectionInputs,
 ): {
   base: SvelteComponentProjection;
   bounded: SvelteBoundedProgram;
@@ -312,11 +345,11 @@ function getOrCreateSingleBase(
     });
     const bounded = createBoundedProgram({ ...options, generated });
     const projected = projectGeneratedComponent({
+      ...projection,
       bounded,
       filePath,
       generated,
       project: options.project,
-      sourceText: options.sourceText,
       toolchain: options.toolchain,
     });
     return {
@@ -343,22 +376,29 @@ function prepareUnchecked(
   options: SveltePreparationOptions,
 ): FrameworkSemanticDependencyPreparation {
   const filePath = normalizeAbsolutePath(options.filePath);
+  const projection = {
+    collectImports: createGeneratedImportCollector(options.includeRuntimeOnly),
+    getLineStarts: createLineStartsGetter(options.sourceText),
+  };
   const resolvedBase =
     options.preparedComponent === undefined
-      ? getOrCreateSingleBase(filePath, options)
-      : getOrCreateSharedBase(filePath, options, options.preparedComponent);
+      ? getOrCreateSingleBase(filePath, options, projection)
+      : getOrCreateSharedBase(
+          filePath,
+          options,
+          options.preparedComponent,
+          projection,
+        );
   const { base, bounded, generated, shouldDispose } = resolvedBase;
   try {
     const { identity, directSourceRecords, unmapped, projected } = base;
     const { program } = bounded;
     if (projected.kind === 'unsupported') return projected;
     if (
-      !options.project.options.noResolve &&
       projected.resolved.some(
-        (item) =>
-          item.candidate.sourceRecord.compilerRequest?.role === 'import' &&
-          item.target?.resolvedBy === 'checker-source' &&
-          item.candidate.provenance === 'compiler-request',
+        ({ candidate, component }) =>
+          component !== undefined &&
+          candidate.provenance === 'compiler-request',
       )
     )
       return createFailure(
@@ -373,24 +413,22 @@ function prepareUnchecked(
       identity,
       managedOutputLookup: options.managedOutputLookup,
       project: options.project,
-      resolved: projected.resolved.map((item) => {
+      resolved: projected.resolved.map(({ candidate, component }) => {
         // Component schedules retain the adapter's source-consumption contract;
         // a TypeScript declaration surrogate is not a native implementation input.
         if (
-          !options.project.options.noResolve &&
-          item.candidate.sourceRecord.compilerRequest?.role === 'import' &&
-          item.target?.resolvedBy === 'checker-source' &&
-          item.candidate.provenance === 'strict-source-map'
+          component !== undefined &&
+          candidate.provenance === 'strict-source-map'
         )
-          return { ...item, compilationObligation: undefined };
+          return { candidate, ...component };
         const bindings = bounded.compilerRequests.matchingLiteral(
           program,
-          item.candidate.containingSourceFile,
-          item.candidate.literal,
+          candidate.containingSourceFile,
+          candidate.literal,
         );
         const [request] = bindings;
         return {
-          ...item,
+          candidate,
           target: createSvelteModuleTarget(
             request?.raw?.resolvedModule,
             options.toolchain.tsModule,
@@ -416,9 +454,10 @@ function prepareUnchecked(
     const projectOccurrence = createSvelteProjector(
       generated,
       filePath,
-      options.sourceText,
+      projection.getLineStarts,
     );
     const runtime = collectGeneratedRuntimeFacts({
+      collectImports: generatedImports(projection.collectImports, generated),
       framework: 'svelte',
       compiler: options.toolchain.tsModule,
       compilerRequests: bounded.compilerRequests,

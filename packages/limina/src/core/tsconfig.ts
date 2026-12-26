@@ -3,7 +3,10 @@ import type {
   CheckerProjectParseContext,
 } from '#checkers';
 import type { ResolvedLiminaInputs } from '#config/runner';
-import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
+import type {
+  GeneratedTsconfigGraphResult,
+  SourceCheckGraph,
+} from '#core/build-graph/runner';
 import {
   createFileOwnerLookup,
   filterProjectInfoToActivatedRegion,
@@ -52,22 +55,26 @@ export class TsconfigCore {
   async getProject(
     configPath: string,
     contextOrExtensions?: CheckerProjectParseContext | string[],
+    preparedGraph?: SourceCheckGraph,
   ): Promise<ProjectInfo> {
+    const parse = (generatedGraph: SourceCheckGraph) =>
+      alignProjectWithFrozenSemanticAuthority({
+        generatedGraph,
+        project: parseProject(
+          this.#config,
+          normalizeAbsolutePath(configPath),
+          contextOrExtensions,
+          generatedGraph.generatedFiles,
+          this.#projectConfigCache,
+        ),
+      });
+    // A caller with a prepared view already owns its graph. Keep this read
+    // separate from the provider's own graph and its project memo.
+    if (preparedGraph) return cloneProjectInfo(parse(preparedGraph));
     const cacheKey = createProjectCacheKey(configPath, contextOrExtensions);
     const projectPromise =
       this.#projectCache.get(cacheKey) ??
-      mapPromise(this.#generatedGraphProvider(), (generatedGraph) =>
-        alignProjectWithFrozenSemanticAuthority({
-          generatedGraph,
-          project: parseProject(
-            this.#config,
-            normalizeAbsolutePath(configPath),
-            contextOrExtensions,
-            generatedGraph.generatedFiles,
-            this.#projectConfigCache,
-          ),
-        }),
-      );
+      mapPromise(this.#generatedGraphProvider(), parse);
 
     this.#projectCache.set(cacheKey, projectPromise);
 
@@ -195,7 +202,6 @@ export function cloneProjectInfo(project: ProjectInfo): ProjectInfo {
     configClosure: [...project.configClosure],
     extensions: [...project.extensions],
     fileNames: [...project.fileNames],
-    labels: [...project.labels],
     ownedFileNames: [...project.ownedFileNames],
     references: new Set(project.references),
     resolverProjectReferences: project.resolverProjectReferences.map(

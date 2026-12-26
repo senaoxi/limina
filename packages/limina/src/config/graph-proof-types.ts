@@ -1,20 +1,12 @@
-export interface GraphRuleReferenceDenyEntry {
+export interface GraphRuleReferenceEntry {
   path: string;
   reason: string;
 }
 
-export interface GraphRuleReferenceAllowEntry {
-  path: string;
-  reason: string;
-}
-
-export interface GraphRuleDependencyDenyEntry {
-  name: string;
-  reason: string;
-}
+export type GraphRuleReferenceDenyEntry = GraphRuleReferenceEntry;
+export type GraphRuleReferenceAllowEntry = GraphRuleReferenceEntry;
 
 export interface GraphRuleDenyConfig {
-  deps?: GraphRuleDependencyDenyEntry[];
   refs?: GraphRuleReferenceDenyEntry[];
 }
 
@@ -23,19 +15,30 @@ export interface GraphRuleAllowConfig {
 }
 
 export interface GraphRule {
+  from: string | string[];
   allow?: GraphRuleAllowConfig;
   deny?: GraphRuleDenyConfig;
 }
 
 export interface GraphConfig {
-  rules: Record<string, GraphRule>;
+  rules: GraphRule[];
 }
 
-export interface ProofAllowlistEntry {
-  file: string;
-  reason: string;
+export type ProofAllowlistEntry = { reason: string } & (
+  | { file: string; glob?: never }
+  | { glob: string; file?: never }
+);
+
+interface ProofOptions {
+  /**
+  Apply only to files missing Checker coverage.
+  */
+  allowlist?: ProofAllowlistEntry[];
+  /**
+  One associated entry must be an ancestor of every direct member, including JS.
+  */
+  requireAncestorEntry?: boolean;
 }
 
-export interface ProofConfig {
-  allowlist: ProofAllowlistEntry[];
-}
+export type ProofConfig = ProofOptions &
+  ({ allowlist: ProofAllowlistEntry[] } | { requireAncestorEntry: boolean });

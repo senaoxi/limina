@@ -76,13 +76,16 @@ const workRecord = z.object({
     .tuple([z.number().nonnegative(), z.number().nonnegative()])
     .optional(),
 });
+const metricRecord = z.object({ key: z.string(), value: z.number() });
 const profileSchema = z.object({
   schemaVersion: z.literal(2),
   invocation: z.object({
+    command: z.string(),
     id: z.string(),
     result: z.enum(['passed', 'failed']),
     commandInvocationUs: z.number().positive(),
   }),
+  metrics: z.array(metricRecord),
   projects: z.array(projectRecord),
   contexts: z.array(contextRecord),
   graphs: z.array(graphRecord),
@@ -108,7 +111,7 @@ async function fixture(overrides: Record<string, string> = {}) {
       '{"name":"observation-fixture","lockfileVersion":3,"packages":{"":{}}}',
     'limina.config.mjs': [
       '// LIMINA_PROFILE_PRIVATE_CONFIG_TEXT',
-      'export default { scope: { checkers: { tsc: { include: ["tsconfig.json"] } } }, pipelines: { probe: ["graph:check"] } };',
+      'export default { regions: { checkers: { tsc: { include: ["tsconfig.json"] } } }, pipelines: { probe: ["graph:check"] } };',
     ].join('\n'),
     'tsconfig.json': JSON.stringify({
       compilerOptions: {
@@ -400,7 +403,7 @@ it('records separate prepared and receipt milestones for cold and warm graph pre
 it('reports a cold cache and the cause of a failed graph preparation in the default check', async () => {
   const f = await fixture({
     'limina.config.mjs':
-      'export default { scope: { checkers: { "vue-tsc": { include: ["tsconfig.json"] } } } };',
+      'export default { regions: { checkers: { "vue-tsc": { include: ["tsconfig.json"] } } } };',
     'src/Example.vue':
       '<script setup lang="ts">import "./main.js";</script><template><div /></template>',
   });
@@ -446,7 +449,7 @@ it('reports a cold cache and the cause of a failed graph preparation in the defa
 it('attributes Vue output projection work and cache adoption to the source project', async () => {
   const f = await fixture({
     'limina.config.mjs':
-      'export default {scope:{checkers:{"vue-tsc":{include:["tsconfig.json"]}}}};',
+      'export default {regions:{checkers:{"vue-tsc":{include:["tsconfig.json"]}}}};',
     'tsconfig.json': JSON.stringify({
       compilerOptions: {
         module: 'NodeNext',
@@ -549,7 +552,7 @@ it.each([
     const source = 'tsconfig.json';
     const f = await fixture({
       'limina.config.mjs':
-        'export default {scope:{source:{include:["src/**/*"]},checkers:{"vue-tsc":{include:["tsconfig.json"]}}},pipelines:{probe:["graph:prepare"]}};',
+        'export default {regions:{checkers:{"vue-tsc":{include:["tsconfig.json"]}}},pipelines:{probe:["graph:prepare"]}};',
       [source]: JSON.stringify({
         extends: './base.json',
         compilerOptions: { noLib: true, types: [], module: 'NodeNext' },
@@ -627,6 +630,28 @@ it.each([
     }
   },
 );
+
+it('profiles proof checks and reports reuse of clean coverage', async () => {
+  const f = await fixture();
+  try {
+    const seed = await run(f, ['proof', 'check']);
+    expect(seed.code, seed.stdout + seed.stderr).toBe(0);
+    const output = f.output('proof-profile');
+    const result = await run(f, ['proof', 'check', '--profile-output', output]);
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    const profile = await onlyProfile(f, output);
+    expect(profile.invocation).toMatchObject({
+      command: 'limina proof check',
+      result: 'passed',
+    });
+    expect(profile.metrics).toContainEqual({
+      key: 'governance.proof.coverage.reused',
+      value: 1,
+    });
+  } finally {
+    await f.cleanup();
+  }
+});
 
 it('keeps the Preflight milestone when graph check later reads the prepared Core result', async () => {
   const f = await fixture();

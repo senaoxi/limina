@@ -48,6 +48,7 @@ export class ResourceFactCollector {
   #collectImport(
     request: ResourceProjectFactRequest,
     dependency: ResourceProjectImport,
+    esmPaths: Map<string, string>,
   ): readonly ResourceImportFact[] | undefined {
     let facts: ResourceImportFact[] | undefined;
     const { project, typeEvidence } = request;
@@ -61,8 +62,15 @@ export class ResourceFactCollector {
         ? checkerPreset
         : undefined;
     for (const checkerName of request.checkerNames) {
+      // A tsgo execution can carry the tsc preset. Both use the same host
+      // Compiler API occurrence, including its import/require resolution mode.
+      const canReuse =
+        evidenceChecker !== undefined &&
+        (checkerName === evidenceChecker ||
+          (evidence.context.authority.family === 'typescript' &&
+            (checkerName === 'tsc' || checkerName === 'tsgo')));
       const runtimeEvidence =
-        (checkerName === evidenceChecker ? evidence.runtime : undefined) ??
+        (canReuse ? evidence.runtime : undefined) ??
         typeEvidence.classifyImportRuntime({
           checkerName,
           importRecord,
@@ -79,11 +87,10 @@ export class ResourceFactCollector {
       (facts ??= []).push(
         Object.freeze({
           checkerName,
-          physical: this.#resolver.resolve({
-            importRecord,
-            options: project.options,
-            resolutionMode,
-          }),
+          physical: this.#resolver.resolve(
+            { importRecord, options: project.options, resolutionMode },
+            esmPaths,
+          ),
         }),
       );
     }
@@ -97,6 +104,7 @@ export class ResourceFactCollector {
     >();
     if (request.checkerNames.length === 0) return facts;
     const { dependencies, observations } = request.collection;
+    const esmPaths = new Map<string, string>();
     for (const imports of [dependencies, observations]) {
       for (const dependency of imports) {
         if (
@@ -107,7 +115,7 @@ export class ResourceFactCollector {
         ) {
           continue;
         }
-        const resources = this.#collectImport(request, dependency);
+        const resources = this.#collectImport(request, dependency, esmPaths);
         if (resources !== undefined) facts.set(dependency, resources);
       }
     }

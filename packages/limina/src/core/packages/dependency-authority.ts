@@ -3,8 +3,13 @@ import type {
   WorkspacePackage,
 } from '#core/workspace/actions';
 import { isNamedWorkspacePackage } from '#core/workspace/actions';
+import { normalizeAbsolutePath } from '#utils/path';
 import { isPlainRecord } from '#utils/values';
 import path from 'pathe';
+import {
+  createDirectoryMap,
+  getAncestorDirectories,
+} from '../workspace/lookup/shared';
 import {
   getPackageOwnerIdentity,
   type PackageOwnerIdentity,
@@ -16,11 +21,6 @@ type DependencySectionName =
   | 'devDependencies'
   | 'peerDependencies'
   | 'optionalDependencies';
-
-interface DependencyDeclaration {
-  sectionName: DependencySectionName;
-  specifier: string;
-}
 
 export interface WorkspaceDependencyDeclaration {
   dependencyName: string;
@@ -53,22 +53,37 @@ function getDependencySection(
     : null;
 }
 
-function collectSectionDeclaration(
-  manifest: PackageManifest,
-  packageName: string,
-  sectionName: DependencySectionName,
-): DependencyDeclaration[] {
-  const specifier = getDependencySection(manifest, sectionName)?.[packageName];
-  return specifier === undefined ? [] : [{ sectionName, specifier }];
-}
+// Package arrays belong to one validated workspace. Share the same nearest-
+// first chain between the compiler evidence and the client grant decision.
+const packageIndexes = new WeakMap<
+  readonly WorkspacePackage[],
+  {
+    directories: ReadonlyMap<string, WorkspacePackage>;
+    chains: Map<string, readonly WorkspacePackage[]>;
+  }
+>();
 
-function collectDependencyDeclarations(
-  manifest: PackageManifest,
-  packageName: string,
-): DependencyDeclaration[] {
-  return dependencySectionNames.flatMap((sectionName) =>
-    collectSectionDeclaration(manifest, packageName, sectionName),
-  );
+export function workspacePackageAncestors(
+  packages: readonly WorkspacePackage[],
+  owner: string,
+): readonly WorkspacePackage[] {
+  let index = packageIndexes.get(packages);
+  if (!index) {
+    index = { directories: createDirectoryMap(packages), chains: new Map() };
+    packageIndexes.set(packages, index);
+  }
+  const directory = normalizeAbsolutePath(owner);
+  const previous = index.chains.get(directory);
+  if (previous) return previous;
+
+  const parents: WorkspacePackage[] = [];
+  for (const ancestor of getAncestorDirectories(directory)) {
+    if (ancestor === directory) continue;
+    const item = index.directories.get(ancestor);
+    if (item) parents.push(item);
+  }
+  index.chains.set(directory, parents);
+  return parents;
 }
 
 export function createWorkspaceDependencyKey(
@@ -177,5 +192,12 @@ export function isDependencyAuthorized(
   manifest: PackageManifest,
   packageName: string,
 ): boolean {
-  return collectDependencyDeclarations(manifest, packageName).length > 0;
+  return dependencySectionNames.some((field) => {
+    const section = manifest[field];
+    return (
+      isPlainRecord(section) &&
+      Object.hasOwn(section, packageName) &&
+      typeof section[packageName] === 'string'
+    );
+  });
 }

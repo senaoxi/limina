@@ -134,7 +134,7 @@ This project should check the script. Replace only the `include` field of `tscon
 
 Run `pnpm exec limina check` again. Now a config covers `scripts/tool.ts` and the finding should disappear. Rerun the check after each change. Using `--issues` only reads a saved result.
 
-If the script needs a different type environment, [give it a separate config](./concepts.md). If it doesn't belong to the project's source at all, consider adjusting the [source scope](./config/source-boundary.md).
+If the script needs a different type environment, [give it a separate config](./concepts.md). For an intentionally unchecked fixture, [record a coverage exception](./config/proof-allowlist.md).
 
 ## Tell a missing file from a type error
 

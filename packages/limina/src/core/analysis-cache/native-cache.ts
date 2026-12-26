@@ -2,9 +2,11 @@ import { PathBindingReplay } from '#utils/path-binding';
 import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import { workflowMode } from '#utils/workflow-mode';
 import ts from 'typescript';
+import { currentProfile } from '../../application/analysis/observability';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import type { ArchivedNativeSnapshot } from '../build-graph/native-analysis-payload';
 import type { ImportRecord } from '../import-analysis/records';
+import { getSourceFileKind } from '../import-analysis/typescript-imports';
 import { nativeHostContract } from '../typescript-semantic/compiler-path-key';
 import type {
   TypeScriptSemanticDependencyContext,
@@ -13,12 +15,14 @@ import type {
 import {
   extractFileDependencyFacts,
   type FileDependencyFacts,
+  type FileDependencyFactsReader,
   freezeOwnedFileDependencyFacts,
 } from '../typescript-semantic/file-dependency-facts';
 import {
   nativeFingerprint,
   nativeSourceTextVersion,
 } from '../typescript-semantic/native-file-identity';
+import { canReuseNativeContext } from '../typescript-semantic/native-program-api';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 import { isAnalysisRecord, readAnalysisRecord } from './analysis-record-origin';
 import { AstroContextCache } from './astro-context-cache';
@@ -43,21 +47,20 @@ import { AnalysisInputs } from './inputs';
 import { AnalysisInvalidation } from './invalidation';
 import { InvocationConfigReads } from './invocation-config-reads';
 import { DirectoryChildrenReplay } from './negative-probe';
-import {
-  capturePackageScopes,
-  invalidatedPackageConfigs,
-} from './package-scopes';
+import { capturePackageScopes } from './package-scopes';
 import { materializePagedAnalysisSnapshot } from './paged-analysis-records';
 import {
   activeCacheDecision,
   type CacheDecisionReference,
   type CacheOrigin,
   keepCacheDecision,
+  profileSnapshot,
   recordCacheHit,
   recordCacheMiss,
 } from './profile-decisions';
 import type { InvocationAnchors, ProjectRows } from './project-row-page';
 import { effectiveAnalysisRecords } from './record-iteration';
+import { canProject } from './resident-projection';
 import { ResolutionQueries, type ResolutionQuery } from './resolution-queries';
 import { ScopedAnalysisRecords } from './scoped-records';
 import {
@@ -68,10 +71,32 @@ import {
   isUnchangedCache,
   newSnapshot,
 } from './snapshot-records';
+import { hasStoredNativeBindings } from './snapshot-schema';
 import { SourceConfigProjectionCache } from './source-config-projection';
+import { replaySourceQueries } from './source-query-history';
 import type { StoredSourceScopeSummary } from './stored-scope-summary';
 import { VueAnalysisRecords } from './vue-records';
 import { observePreviousVueBytes } from './vue-toolchain-inputs';
+
+const storedSyntaxFingerprints = new WeakMap<FileDependencyFacts, string>();
+
+// The standalone parser uses Latest and parses all JSDoc. Earlier targets
+// can split Unicode identifiers differently. Module detection and Node format
+// can reparse top-level await in scripts, so only reuse explicit modules.
+function canReuseSourcePreview(file: string, source: ts.SourceFile): boolean {
+  return (
+    canReuseNativeContext(ts) &&
+    source.fileName === file &&
+    source.languageVersion >= ts.ScriptTarget.ES2015 &&
+    source.languageVersion <= ts.ScriptTarget.Latest &&
+    !source.isDeclarationFile &&
+    ts.isExternalModule(source) &&
+    'scriptKind' in source &&
+    source.scriptKind === getSourceFileKind(file) &&
+    'jsDocParsingMode' in source &&
+    source.jsDocParsingMode === ts.JSDocParsingMode.ParseAll
+  );
+}
 
 function measuredSnapshot(cache: NativeAnalysisCache): AnalysisSnapshot {
   const start = performance.now();
@@ -84,7 +109,9 @@ function measuredSnapshot(cache: NativeAnalysisCache): AnalysisSnapshot {
 }
 export class NativeAnalysisCache {
   readonly #fileSyntax = new Map<string, FileDependencyFacts>();
+  #sourcePreviews?: Map<string, FileDependencyFacts>;
   readonly #invalidatedSources = new Set<string>();
+  readonly #hasSourceHistory: boolean;
   readonly #rebuiltSyntax = new Map<string, Map<string, FileDependencyFacts>>();
   readonly #syntaxWitnesses = new Map<string, Map<string, string>>();
   readonly #syntaxProofs = new Map<string, string>();
@@ -116,6 +143,7 @@ export class NativeAnalysisCache {
   readonly configClosures: Map<string, readonly string[]> = new Map();
   readonly identity: string;
   readonly configVersion: string | undefined;
+  readonly allowResidentReuse: boolean;
   readonly configModules: ConfigModuleSnapshot;
   readonly previous: AnalysisSnapshot | undefined;
   readonly previousOrigin: CacheOrigin;
@@ -128,14 +156,23 @@ export class NativeAnalysisCache {
     this.identity = identity;
     const config = configCacheState(identity, previous, options);
     this.configVersion = config.configVersion;
+    this.allowResidentReuse =
+      config.allowResidentReuse === true && config.configModules.complete;
     this.configModules = config.configModules;
     this.previous = config.previous;
     const startup =
       config.startup?.snapshot === this.previous ? config.startup : undefined;
     this.#records = new ScopedAnalysisRecords(this.previous);
     this.previousOrigin = config.previousOrigin ?? 'unknown';
+    const queries = this.allowResidentReuse ? config.sourceQueries : undefined;
+    this.#hasSourceHistory = queries !== undefined;
     this.sourceConfigProjections = new SourceConfigProjectionCache({
-      previous: this.previous,
+      previous: this.previous
+        ? {
+            packageScopes: this.previous.header.packageScopes,
+            sourceConfigs: this.previous.sourceConfigs,
+          }
+        : (queries?.discovery ?? config.discoveryHistory),
       previousOrigin: this.previousOrigin,
       packageScopes: () => this.packageScopes,
       invalidate: (file) => this.invalidateSourceConfig(file),
@@ -155,20 +192,35 @@ export class NativeAnalysisCache {
       config.liveConfigTimes,
     );
     this.epoch = new EpochInputs(this.inputs);
-    new DirectoryChildrenReplay().run(() =>
+    const changed = new DirectoryChildrenReplay().run(() =>
       new PathBindingReplay({
         reuseLeafBindings: true,
         reuseAbsentListings: true,
       }).run(() => {
         observePreviousVueBytes(state, this.inputs, startup?.vueToolCandidates);
-        this.inputs.validatePrevious();
+        return profileSnapshot('snapshot.observe-inputs', () =>
+          this.inputs.validatePrevious(),
+        );
       }),
     );
-    this.invalidation = new AnalysisInvalidation(
-      this.previous,
-      this.inputs,
-      startup?.importerVersions,
+    currentProfile()?.metric(
+      'snapshot.changed-inputs',
+      ['invocation'],
+      'calls',
+      changed.size,
     );
+    this.invalidation = profileSnapshot(
+      'snapshot.invalidation',
+      () =>
+        new AnalysisInvalidation(
+          this.previous,
+          this.inputs,
+          changed,
+          startup?.importerVersions,
+        ),
+    );
+    const replayModule =
+      queries && replaySourceQueries(this, queries, this.#invalidatedSources);
     this.#resolutions = new ResolutionQueries({
       records: this.#records.borrowed.queries,
       write: (id, value, isBorrowed) =>
@@ -176,6 +228,7 @@ export class NativeAnalysisCache {
       inputs: this.inputs,
       metrics: this.metrics,
       previous: state.queries,
+      replayModule,
       previousReceipt: (id, key) =>
         readAnalysisRecord(state.contexts, id)?.native?.queryReceipts?.[key],
       dirty: this.invalidation.resolutionDirty,
@@ -186,6 +239,7 @@ export class NativeAnalysisCache {
       inputs: this.inputs,
       metrics: this.#runtimeMetrics,
       previous: state.runtimeQueries,
+      replayModule,
       dirty: this.invalidation.runtimeResolutionDirty,
       origin: this.previousOrigin,
     });
@@ -217,6 +271,23 @@ export class NativeAnalysisCache {
       this.#rebuiltSyntax.set(owner, fresh);
     }
     return fresh;
+  }
+
+  #syntaxFingerprint(facts: FileDependencyFacts): string {
+    const known = storedSyntaxFingerprints.get(facts);
+    if (known !== undefined) return known;
+    const digest = nativeFingerprint(facts);
+    // Only the exact, recursively frozen row of a validated snapshot can
+    // survive another request. Mutable compiler data is always rehashed.
+    if (
+      canProject(this) &&
+      this.previous &&
+      hasStoredNativeBindings(this.previous) &&
+      isAnalysisRecord(this.previous.files, facts.filePath, facts) &&
+      Object.isFrozen(facts)
+    )
+      storedSyntaxFingerprints.set(facts, digest);
+    return digest;
   }
 
   get queries(): AnalysisSnapshot['queries'] {
@@ -302,12 +373,7 @@ export class NativeAnalysisCache {
       sources,
       solutions,
     );
-    const previous = this.previous?.header.packageScopes;
-    if (previous !== undefined)
-      for (const config of invalidatedPackageConfigs(previous, current)) {
-        this.sourceConfigProjections.revoke(config);
-        this.invalidateSourceConfig(config);
-      }
+    this.sourceConfigProjections.observeScopes(current);
     this.packageScopes = current;
   }
 
@@ -319,7 +385,7 @@ export class NativeAnalysisCache {
       configPath,
       authority,
     );
-    if (!isReusable && this.previous !== undefined)
+    if (!isReusable && (this.previous !== undefined || this.#hasSourceHistory))
       this.invalidateSourceConfig(configPath);
   }
 
@@ -337,12 +403,23 @@ export class NativeAnalysisCache {
   }
 
   invalidateSourceConfig(configPath: string): void {
-    if (this.#invalidatedSources.has(configPath)) return;
-    this.#invalidatedSources.add(configPath);
-    this.#rebuiltSyntax.delete(configPath);
-    this.vue.invalidateSource(configPath);
-    this.astro.invalidate(configPath);
-    this.declarationCandidates.invalidateSource(configPath);
+    this.invalidateSourceConfigs([configPath]);
+  }
+
+  // A package or history gap can dirty many projects at once. Walk shared
+  // context and query tables once for the whole set of invalidations.
+  invalidateSourceConfigs(paths: Iterable<string>): void {
+    const configs = new Set<string>();
+    for (const configPath of paths) {
+      if (this.#invalidatedSources.has(configPath)) continue;
+      configs.add(configPath);
+      this.#invalidatedSources.add(configPath);
+      this.#rebuiltSyntax.delete(configPath);
+      this.vue.invalidateSource(configPath);
+      this.astro.invalidate(configPath);
+      this.declarationCandidates.invalidateSource(configPath);
+    }
+    if (configs.size === 0) return;
     const contexts = () =>
       effectiveAnalysisRecords(
         this.#records.borrowed.contexts,
@@ -351,8 +428,9 @@ export class NativeAnalysisCache {
     const owners = new Set<string>();
     for (const [id, { project }] of contexts()) {
       if (
-        project.configPath === configPath ||
-        project.sourceConfigPath === configPath
+        configs.has(project.configPath) ||
+        (project.sourceConfigPath !== undefined &&
+          configs.has(project.sourceConfigPath))
       )
         owners.add(id);
     }
@@ -408,7 +486,9 @@ export class NativeAnalysisCache {
       );
       this.#syntaxWitnesses.set(id, witnesses);
     }
-    return witnesses.get(file) === nativeFingerprint(facts) ? facts : undefined;
+    return witnesses.get(file) === this.#syntaxFingerprint(facts)
+      ? facts
+      : undefined;
   }
 
   readFileSyntax(
@@ -420,6 +500,26 @@ export class NativeAnalysisCache {
     return structuredClone(
       this.captureFileSyntax(file, text, project, sourceFile),
     );
+  }
+
+  withSourcePreviews<T>(compare: (preview: FileDependencyFactsReader) => T): T {
+    const previous = this.#sourcePreviews;
+    const previews = new Map<string, FileDependencyFacts>();
+    this.#sourcePreviews = previews;
+    try {
+      return compare((file, text) => {
+        const facts = extractFileDependencyFacts(
+          file,
+          text,
+          nativeSourceTextVersion(text),
+        );
+        if (facts.externalModule && !facts.declaration)
+          previews.set(file, freezeOwnedFileDependencyFacts(facts));
+        return facts;
+      });
+    } finally {
+      this.#sourcePreviews = previous;
+    }
   }
 
   captureFileSyntax(
@@ -469,7 +569,16 @@ export class NativeAnalysisCache {
             : witnessed === version;
         if (!isWitnessed) throw new AnalysisInputDriftError(file);
       }
-      facts = extractFileDependencyFacts(file, text, version, sourceFile);
+      const preview = this.#sourcePreviews?.get(file);
+      facts =
+        physicalVersion !== undefined &&
+        memo === this.#fileSyntax &&
+        preview?.sourceVersion === version &&
+        preview.compilerVersion === ts.version &&
+        sourceFile?.text === text &&
+        canReuseSourcePreview(file, sourceFile)
+          ? { ...preview }
+          : extractFileDependencyFacts(file, text, version, sourceFile);
       if (physicalVersion !== undefined)
         facts.physicalVersion = physicalVersion;
       freezeOwnedFileDependencyFacts(facts);
@@ -491,16 +600,26 @@ export class NativeAnalysisCache {
   }
 
   retainSyntax(facts: FileDependencyFacts, fingerprint: string): void {
-    if (nativeFingerprint(facts) !== fingerprint) return;
-    this.files[facts.filePath] = facts;
-    this.#syntaxProofs.set(facts.filePath, fingerprint);
+    if (this.#syntaxFingerprint(facts) !== fingerprint) return;
+    // Rebuilding one project can recapture a shared declaration. Preserve
+    // the stored row for untouched source blocks when both syntax witnesses
+    // match. The codec omits optional fields whose value is undefined.
+    const file = facts.filePath;
+    const current = this.files[file];
+    const shouldRetain =
+      current === facts ||
+      (current !== undefined &&
+        isAnalysisRecord(this.previous?.files, file, current) &&
+        this.#syntaxFingerprint(current) === fingerprint);
+    if (!shouldRetain) this.files[file] = facts;
+    this.#syntaxProofs.set(file, fingerprint);
   }
   readFileDependencyFacts(file: string): FileDependencyFacts | undefined {
     const facts = this.files[file];
     if (facts === undefined || facts.compilerVersion !== ts.version) {
       return undefined;
     }
-    if (this.#syntaxProofs.get(file) !== nativeFingerprint(facts)) {
+    if (this.#syntaxProofs.get(file) !== this.#syntaxFingerprint(facts)) {
       return undefined;
     }
     return this.inputs.observe(file, 'content').expectedVersion ===
@@ -520,7 +639,7 @@ export class NativeAnalysisCache {
       );
       return undefined;
     }
-    if (this.#syntaxProofs.get(file) !== nativeFingerprint(facts)) {
+    if (this.#syntaxProofs.get(file) !== this.#syntaxFingerprint(facts)) {
       recordCacheMiss('native-source-syntax', 'syntax-witness-invalid', {
         file,
       });
@@ -552,7 +671,7 @@ export class NativeAnalysisCache {
   supports(project: TypeScriptSemanticProject, tsModule: typeof ts): boolean {
     const isSupported = [
       tsModule === ts,
-      tsModule.version === '6.0.3',
+      canReuseNativeContext(tsModule),
       this.#physicalProject(project) ||
         project.stagedOutputIdentity !== undefined,
       project.declarationContextValidation === undefined,
@@ -609,11 +728,11 @@ export class NativeAnalysisCache {
     replay?: EpochInputReplay,
     onMiss?: (decision: string) => void,
   ): TypeScriptSemanticDependencyContext | undefined {
-    return this.#contexts.restore(
-      project,
-      replay ?? this.configReads.replay(),
-      onMiss,
-    );
+    const round = replay ?? this.configReads.replay();
+    const restore = () => this.#contexts.restore(project, round, onMiss);
+    // Discovery and resolution receipts bind paths in one synchronous
+    // validation round. Both still check their own observations.
+    return canProject(this) ? round.runBindings(restore) : restore();
   }
   borrowCurrentContext(
     project: TypeScriptSemanticProject,

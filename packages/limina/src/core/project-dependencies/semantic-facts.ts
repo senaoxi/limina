@@ -126,12 +126,23 @@ export function projectDependencyFactsKey(
 
 export function createCollectionContext(
   request: ProjectDependencyRequest,
-  captureRuntimeModuleQuery?: (query: NativeRuntimeModuleQuery) => void,
+  runtime?: {
+    current?: TypeScriptSemanticDependencyContext;
+    capture(query: NativeRuntimeModuleQuery): void;
+  },
 ): ReturnType<typeof createTypeScriptDependencyContext> {
   const project = collectionProject(request);
+  // Reopening a restored Program for a runtime-only import must issue its
+  // compiler callbacks in the same scope as the borrowed compiler facts.
+  const contexts = runtime?.current?.nativeEvidence?.contexts;
+  if (
+    contexts?.length === 1 &&
+    contexts[0].inputs.compilationScope === 'generated-declaration-project-v1'
+  )
+    project.compilationObligationScope = 'generated-declaration-project-v1';
   const services = collectionServices(request);
   const canRetainLiveQueries =
-    captureRuntimeModuleQuery === undefined &&
+    runtime === undefined &&
     services.collectFileDependencyFacts &&
     request.context.semanticAuthority.family === 'typescript' &&
     project.configPath === project.sourceConfigPath;
@@ -139,9 +150,9 @@ export function createCollectionContext(
   let files = services.syntaxFileNames ?? project.fileNames;
   const context = createTypeScriptDependencyContext(project, {
     ...services,
-    requireRuntimeModuleQuery: captureRuntimeModuleQuery !== undefined,
+    runtimeProgram: runtime && (runtime.current ? 'reopen' : 'initial'),
     captureRuntimeModuleQuery:
-      captureRuntimeModuleQuery ??
+      runtime?.capture ??
       (canRetainLiveQueries
         ? (prepare, isObservedImporter) => {
             query = prepare;

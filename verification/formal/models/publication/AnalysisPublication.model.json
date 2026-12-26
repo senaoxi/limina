@@ -1,6 +1,8 @@
 {
-  "scope": "Analysis retry versus command replay and final publication (I09–I11); retained from preflight experiment.",
+  "scope": "Analysis retry, command replay and final publication (I09–I11). The foreground writes the physical index and may ask the daemon to retain the matching analysis. Client verdict writes share the physical revision guard and end at rename.",
   "sourceMapping": {
+    "packages/limina/src/daemon/publication-blocks.ts": "publicationReader",
+    "packages/limina/src/__tests__/daemon-prewarm.spec.ts": "pages large publications",
     "packages/limina/src/preflight/analysis-cache.ts": "async analyze",
     "packages/limina/src/preflight/analysis-cache-store.ts": "#publishChanged",
     "packages/limina/src/preflight/manager.ts": "#retryCoreAnalysis",
@@ -15,14 +17,28 @@
     "packages/limina/src/core/analysis-cache/snapshot-shards.ts": "AnalysisBlockReadFilter",
     "packages/limina/src/preflight/analysis-cache-blocks.ts": "sweepUnreachable",
     "packages/limina/src/pipeline/execution-tasks.ts": "ensureCoreAnalysisPrepared",
-    "packages/limina/src/check-reporting/atomic-writer.ts": "writeJsonAtomically"
+    "packages/limina/src/check-reporting/atomic-writer.ts": "writeJsonAtomically",
+    "packages/limina/src/daemon/compute-client.ts": "async commitPublication(",
+    "packages/limina/src/governance/verdict-store.ts": "observeVerdict(file).revision !== baseline",
+    "packages/limina/src/governance/verdict-cache.ts": "writeVerdictCache",
+    "packages/limina/src/daemon/compute-service.ts": "commitPublication(",
+    "packages/limina/src/preflight/daemon-bridge.ts": "governancePublication(",
+    "packages/limina/src/__tests__/governance-verdict-cache.spec.ts": "newer writer",
+    "verification/formal/evidence/governance/replay.mjs": "runImplementationReplay('governance')",
+    "packages/limina/integration/formal/governance.mjs": "loseAnalysisReply(",
+    "verification/formal/run-implementation.mjs": "spawnSync",
+    "packages/limina/src/daemon/snapshot-facts.ts": "async complete(",
+    "packages/limina/src/daemon/protocol.ts": "kind: 'commit-publication'",
+    "packages/limina/src/preflight/source-query-history.ts": "class SourceQueryProjection",
+    "packages/limina/src/cli/standalone.ts": "publishSourceQueries()"
   },
   "stateVariables": {
     "phase,commands,retries": "Command settled once; only analysis retries.",
     "input,observed,epoch,capturedEpoch,provider,configStable": "Observed input and identity across retry.",
     "externalIndex,baseline,index,restored": "One competing physical revision, coarse restore predicate.",
     "published,badPublish,rejected,storageFailure": "Events at validation, skip and index replacement.",
-    "writerCurrent": "Whether the controller and manager still own the pending publication."
+    "writerCurrent": "Whether the controller and manager still own the pending publication.",
+    "acknowledgement": "After the client publishes an analysis index, the daemon may retain or discard its staged rows. Losing that reply cannot repeat an effect."
   },
   "initialState": "Before command; saved qualification is supplied, not derived.",
   "actions": {
@@ -40,16 +56,19 @@
     "StorageFailure": "packages/limina/src/preflight/analysis-cache-store.ts::isStorageError",
     "Stay": "packages/limina/src/preflight/analysis-cache-store.ts::async publish",
     "ValidateFinal": "packages/limina/src/preflight/analysis-cache-store.ts::await assertPublicationCurrent(assertCurrent)",
-    "RetireWriter": "packages/limina/src/preflight/analysis-cache.ts::assertOwner?.()"
+    "RetireWriter": "packages/limina/src/preflight/analysis-cache.ts::assertOwner?.()",
+    "ConfirmRevision": "packages/limina/src/daemon/compute-service.ts::readPhysicalRevision(handle.snapshot.storePath) === publishedRevision",
+    "LoseAcknowledgement": "packages/limina/src/daemon/compute-client.ts::async commitPublication("
   },
-  "assumptions": "OtherIndexWrite models a competing physical revision. SavedQualified is an input to the model; CacheReopen checks the pre-analysis choice between reusing a decoded disk candidate and reading a replacement index. A block filter makes the invocation read-only. External inputs remain stable after the final observation; writer ownership and physical baseline can change before the synchronous check and rename. Only destination storage failure is modeled as a best-effort skip. CacheReopen checks cooperative lease order, block rollback and reclamation. One completed command precedes the dependent analysis. Concurrent independent pipeline tasks and deferred disposal are outside this ordering.",
+  "assumptions": "WriteBlocks includes pulling missing content-addressed blocks from the live snapshot under the foreground lease. Transfer failure aborts before index replacement. Page order, byte counts, digests and truncation are covered by implementation tests. OtherIndexWrite models a competing physical revision. SavedQualified is an input to the model; CacheReopen checks the pre-analysis choice between reusing a decoded disk candidate and reading a replacement index. A block filter makes the invocation read-only. External inputs remain stable after the final observation; writer ownership and physical baseline can change before the synchronous check and rename. Only destination storage failure is modeled as a best-effort skip. CacheReopen checks cooperative lease order, block rollback and reclamation. One completed command precedes the dependent analysis. Concurrent independent pipeline tasks and deferred disposal are outside this ordering. For client verdicts, WriteBlocks represents staging one file under a lease and CommitIndex represents its final revision comparison and rename. ConfirmRevision and LoseAcknowledgement apply only to a detached analysis publication. The model assumes a current generation at receipt time. DaemonDispatch covers invalidation. The revision stops changing after the acknowledgement in this one-observation model.",
   "safety": {
     "TypeOK": "Finite phase/counter domains.",
     "NoEffectReplay": "One command despite analysis retry.",
     "RestorePolicy": "Policy precondition only.",
     "PublishPolicy": "Only eligible full writers publish. A controller opened with a block filter is read-only even if its caller requested writes.",
     "NoStalePublication": "Commit under qualified input and baseline.",
-    "CurrentWriterPublication": "The publication still belongs to the active writer at index replacement."
+    "CurrentWriterPublication": "The publication still belongs to the active writer at index replacement.",
+    "CurrentAcknowledgement": "A receipt cannot install an intervening physical revision as the writer’s own."
   },
   "liveness": "None: no caller or external-process completion guarantee.",
   "fairness": "None; terminal stuttering represents quiescence only.",
@@ -81,19 +100,31 @@
     "mutation-skip-writer-check.cfg": {
       "breaks": ["CurrentWriterPublication"],
       "stable": true
+    },
+    "mutation-skip-physical-cas.cfg": {
+      "breaks": ["NoStalePublication"],
+      "stable": true
+    },
+    "mutation-stale-receipt.cfg": {
+      "breaks": ["CurrentAcknowledgement"],
+      "stable": true
+    },
+    "mutation-retry-receipt.cfg": {
+      "breaks": ["NoEffectReplay"],
+      "stable": false
     }
   },
   "bounds": {
     "maxStates": 100000,
-    "dimensions": "One command, one retry, 1–2 input changes, one competing revision and one writer retirement at the final validation boundary.",
+    "dimensions": "One command, one retry, 1–2 input changes, one competing revision and one writer retirement at the final validation boundary. One optional post-commit acknowledgement.",
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
-  "counterexamples": "Physical index bytes can change without changing their semantic content. A writer retired during the final await must not publish even when the input and index both match.",
-  "empiricalVerification": "Run analysis-cache-lifecycle.spec.ts for bounded retry, physical baseline and final validation. The final-ownership case retires the writer during the second observation and compares the previous index bytes after rejection.",
+  "counterexamples": "Physical index bytes can change without changing their semantic content. A writer retired during the final await must not publish even when the input and index both match. A competitor between CommitIndex and ConfirmRevision defeats an unchecked receipt. Losing a receipt cannot trigger another command. Ignoring the final CAS permits a replacement during awaited validation to be overwritten.",
+  "empiricalVerification": "Run analysis-cache-lifecycle.spec.ts for bounded retry, physical baseline and final validation. The final-ownership case retires the writer during the second observation and compares the previous index bytes after rejection. Use evidence/governance/replay.mjs for stale, cancelled and overtaken verdict writes and a dropped analysis-cache reply after the service accepts the published index. Check the one-shot receipt, exact disk bytes and absence of a second request. Re-encode the index at the same generation and require refusal to retain it.",
   "driftReview": {
-    "baseline": "a1dd98d90fa0b4f3e7b95834f18f9ce3e4c8c2b1",
-    "committedSourceHash": "6a173cf6dd297f6dfaaa420a43d9e7c944ed922c5ba783af92aa1985054ec6d1",
-    "sourceHash": "62c220b35200d2ce992a3b058015d2f40255da651b0984c9096d2be60b8bac4e",
-    "modelHash": "c650001388f6c2af237dd260432bef303fe7e4f381735e421d101869ec568e11"
+    "baseline": "20438213f915f92daef22176dc3c75d4fc77263d",
+    "committedSourceHash": "f5ee946834bc46f309ae791bf52cc66638ce591dca524e3162d7c575d0e4c5a3",
+    "sourceHash": "85d35ff153a390b544961265f72e6a09a5b885140c5dcb6981ef01d6e1a5a6d3",
+    "modelHash": "a00f2faefb4fa6b27e9e7436f9780a092b977cb673cbe2ca24e525ed6f760c7d"
   }
 }

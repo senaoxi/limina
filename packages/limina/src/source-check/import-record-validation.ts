@@ -1,15 +1,10 @@
-import {
-  isPackageImportSpecifier,
-  isRelativeSpecifier,
-} from '#utils/module-specifier';
+import { isSourceKnipEnabled } from '#config/runner';
 import type { WorkspaceRegionPathIndex } from '../core/workspace/validated-context';
-import { addBarePackageImportProblems } from './bare-package-imports';
 import {
   addRelativeImportOwnerProblem,
   addSourceCrossGovernanceBoundaryProblem,
   addSourceImportOutsideActivatedRegionProblem,
 } from './import-boundary-findings';
-import { addPackageImportProblem } from './package-import-validator';
 import type {
   CompiledRuntimeModuleRules,
   PackageImportValidationOptions,
@@ -20,9 +15,15 @@ interface ImportRecordOptions extends PackageImportValidationOptions {
   runtimeModuleRules: CompiledRuntimeModuleRules;
 }
 
-function checkRelativeImport(options: ImportRecordOptions): void {
+export function checkRelativeImport(options: ImportRecordOptions): void {
   const { config, importRecord, workspaceLookup, resolvedFilePath } = options;
-  if (!resolvedFilePath || !config.source?.forbidCrossPackageRelativeImports)
+  if (
+    !resolvedFilePath ||
+    !(
+      config.source?.forbidCrossPackageRelativeImports ??
+      isSourceKnipEnabled(config)
+    )
+  )
     return;
 
   const sourcePackageScope = workspaceLookup.findNearestPackageScopeInfo(
@@ -42,36 +43,22 @@ function checkRelativeImport(options: ImportRecordOptions): void {
   }
 }
 
-export function addImportRecordProblems(options: ImportRecordOptions): void {
-  const { importRecord, pathIndex, resolvedFilePath, workspaceLookup } =
-    options;
-  if (resolvedFilePath) {
-    const boundary = pathIndex.findBoundaryForPath(resolvedFilePath);
-    if (boundary) {
-      addSourceCrossGovernanceBoundaryProblem({
-        ...options,
-        boundary,
-        resolvedFilePath,
-      });
-      return;
-    }
-    if (workspaceLookup.isLocalPathOutsideActivatedRegion(resolvedFilePath)) {
-      addSourceImportOutsideActivatedRegionProblem({
-        ...options,
-        resolvedFilePath,
-      });
-      return;
-    }
+export function checkRegion(options: ImportRecordOptions): void {
+  const { pathIndex, resolvedFilePath, workspaceLookup } = options;
+  if (!resolvedFilePath) return;
+  const boundary = pathIndex.findBoundaryForPath(resolvedFilePath);
+  if (boundary) {
+    addSourceCrossGovernanceBoundaryProblem({
+      ...options,
+      boundary,
+      resolvedFilePath,
+    });
+    return;
   }
-
-  if (
-    importRecord.kind === 'triple-slash-path' ||
-    isRelativeSpecifier(importRecord.specifier)
-  ) {
-    checkRelativeImport(options);
-  } else if (isPackageImportSpecifier(importRecord.specifier)) {
-    addPackageImportProblem(options);
-  } else {
-    addBarePackageImportProblems(options);
+  if (workspaceLookup.isLocalPathOutsideActivatedRegion(resolvedFilePath)) {
+    addSourceImportOutsideActivatedRegionProblem({
+      ...options,
+      resolvedFilePath,
+    });
   }
 }

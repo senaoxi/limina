@@ -1,58 +1,50 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
-import { collectGeneratedSourceConfigPaths } from '#core/build-graph/runner';
-import {
-  type CheckerGraphProjectRoute,
-  isDtsConfigPath,
-} from '#core/tsconfig/actions';
-import { uniqueCodeUnitSortedStrings as uniqueSortedStrings } from '#utils/collections';
 import {
   appendCheckIssues,
   type LiminaCheckIssue,
 } from '../check-reporting/snapshot';
-import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import {
   createCheckCounter,
   createCheckItemAccumulator,
 } from '../execution/stats';
 import { ProofLogger } from '../logger';
-import { resolvePreflight } from '../preflight';
-import type {
-  CaptureTaskReadView,
-  TaskReadView,
-} from '../preflight/task-read-view';
-import { createProofCheckerRouteFinding } from './checker-targets';
+import type { LiminaPreflightManager } from '../preflight';
+import type { TaskReadView } from '../preflight/task-read-view';
 import {
   collectProofReportIssues,
   formatProofFindingReport,
 } from './finding-utilities';
-import { isBlockingProofFinding, type ProofFinding } from './findings';
+import type { ProofFinding } from './findings';
 import {
-  type CheckerCoverageTarget,
   PROOF_PROGRESS_ITEM_NAMES,
   type RunProofCheckImplOptions,
 } from './runner-types';
 
-export interface ProofRunState {
-  checkerTargets: CheckerCoverageTarget[];
-  checks: ReturnType<typeof createCheckCounter>;
-  checkItems: ReturnType<typeof createCheckItemAccumulator>;
-  config: ResolvedLiminaConfig;
-  dtsConfigPaths: string[];
-  entryProjectPaths: string[];
-  entryRoutes: CheckerGraphProjectRoute[];
-  findings: ProofFinding[];
-  generatedGraph: GeneratedTsconfigGraphResult;
-  graphRoutes: CheckerGraphProjectRoute[];
-  options: RunProofCheckImplOptions;
-  ordinaryConfigPaths: string[];
-  preflight: ReturnType<typeof resolvePreflight>;
-  readView: TaskReadView | undefined;
-  workspaceLookup: WorkspaceLookupIndex;
-  ensureExpectedSourceFiles: () => Promise<Set<string>>;
+export function createProofRunState(
+  config: ResolvedLiminaConfig,
+  options: RunProofCheckImplOptions,
+  preflight: LiminaPreflightManager,
+  readView: TaskReadView | undefined,
+): ProofRunState {
+  const findings: ProofFinding[] = [];
+  const checks = createCheckCounter();
+  const checkItems = createCheckItemAccumulator(
+    () => findings.length,
+    () => checks.value,
+    { plannedItems: PROOF_PROGRESS_ITEM_NAMES, progress: options.progress },
+  );
+  return { config, options, preflight, readView, findings, checks, checkItems };
 }
 
-export type ProofPhase = (state: ProofRunState) => Promise<boolean>;
+export interface ProofRunState {
+  readonly checks: ReturnType<typeof createCheckCounter>;
+  readonly checkItems: ReturnType<typeof createCheckItemAccumulator>;
+  readonly config: ResolvedLiminaConfig;
+  readonly options: RunProofCheckImplOptions;
+  readonly preflight: LiminaPreflightManager;
+  readonly readView: TaskReadView | undefined;
+  readonly findings: ProofFinding[];
+}
 
 function pushOptional<T>(target: T[] | undefined, values: readonly T[]): void {
   target?.push(...values);
@@ -101,119 +93,17 @@ function logFailure(state: ProofRunState, issues: LiminaCheckIssue[]): void {
   );
 }
 
-export function hasBlockingProofFindings(state: ProofRunState): boolean {
-  return state.findings.some(isBlockingProofFinding);
-}
-
-export async function publishProofWarnings(
-  state: ProofRunState,
-): Promise<void> {
-  if (state.findings.length === 0) {
-    return;
-  }
-
-  const issues = await collectFindings(state);
-  if (state.options.report?.defer === true) {
-    return;
-  }
-
-  ProofLogger.warn(
-    formatProofFindingReport({
-      config: state.config,
-      findings: state.findings,
-      issues,
-      report: state.options.report,
-    }),
-  );
-}
-
-export async function isFinishProofPhase(
+export async function isProofSuccessful(
   state: ProofRunState,
 ): Promise<boolean> {
-  if (!hasBlockingProofFindings(state)) {
-    return true;
-  }
-
-  await state.readView?.commitInputs();
   state.readView?.assertCurrent();
   state.readView?.compare();
+  const isPassed = state.findings.length === 0;
   state.options.onStats?.({
     items: state.checkItems.getItems(),
-    passed: 0,
+    passed: isPassed ? state.checks.value : 0,
     total: state.checks.value,
   });
-  logFailure(state, await collectFindings(state));
-  return false;
-}
-
-export async function createProofRunState(
-  config: ResolvedLiminaConfig,
-  options: RunProofCheckImplOptions,
-  capture?: CaptureTaskReadView,
-): Promise<ProofRunState> {
-  const findings: ProofFinding[] = [];
-  const checks = createCheckCounter();
-  const checkItems = createCheckItemAccumulator(
-    () => findings.filter(isBlockingProofFinding).length,
-    () => checks.value,
-    { plannedItems: PROOF_PROGRESS_ITEM_NAMES, progress: options.progress },
-  );
-  const preflight = resolvePreflight(config, options);
-  const readView = capture?.(preflight);
-  const reads = readView?.queries ?? preflight;
-  const generatedGraph = await reads.ensureGeneratedGraph();
-  readView?.assertCurrent();
-  const graphCollection = await reads.ensureGraphProjectRoutes();
-  const entryCollection = await reads.ensureCheckerEntryProjectRoutes();
-  const entryRoutes = entryCollection.routes;
-  const entryProjectPaths = uniqueSortedStrings(
-    entryRoutes.flatMap((route) => route.projectPaths),
-  );
-  const ordinaryConfigPaths = collectGeneratedSourceConfigPaths(generatedGraph);
-  const workspaceLookup = await reads.ensureWorkspaceLookupIndex();
-  readView?.assertCurrent();
-  readView?.observe('generatedGraph', generatedGraph);
-  readView?.observe('graphProjectRoutes', graphCollection);
-  readView?.observe('checkerEntryProjectRoutes', entryCollection);
-  readView?.observe('workspaceLookup', workspaceLookup);
-
-  findings.push(
-    ...graphCollection.diagnostics.map((diagnostic) =>
-      createProofCheckerRouteFinding({
-        checkerName: diagnostic.checkerName,
-        diagnostic,
-        projection: 'graph',
-        workspaceLookup,
-      }),
-    ),
-    ...entryCollection.diagnostics.map((diagnostic) =>
-      createProofCheckerRouteFinding({
-        checkerName: diagnostic.checkerName,
-        diagnostic,
-        projection: 'checker-entry',
-        workspaceLookup,
-      }),
-    ),
-  );
-
-  return {
-    checkerTargets: [],
-    checks,
-    checkItems,
-    config,
-    dtsConfigPaths: entryProjectPaths.filter((configPath) =>
-      isDtsConfigPath(configPath, config.rootDir),
-    ),
-    entryProjectPaths,
-    entryRoutes,
-    findings,
-    generatedGraph,
-    graphRoutes: graphCollection.routes,
-    options,
-    ordinaryConfigPaths,
-    preflight,
-    readView,
-    workspaceLookup,
-    ensureExpectedSourceFiles: () => reads.ensureExpectedSourceFiles(),
-  };
+  if (!isPassed) logFailure(state, await collectFindings(state));
+  return isPassed;
 }

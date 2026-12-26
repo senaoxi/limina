@@ -48,10 +48,10 @@ import { isLiveNativeInventory } from '../core/typescript-semantic/native-contex
 import { NativeObservationAdapter } from '../core/typescript-semantic/native-observation-adapter';
 import { parseTypeScriptProjectConfig } from '../core/typescript-semantic/project-references';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
-import { requiresPipelineSemanticFacts } from '../pipeline/steps';
+import { planPipelineSubscriptions } from '../pipeline/steps';
 import { LiminaPreflightManager } from '../preflight';
 import { AnalysisCacheBlocks } from '../preflight/analysis-cache-blocks';
-import { withTemporaryVirtualEntries } from '../source-check/knip/temporary';
+import { withTemporaryKnipConfig } from '../source-check/knip/temporary';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { observeNativeIssuance } from './helpers/issued-observation';
 import { collectSourceConfigCoverage } from './helpers/native-coverage';
@@ -112,7 +112,7 @@ function createWorkspaceFixture(
   const config = withFixtureGovernanceRoot({
     configPath: resolvePath('limina.config.mts'),
     rootDir: resolvePath(),
-    scope: {
+    regions: {
       checkers: {
         tsc: { include: ['tsconfig.json', '**/tsconfig.json'] },
       },
@@ -294,12 +294,13 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         graph: ['graph:check'],
       },
     });
-    expect(requiresPipelineSemanticFacts(fixture.config, 'pkg')).toBe(false);
-    expect(requiresPipelineSemanticFacts(fixture.config, 'release')).toBe(
-      false,
-    );
-    expect(requiresPipelineSemanticFacts(fixture.config, 'graph')).toBe(true);
-    expect(requiresPipelineSemanticFacts(fixture.config, undefined)).toBe(true);
+    const requiresSemanticFacts = (name?: string) =>
+      planPipelineSubscriptions(fixture.config, name).requiresSemanticFacts;
+    expect(requiresSemanticFacts('pkg')).toBe(false);
+    expect(requiresSemanticFacts('release')).toBe(false);
+    expect(requiresSemanticFacts('graph')).toBe(true);
+    expect(requiresSemanticFacts('missing')).toBe(false);
+    expect(requiresSemanticFacts()).toBe(true);
   });
 
   it('assigns distinct instance-scoped snapshotTokens to separate preflight managers on the same root', () => {
@@ -472,8 +473,8 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     });
     const autoConfig = {
       ...fixture.config,
-      scope: {
-        regions: fixture.config.scope?.regions,
+      regions: {
+        scope: fixture.config.regions?.scope,
         checkers: { auto: {} },
       },
     };
@@ -754,30 +755,23 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     }
   });
 
-  it('cleans up all sibling temporary Knip entries when one concurrent owner fails', async () => {
-    const temporaryRoot = createTemporaryDirectory('limina-knip-gc-');
-    const validDirectory = path.join(temporaryRoot, 'pkg-valid');
-    const blockedParent = path.join(temporaryRoot, 'pkg-blocked', '.tsbuild');
-    const blockedDirectory = path.dirname(blockedParent);
-    mkdirSync(validDirectory, { recursive: true });
-    mkdirSync(blockedDirectory, { recursive: true });
-    writeFileSync(blockedParent, 'not-a-directory');
-
-    const createEntry = (directory: string) => ({
-      directory,
-      entryFiles: [],
-      ignoreFiles: [],
-      projectFiles: [],
-      virtualEntrySourceFiles: [path.join(directory, 'src/index.ts')],
-    });
-    await expect(
-      withTemporaryVirtualEntries(
-        [createEntry(validDirectory), createEntry(blockedDirectory)],
-        async () => 'unexpected',
-      ),
-    ).rejects.toThrow();
-
-    expect(existsSync(path.join(validDirectory, '.tsbuild'))).toBe(false);
+  it('does not invoke Knip without a single explicit package target', async () => {
+    const run = vi.fn();
+    for (const workspaceNames of [[], ['a', 'b']]) {
+      await expect(
+        withTemporaryKnipConfig(
+          {
+            config: { $schema: '' },
+            group: { workspaceNames },
+            modules: [],
+            rootDir: createTemporaryDirectory('limina-knip-gc-'),
+            include: ['files'],
+          },
+          run,
+        ),
+      ).rejects.toThrow('exactly one workspace');
+    }
+    expect(run).not.toHaveBeenCalled();
   });
 
   it('reclaims expired unreachable cache blocks while preserving active and grace-window blocks', async () => {
@@ -976,12 +970,26 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
   });
 
   it('plans rule-level subscriptions and distinguishes Stage A/B1-only rules from Stage B2 rules', () => {
-    const proofFilesPlan = planRuleSubscriptions([
-      'proof:expected-source-files',
-    ]);
-    expect(proofFilesPlan.requiresSemanticFacts).toBe(false);
-    expect(proofFilesPlan.requiresStageB2).toBe(false);
-    expect(proofFilesPlan.products).toEqual(['workspace']);
+    for (const rule of [
+      'proof:source-coverage',
+      'proof:ancestor-entry',
+    ] as const) {
+      const proof = planRuleSubscriptions([rule]);
+      expect(proof.requiresSemanticFacts).toBe(false);
+      expect(proof.requiresStageB2).toBe(false);
+      expect(proof.products).toContain('membership');
+      expect(proof.products).not.toContain('graph');
+    }
+    for (const rule of [
+      'source:tsconfig-scope',
+      'source:project-ownership',
+      'source:import-policy',
+    ] as const) {
+      const plan = planRuleSubscriptions([rule]);
+      expect(plan.requiresStageB2).toBe(false);
+      expect(plan.products).toContain('ownership');
+      expect(plan.products).not.toContain('resource');
+    }
 
     const sourceImportPlan = planRuleSubscriptions(['source:import-authority']);
     expect(sourceImportPlan.requiresSemanticFacts).toBe(true);
@@ -1010,6 +1018,31 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     const ownership = await preflight.ensureOwnershipProjection();
     expect(ownership.selections.length).toBeGreaterThanOrEqual(1);
     expect(preflight.providers.facts.hasWorkspaceSourceBoundary()).toBe(true);
+  });
+
+  it('qualifies identical relative literals by their enclosing namespace or ambient module', () => {
+    const text = [
+      'declare namespace N { import A = require("./same"); }',
+      'declare module "pkg" { import B = require("./same"); }',
+      'declare module "other" {}',
+      'declare module "pkg" { import C = require("bare"); }',
+    ].join('\n');
+    const facts = extractFileDependencyFacts('ambient.d.ts', text, 'v1');
+    expect(
+      facts.requests.map(({ occurrence, governance, expansion }) => [
+        occurrence.specifier,
+        occurrence.locator.occurrence,
+        governance,
+        expansion,
+      ]),
+    ).toEqual([
+      ['./same', 0, true, true],
+      ['./same', 1, false, false],
+      ['bare', 0, true, true],
+      ['pkg', 0, true, false],
+      ['other', 0, true, false],
+      ['pkg', 1, true, false],
+    ]);
   });
 
   it('extracts strictly context-neutral FileDependencyFacts when reusing Bounded Program SourceFiles', () => {
@@ -1250,9 +1283,13 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         'packages/a/src/index.ts': [
           "import { esm } from './local';",
           '/** @type {import("@example/b").esm} */',
+          'const first = esm;',
+          '/** @type {import("@example/b").esm} */',
+          'const second = esm;',
+          '/** @type {import("@example/b").esm} */',
           "const cjs = require('@example/b');",
           "const maybeVue = require('./Widget');",
-          'export const result = [esm, cjs, maybeVue];',
+          'export const result = [first, second, cjs, maybeVue];',
           '',
         ].join('\n'),
         'packages/a/src/local.ts': 'export const esm = 1;\n',
@@ -1272,12 +1309,12 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
       previous?: ConstructorParameters<typeof NativeAnalysisCache>[1],
     ) => new NativeAnalysisCache(identity, previous, configVersion);
     const expectedDependencies = (cjsTarget: string) => [
-      {
-        importRecord: { kind: 'jsdoc-import', specifier: '@example/b' },
+      ...[2, 4, 6].map((line) => ({
+        importRecord: { kind: 'jsdoc-import', specifier: '@example/b', line },
         resolutionMode: 'import',
         resolvedFilePath: fixture.path('packages/b/dist/esm.d.mts'),
         referenceRequirement: null,
-      },
+      })),
       {
         importRecord: { kind: 'commonjs', specifier: '@example/b' },
         resolutionMode: 'require',
@@ -1348,7 +1385,7 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     expect(liveNativeRuntime.dependencies).toMatchObject(
       expectedDependencies('cjs.d.cts'),
     );
-    expect(cacheWithLiveNative.metrics.runtimeResolverCalls).toBe(3);
+    expect(cacheWithLiveNative.metrics.runtimeResolverCalls).toBe(5);
 
     // Run 1: graph:prepare (no runtime-only subscription) persists Native contexts + FileDependencyFacts.
     const cache1 = createCache();
@@ -1369,13 +1406,13 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     const runtime2 = await runRuntime(cache2);
     expect(cache2.metrics.semanticPrograms ?? 0).toBe(1);
     expect(cache2.metrics.sourceSyntaxParses ?? 0).toBe(0);
-    expect(cache2.metrics.runtimeResolverCalls).toBe(3);
+    expect(cache2.metrics.runtimeResolverCalls).toBe(5);
     expect(runtime2.dependencies).toMatchObject(
       expectedDependencies('cjs.d.cts'),
     );
     const snapshot2 = parseFutureSnapshot(cache2, identity, configVersion);
     expect(snapshot2).toBeDefined();
-    expect(Object.keys(snapshot2!.runtimeQueries)).toHaveLength(3);
+    expect(Object.keys(snapshot2!.runtimeQueries)).toHaveLength(5);
 
     // Run 3: Warm source:check hits persisted runtimeQueries (including .d.cts!) with 0 runtime resolver calls.
     const cache3 = createCache(snapshot2);
@@ -1383,7 +1420,7 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
     expect(cache3.metrics.semanticPrograms ?? 0).toBe(0);
     expect(cache3.metrics.sourceSyntaxParses ?? 0).toBe(0);
     expect(cache3.metrics.runtimeResolverCalls ?? 0).toBe(0);
-    expect(cache3.metrics.runtimeQueryHits).toBe(3);
+    expect(cache3.metrics.runtimeQueryHits).toBe(5);
     expect(runtime3.dependencies).toMatchObject(
       expectedDependencies('cjs.d.cts'),
     );

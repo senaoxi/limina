@@ -7,9 +7,9 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { nativeAnalysisContexts } from '../core/build-graph/native-analysis-payload';
+import { collectProofInputs } from '../governance/proof-inputs';
 import { runPipeline } from '../pipeline/runner';
 import { LiminaPreflightManager } from '../preflight';
-import { collectCoverage } from '../proof/coverage-collection';
 import { createSourceCheckState } from '../source-check/run-state';
 import {
   createTemporaryDirectory,
@@ -140,7 +140,7 @@ async function createCoreFixture(): Promise<{
   const config: ResolvedLiminaConfig = withFixtureGovernanceRoot({
     configPath: path.join(rootDirectory, 'limina.config.mjs'),
     rootDir: rootDirectory,
-    scope: {
+    regions: {
       checkers: {
         tsc: {
           include: ['packages/a/tsconfig.json'],
@@ -428,21 +428,19 @@ describe('AnalysisProviderSet', () => {
       const fixturePath = createFixturePathResolver(fixture.rootDir);
       const sourceConfigPath = fixturePath('packages/a/tsconfig.lib.json');
       const sourceFilePath = fixturePath(`packages/a/src/App.${family}`);
-      fixture.config.scope = {
-        ...fixture.config.scope,
+      fixture.config.regions = {
+        ...fixture.config.regions,
         checkers: {
           [family === 'astro' ? 'astro' : 'svelte-check']: {
             include: ['packages/a/tsconfig.json'],
           },
         },
-        source: { include: [`**/*.${family}`] },
       };
       await writeText(
         sourceConfigPath,
         stringifyJson({
           compilerOptions: buildCompilerOptions,
           include: [`src/**/*.${family}`],
-          liminaOptions: { graphRules: ['framework'] },
         }),
       );
       await writeText(sourceFilePath, '<h1>Framework source</h1>\n');
@@ -476,33 +474,26 @@ describe('AnalysisProviderSet', () => {
         const sourceState = await createSourceCheckState(fixture.config, {
           preflight,
         });
-        const coverage = collectCoverage({
-          checkerTargets: [],
-          config: fixture.config,
-          generatedGraph: graph,
-          graphRoutes: [],
-          sourceFiles: new Set([sourceFilePath]),
-          virtualFiles: graph.generatedFiles,
-        });
+        const { coverage } = await collectProofInputs(
+          fixture.config,
+          preflight,
+          graph,
+        );
         const domain =
           await fixture.core.packages.getPackageDomain('@fixture/a');
 
         expect(unit?.ownedFileNames).toEqual([sourceFilePath]);
         expect(sourceProject?.ownedFileNames).toEqual([sourceFilePath]);
-        expect(sourceProject?.labels).toEqual(['framework']);
         expect(owner?.resolverConfigPath).toBe(sourceConfigPath);
         expect(
           sourceState.sourceProjectEntries.find(
             (entry) => entry.project.configPath === projectedConfigPath,
           )?.fileNames,
         ).toEqual([sourceFilePath]);
-        expect(coverage.get(sourceFilePath)).toMatchObject([
-          {
-            checkerName,
-            projectPath: sourceConfigPath,
-            type: 'graph',
-          },
-        ]);
+        expect(coverage.files).toBeGreaterThan(0);
+        expect(coverage.gaps.map((gap) => gap.file)).not.toContain(
+          sourceFilePath,
+        );
         expect(domain.sourceConfigPaths).toContain(sourceConfigPath);
         expect(domain.sourceModulePaths).toContain(sourceFilePath);
       } finally {

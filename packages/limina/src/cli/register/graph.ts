@@ -8,7 +8,9 @@ import {
 } from '../../commands/graph';
 import { stringifyDependencyGraph } from '../../dependency-graph/runner';
 import { runObservedTask } from '../../execution/task-observers';
+import { markDaemonPublished } from '../../preflight/daemon-bridge';
 import { loadCliConfig } from '../command-runtime';
+import { currentInvocation } from '../invocation';
 import { parseDependencyGraphView } from '../parse';
 import { runStandaloneCommand } from '../standalone';
 import type { GraphFlags } from '../types';
@@ -23,7 +25,10 @@ async function exportGraph(
       : undefined,
     view: parseDependencyGraphView(flags.view),
   });
-  if (flags.output === undefined) {
+  const invocation = currentInvocation();
+  if (invocation?.structured) {
+    invocation.result.graph = graph;
+  } else if (flags.output === undefined) {
     process.stdout.write(stringifyDependencyGraph(graph));
   }
 }
@@ -74,6 +79,7 @@ export async function runGraphAction(
 ): Promise<void> {
   if (action === 'export') {
     await runGraphExportAction(flags);
+    markDaemonPublished();
     return;
   }
   if (action !== 'check' && action !== 'prepare') {

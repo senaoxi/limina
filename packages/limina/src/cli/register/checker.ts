@@ -7,8 +7,10 @@ import {
 import { runStandaloneCommand } from '../standalone';
 import type { CheckerFlags } from '../types';
 
+type CheckerAction = 'build' | 'check' | 'typecheck';
+
 function validateCheckerFlags(
-  action: 'build' | 'typecheck',
+  action: CheckerAction,
   configPath: string | undefined,
   flags: CheckerFlags,
 ): void {
@@ -18,6 +20,18 @@ function validateCheckerFlags(
       throw new Error('checker build --preset requires a config argument.');
     if (getCheckerWatchFlag(flags))
       throw new Error('checker build --watch requires a config argument.');
+    return;
+  }
+  if (action === 'check') {
+    if (configPath !== undefined)
+      throw new Error('checker check does not accept a config argument.');
+    if (flags.preset !== undefined)
+      throw new Error('checker check does not accept --preset.');
+    if (getCheckerWatchFlag(flags)) {
+      throw new Error(
+        'checker check does not accept --watch; use `limina checker build <config> --watch` to watch a single config.',
+      );
+    }
     return;
   }
   if (configPath !== undefined)
@@ -37,16 +51,23 @@ export async function runCheckerAction(
   flags: CheckerFlags,
 ): Promise<void> {
   rejectUnknownCheckerOptions(flags);
-  if (action !== 'build' && action !== 'typecheck') {
+  if (action !== 'build' && action !== 'check' && action !== 'typecheck') {
     throw new Error(
-      `Unknown checker action "${action}". Expected build or typecheck.`,
+      `Unknown checker action "${action}". Expected check, build, or typecheck.`,
     );
   }
+  const executableTask =
+    action === 'typecheck' ? 'checker:typecheck' : 'checker:build';
   await runStandaloneCommand({
+    ...(action === 'check' && {
+      command: 'limina checker check',
+      subscriptionTasks: ['checker:build', 'checker:typecheck'] as const,
+    }),
     domain: 'checker',
-    task: `checker:${action}`,
+    task: executableTask,
     title: `Checker ${action}`,
-    configCommand: configPath === undefined ? 'check' : 'build',
+    configCommand:
+      action === 'check' || configPath === undefined ? 'check' : 'build',
     flags,
     validate: () => validateCheckerFlags(action, configPath, flags),
     async run(config, options) {
@@ -58,7 +79,7 @@ export async function runCheckerAction(
         });
         return result.passed;
       }
-      const result = await runCheckerBuild({
+      const buildResult = await runCheckerBuild({
         ...(configPath !== undefined && {
           checker: parseBuildPreset(flags.preset),
           configPath,
@@ -67,8 +88,17 @@ export async function runCheckerAction(
         ...options,
         config,
         cwd: process.cwd(),
+        enforceReferencePolicy: false,
       });
-      return result.passed;
+      if (action === 'build' || !buildResult.passed) {
+        return buildResult.passed;
+      }
+      const typecheckResult = await runCheckerTypecheck({
+        ...options,
+        config,
+        cwd: process.cwd(),
+      });
+      return typecheckResult.disabled || typecheckResult.passed;
     },
   });
 }

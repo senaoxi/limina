@@ -12,7 +12,10 @@ import type {
   FrameworkSemanticKind,
   PreparedDependencyFact,
 } from './contracts';
-import type { GeneratedSemanticDependency } from './generated-dependencies';
+import type {
+  GeneratedImportCollector,
+  GeneratedSemanticDependency,
+} from './generated-dependencies';
 import type { StrictBackprojection } from './volar-backprojection';
 
 export interface FrameworkRuntimeModuleResult {
@@ -98,6 +101,7 @@ type RuntimePreparation =
 
 export function collectGeneratedRuntimeFacts(
   options: RuntimeAdapter & {
+    collectImports?: GeneratedImportCollector;
     framework: FrameworkSemanticKind;
     source: ts.SourceFile;
     projectOccurrence(
@@ -106,7 +110,9 @@ export function collectGeneratedRuntimeFacts(
   },
 ): RuntimePreparation {
   const { compiler, source } = options;
-  const records = collectTypeScriptSourceFileImports({
+  const collectImports =
+    options.collectImports ?? collectTypeScriptSourceFileImports;
+  const records = collectImports({
     filePath: source.fileName,
     sourceFile: source,
     tsModule: compiler,

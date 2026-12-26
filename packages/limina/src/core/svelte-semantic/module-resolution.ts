@@ -4,6 +4,7 @@ import type ts from 'typescript';
 import { observedResolutionHost } from '../typescript-semantic/observed-resolution-host';
 import {
   getResolutionOrigin,
+  requiresReceipt,
   resolveModuleWithOrigin,
 } from '../typescript-semantic/resolution-origin';
 import type { SvelteSemanticProject } from './types';
@@ -60,14 +61,21 @@ export function createSvelteModuleTarget(
     : createResolvedTarget(resolved, tsModule);
 }
 
+function resolvedVirtualSource(
+  resolved: ts.ResolvedModuleFull,
+  tsModule: typeof ts,
+): string | undefined {
+  const file = resolved.resolvedFileName;
+  return file.endsWith('.d.svelte.ts')
+    ? getVirtualSource(file, observedResolutionHost(tsModule, file))
+    : undefined;
+}
+
 function createResolvedTarget(
   resolved: ts.ResolvedModuleFull,
   tsModule: typeof ts,
 ): ResolvedCheckerModuleName {
-  const source = getVirtualSource(
-    resolved.resolvedFileName,
-    observedResolutionHost(tsModule, resolved.resolvedFileName),
-  );
+  const source = resolvedVirtualSource(resolved, tsModule);
   return {
     isExternalLibraryImport: resolved.isExternalLibraryImport === true,
     resolvedBy: source === undefined ? 'typescript' : 'checker-source',
@@ -78,7 +86,7 @@ function createResolvedTarget(
   };
 }
 
-export function resolveSvelteModuleOccurrence(options: {
+interface SvelteModuleOccurrence {
   literal: ts.StringLiteralLike;
   project: SvelteSemanticProject;
   redirectedReference?: ts.ResolvedProjectReference;
@@ -86,9 +94,13 @@ export function resolveSvelteModuleOccurrence(options: {
   cache: ts.ModuleResolutionCache;
   sourceFile: ts.SourceFile;
   tsModule: typeof ts;
-}): { resolutionMode: string; target: ResolvedCheckerModuleName | null } {
-  const mode = getMode(options);
-  const resolved = resolveModuleWithOrigin(
+}
+
+function resolveOccurrence(
+  options: SvelteModuleOccurrence,
+  mode: ts.ResolutionMode,
+) {
+  return resolveModuleWithOrigin(
     options.tsModule,
     options.literal.text,
     options.sourceFile.fileName,
@@ -98,6 +110,36 @@ export function resolveSvelteModuleOccurrence(options: {
     options.redirectedReference,
     mode,
   ).resolvedModule;
+}
+
+export function observeSvelteModuleOccurrence(
+  options: SvelteModuleOccurrence,
+): void {
+  const { tsModule, literal, sourceFile, cache, project } = options;
+  const mode = getMode(options);
+  // The Program can select a different package condition or shadow declaration.
+  const cached =
+    !project.options.traceResolution &&
+    options.redirectedReference === undefined
+      ? tsModule.resolveModuleNameFromCache?.(
+          literal.text,
+          sourceFile.fileName,
+          cache,
+          mode,
+        )
+      : undefined;
+  const resolved =
+    cached !== undefined && !requiresReceipt(tsModule, cached.resolvedModule)
+      ? cached.resolvedModule
+      : resolveOccurrence(options, mode);
+  if (resolved !== undefined) resolvedVirtualSource(resolved, tsModule);
+}
+
+export function resolveSvelteModuleOccurrence(
+  options: SvelteModuleOccurrence,
+): { resolutionMode: string; target: ResolvedCheckerModuleName | null } {
+  const mode = getMode(options);
+  const resolved = resolveOccurrence(options, mode);
   return {
     resolutionMode: String(mode),
     target: createSvelteModuleTarget(resolved, options.tsModule),

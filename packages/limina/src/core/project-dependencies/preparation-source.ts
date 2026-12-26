@@ -1,5 +1,6 @@
 import { createAstroSemanticProject, resolveVueSourceProfile } from '#checkers';
 import { normalizeAbsolutePath } from '#utils/path';
+import { requiresGeneratedInput } from '../build-graph/source-root-admission';
 import { createSvelteSemanticProject } from '../svelte-semantic/project';
 import {
   getProjectSemanticCacheIdentity,
@@ -249,38 +250,13 @@ function createSemanticSourceDiagnostics(
   ];
 }
 
-function requiresAstroPreparation(fileName: string): boolean {
-  const normalized = fileName.toLowerCase();
-  return ['.astro', '.svelte', '.vue'].some((extension) =>
-    normalized.endsWith(extension),
-  );
-}
-
-function requiresSveltePreparation(fileName: string): boolean {
-  return fileName.toLowerCase().endsWith('.svelte');
-}
-
-function requiresVuePreparation(options: FilePreparationOptions): boolean {
-  return (
-    resolveVueSourceProfile({
-      fileName: options.fileName,
-      identity: options.request.context.vueSemanticIdentity,
-    }) !== undefined
-  );
-}
-
-const GENERATED_PREPARATION_REQUIREMENTS = {
-  astro: (options: FilePreparationOptions) =>
-    requiresAstroPreparation(options.fileName),
-  svelte: (options: FilePreparationOptions) =>
-    requiresSveltePreparation(options.fileName),
-  typescript: () => false,
-  vue: requiresVuePreparation,
-} as const;
-
 export function requiresGeneratedSemanticPreparation(
   options: FilePreparationOptions,
 ): boolean {
-  const family = options.request.context.semanticAuthority.family;
-  return GENERATED_PREPARATION_REQUIREMENTS[family](options);
+  const { semanticAuthority, vueSemanticIdentity } = options.request.context;
+  return requiresGeneratedInput(
+    semanticAuthority.family,
+    options.fileName,
+    vueSemanticIdentity,
+  );
 }

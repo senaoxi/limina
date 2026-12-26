@@ -1,4 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { withRequestSignal } from '#utils/request-signal';
 import { execFile } from 'node:child_process';
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -34,10 +35,17 @@ import {
 } from '../execution/executor';
 import { sortCollectedIssues } from '../execution/issues';
 import { runPool } from '../execution/pool';
+import {
+  createInteractiveLivePhaseTracker,
+  createTaskProgressReporter,
+} from '../execution/progress';
 import { ResourceLockSet, type ResourceRequest } from '../execution/resources';
 import { createCheckRunRecorder } from '../execution/run-recorder';
 import { transitionTask } from '../execution/state-store';
-import { createCheckItemStats } from '../execution/stats';
+import {
+  createCheckItemAccumulator,
+  createCheckItemStats,
+} from '../execution/stats';
 import type {
   ExecutionTask,
   ExecutionTaskOutcome,
@@ -316,6 +324,21 @@ function interceptProject(
     originalProject(identity, event);
   };
 }
+
+it('reports buffered check durations in display order without timing the replay', () => {
+  const items = createCheckItemAccumulator(
+    () => 0,
+    () => 1,
+  );
+  items.start('knip source usage');
+  items.record('knip source usage', { durationMs: 137.25 });
+  items.start('source import authority');
+  items.record('source import authority', { durationMs: 0 });
+  expect(items.getItems()).toMatchObject([
+    { name: 'knip source usage', durationMs: 137.25 },
+    { name: 'source import authority', durationMs: 0 },
+  ]);
+});
 
 describe('validateExecutionPlan', () => {
   const validate = (tasks: ExecutionTask[]): void =>
@@ -1130,6 +1153,58 @@ describe('runExecutionTasks', () => {
   );
 
   it(
+    'joins running work and leaves dependent tasks unstarted when governance is cancelled',
+    withRoot(async ({ execute, readCheck, rootDirectory }) => {
+      const controller = new AbortController();
+      const error = new Error('Workspace changed');
+      const cancelled = Promise.withResolvers<void>();
+      const running = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const events: string[] = [];
+      const tasks = ordered(
+        createTask('running', {
+          run: async () => {
+            running.resolve();
+            await release.promise;
+            events.push('joined');
+            return { status: 'passed', issues: [] };
+          },
+        }),
+        createTask('cancel', {
+          run: async () => {
+            await running.promise;
+            controller.abort(error);
+            cancelled.resolve();
+            return { status: 'passed', issues: [] };
+          },
+        }),
+        createTask('pending', {
+          after: ['cancel'],
+          onRun: () => {
+            events.push('unexpected');
+          },
+        }),
+      );
+      const settled = withRequestSignal(controller.signal, async () => {
+        try {
+          await execute(tasks);
+        } finally {
+          events.push('settled');
+        }
+      });
+      await cancelled.promise;
+      expect(events).toEqual([]);
+      release.resolve();
+      await expect(settled).rejects.toBe(error);
+      expect(events).toEqual(['joined', 'settled']);
+      expect(await readCheck()).toBeNull();
+      await expect(
+        queryLatestCheckAttempt(rootDirectory),
+      ).resolves.toMatchObject({ state: 'aborted' });
+    }),
+  );
+
+  it(
     'aborts an unstarted runner and joins existing work on recorder projection failure',
     withRoot(async ({ execute, readCheck, record }) => {
       let isFirstJoined = false;
@@ -1724,5 +1799,75 @@ describe('execution task lifecycle guard', () => {
         }),
       ).toThrow(/Invalid execution task transition/u);
     }
+  });
+
+  it('streams interactive live governance phases with fallback reset and keeps non-TTY buffered', async () => {
+    const interactiveChunks: string[] = [];
+    const interactiveFlow = new LiminaFlowReporter({
+      env: {},
+      forceTty: true,
+      stdout: {
+        columns: 120,
+        isTTY: true,
+        write: (message: string | Uint8Array) => {
+          interactiveChunks.push(
+            message instanceof Uint8Array
+              ? Buffer.from(message).toString()
+              : message,
+          );
+          return true;
+        },
+      },
+    });
+    const node = interactiveFlow.tree('source check', {
+      collapseChildrenOnPass: true,
+    });
+    node.start();
+    const progress = createTaskProgressReporter(node);
+    const live = createInteractiveLivePhaseTracker(progress, [
+      'prepare source check inputs',
+      'source graph routes',
+      'knip source usage',
+    ]);
+    expect(live).toBeDefined();
+
+    live!.start('prepare source check inputs');
+    live!.finish('prepare source check inputs', true, 12);
+    live!.start('knip source usage');
+    expect(interactiveChunks.join('')).toContain('knip source usage');
+
+    // Simulating daemon fallback clears partial children so local execution re-plans cleanly.
+    live!.reset();
+    const fallbackItems = createCheckItemAccumulator(
+      () => 0,
+      () => 0,
+      { plannedItems: ['source graph routes'], progress },
+    );
+    await fallbackItems.observe('prepare proof inputs', () =>
+      Promise.resolve(),
+    );
+    const afterReset = interactiveChunks.at(-1) ?? '';
+    expect(afterReset).toContain('prepare proof inputs');
+    expect(afterReset).not.toContain('knip source usage');
+
+    const nonTtyChunks: string[] = [];
+    const nonTtyFlow = new LiminaFlowReporter({
+      env: { CI: 'true' },
+      forceTty: false,
+      output: {
+        write: (message) => {
+          nonTtyChunks.push(message);
+        },
+      },
+      stdout: { isTTY: false },
+    });
+    const nonTtyNode = nonTtyFlow.tree('source check');
+    expect(
+      createInteractiveLivePhaseTracker(
+        createTaskProgressReporter(nonTtyNode),
+        ['source graph routes'],
+      ),
+    ).toBeUndefined();
+    expect(nonTtyChunks).toEqual([]);
   });
 });

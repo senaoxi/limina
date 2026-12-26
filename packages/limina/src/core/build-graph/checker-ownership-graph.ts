@@ -1,5 +1,6 @@
 import type { CheckerName, ResolvedLiminaInputs } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
+import { toRelativePath } from '#utils/path';
 import { LiminaStructuredError } from '../../check-reporting/errors';
 import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
@@ -11,6 +12,11 @@ import type {
   TypeConfigOwnershipState,
 } from './checker-ownership-types';
 import { createPendingSemanticAuthority } from './checker-semantic-authority';
+import { createGeneratedGraphStructuredError } from './problems';
+import {
+  collectReferenceCycles,
+  type ReferenceCycle,
+} from './reference-validation';
 import type { AutoScope } from './types';
 
 export function collectOwnershipScopes(options: {
@@ -204,17 +210,57 @@ function shouldSkipVisit(
   );
 }
 
-function assertNotVisiting(traversal: LeafTraversal, configPath: string): void {
-  if (!traversal.visiting.has(configPath)) return;
-  throw new Error(`Circular solution references reach ${configPath}.`);
+function formatSolutionReferenceCycle(
+  cycle: ReferenceCycle,
+  rootDirectory?: string,
+): string {
+  const display = (value: string) =>
+    rootDirectory === undefined ? value : toRelativePath(rootDirectory, value);
+  return [
+    'Circular solution references:',
+    `  config: ${display(cycle.members[0]!)}`,
+    ...cycle.members.map((member) => `  solution: ${display(member)}`),
+    '  references in cycle:',
+    ...cycle.edges.map(
+      (edge) => `  reference: ${display(edge.from)} -> ${display(edge.to)}`,
+    ),
+    '  reason: TypeScript solution tsconfig references must be acyclic (including self-references).',
+    '  fix: remove the cyclic reference from the solution tsconfig.json.',
+  ].join('\n');
+}
+
+function assertAcyclicSolutionReferences(options: {
+  config?: ResolvedLiminaInputs;
+  directReferences: ReadonlyMap<string, string[]>;
+}): void {
+  const graph = new Map<string, Set<string>>();
+  for (const [solutionPath, targets] of options.directReferences) {
+    graph.set(solutionPath, new Set(targets));
+  }
+  const cycles = collectReferenceCycles(graph);
+  if (cycles.length === 0) return;
+  const problems = cycles.map((cycle) =>
+    formatSolutionReferenceCycle(cycle, options.config?.rootDir),
+  );
+  if (options.config !== undefined) {
+    throw createGeneratedGraphStructuredError({
+      config: options.config,
+      fallback: 'Circular solution references detected.',
+      problems,
+    });
+  }
+  throw new Error(problems.join('\n\n'));
 }
 
 function visitSolutionConfig(
   traversal: LeafTraversal,
   configPath: string,
 ): void {
-  if (shouldSkipVisit(traversal, configPath)) return;
-  assertNotVisiting(traversal, configPath);
+  if (
+    shouldSkipVisit(traversal, configPath) ||
+    traversal.visiting.has(configPath)
+  )
+    return;
   traversal.visiting.add(configPath);
   for (const targetPath of getDirectReferences(traversal, configPath)) {
     visitSolutionConfig(traversal, targetPath);
@@ -256,9 +302,14 @@ function createTypeState(configPath: string): TypeConfigOwnershipState {
 }
 
 export function createOwnershipPlan(options: {
+  config?: ResolvedLiminaInputs;
   directReferences: ReadonlyMap<string, string[]>;
   candidates: ReadonlyMap<string, SourceConfigCandidate>;
 }): CheckerOwnershipPlan {
+  assertAcyclicSolutionReferences({
+    config: options.config,
+    directReferences: options.directReferences,
+  });
   const typeConfigs = new Map(
     options.candidates
       .keys()

@@ -1,4 +1,5 @@
 const ENABLED_CI_VALUES = new Set(['1', 'true']);
+export const CLI_RESERVED_TOP_ROWS = 1;
 
 function isEnabledEnvironmentValue(value: string | undefined): boolean {
   return ENABLED_CI_VALUES.has(String(value).toLowerCase());

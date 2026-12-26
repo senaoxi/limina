@@ -5,6 +5,7 @@ import type {
   LiminaCheckItemUnit,
   LiminaCheckRunSummary,
   LiminaCheckRunTaskSummary,
+  LiminaCheckTaskDaemonSummary,
   ValidationCheckItemSnapshot,
 } from '../snapshot';
 
@@ -14,6 +15,7 @@ export type ActiveCheckItemSummary =
 
 export interface CheckRunTaskExecutionStats {
   checkItems: ActiveCheckItemSummary[];
+  daemon?: LiminaCheckTaskDaemonSummary;
   disabledReason?: string;
   durationMs?: number;
   failed: number;
@@ -66,25 +68,89 @@ function getDisabledReason(
     : undefined;
 }
 
+function findPairedCheckerGenerations(
+  tasks: readonly LiminaCheckRunTaskSummary[],
+): Set<number> {
+  const byGeneration = new Map<
+    number,
+    { hasBuild: boolean; hasTypecheck: boolean }
+  >();
+  for (const task of tasks) {
+    if (
+      task.issueTask !== 'checker:build' &&
+      task.issueTask !== 'checker:typecheck'
+    ) {
+      continue;
+    }
+    const entry = byGeneration.get(task.generation) ?? {
+      hasBuild: false,
+      hasTypecheck: false,
+    };
+    if (task.issueTask === 'checker:build') entry.hasBuild = true;
+    else entry.hasTypecheck = true;
+    byGeneration.set(task.generation, entry);
+  }
+  const paired = new Set<number>();
+  for (const [generation, entry] of byGeneration) {
+    if (entry.hasBuild && entry.hasTypecheck) paired.add(generation);
+  }
+  return paired;
+}
+
+function getAggregatedTaskName(
+  task: LiminaCheckRunTaskSummary,
+  pairedCheckerGenerations: ReadonlySet<number>,
+): string {
+  return pairedCheckerGenerations.has(task.generation) &&
+    (task.issueTask === 'checker:build' ||
+      task.issueTask === 'checker:typecheck')
+    ? 'checker check'
+    : task.label;
+}
+
 function createTaskStat(
   task: LiminaCheckRunTaskSummary,
-  issueCounts: ReadonlyMap<string, number>,
+  name: string,
 ): CheckRunTaskExecutionStats {
   return {
     checkItems: [],
     disabledReason: getDisabledReason(task),
     failed: 0,
     hasActiveTargets: false,
-    issueTask: task.issueTask,
-    issues: getTaskIssueCount(task, issueCounts),
+    issueTask: name === 'checker check' ? 'checker:build' : task.issueTask,
+    issues: 0,
     kind: task.kind,
-    name: task.label,
+    name,
     phaseItems: [],
     planned: 0,
     reached: 0,
     reusedTargets: 0,
     state: task.state === 'disabled' ? 'disabled' : 'passed',
     total: 0,
+  };
+}
+
+function mergeTaskDaemonSummary(
+  existing: LiminaCheckTaskDaemonSummary | undefined,
+  incoming: LiminaCheckTaskDaemonSummary | undefined,
+): LiminaCheckTaskDaemonSummary | undefined {
+  if (incoming === undefined) return existing;
+  if (existing === undefined) return { ...incoming };
+  const totalRules =
+    existing.totalRules !== undefined || incoming.totalRules !== undefined
+      ? (existing.totalRules ?? 0) + (incoming.totalRules ?? 0)
+      : undefined;
+  const cachedRules =
+    totalRules === undefined
+      ? undefined
+      : (existing.cachedRules ?? 0) + (incoming.cachedRules ?? 0);
+  return {
+    bytes: existing.bytes + incoming.bytes,
+    ...(totalRules !== undefined && { cachedRules, totalRules }),
+    calls: existing.calls + incoming.calls,
+    codecDurationMs: existing.codecDurationMs + incoming.codecDurationMs,
+    ipcDurationMs: existing.ipcDurationMs + incoming.ipcDurationMs,
+    workDurationMs: existing.workDurationMs + incoming.workDurationMs,
   };
 }
 
@@ -113,32 +179,50 @@ function aggregateTasks(
 ): CheckRunTaskExecutionStats[] {
   if (tasks.length === 0) return [];
   const issueCounts = countIssuesByTask(issues);
+  const pairedCheckerGenerations = findPairedCheckerGenerations(tasks);
   const stats = new Map<string, CheckRunTaskExecutionStats>();
   const explicitTotals = new Map<string, number>();
+  const countedIssueKeys = new Map<string, Set<string>>();
   for (const task of tasks) {
-    const stat = stats.get(task.label) ?? createTaskStat(task, issueCounts);
+    const groupName = getAggregatedTaskName(task, pairedCheckerGenerations);
+    const stat = stats.get(groupName) ?? createTaskStat(task, groupName);
+    const seenIssues = countedIssueKeys.get(groupName) ?? new Set<string>();
+    const issueKey = task.kind === 'command' ? 'command' : task.issueTask;
+    if (task.state !== 'disabled' && !seenIssues.has(issueKey)) {
+      seenIssues.add(issueKey);
+      stat.issues += getTaskIssueCount(task, issueCounts);
+    }
+    countedIssueKeys.set(groupName, seenIssues);
     stat.planned += 1;
     stat.reached += 1;
+    const wasDisabled = stat.state === 'disabled';
     if (task.state === 'failed') {
       stat.failed += 1;
       stat.state = 'failed';
-      stat.issues = Math.max(stat.issues, getTaskIssueCount(task, issueCounts));
-    } else if (task.state === 'passed' && stat.state === 'disabled') {
+      stat.disabledReason = undefined;
+      if (wasDisabled) stat.durationMs = undefined;
+    } else if (wasDisabled && task.state === 'passed') {
       stat.state = 'passed';
-    } else if (task.state === 'disabled') {
+      stat.disabledReason = undefined;
+      stat.durationMs = undefined;
+    } else if (wasDisabled && task.state === 'disabled') {
       stat.disabledReason ??= getDisabledReason(task);
     }
     appendTaskItems(stat, task);
-    if (task.durationMs !== undefined) {
+    stat.daemon = mergeTaskDaemonSummary(stat.daemon, task.daemon);
+    if (
+      task.durationMs !== undefined &&
+      (task.state !== 'disabled' || stat.state === 'disabled')
+    ) {
       stat.durationMs = (stat.durationMs ?? 0) + task.durationMs;
     }
-    if (task.checksTotal !== undefined) {
+    if (task.checksTotal !== undefined && task.state !== 'disabled') {
       explicitTotals.set(
-        task.label,
-        (explicitTotals.get(task.label) ?? 0) + task.checksTotal,
+        groupName,
+        (explicitTotals.get(groupName) ?? 0) + task.checksTotal,
       );
     }
-    stats.set(task.label, stat);
+    stats.set(groupName, stat);
   }
 
   for (const [label, stat] of stats) {

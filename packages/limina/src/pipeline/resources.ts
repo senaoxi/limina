@@ -1,5 +1,5 @@
 import {
-  type BuiltinTaskName,
+  type ExecutableBuiltinTaskName,
   isSourceKnipEnabled,
   type ResolvedLiminaConfig,
 } from '#config/runner';
@@ -15,63 +15,64 @@ const sourceRead = [
   'preflight:workspace-dependency-declarations',
 ] as const;
 
-const builtinTaskResources: Record<BuiltinTaskName, ResourceRequest> = {
-  'checker:build': {
-    read: [
-      ...repoRead,
-      'preflight:generated-graph',
-      'workspace:generated-files',
-    ],
-    write: ['checker:build-cache'],
-  },
-  'checker:typecheck': {
-    read: [
-      ...repoRead,
-      'preflight:generated-graph',
-      'workspace:generated-files',
-    ],
-    write: ['checker:typecheck-cache'],
-  },
-  'graph:check': {
-    read: [
-      ...repoRead,
-      'preflight:generated-graph',
-      'preflight:workspace-packages',
-      'preflight:importers',
-    ],
-  },
-  'graph:prepare': {
-    read: [
-      ...repoRead,
-      'preflight:generated-graph',
-      'workspace:generated-files',
-    ],
-  },
-  'package:check': {
-    read: [...repoRead, 'package-out'],
-    write: ['package-tarball'],
-  },
-  'proof:check': {
-    read: [
-      ...repoRead,
-      'preflight:generated-graph',
-      'preflight:graph-project-routes',
-      'preflight:checker-entry-project-routes',
-      'preflight:expected-source-files',
-    ],
-  },
-  'release:check': {
-    read: [...repoRead, 'package-out'],
-    write: ['release-tarball'],
-  },
-  'source:check': {
-    read: sourceRead,
-    write: ['workspace:manifest', 'workspace:temporary-files'],
-  },
-};
+const builtinTaskResources: Record<ExecutableBuiltinTaskName, ResourceRequest> =
+  {
+    'checker:build': {
+      read: [
+        ...repoRead,
+        'preflight:generated-graph',
+        'workspace:generated-files',
+      ],
+      write: ['checker:build-cache'],
+    },
+    'checker:typecheck': {
+      read: [
+        ...repoRead,
+        'preflight:generated-graph',
+        'workspace:generated-files',
+      ],
+      write: ['checker:typecheck-cache'],
+    },
+    'graph:check': {
+      read: [
+        ...repoRead,
+        'preflight:generated-graph',
+        'preflight:workspace-packages',
+        'preflight:importers',
+      ],
+    },
+    'graph:prepare': {
+      read: [
+        ...repoRead,
+        'preflight:generated-graph',
+        'workspace:generated-files',
+      ],
+    },
+    'package:check': {
+      read: [...repoRead, 'package-out'],
+      write: ['package-tarball'],
+    },
+    'proof:check': {
+      read: [
+        ...repoRead,
+        'preflight:generated-graph',
+        'preflight:graph-project-routes',
+        'preflight:checker-entry-project-routes',
+        'preflight:expected-source-files',
+      ],
+    },
+    'release:check': {
+      read: [...repoRead, 'package-out'],
+      write: ['release-tarball'],
+    },
+    'source:check': {
+      read: sourceRead,
+      write: ['workspace:manifest', 'workspace:temporary-files'],
+    },
+  };
 
 export function getBuiltinTaskResources(
-  taskName: BuiltinTaskName,
+  taskName: ExecutableBuiltinTaskName,
   config: ResolvedLiminaConfig,
 ): ResourceRequest {
   if (

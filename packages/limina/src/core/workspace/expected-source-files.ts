@@ -1,385 +1,142 @@
-import ignore from 'ignore';
-import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
 import path from 'pathe';
-import rawPicomatch from 'picomatch';
 import { escapePath } from 'tinyglobby';
 
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
-import { readAnalysisInput } from '#utils/analysis-input';
+import { analysisHash } from '#utils/analysis-hash';
+import { compareCodeUnits } from '#utils/collections';
 import {
   isPathInsideDirectory,
-  normalizeAbsolutePath,
   toPosixPath,
   toRelativePath,
 } from '#utils/path';
 import {
-  collectActivatedPackageFileCandidates,
-  createCandidateGlobMatcher,
-} from './file-candidates';
-import type { ValidatedWorkspaceContext } from './validated-context';
+  type ActiveFrameworkFamily,
+  collectActiveFrameworkFamiliesFromGraph,
+} from '../build-graph/active-framework-families';
+import { collectActivatedPackageFileCandidates } from './file-candidates';
+import type {
+  ValidatedWorkspaceContext,
+  WorkspaceRegionPathIndex,
+} from './validated-context';
+import { createOutputMatcher } from './validated/descriptors/stability';
 
-const DEFAULT_SOURCE_TOKEN = '...' as const;
+export type ActiveFrameworkSourceFamily = ActiveFrameworkFamily;
 
-const defaultSourceInclude = [
-  '**/*.ts',
-  '**/*.tsx',
-  '**/*.d.ts',
-  '**/*.cts',
-  '**/*.d.cts',
-  '**/*.mts',
-  '**/*.d.mts',
+const typeScriptExtensions = [
+  '.ts',
+  '.tsx',
+  '.d.ts',
+  '.mts',
+  '.d.mts',
+  '.cts',
+  '.d.cts',
 ] as const;
 
-const defaultSourceExclude = [
-  'node_modules',
-  'bower_components',
-  'jspm_packages',
-] as const;
+const structuralIgnores = [
+  '**/bower_components/**',
+  '**/jspm_packages/**',
+  '**/.vitepress/cache/**',
+  '**/.vitepress/dist/**',
+];
 
-interface ExpandedSourcePatterns {
-  patterns: string[];
-  usesDefaultBundle: boolean;
-}
-
-function uniquePatterns(patterns: readonly string[]): string[] {
-  const seen = new Set<string>();
-
-  return patterns.filter((pattern) => {
-    if (seen.has(pattern)) {
-      return false;
-    }
-
-    seen.add(pattern);
-    return true;
-  });
-}
-
-function expandDefaultToken(options: {
-  configured: readonly string[] | undefined;
-  defaults: readonly string[];
-}): ExpandedSourcePatterns {
-  if (options.configured === undefined) {
-    return {
-      patterns: [...options.defaults],
-      usesDefaultBundle: true,
-    };
-  }
-
-  const isUsesDefaultBundle = options.configured.includes(DEFAULT_SOURCE_TOKEN);
-  const expanded = options.configured.flatMap((pattern) =>
-    pattern === DEFAULT_SOURCE_TOKEN ? options.defaults : [pattern],
-  );
-
-  return {
-    patterns: uniquePatterns(expanded),
-    usesDefaultBundle: isUsesDefaultBundle,
-  };
-}
-
-function hasGlobSyntax(pattern: string): boolean {
-  return /[*?[\]{}()!+@]/u.test(pattern);
-}
-
-function isDirectoryShorthand(pattern: string): boolean {
-  return (
-    !hasGlobSyntax(pattern) && !pattern.includes('/') && !path.extname(pattern)
-  );
-}
-
-function expandPlainSourceExcludePattern(normalized: string): string[] {
+export function collectDefaultRequiredSourceExtensions(
+  families: ReadonlySet<ActiveFrameworkFamily> = new Set(),
+): string[] {
   return [
-    normalized,
-    normalized.includes('/') ? `${normalized}/**` : `**/${normalized}`,
+    ...typeScriptExtensions,
+    ...[...families].sort(compareCodeUnits).map((family) => `.${family}`),
   ];
 }
 
-function normalizeNonEmptySourceExcludePattern(normalized: string): string[] {
-  if (isDirectoryShorthand(normalized)) {
-    return [`${normalized}/**`, `**/${normalized}/**`];
-  }
-
-  return hasGlobSyntax(normalized)
-    ? [normalized]
-    : expandPlainSourceExcludePattern(normalized);
-}
-
-function normalizeSourceExcludePattern(pattern: string): string[] {
-  const normalized = pattern.replaceAll('\\', '/').replace(/\/+$/u, '');
-  return normalized ? normalizeNonEmptySourceExcludePattern(normalized) : [];
-}
-
-function normalizeExactDirectoryExcludePattern(pattern: string): string[] {
-  const normalized = pattern.replaceAll('\\', '/').replace(/\/+$/u, '');
-
-  return normalized ? [normalized, `${normalized}/**`] : [];
-}
-
-function collectDefaultSourceExcludePatterns(options: {
-  config: ResolvedLiminaConfig;
-  outputRoots?: readonly string[];
-}): string[] {
-  const staticExcludes = defaultSourceExclude.flatMap(
-    normalizeSourceExcludePattern,
-  );
-  const outputExcludes = (options.outputRoots ?? []).flatMap((outDirectory) => {
-    return normalizeExactDirectoryExcludePattern(
-      toPosixPath(toRelativePath(options.config.rootDir, outDirectory)),
-    );
-  });
-
-  return uniquePatterns([...staticExcludes, ...outputExcludes]);
-}
-
-function expandSourceExcludePatterns(options: {
-  configured: readonly string[] | undefined;
-  defaults: readonly string[];
-}): ExpandedSourcePatterns {
-  if (options.configured === undefined) {
-    return {
-      patterns: [...options.defaults],
-      usesDefaultBundle: true,
-    };
-  }
-
-  const isUsesDefaultBundle = options.configured.includes(DEFAULT_SOURCE_TOKEN);
-  const expanded = options.configured.flatMap((pattern) =>
-    pattern === DEFAULT_SOURCE_TOKEN
-      ? options.defaults
-      : normalizeSourceExcludePattern(pattern),
-  );
-
-  return {
-    patterns: uniquePatterns(expanded),
-    usesDefaultBundle: isUsesDefaultBundle,
-  };
-}
-
-function readOptionalGitignoreText(gitignorePath: string): string | undefined {
-  try {
-    return readFileSync(gitignorePath, 'utf8');
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') {
-      return undefined;
-    }
-    throw error;
-  }
-}
-
-interface OptionalGitignoreObservation {
-  readonly content: string | undefined;
-  readonly filter: ((filePath: string) => boolean) | null;
-}
-
-function createGitignoreFilter(
-  config: ResolvedLiminaConfig,
-): OptionalGitignoreObservation {
-  const gitignorePath = normalizeAbsolutePath(
-    path.join(config.rootDir, '.gitignore'),
-  );
-  const content = readAnalysisInput(
-    gitignorePath,
-    () => readOptionalGitignoreText(gitignorePath),
-    'content',
-  );
-
-  if (content === undefined) {
-    return { content: undefined, filter: null };
-  }
-
-  const matcher = ignore().add(content);
-
-  return {
-    content,
-    filter: (filePath) =>
-      matcher.ignores(toPosixPath(toRelativePath(config.rootDir, filePath))),
-  };
-}
-
-function getConfiguredSourcePatterns(config: ResolvedLiminaConfig): {
-  exclude?: readonly string[];
-  include?: readonly string[];
-} {
-  return config.scope?.source ?? {};
-}
-
-function createExcludeMatchers(
-  patterns: readonly string[],
-): ((value: string) => boolean)[] {
-  const matcherOptions = { dot: true } as const;
-  const createMatcher = rawPicomatch as unknown as (
-    pattern: string,
-    options: { dot: boolean },
-  ) => (value: string) => boolean;
-
-  return patterns.map((pattern) => createMatcher(pattern, matcherOptions));
-}
-
-function isPlainPathSegment(segment: string): boolean {
-  return (
-    segment.length > 0 &&
-    segment !== '.' &&
-    segment !== '..' &&
-    !segment.includes('\\') &&
-    !hasGlobSyntax(segment)
-  );
-}
-
-function isPlainRelativeDirectoryPrefix(prefix: string): boolean {
-  return prefix.split('/').every(isPlainPathSegment);
-}
-
-function collectSafePackageDirectoryIgnores(options: {
-  configRootDir: string;
-  excludePatterns: readonly string[];
-  packageDirectory: string;
-}): string[] {
-  if (!isPathInsideDirectory(options.packageDirectory, options.configRootDir)) {
-    return [];
-  }
-
-  const packagePrefix =
-    options.packageDirectory === options.configRootDir
-      ? ''
-      : `${toPosixPath(
-          toRelativePath(options.configRootDir, options.packageDirectory),
-        )}/`;
-  const ignores = new Set<string>();
-
-  for (const pattern of options.excludePatterns) {
-    if (pattern.includes('!') || !pattern.endsWith('/**')) {
-      continue;
-    }
-
-    const body = pattern.slice(0, -3);
-    if (body.startsWith('**/')) {
-      const segment = body.slice(3);
-      if (!segment.includes('/') && isPlainPathSegment(segment)) {
-        ignores.add(`**/${escapePath(segment)}/**`);
-      }
-      continue;
-    }
-
-    if (!isPlainRelativeDirectoryPrefix(body)) {
-      continue;
-    }
-
-    if (packagePrefix.length === 0) {
-      ignores.add(`${escapePath(body)}/**`);
-    } else if (
-      body.startsWith(packagePrefix) &&
-      body.length > packagePrefix.length
+// The validated descriptor walk has already decided which hidden configs
+// survive entry selection, solution reachability and output-root cuts.
+function visibleHiddenDirectories(
+  context: ValidatedWorkspaceContext,
+): Set<string> {
+  const directories = new Set<string>();
+  for (const file of context.sourceConfigPaths) {
+    for (
+      let directory = path.dirname(file);
+      directory !== path.dirname(directory);
+      directory = path.dirname(directory)
     ) {
-      ignores.add(`${escapePath(body.slice(packagePrefix.length))}/**`);
+      if (path.basename(directory).startsWith('.')) directories.add(directory);
     }
   }
-
-  return [...ignores];
+  return directories;
 }
 
-function isSelectedSourceCandidate(options: {
-  configRootDir: string;
-  excludeMatchers: readonly ((value: string) => boolean)[];
-  filePath: string;
-  includeMatcher: (value: string) => boolean;
-}): boolean {
-  const relativePath = toPosixPath(
-    toRelativePath(options.configRootDir, options.filePath),
-  );
-  const isExcluded = options.excludeMatchers.some((matches) =>
-    matches(relativePath),
-  );
-
-  return options.includeMatcher(relativePath) && !isExcluded;
-}
-
-function isVisibleThroughGitignore(options: {
-  configRootDir: string;
-  filePath: string;
-  gitignoreFilter: ((filePath: string) => boolean) | null;
-}): boolean {
-  return (
-    !isPathInsideDirectory(options.filePath, options.configRootDir) ||
-    options.gitignoreFilter === null ||
-    !options.gitignoreFilter(options.filePath)
-  );
-}
-
-function createOptionalGitignoreFilter(
-  config: ResolvedLiminaConfig,
-  isUsesDefaultBundleValue: boolean,
-): OptionalGitignoreObservation {
-  return isUsesDefaultBundleValue
-    ? createGitignoreFilter(config)
-    : { content: undefined, filter: null };
+function isVisible(
+  file: string,
+  root: string,
+  admitted: ReadonlySet<string>,
+): boolean {
+  const relative = toPosixPath(toRelativePath(root, file));
+  if (
+    /(?:^|\/)(?:bower_components|jspm_packages|\.vitepress\/(?:cache|dist))\//u.test(
+      relative,
+    )
+  )
+    return false;
+  if (!relative.startsWith('.') && !relative.includes('/.')) return true;
+  let directory = root;
+  const parents = relative.split('/').slice(0, -1);
+  for (const part of parents) {
+    directory = path.join(directory, part);
+    if (part.startsWith('.') && !admitted.has(directory)) return false;
+  }
+  return true;
 }
 
 export async function collectExpectedSourceFiles(
   config: ResolvedLiminaConfig,
-  _generatedGraph: GeneratedTsconfigGraphResult | undefined,
-  workspaceContext: ValidatedWorkspaceContext,
+  graph: GeneratedTsconfigGraphResult | undefined,
+  context: ValidatedWorkspaceContext,
+  options?: {
+    activeFrameworkFamilies?: ReadonlySet<ActiveFrameworkFamily>;
+    pathIndex?: WorkspaceRegionPathIndex;
+  },
 ): Promise<Set<string>> {
-  const configured = getConfiguredSourcePatterns(config);
-  const include = expandDefaultToken({
-    configured: configured.include,
-    defaults: defaultSourceInclude,
-  });
-  const exclude = expandSourceExcludePatterns({
-    configured: configured.exclude,
-    defaults: collectDefaultSourceExcludePatterns({
-      config,
-      outputRoots: workspaceContext.outputRoots,
-    }),
-  });
-  const gitignore = createOptionalGitignoreFilter(
-    config,
-    exclude.usesDefaultBundle,
+  const families = new Set(
+    options?.activeFrameworkFamilies ??
+      collectActiveFrameworkFamiliesFromGraph(graph),
   );
-  const includeMatcher = createCandidateGlobMatcher(include.patterns);
-  const excludeMatchers = createExcludeMatchers(exclude.patterns);
-  const configRootDirectory = normalizeAbsolutePath(config.rootDir);
-  const selectionKey = createHash('sha256')
-    .update(
-      JSON.stringify([
-        configRootDirectory,
-        include.patterns,
-        exclude.patterns,
-        exclude.usesDefaultBundle,
-        gitignore.content ?? null,
-      ]),
-    )
-    .digest('hex');
+  const named = config.regions?.checkers;
+  if (named?.['vue-tsc']) families.add('vue');
+  if (named?.astro) families.add('astro');
+  if (named?.['svelte-check']) families.add('svelte');
+  const extensions = collectDefaultRequiredSourceExtensions(families);
+  const admitted = visibleHiddenDirectories(context);
+  const isOutput = createOutputMatcher(context.outputRoots);
   const candidates = await collectActivatedPackageFileCandidates(
-    workspaceContext,
-    undefined,
+    context,
     {
-      ignoreForPackage: (packageDirectory) =>
-        collectSafePackageDirectoryIgnores({
-          configRootDir: configRootDirectory,
-          excludePatterns: exclude.patterns,
-          packageDirectory,
-        }),
-      key: selectionKey,
-      matches: (filePath) =>
-        isSelectedSourceCandidate({
-          configRootDir: configRootDirectory,
-          excludeMatchers,
-          filePath,
-          includeMatcher,
-        }) &&
-        isVisibleThroughGitignore({
-          configRootDir: configRootDirectory,
-          filePath,
-          gitignoreFilter: gitignore.filter,
-        }),
+      dot: true,
+      ignoreForPackage: (root) => [
+        ...structuralIgnores,
+        ...context.outputRoots
+          .filter((output) => isPathInsideDirectory(output, root))
+          .map(
+            (output) =>
+              `${escapePath(toPosixPath(toRelativePath(root, output)))}/**`,
+          ),
+      ],
+      key: analysisHash([
+        'proof',
+        extensions,
+        [...admitted].sort(compareCodeUnits),
+        context.outputRoots,
+      ]),
+      matches(file, root) {
+        return (
+          extensions.some((extension) => file.endsWith(extension)) &&
+          isVisible(file, root, admitted) &&
+          !isOutput(file)
+        );
+      },
     },
+    options?.pathIndex,
   );
-
-  return new Set(
-    candidates.sort(
-      (left, right) => Number(left > right) - Number(left < right),
-    ),
-  );
+  return new Set(candidates);
 }

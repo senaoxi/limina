@@ -14,7 +14,9 @@
 
 ## 基准工作负载
 
-运行 `pnpm run bench` 测量[确定性 CPU 仿真基准](../../../packages/limina/bench/)：TypeScript 导入收集、带标签分析缓存数据编解码、v6 分析缓存分片容器与记录表打包解包、240 包治理前缀树构建与深路径分类、200 目标构建依赖 SCC 与拓扑分层规划，以及 `FileOwnerLookup` 与规范化证明指纹计算。每次调用处理固定内存输入，套件校验输出。本地 Vitest 使用 Tinybench。[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)测量模拟的用户态 CPU 工作量。设置 PR 告警阈值前，先在相同提交上重复运行，再与刻意增加工作量且保持结果一致的改动对照。
+运行 `pnpm run bench` 执行[内存基准](../../../packages/limina/bench/)。本地 Vitest 通过 Tinybench 计量耗时。[CodSpeed 工作流](../../../.github/workflows/codspeed.yml)用相同的固定输入模拟用户态 CPU 工作量。基准校验导入收集、缓存编解码、分片打包、模块解析复用与失效的结果，也覆盖区域查询、构建调度、文件归属、证明指纹、Native 覆盖、生成的声明引用与治理影响传播。
+
+这些测量无法说明 CLI 的端到端耗时。设置 PR 告警阈值前，先在相同提交上重复运行，再与刻意增加工作量且保持结果一致的改动对照。
 
 跨版本比较 CLI 时，先在两份 checkout 中分别执行 `pnpm run build`，再运行 `pnpm run bench:analysis-profile --entry dist --baseline BASE --candidate CANDIDATE --output OUTPUT --cases cold warm --pairs 10`。输出目录 OUTPUT 应位于两份 checkout 之外。两个 CLI 使用相同的夹具定义。冷样本从空的 Limina 缓存启动，热样本在预运行成功后启动新进程。比较关闭 profile 的进程从启动到退出的耗时。开启 profile 的运行记录建图准备和首次完整物化凭据的提交时间，两者均相对于 CLI 时钟。复用语义事实时，即使当前进程计算完整图，也可以是热运行。
 
@@ -24,13 +26,25 @@ TypeScript 驱动用 Tinybench 调度三个对照组。在 macOS 和 Linux 上�
 
 Hyperfine 仅用于基准测试，来自上游 Rust 项目（MIT OR Apache-2.0，审查于 2026-11-29）。审查时 OSV 未列出该 crate 精确版本的安全公告。Linux 手动任务会核对固定版本 x86_64 发行归档的 SHA-256。npm 依赖图和发布的 CLI 均不包含 Hyperfine 二进制。Node 内建的资源 API 测量调用进程，轮询 RSS 可能漏掉短时峰值。Hyperfine 在同一次子进程退出时提供两项指标。升级时需审查[导出字段](https://github.com/sharkdp/hyperfine/blob/v2.0.0/src/benchmark/measurement.rs)与 [Unix 记账](https://github.com/sharkdp/hyperfine/blob/v2.0.0/src/timer/unix_timer.rs)，同步更新版本和归档摘要，并重新运行[进程测量测试](../../../packages/limina/bench/analysis-profile/measurement.spec.ts)。
 
-手动工作流构建一个提交，每种场景采五组配对样本。两组关闭 profile 的进程运行同一份可执行文件，差值用于估计运行间的噪声。开启 profile 的一组用于观察凭据提交时间和采集开销。五组样本提供描述性统计，预算判定为 `inconclusive`。预算比较从十组起算。小型夹具的工作负载和计时边界有别于下文历史整仓测量。
+启用 `profile` 后，手动触发的 [CLI 性能工作流](../../../.github/workflows/performance.yml)在 `cli-baseline` 作业中构建一个提交，每种场景采五组配对样本。两组关闭 profile 的进程运行同一份可执行文件，差值用于估计运行间的噪声。开启 profile 的一组用于观察凭据提交时间和采集开销。五组样本提供描述性统计，预算判定为 `inconclusive`。预算比较从十组起算。小型夹具的工作负载和计时边界有别于下文历史整仓测量。
+
+### 常驻增量治理
+
+准备已安装相同依赖的两份独立工作区 A 和 B，初始都不含生成产物。构建 Limina 后执行 `pnpm run bench:daemon --standalone A --resident B --pairs 30 check`。[计时脚本](../../../packages/limina/bench/daemon.ts)排除首次配对，交替执行两组命令，报告完整 CLI 进程耗时的 P50 和 P95。两组须保持相同的 Checker 增量状态。编辑后立即发起请求与等待空闲计算完成后再请求，要分别计时。
+
+对照两版常驻服务时，执行 `pnpm run bench:daemon --baseline 'A/{pair}' --baseline-cli old/dist/bin/limina.js --resident 'B/{pair}' --pairs 10 --replay edits.json graph check`。配对从 0 开始，每对使用两个独立、已安装依赖、无生成产物且未启动服务的临时工作区。[回放脚本](../../../packages/limina/bench/daemon-replay.ts)会直接编辑文件，交替安排先运行的版本。JSON 数组中的步骤示例为 `[{"name":"leaf","wait":"settled","edits":[{"path":"src/index.ts","contents":"export const n = 2;"}]}]`。`null` 表示删除文件，`afterMs` 表示写入前的等待时间。`immediate` 在写入后立刻计时前台命令，`settled` 先等到观察到完成。输入不一致、发生本地回退或进程身份改变时，舍弃本轮。两边都能观察到的轮询时间上界与新版提供的保存至提交时间分列。堆和 RSS 最大值来自状态查询采样，可能漏掉瞬时峰值。每步的批次计数用于核对实际工作量，与计时分布分开报告。
+
+评估 Daemon 重构时，另做两版常驻服务的配对测试。固定项目版本，分别在等价的全新安装上运行。先核对命令结果、所选项目图和常驻进程身份，再比较耗时。分开记录冷启动、产物落盘后的首次重跑、稳定热运行、单个叶项目编辑和共享策略变更。三客户端突发、违规和中止命令各自单独统计。准入排队时间与进程总耗时分列。
+
+单独核对[目录订阅](../../../packages/limina/src/daemon/directory-watches.ts)开销。固定激活包和有效输入，分别在根包启用、排除时扩大无关目录，统计实际注册的目录、精确输入的父目录、释放耗时、进入 JavaScript 的事件、日志、预热和真正重算的项目。分开记录初次绑定、同配置强制重查和进程退出。增加域内空目录可以增加句柄数，健康的重复读取不能因此逐个复核目录或重新展开 workspace 通配符。另记创建新成功回执、执行 Checker 或发布缓存所需的校验。用[可控通知](../../../packages/limina/integration/helpers/controlled-daemon.mjs)延迟交付，对照检查前后的退出码和问题记录。触发 `--force` 后的结果应与独立冷分析一致。
+
+另行开启性能报告解释各阶段耗时。按治理点和项目统计[治理请求](../../../packages/limina/src/daemon/compute-client.ts)与跳过次数。用 `governance.source.facts` 区分新采集、采用后台事实和签名匹配。重新采集的签名仍可能与上次相同。对照 `daemon.prepare.reused`、项目准备次数、Checker 实际执行和构建输入校验耗时。每个治理点命中只省去它自己的工作。[IPC 指标](../../../packages/limina/src/daemon/compute-client.ts)在 `daemon.ipc.<message>` 下记录字节数、帧数和客户端编解码与往返耗时。另记在途请求峰值和取数批次。往返耗时包含服务端工作，多条请求可能重叠。后台 CPU、抢占和 RSS 分别记录。仅凭预计算完成次数无法判断下一条命令节省了多少工作。
 
 ### Vue 增量引用图
 
 执行 `pnpm run build` 后，用工作区固定的 Node 版本运行 `pnpm run bench:vue-incremental`。[TypeScript 基准脚本](../../../packages/limina/bench/vue-incremental/run.ts) 在每个子进程中启动构建后的 CLI。基准生成含 3 个项目、223 个 TypeScript 文件和 16 个 Vue 组件的 pnpm 工作区，离线链接仓库已安装的编译工具。每组先用一次冷启动检查生成缓存，再为四个独立的 CLI 进程分别在原路径恢复这份缓存和 Checker 输出。无改动热启动保留原始源码，分别执行默认的 `limina check` 和开启 profile 的同一命令。两次热启动相邻，各组交替先后顺序。同边编辑在 `packages/app/src/index.ts` 追加从 `@bench/shared` 的 re-export，保留已有的 app → shared 引用。新增跨项目引用则在同一个文件追加从 `@bench/core` 的 re-export，新增 app → core。连续六组覆盖三个开启 profile 的场景的全部六种相对顺序。Tinybench 的每个任务只执行一次 CLI，跳过预热，并将耗时记为 `elapsedMs`。准备缓存和校验产物都在计时区间外的任务钩子中完成。
 
-主指标 `firstReceiptUs` 从开启 profile 的 CLI 命令开始计时，直到首次提交完整图凭据。`appDependencyUs` 记录此区间内 app 收集依赖事实的耗时。每份样本核对三个项目生成的引用列表和 app 声明中的 re-export。开启 profile 的样本还校验上游项目复用。`warm-unprofiled` 校验本次默认检查发布了新的成功报告，本地摘要记录它的 `elapsedMs`。摘要记录各场景的分布，并逐组计算同边编辑减热启动、新增引用减热启动、新增引用减同边编辑的差值。默认运行五组并写入临时目录。使用 `--pairs 6` 可覆盖完整的顺序周期，使用 `--output` 可指定结果目录。手动 CodSpeed 工作流归档样本、日志、摘要与原始 profile。
+主指标 `firstReceiptUs` 从开启 profile 的 CLI 命令开始计时，直到首次提交完整图凭据。`appDependencyUs` 记录此区间内 app 收集依赖事实的耗时。每份样本核对三个项目生成的引用列表和 app 声明中的 re-export。开启 profile 的样本还校验上游项目复用。`warm-unprofiled` 校验本次默认检查发布了新的成功报告，本地摘要记录它的 `elapsedMs`。摘要记录各场景的分布，并逐组计算同边编辑减热启动、新增引用减热启动、新增引用减同边编辑的差值。默认运行五组并写入临时目录。使用 `--pairs 6` 可覆盖完整的顺序周期，使用 `--output` 可指定结果目录。可选的 `cli-baseline` 作业归档样本、日志、摘要与原始 profile。
 
 细分 `appDependencyUs` 时，在首份完整图凭据之前，选取 app 的 `locked-project-dependencies` 区间内的工作记录。对每个 Vue 上下文的每一轮 Program 构建，`vue-bounded-host-prepare` 记录有界宿主登记初始输入并展开支撑文件的耗时，随后 `vue-program-create` 记录语言服务创建 Program 的耗时。两个区间各计一次。复用已恢复的上下文时可以跳过这两步。
 
@@ -42,11 +56,15 @@ Hyperfine 仅用于基准测试，来自上游 Rust 项目（MIT OR Apache-2.0�
 
 分析本次计算的图时，从首份完整凭据所属图的 `producer` 找到 `graph.prepare.core`，从其最后一个 `vue-declaration-candidate-process` 结束计到该 Core 区间结束。`graph.validate.declaration-contexts` 只计落在窗口内的余段。`graph.finish.analysis-outcome` 包含 `graph.assess.compilation-prerequisites`，统计其余分析收尾工作时要扣除这个子区间。`graph.finalize.artifacts`、`graph.validate.reference-bindings`、`graph.capture.live-contexts` 分别记录产物规划、生成引用绑定校验和缓存上下文捕获。预检和凭据提交发生在 Core 区间之后。没有 Vue 声明候选的图没有对应测量区间。
 
-[CI 配对工作流](./infrastructure.md#codspeed-基准)直接计时关闭 profile 的 dist CLI 子进程，将项目准备、驱动初始化与正确性断言排除在计时区间外。Vue、TypeScript 和 xyflow 跑三轮，先 BASE 后 HEAD，第二轮反转顺序，第三轮恢复。pnpm 和 Astro 的整套测试耗时较长，自动任务只跑一对，供初步观察，手动触发跑三对。逐场景计算每轮 HEAD 耗时除以 BASE 耗时，再取比值中位数，正的百分比表示变慢。两列绝对耗时中位数各自独立计算。变化方向不一致时应复测，两份 CLI 产物、包清单和锁文件摘要相同的对比用于观察噪声。`comparison.json` 只采用 `local-walltime` 样本。CodSpeed 记录 HEAD 的绝对耗时，供查看历史趋势。
+[Vue 集成测试](../../../packages/limina/integration/tests/vue-incremental.spec.ts)与 `pnpm run bench:vue-incremental --local-walltime` 共用[六个关闭 profile 的场景](../../../packages/limina/bench/vue-incremental/unprofiled.ts)。两者都运行冷、热 `graph prepare`，冷、热 `check`，以及上述两种编辑后的检查。两者都核对生成的引用、app 声明和通过的任务。热检查必须保留冷检查的缓存修订号。两种编辑分别从冷检查的缓存副本开始，均须产生新的修订号。
 
-构建两份 checkout 后，在 HEAD 使用仓库固定的 Node 运行 `pnpm run bench:paired --suite vue --baseline BASE --output OUTPUT`。使用检出目录外尚不存在的输出目录。其他套件还需通过 `--fixture` 提供已准备好的独立 Git checkout。Vue 配对使用 `bench:vue-incremental --local-walltime`。
+### CLI 配对测量
 
-Vue 趋势采集在 CodSpeed 下单独运行 `bench:vue-incremental --walltime`。`exec-harness` 对每个场景计时一次关闭 profile 的 HEAD CLI 进程，预热为零，采样一轮，并[隔离 PATH](../../../packages/limina/bench/cli-benchmark.ts)。两种模式覆盖相同的六个场景：`Vue graph prepare (cold)`、`Vue graph prepare (warm)`、`Vue check (cold)`、`Vue check (warm)`、`Vue check (existing project dependency edit)` 和 `Vue check (cross-project dependency edit)`。共享 [Walltime 驱动层](../../../packages/limina/bench/walltime-harness.ts)核对生成的项目引用、预期 app 声明、实际通过的任务数、热运行未重发持久化缓存修订号以及编辑后修订号更新，不在被计时 Walltime 区间内混入剖析开销。本地默认的 `bench:vue-incremental` 命令和手动 `cli-baseline` 作业保留开启 profile 的 `firstReceiptUs` 与 `appDependencyUs` 测量。如果缓存状态、生成图、声明或任务结果不符合预期，驱动会在生成比较结果前报错。
+[手动配对工作流](./infrastructure.md#手动比较-cli-耗时)在同一台机器上计时关闭 profile 的 dist CLI 子进程。夹具准备、驱动初始化和产物检查均在计时区间之外。每个套件跑三对，第一对先 BASE 后 HEAD，第二对反转顺序，第三对恢复。[配对统计](../../../packages/limina/bench/paired-walltime.ts)只接受 `local-walltime` 样本。正的百分比表示 HEAD 变慢。逐对计算 HEAD 耗时除以 BASE 耗时，再取比值中位数。两列绝对耗时中位数各自独立计算。变化方向不一致时应复测。两份 CLI 产物、包清单和锁文件摘要相同时，结果可用来观察噪声。
+
+在两份 checkout 中分别执行 `pnpm run build`。在 HEAD 运行 `pnpm run bench:paired --suite vue --baseline BASE --output OUTPUT`。输出目录须位于检出目录外，且尚不存在。Vue 使用 HEAD 的工具生成夹具。外部项目先用 `pnpm run ecosystem-ci --project xyflow --prepare FIXTURE` 准备独立的 checkout，再运行 `pnpm run bench:paired --suite xyflow --baseline BASE --fixture FIXTURE --output OUTPUT`。[配对驱动](../../../packages/limina/bench/run-paired.ts)为每次调用把夹具复制到同一路径，分别隔离可变的缓存和构建产物。
+
+在本地单独运行 `pnpm run bench:xyflow --fixture FIXTURE` 会直接调用构建后的 CLI。[外部项目驱动](../../../packages/limina/bench/fixture-runner.ts)也支持 pnpm、Astro 和 TypeScript。默认同级目录的提交必须匹配登记的版本。显式指定 `--fixture` 或项目对应的夹具环境变量可测量其他版本，样本记录实际检出的提交。
 
 ## 复现边界
 

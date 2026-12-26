@@ -80,42 +80,15 @@ export const checkerPackageProofIssueRules: readonly LiminaCheckIssueRuleDefinit
       task: 'package:check',
     }),
     defineIssueRule({
-      code: C.proofAllowlistInvalid,
-      description: 'Proof check allowlist configuration is invalid.',
-      task: 'proof:check',
-    }),
-    defineIssueRule({
-      code: C.proofCheckerCoverageInvalid,
-      description: 'Checker coverage metadata is invalid for proof checking.',
+      code: C.proofAncestorEntryMissing,
+      description:
+        'No associated tsconfig.json is an ancestor of all direct members of a source config.',
       task: 'proof:check',
     }),
     defineIssueRule({
       code: C.proofCheckFailed,
       description:
         'Proof check failed before a more specific rule was recorded.',
-      task: 'proof:check',
-    }),
-    defineIssueRule({
-      code: C.proofDefaultTsconfigInvalid,
-      description:
-        'A default tsconfig does not satisfy proof-check requirements.',
-      task: 'proof:check',
-    }),
-    defineIssueRule({
-      code: C.proofDuplicateGraphCoverage,
-      description:
-        'A declaration-emitting source file is covered by multiple generated dts graph entries.',
-      task: 'proof:check',
-    }),
-    defineIssueRule({
-      code: C.proofDuplicateSourceOwner,
-      description:
-        'An implementation source file is owned by multiple ordinary typecheck configs.',
-      task: 'proof:check',
-    }),
-    defineIssueRule({
-      code: C.proofSourceBoundaryMismatch,
-      description: 'Source ownership does not match proof-check boundaries.',
       task: 'proof:check',
     }),
     defineIssueRule({

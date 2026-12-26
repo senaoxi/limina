@@ -1,10 +1,12 @@
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
-import ts from 'typescript';
+import type ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
+import { recordBatchProgram } from '../analysis-cache/batch-observation';
 import { analysisHash } from '../analysis-cache/identity';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import { observeWork, profileContextScope } from '../analysis-profile';
+import { areLibraryReplacementsAbsent, libraryCatalog } from './library-lookup';
 import { nativeLibraryFileNames } from './native-library-api';
 import {
   nativeCompilerApi,
@@ -28,29 +30,9 @@ export interface LibrarySelectionInput {
   cache?: NativeAnalysisCache;
   files?: ReadonlyMap<string, string>;
   preparationCatalog?: true;
+  // Only shared within one synchronous recheck of the same physical view.
+  absentRoots?: Set<string>;
   profile?: { sourceConfigPath: string; checker: string };
-}
-
-interface LibraryCatalogApi {
-  getLibraryNameFromLibFileName(fileName: string): string;
-  getInferredLibraryNameResolveFrom(
-    options: ts.CompilerOptions,
-    currentDirectory: string,
-    fileName: string,
-  ): string;
-  combinePaths(directory: string, fileName: string): string;
-}
-
-function preparationLibraryCatalog(
-  compiler: typeof ts,
-): LibraryCatalogApi | undefined {
-  if (compiler !== ts || compiler.version !== '6.0.3') return undefined;
-  const api = compiler as typeof ts & Partial<LibraryCatalogApi>;
-  return typeof api.getLibraryNameFromLibFileName === 'function' &&
-    typeof api.getInferredLibraryNameResolveFrom === 'function' &&
-    typeof api.combinePaths === 'function'
-    ? (api as LibraryCatalogApi)
-    : undefined;
 }
 
 function resolveLibrary(
@@ -123,26 +105,35 @@ export function collectLibrarySelections(
   );
   const baseHost = { ...compiler.createCompilerHost(options), ...host };
   const catalog = input.preparationCatalog
-    ? preparationLibraryCatalog(compiler)
+    ? libraryCatalog(compiler)
     : undefined;
   if (catalog !== undefined && baseHost.getDefaultLibLocation) {
-    // TS 6.0.3 calls resolveLibrary only when replacement is enabled.
-    if (!options.libReplacement) return [];
+    // pathForLibFileWorker changed the default from enabled to disabled in TS 6.
+    if (!(options.libReplacement ?? compiler.version === '5.9.3')) return [];
     const directory = baseHost.getDefaultLibLocation();
     const cwd = baseHost.getCurrentDirectory();
-    return libraryFiles.map((fileName) => {
-      const libraryName = catalog.getLibraryNameFromLibFileName(fileName);
-      const from = catalog.getInferredLibraryNameResolveFrom(
-        options,
+    const names = libraryFiles.map((file) =>
+      catalog.getLibraryNameFromLibFileName(file),
+    );
+    const areAbsent =
+      !input.files?.size &&
+      areLibraryReplacementsAbsent(
+        catalog,
+        host,
         cwd,
-        fileName,
+        names,
+        input.absentRoots,
       );
-      const { resolvedModule } = resolveLibrary(input, host, [
-        libraryName,
-        from,
-        options,
-        fileName,
-      ]);
+    return libraryFiles.map((fileName, index) => {
+      const libraryName = names[index]!;
+      const resolvedModule = areAbsent
+        ? undefined
+        : resolveLibrary(input, host, [
+            libraryName,
+            catalog.getInferredLibraryNameResolveFrom(options, cwd, fileName),
+            options,
+            fileName,
+          ]).resolvedModule;
       return {
         fileName,
         libraryName,
@@ -182,12 +173,14 @@ export function collectLibrarySelections(
   const program = observeWork(
     observer,
     'library-selection-program-create',
-    () =>
-      compiler.createProgram({
+    () => {
+      recordBatchProgram();
+      return compiler.createProgram({
         rootNames: [probe],
         options,
         host: compilerHost,
-      }),
+      });
+    },
     scope,
   ) as NativeObservedProgram;
   return [...names].map(([fileName, libraryName]) => {

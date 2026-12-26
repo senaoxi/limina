@@ -51,7 +51,7 @@ export function createProofCommandContext(
     config,
     elapsed: createElapsedTimer(),
     options,
-    preflight: resolvePreflight(config, options),
+    preflight: resolvePreflight(config, options, 'proof:check'),
     task: createCommandFlowTask(options, 'proof check'),
   };
 }
@@ -81,7 +81,7 @@ async function recordFailedResult(
 ): Promise<void> {
   const issue = createProofFailureIssue({
     config: context.config,
-    fix: 'Inspect the proof check report above, then adjust checker coverage, scope.source, or proof.allowlist.',
+    fix: 'Inspect the proof check report above, then adjust checker coverage, entry references, or proof.allowlist.',
     reason:
       'Proof check found source coverage or checker graph proof violations.',
   });

@@ -188,7 +188,13 @@ function createTreeNodeHandle(
     fail: (message, options) => finish('failed', message, options),
     getElapsedOutsideChildren: (runner) =>
       getElapsedOutsideChildNodes(node, runner),
+    interactive: state.interactive,
     pass: (message, options) => finish('passed', message, options),
+    resetChildren: () => {
+      if (!state.interactive || node.children.length === 0) return;
+      node.children.length = 0;
+      renderTreeChange(state);
+    },
     skip: (message, options) => finish('skipped', message, options),
     start: (message, options) =>
       startTreeNode({ message, node, state, treeOptions: options }),
@@ -206,11 +212,20 @@ export function createReporterTree(options: {
   state: FlowReporterState;
   treeOptions: LiminaFlowMessageOptions;
 }): LiminaFlowTreeNode {
+  const depth = options.treeOptions.depth ?? 0;
+  const shouldCollapseChildrenOnPass =
+    options.treeOptions.collapseChildrenOnPass ??
+    (depth === 0 && options.state.statusOnly);
   const node = createFlowTreeNode(
     options.message,
-    options.treeOptions.depth ?? 0,
+    depth,
+    shouldCollapseChildrenOnPass,
   );
-  options.state.treeRoots.push(node);
+  if (options.treeOptions.position === 'start') {
+    options.state.treeRoots.unshift(node);
+  } else {
+    options.state.treeRoots.push(node);
+  }
   ensureInteractiveTree(options.state);
   renderTreeChange(options.state);
   return createTreeNodeHandle(options.state, node);

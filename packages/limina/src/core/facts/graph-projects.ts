@@ -1,5 +1,6 @@
 import type { AnalysisProviderSet } from '#core';
 import { setImmediate } from 'node:timers/promises';
+import type { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { withProjectEvidence } from '../analysis-cache/evidence-scope';
 import { FileOwnerLookup } from '../build-graph/file-owner-lookup';
 import type { GeneratedTsconfigGraphResult } from '../build-graph/types';
@@ -50,6 +51,8 @@ export async function visitGraphProjectDependencies(
     generatedGraph: GeneratedTsconfigGraphResult;
     managedOutputLookup: ManagedOutputDeclarationLookup;
     projects: readonly ProjectInfo[];
+    targetPaths?: ReadonlySet<string>;
+    projectInputs?: (projectPath: string) => EpochInputs;
     providers: AnalysisProviderSet;
     rootDir: string;
     workspaceLookup: WorkspaceLookupIndex;
@@ -57,6 +60,7 @@ export async function visitGraphProjectDependencies(
   visit: (dependencies: PreparedGraphProjectDependencies) => undefined,
 ): Promise<void> {
   const { generatedGraph, projects, providers, workspaceLookup } = options;
+  if (options.targetPaths?.size === 0) return;
   const view = providers.facts.createSubscribedView(
     planRuleSubscriptions(['graph:reference-completeness']),
   );
@@ -162,11 +166,18 @@ export async function visitGraphProjectDependencies(
     }
   }
   const runProjects = async () => {
+    // Ownership and declaration projection above always see the whole boundary.
     for (const project of projects) {
+      if (options.targetPaths && !options.targetPaths.has(project.configPath))
+        continue;
       try {
+        const inputs = options.projectInputs?.(project.configPath);
         await withScopedBorrowedNativeContexts(
           providers.projectDependencies,
-          () => visitProject(project),
+          () =>
+            inputs
+              ? inputs.run(() => visitProject(project))
+              : visitProject(project),
         );
       } finally {
         // Yield between projects so WeakRefs release and parallel tasks stay responsive.

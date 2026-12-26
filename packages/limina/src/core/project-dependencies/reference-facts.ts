@@ -103,7 +103,11 @@ export function readReferenceGraphFacts(
     registerNativeConfigContext(request, context);
     let facts: ReferenceGraphFacts | undefined;
     if (observer === undefined) {
-      facts = projectNativeReferenceFacts(context, request.context);
+      facts = projectNativeReferenceFacts(
+        context,
+        request.context,
+        request.caches?.analysisCache,
+      );
     } else {
       const scope = [
         'project',
@@ -118,7 +122,12 @@ export function readReferenceGraphFacts(
       facts = observer.sumElapsed(
         'graph.reference-facts.native.projection-elapsed-sum',
         scope,
-        () => projectNativeReferenceFacts(context, request.context),
+        () =>
+          projectNativeReferenceFacts(
+            context,
+            request.context,
+            request.caches?.analysisCache,
+          ),
       );
     }
     if (facts === undefined) return adapterReferenceFacts(request);

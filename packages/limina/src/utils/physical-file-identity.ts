@@ -122,6 +122,25 @@ export function preparePhysicalPathBatch(files: Iterable<string>): void {
   round.siblingCounts = counts;
 }
 
+// Reuse the collector's physical round if it has one. Only eager root lists
+// can be counted before enumeration without consuming a caller's iterator.
+export function withPhysicalRootBatch<T>(
+  files: Iterable<string>,
+  enumerate: () => T,
+): T {
+  if (
+    process.platform === 'win32' ||
+    !Array.isArray(files) ||
+    files.length < PARENT_AMORTIZE_THRESHOLD ||
+    physicalRounds.getStore() !== undefined
+  )
+    return enumerate();
+  return new PhysicalFileReplay().run(() => {
+    preparePhysicalPathBatch(files);
+    return enumerate();
+  });
+}
+
 function readListing(
   directory: string,
   round: PhysicalRound,
@@ -129,7 +148,13 @@ function readListing(
   if (round.listings.has(directory)) return round.listings.get(directory)!;
   let listing: PhysicalDirectoryListing | null;
   try {
-    listing = { isDir: true, names: new Set(readdirSync(directory)) };
+    // Wait for a native miss to establish how long a missing path the
+    // filesystem will accept through this parent.
+    listing = {
+      isDir: true,
+      names: new Set(readdirSync(directory)),
+      maxMissingPathLength: 0,
+    };
   } catch (error) {
     // Searching an executable directory need not require listing permission.
     listing = isMissingDirectoryError(error)
@@ -305,6 +330,11 @@ export function readReplayStat(file: string): BigIntStats | undefined {
   return targetStat;
 }
 
+// Distinguish a current miss from a failed stat or an unusable stamp.
+export function hasMissingReplayStat(file: string): boolean {
+  return physicalRounds.getStore()?.stats.get(file) === null;
+}
+
 /**
  * Propagate exact identity prefixes (`realpath(p) === p`) into the round's
  * path and parent caches: if every component along `file` is neither a symlink
@@ -416,10 +446,7 @@ export function canonicalProjectedPathSync(targetPath: string): string {
         path.join(realpathSync.native(cursor), ...suffix.toReversed()),
       );
     } catch (error) {
-      if (
-        !(error instanceof Error && 'code' in error && error.code === 'ENOENT')
-      )
-        throw error;
+      if (!isMissingDirectoryError(error)) throw error;
     }
     const parent = normalizedParentDirectory(cursor);
     if (parent === cursor) return normalizedTarget;

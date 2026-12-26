@@ -40,10 +40,10 @@ type ExecutionPlanTask = ReturnType<
 >['tasks'][number];
 
 const DEFAULT_ISSUE_TASKS = [
-  'checker:build',
   'graph:check',
   'source:check',
   'proof:check',
+  'checker:build',
   'checker:typecheck',
 ];
 
@@ -218,11 +218,10 @@ async function withPassingCheckFixture<T>(
     });
     await chmod(path.join(rootDirectory, 'node_modules/.bin/tsc'), 0o755);
 
-    config.scope = {
+    config.regions = {
       checkers: {
         tsc: { include: ['tsconfig.json', '**/tsconfig.json'] },
       },
-      source: { include: ['packages/app/src/**/*.ts'] },
     };
     config.source = { knip: false };
     config.pipelines = {
@@ -744,7 +743,7 @@ describe('runPipeline', () => {
     await withConfigFixture(async (config) => {
       const { chunks, flow } = createFlow();
 
-      config.scope = {
+      config.regions = {
         checkers: {
           'svelte-check': { include: ['tsconfig.svelte.json'] },
           tsc: { include: ['tsconfig.json'] },
@@ -799,15 +798,19 @@ describe('runPipeline', () => {
 
         const output = chunks.join('');
         for (const label of [
-          '◇    checker build\n',
           '◇    graph check\n',
           '◇    source check\n',
           '◇    proof check\n',
+          '◇    checker check\n',
           'core analyze',
-          '◇    checker typecheck\n',
         ]) {
           expect(output).toContain(label);
         }
+        expect(output).not.toContain('◇    checker build\n');
+        expect(output).not.toContain('◇    checker typecheck\n');
+        expect(output).toContain(
+          'limina check preparing · prepare reference graph',
+        );
         expect(output).toMatch(/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] {4}prepare reference graph\n/u);
         expect(output).toMatch(
           /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] {6}materialize complete reference graph\n/u,
@@ -1212,11 +1215,11 @@ describe('fixed default tasks', () => {
     'keeps all default tasks for $domains (scope=$hasScope)',
     async ({ domains: enabledDomains, hasScope }) => {
       await withConfigFixture(async (config) => {
-        if (enabledDomains.includes('graph')) config.graph = { rules: {} };
+        if (enabledDomains.includes('graph')) config.graph = { rules: [] };
         if (enabledDomains.includes('source')) config.source = { knip: false };
         if (enabledDomains.includes('proof')) config.proof = { allowlist: [] };
         if (hasScope) {
-          config.scope = { source: { include: ['src/**/*.ts'] } };
+          config.regions = { scope: { extendNestedPackageScopes: true } };
         }
         const plan = createDefaultExecutionPlan(config);
         const tasks = plan.tasks.filter((task) => task.kind === 'task');
@@ -1279,6 +1282,94 @@ describe('fixed default tasks', () => {
         'graph:check',
       ]);
       expect(explicit[1]!.after).toEqual([explicit[0]!.id]);
+    });
+  });
+
+  it('expands checker:check step sugar in named pipelines into paired build and typecheck tasks', async () => {
+    await withConfigFixture(async (config) => {
+      config.pipelines = { composed: ['graph:check', 'checker:check'] };
+
+      const plan = createExecutionPlan(config, 'composed');
+      const tasks = plan.tasks.filter((task) => task.kind === 'task');
+      expect(tasks.map((task) => task.issueTask)).toEqual([
+        'graph:check',
+        'checker:build',
+        'checker:typecheck',
+      ]);
+      const [graph, build, typecheck] = tasks;
+      expect(build!.after).toEqual([graph!.id]);
+      expect(typecheck!.after).toEqual([build!.id]);
+      expect(build!.flowGroup?.label).toBe('checker check');
+      expect(typecheck!.flowGroup).toEqual(build!.flowGroup);
+      expect(typecheck!.requiresSuccessOfWhen?.tasks).toEqual([build!.id]);
+    });
+  });
+
+  it('groups paired checker tasks under checker check in interactive default flow', async () => {
+    await withPassingCheckFixture(async (config) => {
+      const { chunks, flow } = createTtyFlow('check');
+      const isPassed = await runDefaultCheck(config, { flow });
+      expect(isPassed).toBe(true);
+
+      const output = chunks.join('');
+      const graphIndex = output.indexOf('graph check');
+      const sourceIndex = output.indexOf('source check');
+      const proofIndex = output.indexOf('proof check');
+      const checkerIndex = output.indexOf('checker check');
+      expect(graphIndex).toBeGreaterThan(-1);
+      expect(sourceIndex).toBeGreaterThan(graphIndex);
+      expect(proofIndex).toBeGreaterThan(sourceIndex);
+      expect(checkerIndex).toBeGreaterThan(proofIndex);
+      expect(output).not.toContain('disabled: no framework targets');
+    });
+  });
+
+  it('hides healthy daemon preparation and finalize rows in interactive flow unless verbose or failed', async () => {
+    await withPassingCheckFixture(async (config) => {
+      const quiet = createTtyFlow('check');
+      expect(
+        await runDefaultCheck(config, {
+          daemonBacked: true,
+          flow: quiet.flow,
+        }),
+      ).toBe(true);
+      const quietOutput = quiet.chunks.join('');
+      expect(quietOutput).toContain('graph check');
+      expect(quietOutput).toContain('checker check');
+      expect(quietOutput).toContain(
+        'limina check syncing · workspace validate',
+      );
+      expect(quietOutput).toContain(
+        'limina check syncing · prepare reference graph',
+      );
+      expect(quietOutput).not.toMatch(
+        /[◇◆▲⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] {4}(?:workspace validate|core analyze|prepare reference graph|publish analysis cache)/u,
+      );
+
+      const verbose = createTtyFlow('check');
+      expect(
+        await runDefaultCheck(config, {
+          daemonBacked: true,
+          flow: verbose.flow,
+          verbose: true,
+        }),
+      ).toBe(true);
+      const verboseOutput = verbose.chunks.join('');
+      expect(verboseOutput).toContain('workspace validate');
+      expect(verboseOutput).toContain('core analyze');
+      expect(verboseOutput).toContain('prepare reference graph');
+
+      const failedPrep = createTtyFlow('check');
+      expect(
+        await runDefaultCheck(config, {
+          daemonBacked: true,
+          flow: failedPrep.flow,
+          generatedGraphProvider: () =>
+            Promise.reject(new Error('daemon preparation failed')),
+        }),
+      ).toBe(false);
+      const failedOutput = failedPrep.chunks.join('');
+      expect(failedOutput).toContain('prepare reference graph');
     });
   });
 });

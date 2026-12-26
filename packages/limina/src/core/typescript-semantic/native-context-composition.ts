@@ -9,6 +9,7 @@ import type { TypeScriptSemanticDependencyContext } from './contracts';
 import type { FileDependencyFacts } from './file-dependency-facts';
 import {
   type ComposedNativeMember,
+  type CompositionAdapter,
   type NativeObservationRow,
   projectComposedNativeContext,
 } from './native-composed-evidence';
@@ -19,11 +20,10 @@ import {
   nativeFingerprint,
 } from './native-file-identity';
 import { nativeLibraryFileName } from './native-library-api';
-import type { NativeObservationAdapter } from './native-observation-adapter';
 
 interface Composition {
-  adapter: NativeObservationAdapter;
-  observed: NativeDependencyContext;
+  adapter: CompositionAdapter;
+  observed?: NativeDependencyContext;
   previous: TypeScriptSemanticDependencyContext;
   reusableFiles: ReadonlySet<string>;
   readPreviousSyntax?(file: string): FileDependencyFacts | undefined;
@@ -49,10 +49,10 @@ export function composeNativeContext(input: Composition):
   | undefined {
   const { adapter } = input;
   const previous = completeSlice(input.previous);
-  const observed = completeSlice(input.observed);
+  const observed = input.observed ? completeSlice(input.observed) : undefined;
   if (
     previous === undefined ||
-    observed === undefined ||
+    (!observed && adapter.program !== undefined) ||
     !hasMatchingCompilerInputs(
       input.previous.nativeEvidence!.contexts[0]!,
       adapter.options.context,
@@ -60,22 +60,45 @@ export function composeNativeContext(input: Composition):
   )
     return undefined;
 
-  const roots = currentRoots(adapter, observed, previous, input.reusableFiles);
+  const fresh: Slice = observed ?? {
+    ...previous,
+    sources: new Map(),
+    roots: new Map(),
+    partitions: new Map(),
+    environment: [],
+    projectReferenceMembers: [],
+  };
+  const roots = currentRoots(adapter, fresh, previous, input.reusableFiles);
   if (roots === undefined) return undefined;
-  const members = collectMembers(input, observed, previous, roots);
+  const members = collectMembers(input, fresh, previous, roots);
   if (members === undefined) return undefined;
 
+  // A removal-only plan has already requalified the unchanged library
+  // environment, including lookup dependencies and source directives.
+  // Any implicit inclusion still needs a real compiler observation.
+  if (
+    !observed &&
+    previous.environment.some(
+      (row) =>
+        !isLibrary(row) ||
+        row.include !== undefined ||
+        row.entry.resolution.target === null,
+    )
+  )
+    return undefined;
   const restoredFiles = new Set(
     members.filter((member) => member.restored).map(({ file }) => file),
   );
-  const libraries = restoredLibraries(members, observed, previous);
+  const libraries = observed
+    ? restoredLibraries(members, fresh, previous)
+    : previous.environment;
   const context = projectComposedNativeContext({
     adapter,
     roots: roots.loaded,
     partitions: roots.partitions,
     members,
-    environment: [...observed.environment, ...libraries],
-    projectReferenceMembers: observed.projectReferenceMembers,
+    environment: [...fresh.environment, ...libraries],
+    projectReferenceMembers: fresh.projectReferenceMembers,
   });
   return context === undefined
     ? undefined
@@ -215,7 +238,7 @@ interface CurrentRoots {
 }
 
 function currentRoots(
-  adapter: NativeObservationAdapter,
+  adapter: CompositionAdapter,
   observed: Slice,
   previous: Slice,
   reusableFiles: ReadonlySet<string>,

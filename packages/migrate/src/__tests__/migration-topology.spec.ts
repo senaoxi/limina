@@ -1,4 +1,5 @@
 import { parse } from 'jsonc-parser';
+import type { LiminaConfig } from 'limina';
 import { loadConfig } from 'limina/internal/config/runner';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
@@ -9,6 +10,7 @@ import {
   readFile,
   realpath,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -18,7 +20,10 @@ import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runMigration } from '../migration/command';
 import type { RunMigrationOptions } from '../migration/types';
+import { useBundledVerifyProcess } from './helpers/bundled-verify-process';
 import { createFixturePathResolver } from './helpers/path';
+
+const bundledMigrate = useBundledVerifyProcess('migration-topology-spec');
 
 interface MigrationReport {
   records: {
@@ -28,6 +33,7 @@ interface MigrationReport {
     message: string;
   }[];
   verification: {
+    diagnostics: string[];
     topologies: {
       command: string;
       reachableSources: Record<string, string[]>;
@@ -147,13 +153,13 @@ async function createFixture(
     );
   const rerunFresh = async () => {
     await commitAll(rootDirectory, 'after adoption');
-    const cli = path.resolve(
-      import.meta.dirname,
-      '../../bin/limina-migrate.js',
+    await execFileAsync(
+      process.execPath,
+      [bundledMigrate.getCliPath(), '--yes'],
+      {
+        cwd: rootDirectory,
+      },
     );
-    await execFileAsync(process.execPath, [cli, '--yes'], {
-      cwd: rootDirectory,
-    });
     return JSON.parse(await readText('.limina/migration/latest.json'));
   };
 
@@ -222,7 +228,7 @@ describe('migration input topology', () => {
       const references = [{ path: './tsconfig.lib.json' }];
       const fixture = await createFixture({
         'limina.config.mjs': `export default ${JSON.stringify({
-          scope: {
+          regions: {
             checkers: {
               [checker]: checker === 'auto' ? {} : { include: [entry] },
             },
@@ -246,11 +252,16 @@ describe('migration input topology', () => {
   );
 
   it.each(['native', 'tsx'] as const)(
-    'verifies CommonJS configuration in separate check and graph processes with %s',
+    'finishes check before loading CommonJS configuration in a fresh graph process with %s',
     async (configLoader) => {
       const fixture = await createFixture(
         {
           'limina.config.cjs': `module.exports=(environment)=>{
+const completed = require('node:path').join(__dirname, 'check-complete');
+if (environment.command === 'check') {
+  process.once('exit', () => require('node:fs').writeFileSync(completed, 'ready'));
+}
+if (environment.command === 'graph') require('node:fs').readFileSync(completed);
 require('node:fs').appendFileSync(require('node:path').join(__dirname,'evaluations.jsonl'),JSON.stringify({command:environment.command,pid:process.pid})+'\\n');
 return {};};`,
         },
@@ -269,39 +280,52 @@ return {};};`,
       const verification = evaluations.filter((value) =>
         ['check', 'graph'].includes(value.command),
       );
-      expect(
-        verification
-          .map((value) => value.command)
-          .sort((left, right) => Number(left > right) - Number(left < right)),
-      ).toEqual(['check', 'graph']);
+      expect(verification.map((value) => value.command)).toEqual([
+        'check',
+        'graph',
+      ]);
       expect(new Set(verification.map((value) => value.pid)).size).toBe(2);
     },
   );
 
-  it('isolates empty default and named inputs while preserving healthy membership and fresh consumption', async () => {
+  it('does not execute graph configuration after a failed check process', async () => {
+    const fixture = await createFixture({
+      'limina.config.mjs': `import { writeFileSync } from 'node:fs';
+export default ({ command }) => {
+  if (command === 'check') throw new Error('check configuration failed');
+  if (command === 'graph') writeFileSync(new URL('./graph-ran', import.meta.url), '');
+  return {};
+};`,
+    });
+    const result = await fixture.run();
+    expect(result.inputConsumable).toBe(false);
+    expect((await fixture.report()).verification).toMatchObject({
+      diagnostics: [expect.stringContaining('check configuration failed')],
+      topologies: [],
+    });
+    expect(fs.existsSync(fixture.path('graph-ran'))).toBe(false);
+  });
+
+  it('keeps broken default and named solution members and the references that require them', async () => {
+    const parent = solution('./good', './empty', './named/tsconfig.lib.json');
     const fixture = await createFixture({
       [appConfig('empty')]: '',
       [appFile('named/tsconfig.lib.json')]: '',
-      [appFile('tsconfig.json')]: solution(
-        './good',
-        './empty',
-        './named/tsconfig.lib.json',
-      ),
+      [appFile('tsconfig.json')]: parent,
     });
-    const result = await fixture.runConsumable();
+    const result = await fixture.run();
 
-    expect(result.isolatedFiles).toEqual([
-      fixture.path(appConfig('empty')),
-      fixture.path(appFile('named/tsconfig.lib.json')),
-    ]);
-    expect((await fixture.read(appFile('tsconfig.json'))).references).toEqual([
-      { path: './good' },
-    ]);
+    expect(result.inputConsumable).toBe(false);
+    expect(result.isolatedFiles).toEqual([]);
+    expect(await fixture.readText(appFile('tsconfig.json'))).toBe(parent);
     for (const file of ['empty/tsconfig.json', 'named/tsconfig.lib.json']) {
       expect(await fixture.readText(appFile(file))).toBe('');
+      expect(result.incompleteFiles).toContain(fixture.path(appFile(file)));
     }
-    await fixture.expectSources([appConfig('good')]);
-    await fixture.expectFreshIdempotent();
+    expect(await fixture.readText('limina.config.mjs')).toBe(
+      'export default {};\n',
+    );
+    expect(result.modifiedFiles).toContain(fixture.path(appConfig('good')));
   });
 
   it('reports unresolved observations separately from fresh input consumption', async () => {
@@ -580,15 +604,15 @@ return {};};`,
     await fixture.runConsumable();
     expect(await fixture.readText(appFile('tsconfig.json'))).toBe('{ invalid');
     const configText = await fixture.readText('limina.config.mjs');
-    expect(configText).toContain('"kind": "tsconfig"');
+    expect(configText).toContain('checkers');
     expect(configText).toContain('packages/app/tsconfig.json');
     await fixture.expectSources([appConfig('good')]);
     await fixture.expectFreshIdempotent();
     expect(await fixture.readText('limina.config.mjs')).toBe(configText);
   });
 
-  it('removes every cross-directory membership into a bad named leaf and preserves empty solutions', async () => {
-    const fixture = await createFixture({
+  it('preserves all incoming declarations when a referenced config cannot be isolated', async () => {
+    const parents = {
       [appConfig('a')]: solution('../shared/tsconfig.lib.json'),
       [appConfig('b')]: solution('../shared/tsconfig.lib.json'),
       [appConfig('c')]: solution('./tsconfig.wrap.json'),
@@ -596,32 +620,100 @@ return {};};`,
         '../shared/tsconfig.lib.json',
         '../good/tsconfig.json',
       ),
-      [appFile('orphan/tsconfig.wrap.json')]: solution(
-        '../shared/tsconfig.lib.json',
-      ),
+      [appConfig('d')]: json({
+        files: ['index.ts'],
+        references: [{ path: '../shared/tsconfig.lib.json' }],
+      }),
+      [appConfig('e')]: json({
+        files: ['index.ts'],
+        liminaOptions: {
+          implicitRefs: [
+            { path: '../shared/tsconfig.lib.json', reason: 'required' },
+          ],
+        },
+      }),
+    };
+    const fixture = await createFixture({
+      ...parents,
+      [appFile('d/index.ts')]: 'export {};',
+      [appFile('e/index.ts')]: 'export {};',
       [appFile('shared/tsconfig.lib.json')]: '{ invalid',
     });
-    const orphanBefore = await fixture.readBytes(
-      appFile('orphan/tsconfig.wrap.json'),
-    );
+    const result = await fixture.run();
+    expect(result.inputConsumable).toBe(false);
+    expect(result.isolatedFiles).toEqual([]);
+    for (const [file, original] of Object.entries(parents))
+      expect(await fixture.readText(file)).toBe(original);
+  });
 
-    await fixture.runConsumable();
-    for (const parent of ['a', 'b']) {
-      expect(await fixture.read(appConfig(parent))).toMatchObject({
-        files: [],
-        references: [],
-      });
-    }
-    expect(
-      recordsByKind(await fixture.report(), 'removed-membership'),
-    ).toHaveLength(3);
-    expect((await fixture.read(appConfig('c'))).references).toEqual([
-      { path: '../good/tsconfig.json' },
+  it('escapes literal paths, retains user exclusions and limits the rule to the selected package', async () => {
+    const fixture = await createFixture({
+      'limina.config.mjs': configModule({
+        regions: { checkers: { auto: { exclude: ['scratch/**'] } } },
+      }),
+      '[tools]/tsconfig.json': '{ root',
+      [appConfig('[tools]')]: '{ broken',
+      [appConfig('other')]: '',
+      ...sourceLeaf('t', 'export {};'),
+      'packages/lib/package.json': json({ name: '@fixture/lib' }),
+      'packages/lib/[tools]/tsconfig.json': source(),
+      'packages/lib/[tools]/src/index.ts': 'export {};',
+    });
+    const result = await fixture.runConsumable();
+    expect(result.isolatedFiles).toHaveLength(3);
+    const edited = await fixture.readText('limina.config.mjs');
+    const config = (
+      await import(`data:text/javascript,${encodeURIComponent(edited)}`)
+    ).default as LiminaConfig;
+    expect(config.regions?.checkers?.auto?.exclude).toEqual([
+      'scratch/**',
+      String.raw`./\[tools\]/tsconfig.json`,
+      String.raw`packages/app/\[tools\]/tsconfig.json`,
+      appConfig('other'),
     ]);
-    expect(
-      await fixture.readBytes(appFile('orphan/tsconfig.wrap.json')),
-    ).toEqual(orphanBefore);
+    await fixture.expectSources([
+      appConfig('good'),
+      appConfig('t'),
+      'packages/lib/[tools]/tsconfig.json',
+    ]);
     await fixture.expectFreshIdempotent();
+  });
+
+  it('retains references through a directory link to a malformed automatic entry', async () => {
+    const original = solution('./linked', './good');
+    const fixture = await createFixture({
+      [appFile('tsconfig.json')]: original,
+      [appConfig('bad')]: '{ broken',
+    });
+    await symlink(
+      fixture.path(appFile('bad')),
+      fixture.path(appFile('linked')),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    const result = await fixture.run();
+    expect(result.inputConsumable).toBe(false);
+    expect(result.isolatedFiles).toEqual([]);
+    expect(await fixture.readText(appFile('tsconfig.json'))).toBe(original);
+    expect(await fixture.readText('limina.config.mjs')).toBe(
+      'export default {};\n',
+    );
+  });
+
+  it('rejects an excluded entry selected again by graph on disk', async () => {
+    const fixture = await createFixture({
+      'limina.config.mjs': `export default { regions: { checkers: { tsc: {
+        include: process.argv.at(-1) === 'graph'
+          ? ['packages/app/bad/tsconfig.json']
+          : ['packages/app/good/tsconfig.json']
+      } } } };`,
+      [appConfig('bad')]: '{ broken',
+    });
+    const result = await fixture.run();
+    expect(result.isolatedFiles).toEqual([fixture.path(appConfig('bad'))]);
+    expect(result.inputConsumable).toBe(false);
+    expect((await fixture.report()).verification.diagnostics).toContainEqual(
+      expect.stringContaining('graph: Excluded config'),
+    );
   });
 
   it('expands a shared named wrapper for all parents with rebased deduplicated paths', async () => {
@@ -753,8 +845,9 @@ return {};};`,
       const governanceConfig = denied
         ? {
             graph: {
-              rules: {
-                app: {
+              rules: [
+                {
+                  from: appConfig('a'),
                   deny: {
                     refs: [
                       {
@@ -764,7 +857,7 @@ return {};};`,
                     ],
                   },
                 },
-              },
+              ],
             },
           }
         : {};
@@ -777,7 +870,6 @@ return {};};`,
           compilerOptions,
           files: ['./index.ts'],
           liminaOptions: {
-            graphRules: ['app'],
             implicitRefs: [{ path: '../c', reason: 'user contract' }],
           },
           references: [{ path: '../b' }, { path: '../c' }],
@@ -846,7 +938,7 @@ return {};};`,
   it('reports independent relations when conflicting checker authority blocks comparison', async () => {
     const fixture = await createFixture({
       'limina.config.mjs': configModule({
-        scope: {
+        regions: {
           checkers: {
             tsc: {
               include: [appConfig('a'), appConfig('b'), appConfig('good')],
@@ -885,7 +977,7 @@ return {};};`,
   it('reports incomplete comparison for illegal named checker entries without fabricating an empty graph', async () => {
     const fixture = await createFixture({
       'limina.config.mjs':
-        'export default {scope: {checkers:{tsc:{include:["packages/app/named/tsconfig.lib.json"]}}}};',
+        'export default {regions: {checkers:{tsc:{include:["packages/app/named/tsconfig.lib.json"]}}}};',
       ...rootLeaf('a', { references: [{ path: '../good' }] }),
       [appFile('named/index.ts')]: 'export {};',
       [appFile('named/tsconfig.lib.json')]: json({ files: ['index.ts'] }),
@@ -984,7 +1076,7 @@ return {};};`,
   it('does not read or adopt an outside native reference', async () => {
     const fixture = await createFixture({
       'limina.config.mjs':
-        "export default {scope: {regions: { exclude: [{ kind: 'package-scope', include: ['outside'], reason: 'Independent external fixture' }] }}};",
+        "export default {regions: {scope: { exclude: [{ kind: 'nested-package', include: ['outside'], reason: 'Independent external fixture' }] }}};",
       'outside/package.json': json({ name: 'outside', private: true }),
       'outside/tsconfig.json': '{ invalid external target',
       ...rootLeaf('a', {

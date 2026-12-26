@@ -588,10 +588,8 @@ async function createPublicationFixture(
         import.meta.resolve('tsx'),
         '--input-type=module',
         '--eval',
-        // Keep real npm/HTTP behavior, but advance the publication clock without
-        // sleeping. Four five-second polls otherwise exhaust Windows' process
-        // budget after packing and starting npm. The timeout control still
-        // advances beyond the production deadline and must refuse promotion.
+        // Advance only the publication clock. Real npm requests still hit the
+        // local registry, including the case that must refuse late promotion.
         `
             import { mock } from 'node:test';
             import { performance } from 'node:perf_hooks';
@@ -606,7 +604,6 @@ async function createPublicationFixture(
       ],
       {
         cwd: directory,
-        timeout: 45_000,
         env: {
           ...process.env,
           LIMINA_RELEASE_METADATA_TIMEOUT_MS: undefined,
@@ -675,10 +672,10 @@ it('rejects invalid channels before uploading either member', async () => {
   }
 });
 
-it(
-  'removes only the shared candidate tag after both channels are verified',
-  { timeout: 60_000 },
-  async () => {
+// Each transaction has a private workspace, registry port, npm cache and
+// publication clock. Keep the deliberately stalled queries outside this pool.
+describe('registry publication', { concurrency: 2 }, () => {
+  it('removes only the shared candidate tag after both channels are verified', async () => {
     const fixture = await createPublicationFixture();
     try {
       await fixture.run();
@@ -700,18 +697,14 @@ it(
     } finally {
       await fixture.close();
     }
-  },
-);
+  });
 
-for (const [fault, packageName, wasRemoved] of [
-  ['failCleanupFor', 'limina', false],
-  ['loseCleanupResponseFor', 'limina-migrate', true],
-  ['dropCleanupFor', 'limina-migrate', false],
-] as const)
-  it(
-    `preserves publication and recovers candidate cleanup after ${fault}`,
-    { timeout: 60_000 },
-    async () => {
+  for (const [fault, packageName, wasRemoved] of [
+    ['failCleanupFor', 'limina', false],
+    ['loseCleanupResponseFor', 'limina-migrate', true],
+    ['dropCleanupFor', 'limina-migrate', false],
+  ] as const)
+    it(`preserves publication and recovers candidate cleanup after ${fault}`, async () => {
       const fixture = await createPublicationFixture();
       try {
         fixture.controls[fault] = packageName;
@@ -767,13 +760,9 @@ for (const [fault, packageName, wasRemoved] of [
       } finally {
         await fixture.close();
       }
-    },
-  );
+    });
 
-it(
-  'preserves a candidate pointing to another version and all unrelated tags',
-  { timeout: 60_000 },
-  async () => {
+  it('preserves a candidate pointing to another version and all unrelated tags', async () => {
     const fixture = await createPublicationFixture('latest');
     try {
       await fixture.run();
@@ -807,15 +796,9 @@ it(
     } finally {
       await fixture.close();
     }
-  },
-);
+  });
 
-// Each fault owns a fresh registry and the existing 60-second case budget.
-// One serial case exceeded that budget on Windows after recovery coverage grew.
-it(
-  'holds the channel after a partial upload and retries only matching immutable artifacts',
-  { timeout: 60_000 },
-  async () => {
+  it('holds the channel after a partial upload and retries only matching immutable artifacts', async () => {
     const fixture = await createPublicationFixture();
     try {
       fixture.controls.isFailMigration = true;
@@ -861,13 +844,9 @@ it(
     } finally {
       await fixture.close();
     }
-  },
-);
+  });
 
-it(
-  'repairs a split beta channel without reuploading versions or changing latest',
-  { timeout: 60_000 },
-  async () => {
+  it('repairs a split beta channel without reuploading versions or changing latest', async () => {
     const fixture = await createPublicationFixture();
     try {
       await fixture.run();
@@ -903,13 +882,9 @@ it(
     } finally {
       await fixture.close();
     }
-  },
-);
+  });
 
-it(
-  'rejects an acknowledged promotion until the actual channel is verified',
-  { timeout: 60_000 },
-  async () => {
+  it('rejects an acknowledged promotion until the actual channel is verified', async () => {
     const fixture = await createPublicationFixture();
     try {
       fixture.controls.isDropPromotion = true;
@@ -928,13 +903,9 @@ it(
     } finally {
       await fixture.close();
     }
-  },
-);
+  });
 
-it(
-  'records accepted uploads after a failed response and retries without overwriting them',
-  { timeout: 60_000 },
-  async () => {
+  it('records accepted uploads after a failed response and retries without overwriting them', async () => {
     const fixture = await createPublicationFixture();
     try {
       fixture.controls.isLoseUploadResponse = true;
@@ -957,13 +928,9 @@ it(
     } finally {
       await fixture.close();
     }
-  },
-);
+  });
 
-it(
-  'allows metadata delays beyond five minutes for both packages before promoting the channel',
-  { timeout: 60_000 },
-  async () => {
+  it('allows metadata delays beyond five minutes for both packages before promoting the channel', async () => {
     const fixture = await createPublicationFixture();
     try {
       fixture.controls.metadataMisses.set('limina', 2);
@@ -985,13 +952,9 @@ it(
     } finally {
       await fixture.close();
     }
-  },
-);
+  });
 
-it(
-  'fails without promoting when an accepted version stays invisible past the deadline',
-  { timeout: 60_000 },
-  async () => {
+  it('fails without promoting when an accepted version stays invisible past the deadline', async () => {
     const fixture = await createPublicationFixture('beta', {
       metadataTimeoutMs: 15_000,
     });
@@ -1010,58 +973,9 @@ it(
     } finally {
       await fixture.close();
     }
-  },
-);
+  });
 
-for (const [name, isTagQuery, timeouts, queryTimeout, phase, uploadCount] of [
-  [
-    'metadata query',
-    false,
-    { registryQueryTimeoutMs: 5000 },
-    5000,
-    'upload',
-    1,
-  ],
-  ['channel query', true, { registryQueryTimeoutMs: 5000 }, 5000, 'promote', 2],
-  [
-    'remaining visibility budget',
-    false,
-    { metadataTimeoutMs: 2000, registryQueryTimeoutMs: 10_000 },
-    2000,
-    'upload',
-    1,
-  ],
-] as const)
-  it(
-    `bounds a stalled npm ${name} without completing publication`,
-    { timeout: 60_000 },
-    async () => {
-      const fixture = await createPublicationFixture('beta', timeouts);
-      try {
-        if (isTagQuery) fixture.controls.stallTagsFor = 'limina';
-        else fixture.controls.stallMetadataFor = 'limina';
-        await assert.rejects(
-          fixture.run(),
-          new RegExp(
-            `npm registry query timed out after ${queryTimeout}ms`,
-            'u',
-          ),
-        );
-        assert.equal(fixture.uploads.length, uploadCount);
-        assert.equal(fixture.promotions, isTagQuery ? 1 : 0);
-        const [evidence] = await fixture.readEvidence();
-        assert.equal(evidence.status, 'failed');
-        assert.equal(evidence.phase, phase);
-      } finally {
-        await fixture.close();
-      }
-    },
-  );
-
-it(
-  'accepts registry bootstrap latest for previously missing packages',
-  { timeout: 60_000 },
-  async () => {
+  it('accepts registry bootstrap latest for previously missing packages', async () => {
     const fixture = await createPublicationFixture();
     try {
       for (const name of ['limina', 'limina-migrate'])
@@ -1078,13 +992,9 @@ it(
     } finally {
       await fixture.close();
     }
-  },
-);
+  });
 
-it(
-  'rejects an unrelated latest during registry bootstrap',
-  { timeout: 60_000 },
-  async () => {
+  it('rejects an unrelated latest during registry bootstrap', async () => {
     const fixture = await createPublicationFixture();
     try {
       fixture.controls.bootstrapLatest.set('limina-migrate', '9.9.0');
@@ -1101,13 +1011,9 @@ it(
     } finally {
       await fixture.close();
     }
-  },
-);
+  });
 
-it(
-  'preserves an existing latest even when registry changes it to the candidate',
-  { timeout: 60_000 },
-  async () => {
+  it('preserves an existing latest even when registry changes it to the candidate', async () => {
     const fixture = await createPublicationFixture();
     try {
       await fixture.run();
@@ -1129,5 +1035,43 @@ it(
     } finally {
       await fixture.close();
     }
-  },
-);
+  });
+});
+
+for (const [name, isTagQuery, timeouts, queryTimeout, phase, uploadCount] of [
+  [
+    'metadata query',
+    false,
+    { registryQueryTimeoutMs: 5000 },
+    5000,
+    'upload',
+    1,
+  ],
+  ['channel query', true, { registryQueryTimeoutMs: 5000 }, 5000, 'promote', 2],
+  [
+    'remaining visibility budget',
+    false,
+    { metadataTimeoutMs: 2000, registryQueryTimeoutMs: 10_000 },
+    2000,
+    'upload',
+    1,
+  ],
+] as const)
+  it(`bounds a stalled npm ${name} without completing publication`, async () => {
+    const fixture = await createPublicationFixture('beta', timeouts);
+    try {
+      if (isTagQuery) fixture.controls.stallTagsFor = 'limina';
+      else fixture.controls.stallMetadataFor = 'limina';
+      await assert.rejects(
+        fixture.run(),
+        new RegExp(`npm registry query timed out after ${queryTimeout}ms`, 'u'),
+      );
+      assert.equal(fixture.uploads.length, uploadCount);
+      assert.equal(fixture.promotions, isTagQuery ? 1 : 0);
+      const [evidence] = await fixture.readEvidence();
+      assert.equal(evidence.status, 'failed');
+      assert.equal(evidence.phase, phase);
+    } finally {
+      await fixture.close();
+    }
+  });

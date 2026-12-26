@@ -25,6 +25,7 @@ function getFilterHelpValues(
     helpKind === 'task'
       ? [
           ...LIMINA_CHECK_TASK_NAMES,
+          'checker:check',
           ...(snapshot?.run?.tasks.map((task) => task.issueTask) ?? []),
           ...(snapshot?.issues.map((issue) => issue.task) ?? []),
         ]

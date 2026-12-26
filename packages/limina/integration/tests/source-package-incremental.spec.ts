@@ -9,9 +9,14 @@ import {
 import { createRequire } from 'node:module';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
-import { expectLiminaSuccess, runFixtureLimina } from '../helpers/assertions';
+import {
+  expectLiminaSuccess,
+  readJson,
+  runFixtureLimina,
+} from '../helpers/assertions';
 import { type PreparedFixture, prepareFixture } from '../helpers/fixture';
 import { runLimina } from '../helpers/run-limina';
+import { withTscWatch } from '../helpers/tsc-watch';
 
 async function fixture() {
   const prepared = await prepareFixture('source-package-incremental');
@@ -58,6 +63,97 @@ async function directCompilerFailure(prepared: PreparedFixture) {
 }
 
 describe('source package incremental checking', () => {
+  it('rechecks a consumer when only an imported output declaration changes', async () => {
+    const prepared = await fixture();
+    try {
+      const { path: locate } = prepared;
+      const manifest = locate('repo/packages/lib/package.json');
+      const library = await readJson<Record<string, unknown>>(manifest);
+      await writeFile(
+        manifest,
+        JSON.stringify({
+          ...library,
+          exports: { '.': './product/index.d.ts' },
+        }),
+      );
+      for (const name of ['app', 'lib']) {
+        const config = locate(`repo/packages/${name}/tsconfig.json`);
+        const text = await readFile(config, 'utf8');
+        const parsed = ts.parseConfigFileTextToJson(config, text).config;
+        await writeFile(
+          config,
+          JSON.stringify({
+            ...parsed,
+            liminaOptions: {
+              outputs: { rootDir: './src', outDir: './product' },
+            },
+          }),
+        );
+      }
+      await mkdir(locate('repo/packages/lib/product'));
+      const declaration = locate('repo/packages/lib/product/index.d.ts');
+      const valid = 'export declare const label: string;\n';
+      await writeFile(declaration, valid);
+      await withTscWatch(
+        prepared,
+        ['build', 'packages/app/tsconfig.json'],
+        async (waitForCycle) => {
+          await waitForCycle(/Found 0 errors/u);
+          await writeFile(declaration, 'export declare const label: number;\n');
+          const failure = await waitForCycle(/error TS2322/u);
+          expect(failure).toContain('Found 1 error.');
+          await writeFile(declaration, valid);
+          await waitForCycle(/Found 0 errors/u);
+        },
+      );
+    } finally {
+      await prepared.cleanup();
+    }
+  });
+
+  it('adds and drops a watched declaration reference when the app changes its imports', async () => {
+    const prepared = await fixture();
+    try {
+      const entry = prepared.path('repo/packages/app/src/index.ts');
+      const importing = await readFile(entry, 'utf8');
+      const standalone = "export const observed: string = 'local';\n";
+      const config = prepared.path(
+        'repo/.limina/tsconfig/checkers/tsc/projects/packages/app/tsconfig.dts.json',
+      );
+      const references = async () =>
+        (await readJson<{ references?: { path: string }[] }>(config))
+          .references ?? [];
+      await writeFile(entry, standalone);
+      await writeFile(
+        prepared.path('repo/packages/lib/src/private.ts'),
+        "export const internal: number = 'bad';\n",
+      );
+      await withTscWatch(
+        prepared,
+        ['checker', 'build', 'packages/app/tsconfig.json'],
+        async (waitForCycle) => {
+          await waitForCycle(/Found 0 errors/u);
+          expect(await references()).toEqual([]);
+
+          await writeFile(entry, importing);
+          const failure = await waitForCycle(
+            /private\.ts\(\d+,\d+\): error TS2322/u,
+          );
+          expect(failure).toContain('Found 1 error.');
+          expect(await references()).toEqual([
+            { path: '../lib/tsconfig.dts.json' },
+          ]);
+
+          await writeFile(entry, standalone);
+          await waitForCycle(/Found 0 errors/u);
+          expect(await references()).toEqual([]);
+        },
+      );
+    } finally {
+      await prepared.cleanup();
+    }
+  });
+
   it('generates a reference edge for a governed workspace source package and catches type changes incrementally', async () => {
     const prepared = await fixture();
     try {

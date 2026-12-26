@@ -2,7 +2,6 @@ import {
   type CheckerName,
   configContextPath,
   getActiveCheckers,
-  getAutoCheckerConfig,
   type ResolvedLiminaInputs,
 } from '#config/runner';
 import { collectRawWorkspacePackages } from '#core/workspace/actions';
@@ -11,6 +10,7 @@ import { LiminaStructuredError } from '../../check-reporting/errors';
 import {
   CheckerEntryInputError,
   type CheckerEntrySelectionOptions,
+  createAutoEntrySelectionOptions,
   createCheckerEntrySelectionOptions,
   resolveCheckerEntrySelection,
 } from '../checkers/entry-selection';
@@ -109,6 +109,21 @@ async function readSelection(
     });
     return [];
   }
+}
+
+export async function readAutoInputEntries(
+  config: ResolvedLiminaInputs,
+  sourceConfigPaths: readonly string[],
+  packageRootForPath: (path: string) => string | undefined,
+  diagnostics: InputTopologyDiagnostic[] = [],
+): Promise<string[]> {
+  return readSelection(
+    config,
+    sourceConfigPaths,
+    createAutoEntrySelectionOptions(config),
+    diagnostics,
+    packageRootForPath,
+  );
 }
 
 export async function readNamedInputEntries(
@@ -287,17 +302,11 @@ async function readTopology(
     result.diagnostics,
   );
   const activatedRegions = new WorkspaceRegionPathIndex(result.workspace!);
-  const auto = await readSelection(
+  const auto = await readAutoInputEntries(
     config,
     result.configPaths,
-    {
-      checkerName: '__auto__',
-      include: ['**/tsconfig.json'],
-      exclude: getAutoCheckerConfig(config.scope?.checkers).exclude ?? [],
-      matchRelativeToPackageRoot: true,
-    },
-    result.diagnostics,
     (configPath) => activatedRegions.findPackageForPath(configPath)?.directory,
+    result.diagnostics,
   );
   const entries = new Set([...named.keys(), ...auto]);
   result.entries = [...entries].sort(compareCodeUnits);

@@ -4,6 +4,7 @@ import { workflowMode } from '#utils/workflow-mode';
 import { writeFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'pathe';
+import { currentProfile } from '../application/analysis/observability';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import type { ExecutionPhaseItemSnapshot } from '../check-reporting/snapshot';
@@ -13,12 +14,24 @@ import {
   stringifyDependencyGraph,
 } from '../dependency-graph/runner';
 import { measureGraphMaterialization } from '../execution/graph-materialization-progress';
-import { measureTaskProgress } from '../execution/progress';
+import {
+  measureTaskProgress,
+  reportGovernanceWork,
+} from '../execution/progress';
+import { canUseVerdictCache } from '../governance/verdict-cache';
+import {
+  assertGovernanceInputsStable,
+  beginDaemonFinish,
+  currentDaemonSession,
+  DaemonComputeDisconnectedError,
+  getHydratedGraphBinding,
+} from '../preflight/daemon-bridge';
 import { withPreflight } from '../preflight/resolve';
 import {
   type CaptureTaskReadView,
   withTaskReadView,
 } from '../preflight/task-read-view';
+import { runDerivedGraphCheck } from './derived-graph-check';
 import {
   runGraphRoutePhase,
   runProjectReferencePhase,
@@ -41,7 +54,19 @@ export type {
   RunGraphPrepareOptions,
 } from './runner-types';
 
-async function isRunGraphCheck(
+function isUsingCustomGraphProviders(
+  options: RunGraphCheckImplOptions,
+): boolean {
+  const preflight = options.preflight;
+  return (
+    preflight === undefined ||
+    preflight.isUsingCustomProviders ||
+    (options.providers !== undefined &&
+      options.providers !== preflight.providers)
+  );
+}
+
+async function isRunLocalGraphCheck(
   config: ResolvedLiminaConfig,
   options: RunGraphCheckImplOptions,
   capture?: CaptureTaskReadView,
@@ -64,8 +89,9 @@ async function isRunGraphCheck(
       error.issues.some(
         (issue) => issue.code === LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle,
       )
-    )
+    ) {
       return isReportGraphPreparationFailure(options, error.issues);
+    }
     throw error;
   }
 
@@ -80,8 +106,59 @@ async function isRunGraphCheck(
     return state.checkItems.failActive(error);
   }
   await state.readView?.commitInputs();
+  if (getHydratedGraphBinding(state.generatedGraph) !== undefined) {
+    await assertGovernanceInputsStable(state.generatedGraph, 'graph');
+  }
   state.readView?.compare();
-  return isFinishGraphCheck(state);
+  state.readView?.assertCurrent();
+  if (state.findings.length === 0) await state.incremental?.publish();
+  const total = state.projectPaths.length;
+  const reused =
+    'reused' in state ? total : (state.incremental?.hits.size ?? 0);
+  reportGovernanceWork(options, {
+    unit: 'project',
+    reused,
+    checked: total - reused,
+  });
+  return isFinishGraphCheck(state, total);
+}
+
+async function isRunGraphCheck(
+  config: ResolvedLiminaConfig,
+  options: RunGraphCheckImplOptions,
+  capture?: CaptureTaskReadView,
+): Promise<boolean> {
+  const preflight = options.preflight;
+  const session = currentDaemonSession();
+  const isDaemonEligible =
+    preflight !== undefined &&
+    session !== undefined &&
+    !session.client.isClosed &&
+    session.config.configPath === config.configPath &&
+    !isUsingCustomGraphProviders(options);
+  if (isDaemonEligible) {
+    const canCache = canUseVerdictCache({
+      config,
+      force: preflight.isForcedAnalysis || session.force,
+      hasCustomMocks: false,
+    });
+    try {
+      const result = await runDerivedGraphCheck(
+        config,
+        options,
+        preflight,
+        canCache,
+        capture,
+      );
+      if (result !== undefined) return result;
+    } catch (error) {
+      if (error instanceof LiminaStructuredError) {
+        return isReportGraphPreparationFailure(options, error.issues);
+      }
+      throw error;
+    }
+  }
+  return isRunLocalGraphCheck(config, options, capture);
 }
 
 export async function isRunGraphCheckImpl(
@@ -118,6 +195,54 @@ export async function runGraphExportImpl(
   config: ResolvedLiminaConfig,
   options: RunGraphExportOptions = {},
 ): Promise<DependencyGraphDocument> {
+  const daemonSession =
+    options.providers === undefined ? currentDaemonSession() : undefined;
+  const beginExport = async () => {
+    await beginDaemonFinish();
+    if (!options.outputPath) return;
+    const created = await mkdir(path.dirname(options.outputPath), {
+      recursive: true,
+    });
+    // mkdir returns the first directory it actually created. Never exempt an
+    // existing parent or its other children from region change detection.
+    if (daemonSession?.completion)
+      daemonSession.completion.exportPaths = created
+        ? [options.outputPath, created]
+        : [options.outputPath];
+  };
+  if (
+    daemonSession !== undefined &&
+    daemonSession.config.configPath === config.configPath
+  ) {
+    try {
+      const response = await daemonSession.client.prepare({
+        canPublish: false,
+        config: daemonSession.configPayload,
+        force: false,
+        needGraphExport: { view: options.view ?? 'all' },
+        profile: daemonSession.profile || currentProfile() !== undefined,
+        purpose: 'complete',
+        subscriptionCapabilities: ['dependency-graph'],
+      });
+      daemonSession.replayProfileTelemetry(
+        currentProfile(),
+        response.telemetry,
+      );
+      if (response.dependencyGraph !== undefined) {
+        await beginExport();
+        if (options.outputPath) {
+          writeFileSync(
+            options.outputPath,
+            stringifyDependencyGraph(response.dependencyGraph),
+          );
+        }
+        return response.dependencyGraph;
+      }
+    } catch (error) {
+      if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
+      error.reportFallback();
+    }
+  }
   return withPreflight(
     config,
     options,
@@ -136,9 +261,9 @@ export async function runGraphExportImpl(
           view: options.view,
         });
         readView?.assertCurrent();
+        await beginExport();
 
         if (options.outputPath) {
-          await mkdir(path.dirname(options.outputPath), { recursive: true });
           readView?.assertCurrent();
           const output = stringifyDependencyGraph(graph);
           if (readView === undefined)

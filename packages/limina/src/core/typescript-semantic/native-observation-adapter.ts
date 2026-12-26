@@ -10,6 +10,7 @@ import {
   nativeCompilerPathPolicy,
 } from './compiler-path-key';
 import type { TypeScriptSemanticProject } from './contracts';
+import type { NativeInventoryPremises } from './native-context-inventory';
 import { collectNativeObligations } from './native-obligation-inventory';
 import { NativeObservationError } from './native-observation-failure';
 import { assertNativeProgramCompiler } from './native-program-api';
@@ -45,6 +46,7 @@ export interface NativeProgramObservationOptions {
  * Coverage. No filtered resolution, old Program, checker, or fallback is used.
  */
 export class NativeObservationAdapter {
+  #premises: NativeInventoryPremises | undefined;
   readonly program: ts.Program;
   readonly snapshot: NativeEvidenceSnapshot;
   readonly modules: readonly NativeModuleObservation[];
@@ -105,33 +107,36 @@ export class NativeObservationAdapter {
       this.modules = modules;
       this.references = loads.references;
       this.configReads = Object.freeze(configReads);
+      const snapshotFailures = [
+        ...failures,
+        ...nativeRootFailures({
+          contextId: context.id,
+          observationRootNames,
+          program,
+          frontier: this.frontier,
+        }).filter((failure) =>
+          failures.every(
+            (prior) => prior.evidenceIds[0] !== failure.evidenceIds[0],
+          ),
+        ),
+      ];
+      const { obligations, premises } = collectNativeObligations({
+        context,
+        compiler,
+        program,
+        frontier: this.frontier,
+        requests,
+        paths: loads.paths,
+        modules,
+        references: this.references,
+      });
+      this.#premises = premises;
       const snapshot = createNativeProgramSnapshot({
         program,
         frontier: this.frontier,
         requests,
-        failures: [
-          ...failures,
-          ...nativeRootFailures({
-            contextId: context.id,
-            observationRootNames,
-            program,
-            frontier: this.frontier,
-          }).filter((failure) =>
-            failures.every(
-              (prior) => prior.evidenceIds[0] !== failure.evidenceIds[0],
-            ),
-          ),
-        ],
-        obligations: collectNativeObligations({
-          context,
-          compiler,
-          program,
-          frontier: this.frontier,
-          requests,
-          paths: loads.paths,
-          modules: this.modules,
-          references: this.references,
-        }),
+        failures: snapshotFailures,
+        obligations,
       });
       this.snapshot = freezeNativeData(snapshot);
       this.frontier.identities.assertStable();
@@ -146,5 +151,11 @@ export class NativeObservationAdapter {
     } finally {
       if (owner === undefined) budget?.release();
     }
+  }
+
+  takeInventoryPremises(): NativeInventoryPremises | undefined {
+    const premises = this.#premises;
+    this.#premises = undefined;
+    return premises;
   }
 }

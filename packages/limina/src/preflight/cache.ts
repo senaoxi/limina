@@ -2,6 +2,7 @@ import type { CheckerSelectionResolution } from '#core';
 import type {
   GeneratedTsconfigGraphResult,
   ProducerBuildPlan,
+  SourceGovernanceGraph,
 } from '#core/build-graph/runner';
 import type {
   CheckerRouteSnapshotCollection,
@@ -21,6 +22,7 @@ export class PreflightGenerationCache {
   coreAnalysis?: Promise<CheckerSelectionResolution>;
   expectedSourceFiles?: Promise<Set<string>>;
   generatedGraph?: Promise<GeneratedTsconfigGraphResult>;
+  sourceGraph?: Promise<SourceGovernanceGraph>;
   producerBuildPlan?: Promise<ProducerBuildPlan>;
   producerMaterializationSlot: MaterializationSlot;
   graphProjectRoutes?: Promise<CollectCheckerGraphProjectRoutesResult>;

@@ -10,6 +10,7 @@ import {
   type ArtifactChange,
   type ArtifactPlan,
   assertArtifactPlan,
+  isRemoteArtifactPlan,
 } from '../../domain/artifacts/plan';
 import {
   acquireCrossProcessReadLease,
@@ -51,6 +52,8 @@ interface ArtifactMaterializationMetricsRecorder
 }
 
 export interface MaterializeGeneratedArtifactPlanOptions {
+  // Reuse the result of this exact plan only after checking it under the lease.
+  readonly wasApplied?: boolean;
   readonly afterPlanSafetyValidation?: () => Promise<void> | void;
   readonly beforeMutation?: (change: ArtifactChange) => Promise<void> | void;
   readonly metrics?: ArtifactMaterializationMetricsRecorder;
@@ -117,6 +120,7 @@ async function replanOnce(options: {
 }
 
 async function selectValidatedPlan(options: {
+  wasApplied?: boolean;
   markerPresent: boolean;
   namespace: LiminaArtifactNamespace;
   plan: ArtifactPlan;
@@ -128,10 +132,10 @@ async function selectValidatedPlan(options: {
   recovered: boolean;
 }> {
   const current = await readMaterializationStateSnapshot(options.namespace);
-  if (
-    !options.markerPresent &&
-    current.revision === options.plan.baseRevision
-  ) {
+  const expected = options.wasApplied
+    ? options.plan.desiredRevision
+    : options.plan.baseRevision;
+  if (!options.markerPresent && current.revision === expected) {
     return {
       current,
       namespace: options.namespace,
@@ -163,6 +167,7 @@ async function materializeUnderWriteLease(options: {
 }): Promise<{ namespace: LiminaArtifactNamespace; plan: ArtifactPlan }> {
   const oldMarker = await readMaterializationMarker(options.namespace);
   const selected = await selectValidatedPlan({
+    wasApplied: options.materialization.wasApplied,
     markerPresent: oldMarker !== null,
     namespace: options.namespace,
     plan: options.plan,
@@ -216,10 +221,12 @@ async function materializeUnderWriteLease(options: {
         options.materialization.removeMarker === undefined &&
         options.materialization.beforeMutation === undefined &&
         current.revision === selected.plan.desiredRevision &&
-        orderedChanges.every((change) => change.status === 'unchanged') &&
-        marker.ownedPathUniverse.every((ownedPath) =>
-          targetOwnedPaths.has(ownedPath),
-        );
+        ((options.materialization.wasApplied &&
+          selected.plan === options.plan) ||
+          (orderedChanges.every((change) => change.status === 'unchanged') &&
+            marker.ownedPathUniverse.every((ownedPath) =>
+              targetOwnedPaths.has(ownedPath),
+            )));
       if (isNoOp) {
         return { namespace: selected.namespace, plan: selected.plan };
       }
@@ -272,6 +279,11 @@ export async function materializeGeneratedArtifactPlan(
 ): Promise<{ namespace: LiminaArtifactNamespace; plan: ArtifactPlan }> {
   assertLiminaArtifactNamespace(namespace);
   assertArtifactPlan(plan);
+  if (isRemoteArtifactPlan(plan)) {
+    throw new Error(
+      'Remote artifact plan omits file contents and must be materialized by the daemon.',
+    );
+  }
   assertMatchingGeneration(namespace, plan);
   const lease = await acquireCrossProcessWriteLease(
     namespace.canonicalRootDir,

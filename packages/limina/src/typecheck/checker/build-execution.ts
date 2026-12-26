@@ -19,6 +19,7 @@ import {
 } from '../admission/reporting';
 import { runBuildTargets } from '../build/target-execution';
 import { copySuccessfulBuildTarget } from '../managed-build-copy';
+import { createTscWatchTarget } from '../managed/tsc-watch';
 import {
   collectFailedCheckerTargets,
   createCheckerTargetFlow,
@@ -75,6 +76,14 @@ const CHECKER_BUILD_LEASE = {
 export async function executeCheckerBuildTargets(
   options: CheckerBuildExecutionOptions,
 ): Promise<CheckerBuildExecutionResult> {
+  const { isWatchRecovery } = options.runnerOptions;
+  if (isWatchRecovery !== undefined && options.watch)
+    return executeBuildTargets({
+      ...options,
+      targets: options.targets.map((target) =>
+        createTscWatchTarget(target, isWatchRecovery),
+      ),
+    });
   if (options.watch === true || options.targets.length === 0)
     return executeBuildTargets(options);
 
@@ -103,6 +112,7 @@ async function executeBuildTargets(
     options.preflight,
     options.generatedGraph,
     options.targets,
+    { enforceReferencePolicy: options.runnerOptions.enforceReferencePolicy },
   );
   const runner = resolveTypecheckRunner(options.runnerOptions);
   const phases: ExecutionPhaseItemSnapshot[] = [];

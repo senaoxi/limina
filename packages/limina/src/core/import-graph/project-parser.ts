@@ -14,7 +14,6 @@ import {
 import { normalizeAbsolutePath } from '#utils/path';
 import { isNonEmptyString } from '#utils/values';
 import path from 'pathe';
-import { readProjectGraphRules } from './project-labels';
 import type { ProjectInfo } from './project-types';
 
 export function isDtsProjectConfig(
@@ -222,12 +221,6 @@ export function parseProject(
     resolverConfigPath,
     virtualFiles,
   });
-  const labelInfo = readProjectGraphRules({
-    config,
-    configPath,
-    virtualFiles,
-  });
-
   return {
     analysisGeneration: getAnalysisGeneration(cache),
     checkerPresets: context.checkerPresets,
@@ -238,9 +231,6 @@ export function parseProject(
       extensions: parsed.extensions,
       fileNames: parsed.fileNames,
     }),
-    labelDiagnostic: labelInfo.labelDiagnostic,
-    labels: labelInfo.labels,
-    labelProblem: labelInfo.labelProblem,
     ownedFileNames: normalizeProjectFileNames({
       extensions: parsed.extensions,
       fileNames: ownedParsed.fileNames,

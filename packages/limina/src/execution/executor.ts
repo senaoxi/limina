@@ -1,3 +1,4 @@
+import { requestSignal } from '#utils/request-signal';
 import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { isDeepStrictEqual } from 'node:util';
 import {
@@ -9,6 +10,10 @@ import {
   abortCheckAttempt,
   publishCheckAttempt,
 } from '../check-reporting/snapshot/check-attempt-io';
+import {
+  beginDaemonFinish,
+  currentDaemonSession,
+} from '../preflight/daemon-bridge';
 import { createPreflightGenerationController } from '../preflight/generation';
 import { resolveTaskConcurrency } from './config';
 import {
@@ -23,18 +28,14 @@ import type {
   RunExecutionResult,
   RunExecutionTasksOptions,
 } from './executor-types';
+import { createExecutionFlowProjection } from './flow-projection';
 import { validateExecutionPlan } from './plan-validation';
 import { projectPublication } from './publication';
 import { ResourceLockSet } from './resources';
 import { runScheduler } from './scheduler-loop';
 import type { SchedulerContext } from './scheduler-types';
 import { ExecutionStateStore } from './state-store';
-import { formatFlowTaskName } from './task-observers';
-import type {
-  CompletedRunOutcome,
-  ExecutionPlan,
-  ExecutionTask,
-} from './tasks';
+import type { CompletedRunOutcome, ExecutionPlan } from './tasks';
 
 export {
   createCompletedRunOutcome,
@@ -73,18 +74,6 @@ function resolveConcurrency(options: {
   );
 }
 
-function createFlowNodes(options: {
-  execution: RunExecutionPlanOptions;
-  tasks: readonly ExecutionTask[];
-}) {
-  const nodes: SchedulerContext['flowNodes'] = new Map();
-  if (options.execution.flow === undefined) return nodes;
-  for (const task of options.tasks) {
-    nodes.set(task.id, options.execution.flow.tree(formatFlowTaskName(task)));
-  }
-  return nodes;
-}
-
 function createSchedulerContext(
   plan: ExecutionPlan,
   execution: RunExecutionPlanOptions,
@@ -93,13 +82,22 @@ function createSchedulerContext(
   const orderedTasks = [...plan.tasks].sort(
     (left, right) => left.order - right.order,
   );
+  const flowProjection = createExecutionFlowProjection({
+    command: execution.command,
+    daemonBacked: execution.daemonBacked === true,
+    flow: execution.flow,
+    orderedTasks,
+    preplannedFlowNodes: execution.preplannedFlowNodes,
+    verbose: execution.verbose === true,
+  });
   return {
     concurrency: resolveConcurrency({
       execution,
       taskCount: orderedTasks.length,
     }),
     controller,
-    flowNodes: createFlowNodes({ execution, tasks: orderedTasks }),
+    flowNodes: flowProjection.flowNodes,
+    flowProjection,
     infrastructureError: undefined,
     locks: new ResourceLockSet(),
     options: execution,
@@ -130,15 +128,29 @@ async function publishAnalysisCacheObserved(
     await options.preflight.publishAnalysisCache();
     return;
   }
-  const cacheNode = options.flow?.tree('publish analysis cache');
+  const isHideCacheNode =
+    options.flow?.interactive === true &&
+    options.daemonBacked === true &&
+    options.verbose !== true;
+  if (options.flow?.interactive === true) {
+    options.flow.setLiveFooter({
+      command: options.command,
+      detail: 'analysis cache',
+      phase: 'finalizing',
+    });
+  }
+  const cacheNode = isHideCacheNode
+    ? undefined
+    : options.flow?.tree('publish analysis cache');
   cacheNode?.start();
   const startedAt = performance.now();
   try {
     await options.preflight.publishAnalysisCache();
   } catch (error) {
-    cacheNode?.fail(undefined, {
-      elapsedTimeMs: Math.max(0, performance.now() - startedAt),
-    });
+    const elapsedTimeMs = Math.max(0, performance.now() - startedAt);
+    const failureNode =
+      cacheNode ?? options.flow?.tree('publish analysis cache');
+    failureNode?.fail(undefined, { elapsedTimeMs });
     throw error;
   }
   const durationMs = Math.max(0, performance.now() - startedAt);
@@ -165,11 +177,15 @@ async function runExecutionPlanWithController(
         namespace: options.preflight.artifactNamespace,
       }),
   );
+  const completion = currentDaemonSession()?.completion;
+  if (completion) completion.state = 'attempt-started';
   const execution = await (async () => {
     try {
       const context = createSchedulerContext(plan, options, controller);
       await runScheduler(context);
+      requestSignal()?.throwIfAborted();
       await publishAnalysisCacheObserved(options);
+      requestSignal()?.throwIfAborted();
       const publicationInputs = {
         diagnostics: collectFrameworkInferenceIssues(options.preflight),
         orderedTasks: context.orderedTasks,
@@ -187,6 +203,12 @@ async function runExecutionPlanWithController(
               issues: collectExecutionIssues(publicationInputs),
               source: selectSourceOutcome(publicationInputs),
             };
+      await beginDaemonFinish();
+      const daemonTelemetry =
+        currentDaemonSession()?.telemetryCollector?.snapshot();
+      if (daemonTelemetry !== undefined) {
+        options.checkRunRecorder?.recordDaemonTelemetry(daemonTelemetry);
+      }
       context.state.finish(completedOutcome);
       finishCheckRecording(options.checkRunRecorder, completedOutcome);
       if (workflowMode() === 'shadow') {

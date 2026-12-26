@@ -119,7 +119,7 @@ describe('Knip governance root contract', () => {
 
   it('does not reactivate an excluded root', async () => {
     const f = await fixture({
-      'limina.config.mjs': `export default {scope: {regions: { exclude: [{kind: "workspace-package", include: ["."], reason: "Root excluded"}] }},
+      'limina.config.mjs': `export default {regions: {scope: { exclude: [{kind: "workspace-package", include: ["."], reason: "Root excluded"}] }},
 source: { knip: { root: {} } }};`,
     });
     const { config, context } = await validated(f);
@@ -253,7 +253,7 @@ source: { knip: { root: {} } }};`,
     });
   });
 
-  it('keeps root source inference and multiple tsconfig groups when name is added or removed', async () => {
+  it('preserves all root config references in one package solution with or without a name', async () => {
     const root = {
       exports: { '.': './dist/one/index.js' },
       scripts: {
@@ -292,6 +292,17 @@ source: { knip: { root: {} } }};`,
         await isRunSourceCheck(await f.load(), {
           knipRunner: async (invocation) => {
             run.invocations.push(invocation);
+            const solution = JSON.parse(
+              await readFile(f.path(invocation.tsConfigFile!), 'utf8'),
+            );
+            expect(solution.files).toEqual([]);
+            expect(solution.references).toEqual(
+              expect.arrayContaining([
+                { path: f.path('tsconfig.one.json') },
+                { path: f.path('tsconfig.two.json') },
+                { path: f.path('tsconfig.json') },
+              ]),
+            );
             run.configs.push(
               JSON.parse(await readFile(invocation.configPath, 'utf8')),
             );
@@ -301,17 +312,7 @@ source: { knip: { root: {} } }};`,
       ).toBe(true);
       expect(run.invocations.map((entry) => entry.workspaceNames)).toEqual([
         ['.'],
-        ['.'],
       ]);
-      expect(
-        run.invocations
-          .map((entry) => entry.tsConfigFile)
-          .sort(
-            (left, right) =>
-              Number(String(left) > String(right)) -
-              Number(String(left) < String(right)),
-          ),
-      ).toEqual(['tsconfig.one.json', 'tsconfig.two.json']);
       runs.push(run);
     }
     expect(runs[0]?.configs).toEqual(runs[1]?.configs);

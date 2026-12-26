@@ -47,6 +47,12 @@ export interface NativePathPremises {
   readonly sourceLoadGap?: string;
 }
 
+export interface NativeInventoryPremises {
+  readonly unqualified: ReadonlySet<string>;
+  readonly paths: ReadonlyMap<string, NativePathPremises>;
+  readonly modules?: readonly ReturnType<typeof observeModulePremises>[];
+}
+
 export interface NativeContextInventory {
   readonly modules: readonly NativeModulePremises[];
   readonly paths: readonly NativePathPremises[];
@@ -71,6 +77,21 @@ export interface NativeContextInventory {
   }[];
 }
 
+function snapshotRequestResults(
+  snapshot: NativeObservationAdapter['snapshot'],
+) {
+  const resolutions = new Map(
+    snapshot.resolutions.map((resolution) => [
+      resolution.requestId,
+      resolution,
+    ]),
+  );
+  return snapshot.requests.map((request) => ({
+    request,
+    resolution: resolutions.get(request.id)!,
+  }));
+}
+
 /** Capture while the actual Program/AST exists, never from restored projections.
  * Fingerprints retain exact UTF-16 ranges, kind, ordinal and synthetic metadata.
  * Load aliases preserve the SourceFile returned by the compiler for redirects.
@@ -80,39 +101,34 @@ export function captureNativeContextInventory(
   entries: readonly NativeRequestRecord[],
   syntax: ReadonlyMap<string, FileDependencyFacts>,
 ): NativeContextInventory {
-  const resolutions = new Map<
-    string,
-    (typeof adapter.snapshot.resolutions)[number]
-  >();
-  for (const resolution of adapter.snapshot.resolutions)
-    if (!resolutions.has(resolution.requestId))
-      resolutions.set(resolution.requestId, resolution);
-  const unqualified = unqualifiedNativeLoads(
-    adapter.program as NativeObservedProgram,
-    adapter.snapshot.requests.map((request) => ({
-      request,
-      resolution: resolutions.get(request.id)!,
-    })),
-    adapter.frontier.fileKey,
-  );
+  const premises = adapter.takeInventoryPremises();
+  const unqualified =
+    premises?.unqualified ??
+    unqualifiedNativeLoads(
+      adapter.program as NativeObservedProgram,
+      snapshotRequestResults(adapter.snapshot),
+      adapter.frontier.fileKey,
+    );
   const inclusions = captureNativeInclusions(
     adapter.program,
     adapter.snapshot.requests,
     ts,
   );
   const inventory = freezeNativeData({
-    modules: captureModules(adapter, unqualified),
+    modules: captureModules(adapter, unqualified, premises?.modules),
     paths: adapter.snapshot.requests
       .filter((request) => request.channel === 'path-directive')
-      .map((request) =>
-        capturePathPremises(
-          request.id,
-          request.sourceFile === null
-            ? undefined
-            : adapter.program.getSourceFile(request.sourceFile.lexicalPath),
-          adapter.program,
-          unqualified,
-        ),
+      .map(
+        (request) =>
+          premises?.paths.get(request.id) ??
+          capturePathPremises(
+            request.id,
+            request.sourceFile === null
+              ? undefined
+              : adapter.program.getSourceFile(request.sourceFile.lexicalPath),
+            adapter.program,
+            unqualified,
+          ),
       ),
     ...(inclusions !== undefined && { inclusions }),
     members: adapter.program
@@ -179,32 +195,49 @@ function loadedSources(adapter: NativeObservationAdapter) {
     });
 }
 
-function captureModules(
-  adapter: NativeObservationAdapter,
-  unqualified: ReadonlySet<string>,
-): NativeModulePremises[] {
+export function memoizeCompilerOptions(
+  project: typeof effectiveCompilerOptions,
+) {
   const options = new Map<ts.CompilerOptions, ts.CompilerOptions>();
-  function captureOptions(raw: ts.CompilerOptions): ts.CompilerOptions {
+  return (raw: ts.CompilerOptions): ts.CompilerOptions => {
     let retained = options.get(raw);
     if (retained === undefined) {
-      retained = freezeNativeData(effectiveCompilerOptions(raw));
+      retained = project(raw);
       options.set(raw, retained);
     }
     return retained;
-  }
-  return adapter.modules.map((observation) => {
+  };
+}
+
+function captureModules(
+  adapter: NativeObservationAdapter,
+  unqualified: ReadonlySet<string>,
+  prior: NativeInventoryPremises['modules'],
+): NativeModulePremises[] {
+  const publish = memoizeCompilerOptions(freezeNativeData);
+  const capture =
+    prior === undefined
+      ? memoizeCompilerOptions(effectiveCompilerOptions)
+      : undefined;
+  return adapter.modules.map((observation, index) => {
     const { source, requestId } = observation;
     const sourceFingerprint = nativeSourceTextVersion(source.text, source);
     const target = observation.raw?.resolvedModule;
-    return {
-      requestId,
-      sourceFingerprint,
-      ...observeModulePremises(
+    const premises =
+      prior?.[index] ??
+      observeModulePremises(
         observation,
         adapter.program as NativeObservedProgram,
         ts,
-        captureOptions,
-      ),
+        capture,
+      );
+    return {
+      requestId,
+      sourceFingerprint,
+      ...premises,
+      ...(premises.options !== undefined && {
+        options: publish(premises.options),
+      }),
       ...(target !== undefined && { targetExtension: target.extension }),
       ...(unqualified.has(source.fileName) && {
         sourceLoadGap: 'path-fallback-source-classification-unavailable',

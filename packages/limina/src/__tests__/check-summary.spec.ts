@@ -140,6 +140,7 @@ function targetItem(
 }
 
 function renderSummary(options: {
+  daemonBacked?: boolean;
   issues?: CheckRunSummaryHumanOptions['issues'];
   run: LiminaCheckRunSummary;
   verbose?: boolean;
@@ -149,6 +150,9 @@ function renderSummary(options: {
     issues: options.issues ?? [],
     rootDir: '/repo',
     run: options.run,
+    ...(options.daemonBacked !== undefined && {
+      daemonBacked: options.daemonBacked,
+    }),
     ...(options.verbose !== undefined && { verbose: options.verbose }),
   });
 
@@ -231,7 +235,7 @@ describe('check run summary reporting', () => {
 
   it('renders advisory proof warnings separately without marking proof:check as failing', () => {
     const warning = createLiminaCheckIssue({
-      code: CODES.proofDefaultTsconfigInvalid,
+      code: CODES.proofAncestorEntryMissing,
       detailLines: [
         'config: packages/pkg/tsconfig.src.json',
         'default: packages/pkg/tsconfig.json',
@@ -369,24 +373,24 @@ describe('check run summary reporting', () => {
         'Rule B',
       ),
       issueRow(
-        CODES.proofAllowlistInvalid,
+        CODES.proofAncestorEntryMissing,
         'lib/src/c.ts',
         '@example/lib',
         'proof:check',
         'Rule C',
       ),
       issueRow(
-        CODES.proofCheckerCoverageInvalid,
+        CODES.proofCheckFailed,
         'lib/src/d.ts',
         '@example/lib',
         'proof:check',
         'Rule D',
       ),
       issueRow(
-        CODES.proofDefaultTsconfigInvalid,
+        CODES.sourceDependencyDenied,
         'lib/src/e.ts',
         '@example/lib',
-        'proof:check',
+        'source:check',
         'Rule E',
       ),
       issueRow(
@@ -415,7 +419,7 @@ describe('check run summary reporting', () => {
     ).toHaveLength(1);
     expect(
       blockers.map((blocker: CheckTopBlocker) => blocker.code),
-    ).not.toContain(CODES.proofUncoveredSourceFile);
+    ).not.toContain(CODES.sourceDependencyDenied);
   });
 
   it('formats a human run summary with task state and next commands', () => {
@@ -1034,8 +1038,9 @@ describe('check run summary reporting', () => {
         'Passed tasks: 1 / 3',
         '⊘ svelte-check: examples/svelte/tsconfig.json',
       ],
+      excludes: ['◇ checker:typecheck (no framework targets)'],
       matches: [
-        /◇ checker:typecheck \(no framework targets\)\s+disabled\s+<1ms/u,
+        /✕ checker check\s+500ms/u,
         /✓ prettier --check \.\s+1 command\s+100ms/u,
         /✕ eslint \.\s+1 command\s+1 issue\s+200ms/u,
       ],
@@ -1044,5 +1049,294 @@ describe('check run summary reporting', () => {
     expect(colored).toContain(
       ansi(33, '⊘ svelte-check: examples/svelte/tsconfig.json'),
     );
+  });
+
+  it('aggregates paired checker build and typecheck issues while keeping standalone disabled typecheck explicit', () => {
+    const buildIssue = createIssue({
+      code: CODES.checkerBuildFailed,
+      task: 'checker:build',
+      title: 'TSC declaration error',
+    });
+    const typecheckIssue = createIssue({
+      code: CODES.checkerTypecheckFailed,
+      task: 'checker:typecheck',
+      title: 'Vue template error',
+    });
+    const pairedRun = createTimedRun({
+      result: 'failed',
+      tasks: [
+        taskSummary('task:typecheck', 'checker:typecheck', {
+          durationMs: 120,
+          state: 'failed',
+        }),
+        taskSummary('task:build', 'checker:build', {
+          durationMs: 280,
+          state: 'failed',
+        }),
+      ],
+    });
+    const pairedDisabledFirst = createTimedRun({
+      result: 'passed',
+      tasks: [
+        taskSummary('task:typecheck', 'checker:typecheck', {
+          durationMs: 5,
+          state: 'disabled',
+        }),
+        taskSummary('task:build', 'checker:build', {
+          durationMs: 200,
+          state: 'passed',
+        }),
+      ],
+    });
+    const standaloneDisabled = createTimedRun({
+      result: 'passed',
+      tasks: [
+        taskSummary('task:typecheck', 'checker:typecheck', {
+          durationMs: 0.4,
+          state: 'disabled',
+        }),
+      ],
+    });
+
+    expectText(
+      renderSummary({ issues: [buildIssue, typecheckIssue], run: pairedRun })
+        .plain,
+      {
+        excludes: ['checker:build', 'checker:typecheck'],
+        matches: [/✕ checker check\s+2 issues\s+400ms/u],
+      },
+    );
+    expectText(renderSummary({ run: pairedDisabledFirst }).plain, {
+      excludes: ['checker:typecheck (no framework targets)'],
+      matches: [/✓ checker check\s+200ms/u],
+    });
+    expectText(renderSummary({ run: standaloneDisabled }).plain, {
+      matches: [
+        /◇ checker:typecheck \(no framework targets\)\s+disabled\s+<1ms/u,
+      ],
+    });
+  });
+
+  it('hides healthy daemon preparation and finalize sections unless verbose or failed', () => {
+    const healthyRun = createTimedRun({
+      cachePublishDurationMs: 15,
+      result: 'passed',
+      tasks: [
+        taskSummary('prep:validate', 'workspace:validate', {
+          durationMs: 2,
+          kind: 'preparation',
+          state: 'passed',
+        }),
+        taskSummary('prep:analyze', 'core:analyze', {
+          durationMs: 40,
+          kind: 'preparation',
+          state: 'passed',
+        }),
+        taskSummary('task:graph', 'graph:check', {
+          checksTotal: 1,
+          durationMs: 10,
+          state: 'passed',
+        }),
+      ],
+    });
+
+    expectText(renderSummary({ daemonBacked: true, run: healthyRun }).plain, {
+      contains: ['✓ graph:check'],
+      excludes: [
+        'Preparation:',
+        'workspace:validate',
+        'Finalize:',
+        'publish analysis cache',
+      ],
+    });
+    expectText(
+      renderSummary({ daemonBacked: true, run: healthyRun, verbose: true })
+        .plain,
+      {
+        contains: [
+          'Preparation:',
+          'workspace:validate',
+          'Finalize:',
+          'publish analysis cache',
+        ],
+      },
+    );
+
+    const failedPrepRun = createTimedRun({
+      result: 'failed',
+      tasks: [
+        taskSummary('prep:analyze', 'core:analyze', {
+          durationMs: 40,
+          kind: 'preparation',
+          reason: 'core analysis failed',
+          state: 'failed',
+        }),
+      ],
+    });
+    expectText(
+      renderSummary({ daemonBacked: true, run: failedPrepRun }).plain,
+      {
+        contains: ['Preparation:', '✕ core:analyze'],
+      },
+    );
+  });
+
+  it('renders a single-line daemon overview by default and per-task IPC breakdown in verbose mode', () => {
+    const run = createTimedRun({
+      daemon: {
+        analysisDurationMs: 310,
+        analysisMode: 'cold',
+        bindDurationMs: 315,
+        connectDurationMs: 1.4,
+        consumerPrepareDurationMs: 1400,
+        ipcBytes: 1_258_291,
+        ipcCalls: 18,
+        ipcCodecDurationMs: 9,
+        ipcDurationMs: 14,
+        queueDurationMs: 0.4,
+        rebuiltProjects: 18,
+        reusedProjects: 0,
+        spawnDurationMs: 45,
+        spawned: true,
+        totalProjects: 18,
+        workDurationMs: 335,
+      },
+      result: 'passed',
+      tasks: [
+        taskSummary('task:source', 'source:check', {
+          checksTotal: 10,
+          daemon: {
+            bytes: 317_440,
+            cachedRules: 16,
+            calls: 9,
+            codecDurationMs: 7,
+            ipcDurationMs: 11,
+            totalRules: 18,
+            workDurationMs: 19,
+          },
+          durationMs: 1200,
+          state: 'passed',
+        }),
+        taskSummary('task:build', 'checker:build', {
+          checksTotal: 2,
+          daemon: {
+            bytes: 20_480,
+            calls: 4,
+            codecDurationMs: 1.2,
+            ipcDurationMs: 3,
+            workDurationMs: 12,
+          },
+          durationMs: 400,
+          state: 'passed',
+        }),
+        taskSummary('task:typecheck', 'checker:typecheck', {
+          checksTotal: 1,
+          daemon: {
+            bytes: 10_240,
+            calls: 2,
+            codecDurationMs: 0.8,
+            ipcDurationMs: 2,
+            workDurationMs: 6,
+          },
+          durationMs: 200,
+          state: 'passed',
+        }),
+      ],
+    });
+
+    const compact = renderSummary({ daemonBacked: true, run }).plain;
+    expectText(compact, {
+      contains: [
+        'Daemon: started (45ms) · init 310ms (18 projects) · IPC 14ms (18 calls, 1.2 MB)',
+      ],
+      excludes: ['lifecycle:', 'transport:', '· daemon:'],
+    });
+
+    const detailed = renderSummary({
+      daemonBacked: true,
+      run,
+      verbose: true,
+    }).plain;
+    expectText(detailed, {
+      contains: [
+        'Daemon: started (45ms) · init 310ms (18 projects) · IPC 14ms (18 calls, 1.2 MB)',
+        'lifecycle: spawn 45ms · connect 1ms · queue <1ms · bind 315ms · consumer 1.4s',
+        'transport: work 335ms · ipc 14ms (codec 9ms, wire 5ms) · 18 calls · 1.2 MB',
+        '· daemon: work 19ms · ipc 11ms (codec 7ms) · 9 calls · 310 KB · 16/18 rules cached',
+        '· daemon: work 18ms · ipc 5ms (codec 2ms) · 6 calls · 30 KB',
+      ],
+    });
+
+    const incremental = renderSummary({
+      daemonBacked: true,
+      run: createTimedRun({
+        daemon: {
+          analysisDurationMs: 38,
+          analysisMode: 'incremental',
+          bindDurationMs: 40,
+          changedFiles: 3,
+          connectDurationMs: 0.6,
+          ipcBytes: 286_720,
+          ipcCalls: 11,
+          ipcCodecDurationMs: 4,
+          ipcDurationMs: 6,
+          queueDurationMs: 120,
+          rebuiltProjects: 2,
+          reusedProjects: 16,
+          spawned: false,
+          totalProjects: 18,
+          workDurationMs: 60,
+        },
+        result: 'passed',
+        tasks: [
+          taskSummary('task:graph', 'graph:check', {
+            checksTotal: 1,
+            durationMs: 10,
+            state: 'passed',
+          }),
+        ],
+      }),
+    }).plain;
+    expectText(incremental.replaceAll(/\s*│\n│\s+/gu, ' '), {
+      contains: [
+        'Daemon: incremental 38ms (2/18 projects, 3 files) · queue 120ms · IPC 6ms (11 calls, 280 KB)',
+      ],
+    });
+
+    const prewarmed = renderSummary({
+      daemonBacked: true,
+      run: createTimedRun({
+        daemon: {
+          analysisDurationMs: 25,
+          analysisMode: 'prewarm',
+          bindDurationMs: 0.4,
+          changedFiles: 1,
+          connectDurationMs: 0.3,
+          ipcBytes: 65_536,
+          ipcCalls: 7,
+          ipcCodecDurationMs: 1,
+          ipcDurationMs: 3,
+          queueDurationMs: 0.2,
+          rebuiltProjects: 1,
+          reusedProjects: 17,
+          spawned: false,
+          totalProjects: 18,
+          workDurationMs: 5,
+        },
+        result: 'passed',
+        tasks: [
+          taskSummary('task:graph', 'graph:check', {
+            checksTotal: 1,
+            durationMs: 10,
+            state: 'passed',
+          }),
+        ],
+      }),
+    }).plain;
+    expectText(prewarmed, {
+      contains: [
+        'Daemon: prewarm hit (25ms, 1/18 projects, 1 file) · IPC 3ms (7 calls, 64 KB)',
+      ],
+    });
   });
 });

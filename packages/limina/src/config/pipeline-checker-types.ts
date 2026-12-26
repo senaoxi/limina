@@ -1,6 +1,6 @@
 export type RuntimeEnvironment = 'browser' | 'node' | string;
 
-export type BuiltinTaskName =
+export type ExecutableBuiltinTaskName =
   | 'checker:build'
   | 'checker:typecheck'
   | 'graph:prepare'
@@ -9,6 +9,8 @@ export type BuiltinTaskName =
   | 'proof:check'
   | 'release:check'
   | 'source:check';
+
+export type BuiltinTaskName = ExecutableBuiltinTaskName | 'checker:check';
 
 export type PipelineStep =
   | string

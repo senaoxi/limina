@@ -148,9 +148,21 @@ export interface ProducerBuildPlan extends TsconfigGraphArtifacts {
   purpose: 'producer-build';
 }
 
+// A Source check reads routing and compiler inputs. Only the other purposes
+// can earn a candidate seal and be applied as a build.
+export interface SourceGovernanceGraph extends TsconfigGraphArtifacts {
+  purpose: 'source';
+}
+export type SourceCheckGraph =
+  | GeneratedTsconfigGraphResult
+  | SourceGovernanceGraph;
+
 export type PreparedTsconfigGraph =
   | GeneratedTsconfigGraphResult
   | ProducerBuildPlan;
+export type AnalyzedTsconfigGraph =
+  | PreparedTsconfigGraph
+  | SourceGovernanceGraph;
 
 export interface PrepareGeneratedTsconfigGraphOptions {
   coreAnalysisWork?: string;
@@ -186,7 +198,6 @@ export interface SourceProject {
   dtsConfigPath: string;
   fileNames: string[];
   frameworkPromotion?: TypeConfigOwnershipState['frameworkPromotion'];
-  graphRules: string[];
   ownedFileNames: string[];
   outputConfigPath: string;
   outputOptions: OutputOptions | null;
@@ -415,8 +426,8 @@ export interface AutoScope {
 }
 
 export function hasGovernedSources(
-  generatedGraph: GeneratedTsconfigGraphResult | undefined,
-): generatedGraph is GeneratedTsconfigGraphResult {
+  generatedGraph: SourceCheckGraph | undefined,
+): generatedGraph is SourceCheckGraph {
   return (
     generatedGraph !== undefined &&
     generatedGraph.governedSources instanceof Map &&

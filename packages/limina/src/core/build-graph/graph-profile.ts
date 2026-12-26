@@ -2,9 +2,9 @@ import {
   type AnalysisObserver,
   currentProfile,
 } from '../../application/analysis/observability';
-import type { PreparedTsconfigGraph } from './types';
+import type { AnalyzedTsconfigGraph } from './types';
 
-type GraphPurpose = 'complete' | 'producer-build' | 'dependency-analysis';
+type GraphPurpose = AnalyzedTsconfigGraph['purpose'] | 'dependency-analysis';
 
 interface SharedGraphWork {
   readonly work: string;
@@ -55,7 +55,7 @@ export function capturePendingGraphWait(
 
 export function recordGraphPreparation(
   profile: AnalysisObserver,
-  graph: PreparedTsconfigGraph,
+  graph: AnalyzedTsconfigGraph,
   gate: 'core' | 'preflight',
   work: string,
 ): void {

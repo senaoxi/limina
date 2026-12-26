@@ -129,6 +129,25 @@ interface NormalizedInventoryFilters {
   tasks: string[];
 }
 
+const TASK_FILTER_ALIASES: Readonly<Record<string, readonly string[]>> = {
+  'checker:check': ['checker:build', 'checker:typecheck'],
+};
+
+export function expandTaskFilterValues(
+  values: readonly string[] | undefined,
+): string[] {
+  const expanded: string[] = [];
+  for (const value of normalizeFilterValues(values)) {
+    const aliasTargets = TASK_FILTER_ALIASES[value];
+    if (aliasTargets === undefined) {
+      expanded.push(value);
+    } else {
+      expanded.push(value, ...aliasTargets);
+    }
+  }
+  return expanded;
+}
+
 function normalizeInventoryFilters(
   filters: CheckIssueInventoryFilters,
 ): NormalizedInventoryFilters {
@@ -138,7 +157,7 @@ function normalizeInventoryFilters(
     packages: normalizeFilterValues(filters.packageNames),
     rules: normalizeFilterValues(filters.rules),
     scopes: normalizeFilterValues(filters.scopes),
-    tasks: normalizeFilterValues(filters.tasks),
+    tasks: expandTaskFilterValues(filters.tasks),
   };
 }
 

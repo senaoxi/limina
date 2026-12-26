@@ -6,6 +6,7 @@ import {
 } from '#utils/analysis-input';
 import { configFileStamp } from '#utils/config-file-stamp';
 import { normalizeAbsolutePathIdentity } from '#utils/path';
+import { requireCallerEnvironment } from '#utils/request-signal';
 import { randomUUID } from 'node:crypto';
 import path from 'pathe';
 import ts from 'typescript';
@@ -19,6 +20,7 @@ type LoadedConfig = Awaited<ReturnType<typeof observeConfigLoad>>;
 export type FrameworkConfigLoads = Map<string, Promise<LoadedConfig>>;
 
 async function loadConfig(file: string): Promise<LoadedConfig> {
+  requireCallerEnvironment();
   const loaded = await observeConfigLoad(
     file,
     (url) =>

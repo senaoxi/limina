@@ -13,6 +13,7 @@ import type {
   WorkspaceIndexMetricsRecorder,
   WorkspacePathClassification,
 } from './types';
+import { buildRegionWatchPlan, type RegionWatchPlan } from './watch-plan';
 
 interface WorkspaceMetricMeasurement {
   count?: number;
@@ -142,6 +143,37 @@ export class WorkspaceRegionPathIndex {
     });
   }
 
+  buildWatchPlan(
+    outputs: readonly string[],
+    active: ReadonlyMap<string, string>,
+    membershipDirectories: readonly string[],
+  ): RegionWatchPlan {
+    // insertOutputs has already projected every output for this trie.
+    const paths = new Set(outputs);
+    for (const output of outputs)
+      paths.add(this.#canonicalProjectedPath(output));
+    return buildRegionWatchPlan(
+      this.#state.root,
+      active,
+      paths,
+      membershipDirectories,
+    );
+  }
+
+  // Watch events may describe a different binding at a previously cached
+  // path. The caller supplies a fresh physical projection or the retired one.
+  classifyPhysicalPath(
+    canonicalPath: string,
+    compilerPath: string = canonicalPath,
+  ): WorkspacePathClassification {
+    return classifyGovernancePath({
+      canonicalPath,
+      compilerPath: this.#state.hasOutputs ? compilerPath : undefined,
+      metrics: this.#metrics,
+      root: this.#state.root,
+    });
+  }
+
   classifyPath(filePath: string): WorkspacePathClassification {
     const normalizedFilePath = normalizeAbsolutePath(filePath);
     const cached = this.#classificationCache.get(normalizedFilePath);
@@ -149,11 +181,10 @@ export class WorkspaceRegionPathIndex {
       this.#recordClassification('hit', cached);
       return cached;
     }
-    const classification = classifyGovernancePath({
-      canonicalPath: this.#canonicalProjectedPath(normalizedFilePath),
-      metrics: this.#metrics,
-      root: this.#state.root,
-    });
+    const classification = this.classifyPhysicalPath(
+      this.#canonicalProjectedPath(normalizedFilePath),
+      normalizedFilePath,
+    );
     this.#classificationCache.set(normalizedFilePath, classification);
     this.#recordClassification('miss', classification);
     return classification;
@@ -204,11 +235,11 @@ export class WorkspaceRegionPathIndex {
   }
 
   isSourceConfigPath(filePath: string): boolean {
+    const location = this.classifyPath(filePath);
     return (
-      this.isInsideActivatedRegion(filePath) &&
-      this.#state.sourceConfigIdentities.has(
-        this.#canonicalProjectedPath(filePath),
-      )
+      location.package !== null &&
+      location.output === undefined &&
+      this.#state.sourceConfigIdentities.has(location.canonicalPath)
     );
   }
 }

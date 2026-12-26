@@ -1,3 +1,4 @@
+import { currentProfile } from '../application/analysis/observability';
 import type {
   ExecutionPhaseItemSnapshot,
   LiminaCheckItemUnit,
@@ -21,6 +22,8 @@ export interface CreateCheckItemStatsOptions {
 }
 
 export interface RecordCheckItemOptions {
+  // Actual elapsed time for an item buffered until its read view is current.
+  durationMs?: number;
   unit?: LiminaCheckItemUnit;
 }
 
@@ -52,6 +55,23 @@ export interface CheckItemAccumulator {
   recordPhase(phase: ExecutionPhaseItemSnapshot): void;
   skip(name: string, message?: string, options?: RecordCheckItemOptions): void;
   start(name: string): void;
+}
+
+export function recordGovernanceDurations(
+  domain: 'proof' | 'source',
+  checks: CheckItemAccumulator,
+): void {
+  const profile = currentProfile();
+  if (!profile) return;
+  for (const { name, durationMs } of checks.getItems()) {
+    if (durationMs === undefined) continue;
+    profile.metric(
+      `governance.${domain}.phase.${name.replaceAll(' ', '-')}`,
+      ['invocation'],
+      'us',
+      Math.round(durationMs * 1000),
+    );
+  }
 }
 
 export interface CheckItemAccumulatorOptions {
@@ -256,10 +276,9 @@ async function observeItem<T>(
   operation: () => Promise<T>,
 ): Promise<T> {
   const startedAt = performance.now();
-  const finish = startTaskProgressTiming(
-    state.plannedProgressItems.get(name),
-    startedAt,
-  );
+  const progressItem =
+    state.plannedProgressItems.get(name) ?? state.progress?.planItem(name);
+  const finish = startTaskProgressTiming(progressItem, startedAt);
   try {
     const result = await operation();
     const durationMs = performance.now() - startedAt;
@@ -288,7 +307,7 @@ function recordItem(
   const nextIssueCount = state.getIssueCount();
   const nextCheckCount = state.getCheckCount();
   const item = createCheckItemStats({
-    durationMs: now - state.previousRecordTime,
+    durationMs: options?.durationMs ?? now - state.previousRecordTime,
     issues: nextIssueCount - state.previousIssueCount,
     name,
     total: nextCheckCount - state.previousCheckCount,

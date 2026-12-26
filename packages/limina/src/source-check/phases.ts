@@ -1,25 +1,51 @@
 import { isSourceKnipEnabled, type ResolvedLiminaConfig } from '#config/runner';
-import {
-  collectGeneratedSourceConfigPaths,
-  collectGovernedSourceConfigPaths,
-} from '#core/build-graph/runner';
+import type { PackageOwner } from '#core/workspace/actions';
+import { currentProfile } from '../application/analysis/observability';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { ExecutionPhaseItemSnapshot } from '../check-reporting/snapshot';
-import { measureTaskProgress } from '../execution/progress';
+import {
+  measureTaskProgress,
+  reportGovernanceWork,
+} from '../execution/progress';
+import type { CheckCounter } from '../execution/stats';
+import {
+  sourceImportDigest,
+  type SourceImportInput,
+} from '../governance/source-imports';
+import {
+  createGeneratedGraphPathAliases,
+  sourceConfigPaths,
+} from '../governance/source-inputs';
+import {
+  createSourcePackageReads,
+  sourceFactsVersion,
+} from '../governance/source-package-reads';
+import type { SourceImportVerdictEntry } from '../governance/verdict-cache';
+import { assertGovernanceInputsStable } from '../preflight/daemon-bridge';
 import type { CaptureTaskReadView } from '../preflight/task-read-view';
 import { createSourceDiagnosticFinding } from './finding-utilities';
+import type { SourceFinding } from './findings';
 import { addImportAuthorityOwnerConfigProblems } from './import-authority-config-findings';
 import {
-  collectImportAuthorityAllowRules,
+  compileImportAuthorityAllowRules,
   getSourceOwnerIdentity,
 } from './import-authority-grants';
+import { importIdentity } from './import-evidence';
 import { resolveKnipCliPath } from './knip';
+import { addProjectOwnerProblems } from './project-owner-findings';
 import { isFinishSourceCheck } from './result-reporting';
-import { createSourceCheckState, type SourceCheckState } from './run-state';
+import { normalizeSourceRules } from './rule-normalization';
+import {
+  createSourceCheckState,
+  persistSourceVerdicts,
+  type SourceCheckState,
+} from './run-state';
 import type { RunSourceCheckImplOptions } from './runner-types';
 import { compileRuntimeModuleRules } from './runtime-modules';
-import { addSourceImportProblems } from './source-import-validation';
-import { addSourceProjectOwnerProblems } from './source-projects';
+import {
+  hasEvaluatedImport,
+  type SourceImportOptions,
+} from './source-import-validation';
 import { addTsconfigGovernanceProblems } from './tsconfig-governance';
 
 type SourceRoutePhaseInput = Readonly<
@@ -54,67 +80,52 @@ async function runSourceRoutePhase(
   state.checkItems.record('source graph routes', { unit: 'projects' });
 }
 
-type TsconfigGovernancePhaseInput = Readonly<
-  Pick<
-    SourceCheckState,
-    | 'checkItems'
-    | 'checks'
-    | 'config'
-    | 'core'
-    | 'findings'
-    | 'generatedGraph'
-    | 'readView'
-    | 'workspaceLookup'
-  >
->;
-
-async function runTsconfigGovernancePhase(
-  state: TsconfigGovernancePhaseInput,
-): Promise<void> {
+function runTsconfigGovernancePhase(state: SourceCheckState): void {
   state.checkItems.start('tsconfig governance');
-  await addTsconfigGovernanceProblems({
+  const checked = addTsconfigGovernanceProblems({
     checks: state.checks,
     config: state.config,
-    configPaths: [
-      ...new Set([
-        ...collectGeneratedSourceConfigPaths(state.generatedGraph),
-        ...collectGovernedSourceConfigPaths(state.generatedGraph),
-      ]),
-    ],
+    configPaths: sourceConfigPaths(state.generatedGraph),
     findings: state.findings,
     generatedGraph: state.generatedGraph,
-    projectConfigCache:
-      state.readView?.queries === undefined
-        ? state.core.projectConfigs
-        : state.readView.projectConfigs,
+    previous: state.incremental.previousCache?.tsconfigGovernance,
+    next: state.incremental.nextCache.tsconfigGovernance,
     workspaceLookup: state.workspaceLookup,
   });
+  if (checked === 0)
+    currentProfile()?.metric(
+      'governance.source.tsconfig-hit',
+      ['invocation'],
+      'calls',
+      1,
+    );
   state.checkItems.record('tsconfig governance', { unit: 'checks' });
 }
 
-type SourceProjectOwnershipPhaseInput = Readonly<
-  Pick<
-    SourceCheckState,
-    | 'checkItems'
-    | 'checks'
-    | 'config'
-    | 'findings'
-    | 'sourceProjectEntries'
-    | 'workspaceLookup'
-  >
->;
-
-function runSourceProjectOwnershipPhase(
-  state: SourceProjectOwnershipPhaseInput,
-): void {
+function runSourceProjectOwnershipPhase(state: SourceCheckState): void {
   state.checkItems.start('source project ownership');
-  addSourceProjectOwnerProblems({
-    checks: state.checks,
-    config: state.config,
-    findings: state.findings,
-    sourceProjectEntries: state.sourceProjectEntries,
-    workspaceLookup: state.workspaceLookup,
-  });
+  const { evidence, previousCache, nextCache } = state.incremental;
+  if (evidence.mode === 'reuse') {
+    state.checks.add(evidence.ownershipChecks);
+  } else {
+    for (const [path, { digest, owners }] of evidence.ownership) {
+      const cached = previousCache?.ownership[path];
+      if (cached?.digest === digest) {
+        state.checks.add(cached.checks);
+        nextCache.ownership[path] = cached;
+        continue;
+      }
+      const before = state.checks.value;
+      const start = state.findings.length;
+      addProjectOwnerProblems({ ...state, owners });
+      if (start === state.findings.length)
+        nextCache.ownership[path] = {
+          checks: state.checks.value - before,
+          digest,
+          findings: [],
+        };
+    }
+  }
   state.checkItems.record('source project ownership', { unit: 'checks' });
 }
 
@@ -125,6 +136,9 @@ type SourceImportAuthorityPhaseInput = Readonly<
     | 'checks'
     | 'config'
     | 'findings'
+    | 'generatedGraph'
+    | 'incremental'
+    | 'options'
     | 'packageOwners'
     | 'packages'
     | 'collectProjectFacts'
@@ -135,49 +149,287 @@ type SourceImportAuthorityPhaseInput = Readonly<
   >
 >;
 
-function collectOwnerIdentities(
-  state: SourceImportAuthorityPhaseInput,
-): Set<string> {
-  return new Set(
-    state.packageOwners.map((owner) =>
-      getSourceOwnerIdentity({ config: state.config, owner }),
-    ),
-  );
+export interface EvaluatedProjectImportsResult {
+  readonly cacheEntry?: SourceImportVerdictEntry;
+  readonly dirtyFiles: number;
+  readonly hitFiles: number;
+  readonly passed: boolean;
+}
+
+export function evaluateSourceProjectImports(options: {
+  readonly base: SourceImportOptions;
+  readonly cached: SourceImportVerdictEntry | undefined;
+  readonly checkerNames: readonly string[];
+  readonly configPath: string;
+  readonly digest: string | undefined;
+  readonly factsDigest: string | undefined;
+  readonly imports: readonly SourceImportInput[];
+  readonly resolverConfigPath: string;
+}): EvaluatedProjectImportsResult {
+  const { base, cached, checkerNames, digest, factsDigest, imports } = options;
+  const project = {
+    configPath: options.configPath,
+    resolverConfigPath: options.resolverConfigPath,
+  };
+  const checkerName = checkerNames.length === 1 ? checkerNames[0] : undefined;
+  const startFinding = base.findings.length;
+  if (!digest || !factsDigest) {
+    for (const collected of imports) {
+      hasEvaluatedImport({ base, checkerName, collected, project });
+    }
+    return {
+      dirtyFiles: new Set(imports.map((input) => input.importRecord.filePath))
+        .size,
+      hitFiles: 0,
+      passed: startFinding === base.findings.length,
+    };
+  }
+  const startChecks = base.checks.value;
+  const files: SourceImportVerdictEntry['files'] = {};
+  const dirty = new Set<string>();
+  for (const input of imports) {
+    const record = input.importRecord;
+    const file = record.filePath;
+    const row = files[file] ?? { checks: 0, records: {} };
+    files[file] = row;
+    const identity = importIdentity(record);
+    const before = base.checks.value;
+    const next: Record<string, string> = {};
+    const isChanged = hasEvaluatedImport({
+      base,
+      checkerName,
+      collected: input,
+      project,
+      next,
+      previous: cached?.files[file]?.records[identity],
+    });
+    if (isChanged || cached?.files[file]?.records[identity] === undefined)
+      dirty.add(file);
+    row.records[identity] = next;
+    row.checks += base.checks.value - before;
+  }
+  const dirtyFiles = dirty.size;
+  const hitFiles = Object.keys(files).length - dirtyFiles;
+  const isPassed = startFinding === base.findings.length;
+  return {
+    cacheEntry: isPassed
+      ? {
+          checks: base.checks.value - startChecks,
+          digest,
+          factsDigest,
+          files,
+          findings: [],
+        }
+      : { partial: true, files },
+    dirtyFiles,
+    hitFiles,
+    passed: isPassed,
+  };
+}
+
+export function compileSourcePolicy(options: {
+  checks: CheckCounter;
+  config: ResolvedLiminaConfig;
+  findings: SourceFinding[];
+  packageOwners: readonly PackageOwner[];
+  projectPathAliases: ReadonlyMap<string, string>;
+  projectPaths: readonly string[];
+  solutionConfigPaths: ReadonlySet<string>;
+  sourceConfigPaths: Iterable<string>;
+  validate?: boolean;
+  warn?: (message: string) => void;
+}): Pick<
+  SourceImportOptions,
+  'importAuthorityAllowRules' | 'runtimeModuleRules' | 'sourceRules'
+> {
+  const { checks, config, findings } = options;
+  const compiled = compileImportAuthorityAllowRules(config);
+  if (options.validate !== false) {
+    checks.add(compiled.checks);
+    findings.push(...compiled.findings);
+    addImportAuthorityOwnerConfigProblems({
+      checks,
+      config,
+      findings,
+      ownerIdentities: new Set(
+        options.packageOwners.map((owner) =>
+          getSourceOwnerIdentity({ config, owner }),
+        ),
+      ),
+    });
+  }
+  const sourceRules = normalizeSourceRules({
+    ...options,
+    checks: options.validate === false ? undefined : checks,
+    findings: options.validate === false ? [] : findings,
+    warnOnUnmatched: options.validate,
+  });
+  return {
+    importAuthorityAllowRules: compiled.rules,
+    runtimeModuleRules: compileRuntimeModuleRules(config),
+    sourceRules,
+  };
 }
 
 async function runSourceImportAuthorityPhase(
   state: SourceImportAuthorityPhaseInput,
 ): Promise<void> {
   state.checkItems.start('source import authority');
-  const importAuthorityAllowRules = collectImportAuthorityAllowRules({
+  const policy = compileSourcePolicy({
     checks: state.checks,
     config: state.config,
     findings: state.findings,
+    packageOwners: state.packageOwners,
+    projectPathAliases: createGeneratedGraphPathAliases(state.generatedGraph),
+    projectPaths: state.sourceProjectEntries.map(
+      (entry) => entry.project.configPath,
+    ),
+    solutionConfigPaths: new Set(
+      state.generatedGraph.ownershipPlan.solutions.keys(),
+    ),
+    sourceConfigPaths: state.generatedGraph.ownershipPlan.typeConfigs.keys(),
   });
-  const runtimeModuleRules = compileRuntimeModuleRules(state.config);
 
-  addImportAuthorityOwnerConfigProblems({
+  const { previousCache, nextCache, scope, evidence } = state.incremental;
+  if (evidence.mode === 'reuse') {
+    state.checks.add(evidence.importChecks);
+    recordSourceWork(
+      state.options,
+      evidence.projects,
+      evidence.projects,
+      evidence.importFiles,
+      0,
+      0,
+    );
+    state.checkItems.record('source import authority', { unit: 'imports' });
+    return;
+  }
+  const base = {
     checks: state.checks,
     config: state.config,
+    ...policy,
+    packages: state.packages,
+    pathIndex: state.workspacePathIndex,
     findings: state.findings,
-    ownerIdentities: collectOwnerIdentities(state),
+    rootPackage: state.rootPackage,
+    workspaceLookup: state.workspaceLookup,
+  };
+  const packageVersion = createSourcePackageReads({
+    root: state.config.rootDir,
+    packages: state.packages,
+    lookup: state.workspaceLookup,
   });
-  await state.collectProjectFacts((entry, facts) =>
-    addSourceImportProblems({
-      checks: state.checks,
-      config: state.config,
-      entry,
-      facts,
-      importAuthorityAllowRules,
-      packages: state.packages,
-      pathIndex: state.workspacePathIndex,
-      findings: state.findings,
-      rootPackage: state.rootPackage,
-      runtimeModuleRules,
-      workspaceLookup: state.workspaceLookup,
-    }),
+  let hitCount = 0;
+  let hitFiles = 0;
+  let dirtyFiles = 0;
+  let transferred = 0;
+  await state.collectProjectFacts((entry, batch) => {
+    const { configPath } = entry.project;
+    const digest = scope.enabled ? evidence.imports.get(configPath) : undefined;
+    if (!digest && scope.enabled)
+      throw new Error(`Missing source authority evidence for ${configPath}.`);
+    const previous = previousCache?.importAuthority[configPath];
+    const complete = previous?.partial ? undefined : previous;
+    const cached = complete?.digest === digest ? complete : undefined;
+    if ('imports' in batch && 'projectPath' in batch) transferred++;
+    const imports =
+      'matchedDigest' in batch
+        ? batch.matchedDigest
+        : (batch.digest ?? (digest && sourceImportDigest(batch.imports)));
+    const workspace = evidence.workspaceVersion;
+    const observed = imports ? { workspace, imports } : undefined;
+    // Unchanged snapshots need no manifest replay. A workspace change only
+    // invalidates policies whose observed package keys changed.
+    const factsDigest = imports
+      ? complete?.observed?.workspace === workspace &&
+        complete.observed.imports === imports
+        ? complete.factsDigest
+        : 'imports' in batch
+          ? sourceFactsVersion(imports, packageVersion(batch.imports))
+          : undefined
+      : undefined;
+    if (cached && cached.factsDigest === factsDigest) {
+      hitCount++;
+      hitFiles += Object.keys(cached.files).length;
+      state.checks.add(cached.checks);
+      nextCache.importAuthority[configPath] = { ...cached, observed };
+      return;
+    }
+    if (!('imports' in batch))
+      throw new Error('Unqualified daemon source verdict.');
+    const evaluated = evaluateSourceProjectImports({
+      base,
+      cached: previous,
+      checkerNames: entry.checkerNames,
+      configPath,
+      digest,
+      factsDigest,
+      imports: batch.imports,
+      resolverConfigPath: entry.project.resolverConfigPath,
+    });
+    hitFiles += evaluated.hitFiles;
+    dirtyFiles += evaluated.dirtyFiles;
+    if (evaluated.cacheEntry !== undefined) {
+      nextCache.importAuthority[configPath] = evaluated.cacheEntry.partial
+        ? evaluated.cacheEntry
+        : { ...evaluated.cacheEntry, observed };
+    }
+  });
+  recordSourceWork(
+    state.options,
+    state.sourceProjectEntries.length,
+    hitCount,
+    hitFiles,
+    dirtyFiles,
+    transferred,
   );
   state.checkItems.record('source import authority', { unit: 'imports' });
+}
+
+export function recordSourceWork(
+  options: RunSourceCheckImplOptions,
+  projects: number,
+  hitCount: number,
+  hitFiles: number,
+  dirtyFiles: number,
+  transferred: number,
+): void {
+  reportGovernanceWork(options, {
+    unit: 'import file',
+    reused: hitFiles,
+    checked: dirtyFiles,
+  });
+  const profile = currentProfile();
+  profile?.metric(
+    'governance.source.hit-import-files',
+    ['invocation'],
+    'calls',
+    hitFiles,
+  );
+  profile?.metric(
+    'governance.source.dirty-import-files',
+    ['invocation'],
+    'calls',
+    dirtyFiles,
+  );
+  profile?.metric(
+    'governance.source.ipc-projects',
+    ['invocation'],
+    'calls',
+    transferred,
+  );
+  profile?.metric(
+    'governance.source.hit-projects',
+    ['invocation'],
+    'calls',
+    hitCount,
+  );
+  profile?.metric(
+    'governance.source.dirty-projects',
+    ['invocation'],
+    'calls',
+    projects - hitCount,
+  );
 }
 
 function resolveKnipDependency(
@@ -187,7 +439,7 @@ function resolveKnipDependency(
   resolver();
 }
 
-function precheckKnipDependency(
+export function precheckKnipDependency(
   config: ResolvedLiminaConfig,
   options: RunSourceCheckImplOptions,
 ): void {
@@ -223,9 +475,8 @@ export async function prepareSourceCheck(
       graphRoute: state.graphRoute,
       projectPaths: state.projectPaths,
     });
-    await (state.readView === undefined
-      ? runTsconfigGovernancePhase(state)
-      : state.readView.runWithInputs(() => runTsconfigGovernancePhase(state)));
+    if (state.readView === undefined) runTsconfigGovernancePhase(state);
+    else state.readView.runWithInputs(() => runTsconfigGovernancePhase(state));
   } catch (error) {
     return state.checkItems.failActive(error);
   }
@@ -236,20 +487,16 @@ export async function isFinishSourceCheckAnalysis(
   state: SourceCheckState,
 ): Promise<boolean> {
   try {
-    runSourceProjectOwnershipPhase({
-      checkItems: state.checkItems,
-      checks: state.checks,
-      config: state.config,
-      findings: state.findings,
-      sourceProjectEntries: state.sourceProjectEntries,
-      workspaceLookup: state.workspaceLookup,
-    });
+    runSourceProjectOwnershipPhase(state);
     await runSourceImportAuthorityPhase({
       checkItems: state.checkItems,
       checks: state.checks,
       config: state.config,
       collectProjectFacts: state.collectProjectFacts,
       findings: state.findings,
+      generatedGraph: state.generatedGraph,
+      incremental: state.incremental,
+      options: state.options,
       packageOwners: state.packageOwners,
       packages: state.packages,
       rootPackage: state.rootPackage,
@@ -260,8 +507,11 @@ export async function isFinishSourceCheckAnalysis(
   } catch (error) {
     return state.checkItems.failActive(error);
   }
+  await assertGovernanceInputsStable(state.generatedGraph, 'source');
   await state.readView?.commitInputs();
   state.readView?.compare();
+  state.readView?.assertCurrent();
+  await persistSourceVerdicts(state);
   return isFinishSourceCheck({
     checkItems: state.checkItems,
     checks: state.checks,
@@ -271,6 +521,9 @@ export async function isFinishSourceCheckAnalysis(
     preflight: state.preflight,
     readView: state.readView,
     sourceIssues: state.sourceIssues,
-    sourceProjectEntries: state.sourceProjectEntries,
+    projectCount:
+      state.incremental.evidence.mode === 'reuse'
+        ? state.incremental.evidence.projects
+        : state.sourceProjectEntries.length,
   });
 }

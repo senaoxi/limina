@@ -6,7 +6,17 @@ import type {
 } from '../inventory-presentation';
 
 export const SOURCE_ISSUE_SNAPSHOT_VERSION = 2;
-export const CHECK_ISSUE_SNAPSHOT_VERSION = 11;
+export const CHECK_ISSUE_SNAPSHOT_VERSION = 12;
+
+export const LIMINA_CHECK_DAEMON_ANALYSIS_MODES = [
+  'cold',
+  'incremental',
+  'prewarm',
+  'warm',
+] as const;
+
+export type LiminaCheckDaemonAnalysisMode =
+  (typeof LIMINA_CHECK_DAEMON_ANALYSIS_MODES)[number];
 
 export const LIMINA_CHECK_ITEM_UNITS = [
   'checks',
@@ -105,12 +115,43 @@ export type LiminaCheckRunCheckItemSummary =
   | CheckerTargetCheckItemSnapshot
   | ExecutionPhaseItemSnapshot;
 
+export interface LiminaCheckTaskDaemonSummary {
+  bytes: number;
+  cachedRules?: number;
+  calls: number;
+  codecDurationMs: number;
+  ipcDurationMs: number;
+  totalRules?: number;
+  workDurationMs: number;
+}
+
+export interface LiminaCheckRunDaemonSummary {
+  analysisDurationMs: number;
+  analysisMode: LiminaCheckDaemonAnalysisMode;
+  bindDurationMs: number;
+  changedFiles?: number;
+  connectDurationMs: number;
+  consumerPrepareDurationMs?: number;
+  ipcBytes: number;
+  ipcCalls: number;
+  ipcCodecDurationMs: number;
+  ipcDurationMs: number;
+  queueDurationMs: number;
+  rebuiltProjects?: number;
+  reusedProjects?: number;
+  spawnDurationMs?: number;
+  spawned: boolean;
+  totalProjects?: number;
+  workDurationMs: number;
+}
+
 export interface LiminaCheckRunTaskSummary {
   blockedBy?: { id: string; label: string };
   checkItems?: LiminaCheckRunCheckItemSummary[];
   checksPassed?: number;
   checksTotal?: number;
   completedAt?: string;
+  daemon?: LiminaCheckTaskDaemonSummary;
   durationMs?: number;
   generation: number;
   id: string;
@@ -129,6 +170,7 @@ export interface LiminaCheckRunSummary {
   completedAt?: string;
   configPath?: string;
   createdAt: string;
+  daemon?: LiminaCheckRunDaemonSummary;
   durationMs?: number;
   pipeline?: string;
   result: LiminaCheckRunResult;

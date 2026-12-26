@@ -1,4 +1,5 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
+import { normalizeAbsolutePath } from '#utils/path';
 import {
   hasWorkspaceDeclaration,
   type WorkspaceRootDescriptor,
@@ -8,23 +9,22 @@ import path from 'pathe';
 import type { PackageManifest } from '../../actions';
 import { type CompiledExclusionRule, findExactExclusions } from '../exclusions';
 import { createDescriptorCandidate } from '../shared';
-import type { DirectoryEntryStats, IslandWalkContext } from './types';
-
-function hasFileEntry(
-  names: ReadonlyMap<string, DirectoryEntryStats>,
-  name: string,
-): boolean {
-  const stats = names.get(name);
-  return stats !== undefined && stats.isFile();
-}
+import type { IslandWalkContext } from './types';
 
 async function readPackageManifest(
   packageJsonPath: string,
+  replay: IslandWalkContext['replay'],
 ): Promise<PackageManifest | null> {
   try {
-    return JSON.parse(
-      (await readFile(packageJsonPath, 'utf8')).replace(/^\u{FEFF}/u, ''),
+    const text = await readFile(packageJsonPath, 'utf8');
+    const manifests = replay?.nestedManifests;
+    const previous = manifests?.get(packageJsonPath);
+    if (previous?.text === text) return previous.manifest;
+    const manifest = JSON.parse(
+      text.replace(/^\u{FEFF}/u, ''),
     ) as PackageManifest;
+    manifests?.set(packageJsonPath, { text, manifest });
+    return manifest;
   } catch (error) {
     if (error instanceof SyntaxError) return null;
     throw error;
@@ -51,9 +51,9 @@ export async function isAddWorkspaceDescriptor(options: {
   context: IslandWalkContext;
   directory: string;
   isOwnerRoot: boolean;
-  names: ReadonlyMap<string, DirectoryEntryStats>;
+  markers: ReadonlySet<string>;
 }): Promise<boolean> {
-  if (!hasFileEntry(options.names, 'pnpm-workspace.yaml')) return false;
+  if (!options.markers.has('pnpm-workspace.yaml')) return false;
   const workspaceYamlPath = path.join(options.directory, 'pnpm-workspace.yaml');
   options.context.result.descriptors.push(
     await createDescriptorCandidate({
@@ -74,7 +74,7 @@ export async function isAddWorkspaceDescriptor(options: {
 }
 
 function isNestedScopeExtensionEnabled(config: ResolvedLiminaInputs): boolean {
-  return config.scope?.regions?.extendNestedPackageScopes === true;
+  return config.regions?.scope?.extendNestedPackageScopes === true;
 }
 
 function shouldExtendPackageScope(options: {
@@ -121,7 +121,10 @@ async function isProcessNestedPackageScope(options: {
   directory: string;
   packageJsonPath: string;
 }): Promise<boolean> {
-  const manifest = await readPackageManifest(options.packageJsonPath);
+  const manifest = await readPackageManifest(
+    options.packageJsonPath,
+    options.context.replay,
+  );
   return (
     isAddManifestWorkspaceBoundary({ ...options, manifest }) ||
     isProcessOrdinaryPackageScope({ ...options, manifest })
@@ -134,10 +137,18 @@ function isProcessOrdinaryPackageScope(options: {
   packageJsonPath: string;
   manifest: PackageManifest | null;
 }): boolean {
+  if (
+    options.context.workspacePackageRoots.has(
+      normalizeAbsolutePath(options.directory),
+    )
+  ) {
+    addPackageBoundary({ ...options, exclusion: undefined });
+    return true;
+  }
   const { manifest } = options;
   const exclusion = findExactExclusions({
     config: options.context.config,
-    kind: 'package-scope',
+    kind: 'nested-package',
     rootDir: options.directory,
     rules: options.context.rules,
   })[0];
@@ -158,9 +169,9 @@ export async function isAddPackageDescriptor(options: {
   context: IslandWalkContext;
   directory: string;
   isOwnerRoot: boolean;
-  names: ReadonlyMap<string, DirectoryEntryStats>;
+  markers: ReadonlySet<string>;
 }): Promise<boolean> {
-  if (!hasFileEntry(options.names, 'package.json')) return false;
+  if (!options.markers.has('package.json')) return false;
   const packageJsonPath = path.join(options.directory, 'package.json');
   options.context.result.descriptors.push(
     await createDescriptorCandidate({

@@ -1,3 +1,4 @@
+export type { FlowFooterPhase, FlowLiveFooter } from './flow/render-model';
 export {
   LiminaFlowReporter,
   createLiminaCheckFlowReporter,

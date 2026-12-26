@@ -1,107 +1,53 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import {
-  isDtsProjectConfig,
-  type ProjectInfo,
-} from '#core/import-graph/context';
+import { isDtsProjectConfig } from '#core/import-graph/context';
+import { readAnalysisInput } from '#utils/analysis-input';
 import { existsSync } from 'node:fs';
-import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
-import type { CheckCounter } from '../execution/stats';
-import { createSourceDiagnosticFinding } from './finding-utilities';
-import type { SourceFinding } from './findings';
-import { addProjectOwnerProblems } from './project-owner-findings';
+import { hashGovernanceInput } from '../governance/digests';
+import {
+  collectProjectOwners,
+  type ProjectOwnerFacts,
+} from './project-owner-findings';
 import type { SourceProjectEntry } from './source-types';
 
-function addProjectLabelFinding(options: {
-  findings: SourceFinding[];
-  project: ProjectInfo;
-}): void {
-  const diagnostic = options.project.labelDiagnostic;
-  if (!diagnostic) {
-    return;
-  }
-
-  options.findings.push(
-    createSourceDiagnosticFinding({
-      code: LIMINA_CHECK_ISSUE_CODES.sourceTsconfigGovernance,
-      facts: {
-        configPath: diagnostic.projectPath,
-        field: diagnostic.field,
-        kind: 'project-label',
-        value: diagnostic.value,
-      },
-      filePath: diagnostic.projectPath,
-      lines: diagnostic.detailLines,
-      locations: [
-        { filePath: diagnostic.projectPath, label: 'project' },
-        { label: 'field', scope: diagnostic.field },
-      ],
-      reason: diagnostic.reason,
-      scope: diagnostic.field,
-      title: diagnostic.title,
+export function sourceOwnershipInput(
+  config: ResolvedLiminaConfig,
+  { project, companionFileNames, checkerNames }: SourceProjectEntry,
+  workspaceLookup: WorkspaceLookupIndex,
+): { owners: ProjectOwnerFacts[]; digest: string } {
+  const { configPath, resolverConfigPath } = project;
+  const hasCompanion = readAnalysisInput(
+    resolverConfigPath,
+    () => existsSync(resolverConfigPath),
+    'file',
+  );
+  const isDtsProject = isDtsProjectConfig(project.configPath, config.rootDir);
+  const owners = [
+    collectProjectOwners({
+      configPath: project.configPath,
+      fileNames: project.ownedFileNames,
+      role: isDtsProject ? 'declaration leaf' : 'governed source',
+      workspaceLookup,
     }),
-  );
-}
-
-interface ProjectOwnershipOptions {
-  checks: CheckCounter;
-  config: ResolvedLiminaConfig;
-  findings: SourceFinding[];
-  companionFileNames: string[];
-  project: ProjectInfo;
-  workspaceLookup: WorkspaceLookupIndex;
-}
-
-function getProjectOwnershipRole(
-  isDtsProject: boolean,
-): 'declaration leaf' | 'governed source' {
-  return isDtsProject ? 'declaration leaf' : 'governed source';
-}
-
-function addCompanionProjectOwnership(
-  options: ProjectOwnershipOptions,
-  isDtsProject: boolean,
-): void {
-  if (!isDtsProject) return;
-  const typecheckConfigPath = options.project.resolverConfigPath;
-  if (!existsSync(typecheckConfigPath)) return;
-  addProjectOwnerProblems({
-    checks: options.checks,
-    config: options.config,
-    configPath: typecheckConfigPath,
-    fileNames: options.companionFileNames,
-    findings: options.findings,
-    role: 'typecheck companion',
-    workspaceLookup: options.workspaceLookup,
-  });
-}
-
-function addProjectOwnership(options: ProjectOwnershipOptions): void {
-  addProjectLabelFinding(options);
-  const isDtsProject = isDtsProjectConfig(
-    options.project.configPath,
-    options.config.rootDir,
-  );
-  addProjectOwnerProblems({
-    checks: options.checks,
-    config: options.config,
-    configPath: options.project.configPath,
-    fileNames: options.project.ownedFileNames,
-    findings: options.findings,
-    role: getProjectOwnershipRole(isDtsProject),
-    workspaceLookup: options.workspaceLookup,
-  });
-  addCompanionProjectOwnership(options, isDtsProject);
-}
-
-export function addSourceProjectOwnerProblems(options: {
-  checks: CheckCounter;
-  config: ResolvedLiminaConfig;
-  findings: SourceFinding[];
-  sourceProjectEntries: SourceProjectEntry[];
-  workspaceLookup: WorkspaceLookupIndex;
-}): void {
-  for (const { project, companionFileNames } of options.sourceProjectEntries) {
-    addProjectOwnership({ ...options, project, companionFileNames });
+  ];
+  if (isDtsProject && hasCompanion) {
+    owners.push(
+      collectProjectOwners({
+        configPath: project.resolverConfigPath,
+        fileNames: companionFileNames,
+        role: 'typecheck companion',
+        workspaceLookup,
+      }),
+    );
   }
+  return {
+    owners,
+    digest: hashGovernanceInput([
+      { checkerNames, configPath, resolverConfigPath },
+      hasCompanion,
+      project.ownedFileNames,
+      companionFileNames,
+      owners,
+    ]),
+  };
 }

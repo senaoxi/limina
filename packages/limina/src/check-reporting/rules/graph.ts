@@ -7,8 +7,7 @@ import {
 export const graphIssueRules: readonly LiminaCheckIssueRuleDefinition[] = [
   defineIssueRule({
     code: C.graphAccessDenied,
-    description:
-      'A graph rule denied an import, reference, or dependency edge.',
+    description: 'A graph rule denied an import or project reference edge.',
     task: 'graph:check',
   }),
   defineIssueRule({
@@ -38,6 +37,12 @@ export const graphIssueRules: readonly LiminaCheckIssueRuleDefinition[] = [
     code: C.graphMaterializeFailed,
     description: 'Generated graph artifacts could not be materialized.',
     task: 'graph:materialize',
+  }),
+  defineIssueRule({
+    code: C.graphDuplicateSourceOwner,
+    description:
+      'Multiple source configs directly own the same implementation file.',
+    task: 'graph:prepare',
   }),
   defineIssueRule({
     code: C.graphSourcePackageScopeMismatch,

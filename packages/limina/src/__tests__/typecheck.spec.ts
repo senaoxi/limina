@@ -258,13 +258,12 @@ async function withFixture<T>(
 
 function createCheckerConfig(
   rootDirectory: string,
-  checkers: NonNullable<ResolvedLiminaConfig['scope']>['checkers'],
-  source?: NonNullable<ResolvedLiminaConfig['scope']>['source'],
+  checkers: NonNullable<ResolvedLiminaConfig['regions']>['checkers'],
 ): ResolvedLiminaConfig {
   return withFixtureGovernanceRoot({
     configPath: path.join(rootDirectory, 'limina.config.mjs'),
     rootDir: rootDirectory,
-    scope: { checkers, ...(source !== undefined && { source }) },
+    regions: { checkers },
   });
 }
 
@@ -2387,14 +2386,10 @@ describe('runCheckerTypecheck', () => {
         'packages/provider/src/Widget.astro': '<p>provider</p>\n',
       },
       async (fixture) => {
-        const config = createCheckerConfig(
-          fixture.rootDir,
-          {
-            astro: { include: ['packages/provider/tsconfig.json'] },
-            auto: {},
-          },
-          { include: ['...', '**/*.astro'], exclude: ['**/.astro/**'] },
-        );
+        const config = createCheckerConfig(fixture.rootDir, {
+          astro: { include: ['packages/provider/tsconfig.json'] },
+          auto: {},
+        });
         const consumer = fixture.path('packages/consumer/tsconfig.json');
         const check = () =>
           runCheckerTypecheckCommand({

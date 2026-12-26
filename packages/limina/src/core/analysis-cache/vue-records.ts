@@ -43,6 +43,10 @@ import { observeVueTools } from './vue-toolchain-inputs';
 
 export class VueAnalysisRecords {
   readonly #states = new Map<string, VueRecordState>();
+  readonly #afterCapture = new Map<
+    string,
+    ((record: VueContextRecord) => void)[]
+  >();
   readonly #qualified = new Set<string>();
   readonly #invalidatedSources = new Set<string>();
   readonly #eligibility = new WeakMap<VueProjectSemanticIdentity, boolean>();
@@ -139,13 +143,16 @@ export class VueAnalysisRecords {
     );
   }
 
-  #restore(identity: VueProjectSemanticIdentity): VueContextRecord | undefined {
+  #restore(
+    identity: VueProjectSemanticIdentity,
+    moduleOwners?: string,
+  ): VueContextRecord | undefined {
     if (this.cache.inputs.toolchainChanged)
       return this.#miss('toolchain-input-changed', sourceConfig(identity));
     const id = this.#memo.contextId(identity);
     const record = this.#qualified.has(id)
       ? this.records[id]
-      : this.#validate(identity, id);
+      : this.#validate(identity, id, moduleOwners);
     this.#bindExecutionInputs(identity, record);
     return record;
   }
@@ -174,16 +181,18 @@ export class VueAnalysisRecords {
   #validate(
     identity: VueProjectSemanticIdentity,
     id: string,
+    moduleOwners?: string,
   ): VueContextRecord | undefined {
     const record = this.#previous(id);
     if (record === undefined)
       return this.#miss('vue-context-record-absent', sourceConfig(identity));
     const observer = currentProfile();
-    if (observer === undefined) return this.#adopt(identity, id, record);
+    if (observer === undefined)
+      return this.#adopt(identity, id, record, moduleOwners);
     return observeContextRestore(
       observer,
       'vue-context-restore',
-      () => this.#adopt(identity, id, record),
+      () => this.#adopt(identity, id, record, moduleOwners),
       {
         configPath: vueProfileConfigPath(identity),
         checker: 'vue-tsc',
@@ -200,8 +209,14 @@ export class VueAnalysisRecords {
     identity: VueProjectSemanticIdentity,
     id: string,
     record: VueContextRecord,
+    moduleOwners?: string,
   ): VueContextRecord | undefined {
-    const rejection = vueRecordRejection(this.cache, identity, record);
+    const rejection = vueRecordRejection(
+      this.cache,
+      identity,
+      record,
+      moduleOwners,
+    );
     if (rejection !== undefined)
       return this.#miss(rejection, sourceConfig(identity));
     this.cache.inputs.consume(record.dependencies);
@@ -287,6 +302,10 @@ export class VueAnalysisRecords {
     return result;
   }
 
+  get hasPersistentContexts(): boolean {
+    return this.#qualified.size > 0 || this.#states.size > 0;
+  }
+
   supports(identity: VueProjectSemanticIdentity | undefined): boolean {
     return identity === undefined
       ? this.#reject('vue-identity-missing')
@@ -302,12 +321,14 @@ export class VueAnalysisRecords {
     for (const [id, state] of this.#states) {
       if (sourceConfig(state.identity) !== configPath) continue;
       this.#states.delete(id);
+      this.#afterCapture.delete(id);
       this.#eligibility.delete(state.identity);
       this.#executionIdentities.delete(state.identity);
     }
     for (const [id, record] of Object.entries(this.records)) {
       if (recordSourceConfig(record) !== configPath) continue;
       delete this.records[id];
+      this.#afterCapture.delete(id);
       this.#qualified.delete(id);
     }
     for (const [id, bound] of this.#boundContexts) {
@@ -334,15 +355,24 @@ export class VueAnalysisRecords {
     return true;
   }
 
+  restoreGraphRecord(
+    identity: VueProjectSemanticIdentity,
+    moduleOwners?: string,
+  ): VueContextRecord | undefined {
+    if (!this.cache.previous || !this.supports(identity)) return undefined;
+    const id = this.#memo.contextId(identity);
+    return this.#states.has(id)
+      ? undefined
+      : this.#restore(identity, moduleOwners);
+  }
+
   graphFacts(
     identity: VueProjectSemanticIdentity,
     isOwnerActive: () => boolean = () => true,
   ): VueGraphFactReader | undefined {
-    if (!this.cache.previous || !this.supports(identity)) return undefined;
-    const id = this.#memo.contextId(identity);
-    if (this.#states.has(id)) return undefined;
-    const context = this.#restore(identity);
+    const context = this.restoreGraphRecord(identity);
     if (context === undefined) return undefined;
+    const id = this.#memo.contextId(identity);
     const facts =
       this.#graphFacts.get(context) ?? new VueGraphFacts(context, this.#memo);
     this.#graphFacts.set(context, facts);
@@ -471,6 +501,34 @@ export class VueAnalysisRecords {
     return this.#adoptionDecisions.get(configPath);
   }
 
+  boundGraphRecord(
+    identity: VueProjectSemanticIdentity,
+  ): VueContextRecord | undefined {
+    if (
+      this.cache.inputs.toolchainChanged ||
+      !this.#executionIdentities.has(identity)
+    )
+      return undefined;
+    const id = this.#memo.contextId(identity);
+    return this.#qualified.has(id) && !this.#states.has(id)
+      ? this.records[id]
+      : undefined;
+  }
+
+  // Only bind a fresh collection after the complete compiler trace exists.
+  afterCapture(
+    identity: VueProjectSemanticIdentity,
+    publish: (record: VueContextRecord) => void,
+  ): void {
+    const id = this.#memo.contextId(identity);
+    if (this.#states.has(id)) {
+      const subscribers = this.#afterCapture.get(id) ?? [];
+      subscribers.push(publish);
+      this.#afterCapture.set(id, subscribers);
+    } else if (this.#qualified.has(id) && this.records[id] !== undefined)
+      publish(this.records[id]);
+  }
+
   capture(): void {
     this.#memo.assertStable();
     for (const [id, state] of this.#states) {
@@ -478,6 +536,9 @@ export class VueAnalysisRecords {
         readAnalysisRecord(this.cache.previous?.vueContexts, id),
       );
       this.cache.inputs.consume(this.records[id].dependencies);
+      const subscribers = this.#afterCapture.get(id) ?? [];
+      for (const publish of subscribers) publish(this.records[id]);
+      this.#afterCapture.delete(id);
     }
   }
 }

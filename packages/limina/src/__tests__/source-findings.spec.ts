@@ -74,6 +74,22 @@ const findingByCode = {
       specifier: '../../../nested/src/index',
     },
   },
+  [LIMINA_CHECK_ISSUE_CODES.sourceDependencyDenied]: {
+    ...commonFindingFields('Denied source dependency import'),
+    code: LIMINA_CHECK_ISSUE_CODES.sourceDependencyDenied,
+    facts: {
+      deniedDependency: 'node:*',
+      importerPath: '/repo/packages/app/src/index.ts',
+      importingConfigPath: '/repo/packages/app/tsconfig.json',
+      kind: 'source-dependency-denied',
+      line: 3,
+      packageManifestPath: '/repo/packages/app/package.json',
+      packageName: '@example/app',
+      ruleId: 'rules[0]',
+      ruleReason: 'Browser code cannot import Node built-ins.',
+      specifier: 'node:fs',
+    },
+  },
   [LIMINA_CHECK_ISSUE_CODES.sourceImportAuthorityInvalid]: {
     ...commonFindingFields('Import authority grant is invalid'),
     code: LIMINA_CHECK_ISSUE_CODES.sourceImportAuthorityInvalid,
@@ -136,6 +152,17 @@ const findingByCode = {
       targetPackageName: '@example/lib',
     },
   },
+  [LIMINA_CHECK_ISSUE_CODES.sourcePackageSubpathNotExported]: {
+    ...commonFindingFields('Workspace package subpath is not exported'),
+    code: LIMINA_CHECK_ISSUE_CODES.sourcePackageSubpathNotExported,
+    facts: {
+      kind: 'private-workspace-subpath',
+      specifier: '@example/lib/internal',
+      line: 7,
+      subpath: './internal',
+      targetManifestPath: '/repo/packages/lib/package.json',
+    },
+  },
   [LIMINA_CHECK_ISSUE_CODES.sourcePackageImportUnauthorized]: {
     ...commonFindingFields('Bare package import is unauthorized'),
     code: LIMINA_CHECK_ISSUE_CODES.sourcePackageImportUnauthorized,
@@ -179,6 +206,18 @@ const findingByCode = {
       specifier: './missing.css',
       typeEvidenceKind: 'ambient',
     },
+  },
+  [LIMINA_CHECK_ISSUE_CODES.sourceRuleInvalid]: {
+    ...commonFindingFields('Invalid source rule config'),
+    code: LIMINA_CHECK_ISSUE_CODES.sourceRuleInvalid,
+    facts: {
+      configPath: '/repo/limina.config.mts',
+      field: 'source.rules[0].from',
+      kind: 'source-rule',
+      value: 'tsconfig.json',
+    },
+    filePath: '/repo/limina.config.mts',
+    scope: 'source.rules[0].from',
   },
   [LIMINA_CHECK_ISSUE_CODES.sourceTsconfigGovernance]: {
     ...commonFindingFields('Project ownership route is invalid'),

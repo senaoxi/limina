@@ -34,7 +34,12 @@ describe('Limina issue code contracts', () => {
     ).sort((left, right) => Number(left > right) - Number(left < right));
     const metadata = listLiminaCheckIssueRuleMetadata();
 
-    expect(codes).toHaveLength(62);
+    expect(codes).toHaveLength(61);
+    expect(codes.filter((code) => code.startsWith('LIMINA_PROOF_'))).toEqual([
+      'LIMINA_PROOF_ANCESTOR_ENTRY_MISSING',
+      'LIMINA_PROOF_CHECK_FAILED',
+      'LIMINA_PROOF_UNCOVERED_SOURCE_FILE',
+    ]);
     expect(coverageCodes).toEqual(codes);
     expect(
       metadata
@@ -54,7 +59,7 @@ describe('Limina issue code contracts', () => {
             metadata.filter((entry) => entry.status === status).length,
           ]),
       ),
-    ).toEqual({ active: 60, planned: 1, retired: 1 });
+    ).toEqual({ active: 59, planned: 1, retired: 1 });
     expect(LIMINA_CHECK_TASK_NAMES).toHaveLength(12);
   });
 
@@ -117,14 +122,14 @@ describe('Limina issue code contracts', () => {
     ).toEqual({
       'external-tool': 5,
       'fault-injection': 11,
-      fixture: 34,
+      fixture: 32,
       integration: 3,
       planned: 1,
       retired: 1,
-      unit: 7,
+      unit: 8,
     });
 
-    expect(Object.keys(LIMINA_DETECTOR_SCENARIO_COVERAGE)).toHaveLength(19);
+    expect(Object.keys(LIMINA_DETECTOR_SCENARIO_COVERAGE)).toHaveLength(20);
     for (const [id, scenario] of Object.entries(
       LIMINA_DETECTOR_SCENARIO_COVERAGE,
     )) {

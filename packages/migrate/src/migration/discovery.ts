@@ -6,10 +6,10 @@ import { collectRawWorkspacePackages } from 'limina/internal/core/workspace/acti
 import {
   collectValidatedWorkspaceContext,
   collectWorkspaceInputSnapshot,
+  type WorkspaceDescriptorCandidate,
 } from 'limina/internal/core/workspace/validated-context';
 import { resolveStableDescriptors } from 'limina/internal/core/workspace/validated/descriptors/stability';
-import { excludeTsconfigDescriptors } from 'limina/internal/core/workspace/validated/exclusions';
-import { collectOutputDeclarations } from 'limina/internal/core/workspace/validated/outputs/collection';
+import { collectPackageOutputDeclarations } from 'limina/internal/core/workspace/validated/outputs/collection';
 import { MigrationInputError } from './declarations';
 
 function isReadableIoFailure(error: Error): boolean {
@@ -42,40 +42,44 @@ function assertRecoverableOutputFailure(error: unknown): void {
     throw error;
 }
 
+function configOwners(
+  candidates: readonly WorkspaceDescriptorCandidate[],
+): Map<string, string> {
+  return new Map(
+    candidates
+      .filter((candidate) => candidate.kind === 'tsconfig')
+      .map((candidate) => [candidate.path, candidate.ownerDirectory] as const),
+  );
+}
+
 export async function discover(
   config: ResolvedLiminaInputs,
-): Promise<string[]> {
+): Promise<Map<string, string>> {
   const rawPackages = await collectRawWorkspacePackages(config);
   try {
-    return [
-      ...(await collectValidatedWorkspaceContext({ config, rawPackages }))
-        .sourceConfigPaths,
-    ];
+    const workspace = await collectValidatedWorkspaceContext({
+      config,
+      rawPackages,
+    });
+    return configOwners(workspace.descriptorCandidates);
   } catch (error) {
     assertRecoverableOutputFailure(error);
     const snapshot = await collectWorkspaceInputSnapshot({
       config,
       rawPackages,
     });
-    const declarations = await collectOutputDeclarations({
+    const declarations = await collectPackageOutputDeclarations({
       config,
       activatedPackageRoots: snapshot.activatedPackageRoots,
-      universe: [],
     });
-    return resolveStableDescriptors({
+    const stable = await resolveStableDescriptors({
+      activatedPackageRoots: snapshot.activatedPackageRoots,
+      boundaries: snapshot.islands.boundaries,
       config,
-      explicitOutputs: new Map(),
       packageOutputs: declarations.packageOutputs,
-      packageBoundaries: snapshot.islands.boundaries.filter(
-        (boundary) => boundary.kind === 'package-scope',
-      ),
-      universe: excludeTsconfigDescriptors({
-        config,
-        candidates: snapshot.islands.universe,
-      }),
-    })
-      .candidates.filter((candidate) => candidate.kind === 'tsconfig')
-      .map((candidate) => candidate.path)
-      .sort((left, right) => Number(left > right) - Number(left < right));
+      packageOutputsOnly: true,
+      universe: snapshot.islands.universe,
+    });
+    return configOwners(stable.candidates);
   }
 }

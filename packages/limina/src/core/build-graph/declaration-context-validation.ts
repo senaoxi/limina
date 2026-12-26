@@ -1,6 +1,7 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
 import { normalizeAbsolutePath } from '#utils/path';
 import { PathBindingReplay } from '#utils/path-binding';
+import { requestSignal } from '#utils/request-signal';
 import { isPlainRecord } from '#utils/values';
 import { workflowMode } from '#utils/workflow-mode';
 import { setImmediate } from 'node:timers/promises';
@@ -18,6 +19,7 @@ import { EpochInputReplay, EpochInputs } from '../analysis-cache/epoch-inputs';
 import { hasEquivalentOutputExecutionInputs } from '../analysis-cache/execution-inputs';
 import { retainGeneratedExecutionInputs } from '../analysis-cache/generated-execution-inputs';
 import { analysisHash } from '../analysis-cache/identity';
+import { retainModuleProjection } from '../analysis-cache/module-projection-records';
 import { DirectoryChildrenReplay } from '../analysis-cache/negative-probe';
 import {
   type DeclarationCandidateInput,
@@ -39,6 +41,7 @@ import {
   prepareVueGeneratedExecutionInputsJob,
   runVueCandidateJobsConcurrently,
   type VueCandidateProcessJob,
+  VueMemberBindingReplay,
 } from '../vue-semantic/declaration-candidate';
 import { validateConsumerDeclarationRequests } from './declaration-consumer-requests';
 import {
@@ -206,6 +209,7 @@ export async function validateDeclarationContexts(
             ? undefined
             : new EpochInputReplay();
         for (const project of projects.values()) {
+          requestSignal()?.throwIfAborted();
           try {
             const packageFiles = declarationPackageFiles({
               ...project,
@@ -270,6 +274,22 @@ export async function validateDeclarationContexts(
                     replay: handoffReplay!,
                   });
             if (reusedProof !== undefined) {
+              const restored = reusedProof.restored;
+              const analysis = input.moduleProjectionCache?.analysis;
+              if (restored && analysis) {
+                if (restored.projection)
+                  retainModuleProjection(
+                    analysis.moduleProjections,
+                    analysis.previous,
+                    project.generatedConfig,
+                    restored.projection,
+                  );
+                if (restored.candidate)
+                  analysis.declarationCandidates.retain(
+                    project.generatedConfig,
+                    restored.candidate,
+                  );
+              }
               reusedProof.vueExecutionInputs?.publish();
               reusedProof.reads?.publish();
               reusedProof.moduleProjection?.reads.publish();
@@ -308,7 +328,10 @@ export async function validateDeclarationContexts(
                 });
               }
               input.captureProofs?.set(project.generatedConfig, reusedProof);
-              if (workflowMode() === 'active') await setImmediate();
+              if (workflowMode() === 'active') {
+                await setImmediate();
+                requestSignal()?.throwIfAborted();
+              }
               continue;
             }
             const replaySources =
@@ -480,10 +503,13 @@ export async function validateDeclarationContexts(
             slots.push({ kind: 'error', error });
             break;
           }
-          if (workflowMode() === 'active') await setImmediate();
+          if (workflowMode() !== 'active') continue;
+          await setImmediate();
+          requestSignal()?.throwIfAborted();
         }
         if (vueJobs.length === 0) return;
         const workerResults = await runVueCandidateJobsConcurrently(vueJobs);
+        const members = new VueMemberBindingReplay();
         for (const slot of slots) {
           if (slot.kind === 'error') throw slot.error;
           if (slot.kind === 'ready') {
@@ -501,7 +527,7 @@ export async function validateDeclarationContexts(
           const workerOutcome = workerResults[slot.jobIndex]!;
           if (slot.kind === 'vue-plugin') {
             if (workerOutcome.kind === 'error') throw workerOutcome.error;
-            slot.job.finalize(workerOutcome.value);
+            slot.job.finalize(workerOutcome.value, members);
             if (slot.signature !== undefined) {
               input.captureProofs?.set(slot.project.generatedConfig, {
                 signature: slot.signature,
@@ -522,7 +548,7 @@ export async function validateDeclarationContexts(
           try {
             if (workerOutcome.kind === 'error') throw workerOutcome.error;
             const receipt = slot.reads.collect(() =>
-              slot.finish(slot.job.finalize(workerOutcome.value)),
+              slot.finish(slot.job.finalize(workerOutcome.value, members)),
             );
             if (slot.signature !== undefined) {
               input.captureProofs?.set(slot.project.generatedConfig, {
@@ -908,6 +934,14 @@ function prepareProjectValidation(
       job: prepareVueDeclarationCandidateJob(
         candidate,
         project.executionInputs,
+        input.moduleProjectionCache?.files === input.files &&
+          closure.every(
+            (member) =>
+              member.executionIdentity &&
+              !hasVueCandidatePlugins(member.executionIdentity),
+          )
+          ? input.moduleProjectionCache
+          : undefined,
       ),
       finish,
     };
@@ -1236,7 +1270,17 @@ function declarationTargetSignature(options: {
       member.sourceConfig,
       selectedRoots.get(member.sourceConfig) ?? [],
     ]),
-    evidence: evidence.filter((item) => closureSources.has(item.sourceConfig)),
+    // Restored and live file identities can enumerate physical fields in
+    // different orders. Keep declaration and request order in the proof.
+    evidence: evidence
+      .filter((item) => closureSources.has(item.sourceConfig))
+      .map((item) => ({
+        ...item,
+        declarations: item.declarations.map((declaration) => ({
+          ...declaration,
+          file: nativeFingerprint(declaration.file),
+        })),
+      })),
     moduleSources:
       moduleSources.length === 0
         ? null

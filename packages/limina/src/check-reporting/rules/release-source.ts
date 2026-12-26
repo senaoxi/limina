@@ -51,6 +51,11 @@ export const releaseSourceIssueRules: readonly LiminaCheckIssueRuleDefinition[] 
       task: 'source:check',
     }),
     defineIssueRule({
+      code: C.sourceDependencyDenied,
+      description: 'A source rule denied an imported dependency or module.',
+      task: 'source:check',
+    }),
+    defineIssueRule({
       code: C.sourceImportAuthorityInvalid,
       description: 'Source import authority configuration is invalid.',
       task: 'source:check',
@@ -78,6 +83,12 @@ export const releaseSourceIssueRules: readonly LiminaCheckIssueRuleDefinition[] 
       task: 'source:check',
     }),
     defineIssueRule({
+      code: C.sourcePackageSubpathNotExported,
+      description:
+        'A cross-package import names a private workspace package subpath.',
+      task: 'source:check',
+    }),
+    defineIssueRule({
       code: C.sourcePackageImportUnauthorized,
       description:
         'A source import is not authorized by the nearest package owner.',
@@ -91,6 +102,11 @@ export const releaseSourceIssueRules: readonly LiminaCheckIssueRuleDefinition[] 
     defineIssueRule({
       code: C.sourceResourceModuleNotFound,
       description: 'A resource import does not resolve to a physical file.',
+      task: 'source:check',
+    }),
+    defineIssueRule({
+      code: C.sourceRuleInvalid,
+      description: 'Source rule configuration is invalid.',
       task: 'source:check',
     }),
     defineIssueRule({

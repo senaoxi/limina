@@ -1,23 +1,41 @@
 import { Buffer } from 'node:buffer';
 import { execFile } from 'node:child_process';
 import { readdir, readFile, rename } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
 import { promisify, stripVTControlCharacters } from 'node:util';
-import { expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it } from 'vitest';
 import { readSourceIssueSnapshot } from '../check-reporting/snapshot';
+import {
+  type BundledTestRunner,
+  createBundledLiminaCli,
+} from './helpers/bundled-runner';
 import { createSinglePackageFixture } from './helpers/single-package';
 
 const execFileAsync = promisify(execFile);
-const cliPath = fileURLToPath(new URL('../../bin/limina.js', import.meta.url));
+const cliState: {
+  bundled?: BundledTestRunner & { readonly cliPath: string };
+} = {};
+
+beforeAll(async () => {
+  cliState.bundled = await createBundledLiminaCli('single-package-cli');
+});
+
+afterAll(() => {
+  cliState.bundled?.cleanup();
+  cliState.bundled = undefined;
+});
 
 async function runCli(cwd: string, arguments_: string[]) {
   try {
     return {
       status: 0,
-      ...(await execFileAsync(process.execPath, [cliPath, ...arguments_], {
-        cwd,
-        env: { ...process.env, CI: 'true' },
-      })),
+      ...(await execFileAsync(
+        process.execPath,
+        [cliState.bundled!.cliPath, ...arguments_],
+        {
+          cwd,
+          env: { ...process.env, CI: 'true' },
+        },
+      )),
     };
   } catch (error) {
     const result = error as { code: number; stdout: string; stderr: string };

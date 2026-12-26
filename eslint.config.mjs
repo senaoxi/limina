@@ -74,6 +74,7 @@ export default defineConfig([
   {
     files: [
       'scripts/**/*.ts',
+      'packages/ecosystem-ci/src/**/*.ts',
       'packages/gates/src/{release,commit,privacy,ci}/**/*.{ts,mjs}',
     ],
     rules: {

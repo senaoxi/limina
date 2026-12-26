@@ -14,7 +14,6 @@ import {
   findGeneratedGraphProblemLineValue,
   getGeneratedGraphProblemTitle,
 } from './problem-parsing';
-
 export function stringifyJson(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
 }
@@ -41,7 +40,9 @@ const sourcePackageScopeIssue: SpecializedIssueFactory = ({ config, lines }) =>
     code: LIMINA_CHECK_ISSUE_CODES.graphSourcePackageScopeMismatch,
     detailLines: lines,
     filePath: findGeneratedGraphProblemLineValue(lines, ['config']),
-    fix: 'Give the root a source leaf in its own active package scope and narrow the original leaf to its own roots.',
+    fix: findGeneratedGraphProblemLineValue(lines, ['output directory'])
+      ? 'Narrow files or include to exclude outputs, or move the source file outside the output directory.'
+      : 'Give the root a source leaf in its own active package scope and narrow the original leaf to its own roots.',
     reason: findGeneratedGraphProblemLineValue(lines, ['reason']),
     rootDir: config.rootDir,
     task: 'graph:prepare',
@@ -54,12 +55,48 @@ const SPECIALIZED_ISSUE_FACTORIES: ReadonlyMap<
   SpecializedIssueFactory
 > = new Map([
   [
+    'Duplicate implementation owner',
+    ({ config, lines }) =>
+      createTaskFailureIssue({
+        code: LIMINA_CHECK_ISSUE_CODES.graphDuplicateSourceOwner,
+        detailLines: lines,
+        filePath: findGeneratedGraphProblemLineValue(lines, ['file']),
+        fix: 'Narrow files or include so only one Source Config directly owns this implementation.',
+        reason:
+          'An implementation can be a direct input of only one Source Config.',
+        rootDir: config.rootDir,
+        task: 'graph:prepare',
+        title: getGeneratedGraphProblemTitle(lines),
+        verifyCommands: ['limina graph prepare'],
+      }),
+  ],
+  [
     'Source project crosses its nearest package.json scope',
     sourcePackageScopeIssue,
   ],
   [
     'Source project owns files outside activated workspace package regions',
     sourcePackageScopeIssue,
+  ],
+  [
+    'Source project owns a file inside an output directory',
+    sourcePackageScopeIssue,
+  ],
+  [
+    'Circular solution references',
+    ({ config, lines }) =>
+      createTaskFailureIssue({
+        code: LIMINA_CHECK_ISSUE_CODES.graphReferenceCycle,
+        title: 'Circular solution references',
+        task: 'graph:check',
+        rootDir: config.rootDir,
+        detailLines: lines,
+        filePath: findGeneratedGraphProblemLineValue(lines, ['config']),
+        reason:
+          'TypeScript solution tsconfig references must be acyclic (including self-references).',
+        fix: 'Remove the cyclic reference from the solution tsconfig.json.',
+        verifyCommands: ['limina graph check'],
+      }),
   ],
   [
     'Generated project reference cycle',

@@ -1,3 +1,4 @@
+import { analysisHash } from '#utils/analysis-hash';
 import {
   observeAnalysisRead,
   readAnalysisInput,
@@ -9,6 +10,30 @@ import { randomUUID } from 'node:crypto';
 import path from 'pathe';
 import type ts from 'typescript';
 
+// Positive and negative overlay probes are distinct from their physical
+// fallbacks. Retain only queried membership and consumed bytes.
+export class VirtualResolutionInputs {
+  readonly directories: Map<string, boolean> = new Map();
+  readonly files: Map<string, boolean> = new Map();
+  readonly contents: Map<string, string> = new Map();
+}
+
+export function areVirtualResolutionInputsCurrent(
+  prior: VirtualResolutionInputs,
+  files: ReadonlyMap<string, string>,
+): boolean {
+  for (const [file, exists] of prior.files)
+    if (files.has(file) !== exists) return false;
+  for (const [file, digest] of prior.contents) {
+    const text = files.get(file);
+    if (text === undefined || analysisHash(text) !== digest) return false;
+  }
+  const directories = stagedDirectories(files, []);
+  for (const [directory, exists] of prior.directories)
+    if (directories.has(directory) !== exists) return false;
+  return true;
+}
+
 /**
 Staged files and compiler-planned outputs expose their directory ancestry.
 Planned outputs supply no file content, membership, or write authority.
@@ -17,7 +42,7 @@ export function withVirtualResolutionFiles<T extends ts.ModuleResolutionHost>(
   host: T,
   files: ReadonlyMap<string, string> | undefined,
   plannedOutputs: readonly string[] = [],
-  options?: { observeStaged: true },
+  options?: { observeStaged?: true; overlay?: VirtualResolutionInputs },
 ): T {
   if (!files?.size && plannedOutputs.length === 0) return host;
   const exists = host.fileExists.bind(host);
@@ -43,7 +68,9 @@ export function withVirtualResolutionFiles<T extends ts.ModuleResolutionHost>(
       }),
     fileExists: (file) => {
       const stagedPath = normalizeAbsolutePath(file);
-      if (files?.has(stagedPath) !== true) return exists(file);
+      const isPresent = files?.has(stagedPath);
+      options?.overlay?.files.set(stagedPath, isPresent === true);
+      if (!files || !isPresent) return exists(file);
       observeOverlayFile(stagedScope, stagedPath, 'exists', true, () =>
         files.has(stagedPath),
       );
@@ -52,15 +79,22 @@ export function withVirtualResolutionFiles<T extends ts.ModuleResolutionHost>(
     readFile: (file) => {
       const stagedPath = normalizeAbsolutePath(file);
       const value = files?.get(stagedPath);
-      if (value === undefined) return read(file);
+      if (value === undefined) {
+        options?.overlay?.files.set(stagedPath, false);
+        return read(file);
+      }
+      options?.overlay?.contents.set(stagedPath, analysisHash(value));
       observeOverlayFile(stagedScope, stagedPath, 'read', value, () =>
         files?.get(stagedPath),
       );
       return value;
     },
-    directoryExists: (directory) =>
-      directories.has(normalizeAbsolutePath(directory)) ||
-      directoryExists?.(directory) === true,
+    directoryExists: (directory) => {
+      const name = normalizeAbsolutePath(directory);
+      const isPresent = directories.has(name);
+      options?.overlay?.directories.set(name, isPresent);
+      return isPresent || directoryExists?.(directory) === true;
+    },
   };
 }
 

@@ -1,6 +1,11 @@
 export {
+  collectDirectMembers,
+  type DirectProjectMembers,
+} from './direct-members';
+export {
   prepareGeneratedTsconfigGraph,
   prepareProducerBuildPlan,
+  prepareSourceGovernanceGraph,
 } from './prepare';
 export {
   collectGeneratedSourceConfigPaths,
@@ -8,6 +13,7 @@ export {
 } from './result';
 export { hasGovernedSources } from './types';
 export type {
+  AnalyzedTsconfigGraph,
   FrameworkCapabilityDescriptor,
   GeneratedBuildModule,
   GeneratedBuildModuleKind,
@@ -21,4 +27,6 @@ export type {
   PreparedTsconfigGraph,
   ProducerBuildPlan,
   SourceBuildProjection,
+  SourceCheckGraph,
+  SourceGovernanceGraph,
 } from './types';

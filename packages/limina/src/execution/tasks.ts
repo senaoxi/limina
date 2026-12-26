@@ -110,9 +110,15 @@ export interface ExecutionTaskRunContext {
   progress?: TaskProgressReporter;
 }
 
+export interface ExecutionTaskFlowGroup {
+  id: string;
+  label: string;
+}
+
 export interface ExecutionTask extends ExecutionTaskIdentity {
   after?: readonly TaskId[];
   failPolicy: 'continue' | 'stop-pipeline';
+  flowGroup?: ExecutionTaskFlowGroup;
   invalidatesPreflight?: boolean;
   order: number;
   requiresSuccessOf?: readonly TaskId[];

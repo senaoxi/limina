@@ -158,7 +158,14 @@ function createGovernedSvelteSemanticProject(options: {
   });
 }
 
-type GovernedConfigInputs = Pick<SourceProject, 'configClosure' | 'options'>;
+type GovernedConfigInputs = Pick<SourceProject, 'configClosure' | 'options'> & {
+  // Keep the current generation's source references beside its parsed
+  // options. A deserialized unit without this evidence must use its provider.
+  readonly direct?: Pick<
+    FrozenSemanticProject['project'],
+    'analysisGeneration' | 'references'
+  >;
+};
 const configInputs = new WeakMap<GovernedSourceUnit, GovernedConfigInputs>();
 
 export function governedSourceConfig(
@@ -168,6 +175,19 @@ export function governedSourceConfig(
   if (inputs === undefined)
     throw new Error(`Missing resolved Source Config for ${unit.configPath}`);
   return inputs;
+}
+
+export function peekGovernedSourceConfig(
+  unit: GovernedSourceUnit,
+): GovernedConfigInputs | undefined {
+  return configInputs.get(unit);
+}
+
+export function registerGovernedSourceConfig(
+  unit: GovernedSourceUnit,
+  inputs: GovernedConfigInputs,
+): void {
+  configInputs.set(unit, inputs);
 }
 
 export function publishGovernedSourceConfig(
@@ -233,7 +253,17 @@ export function createGovernedSourceUnit(options: {
     semanticAuthority: { ...options.project.semanticAuthority },
     svelteSemanticProject,
   };
-  const { configClosure, options: compilerOptions } = options.frozen.project;
-  configInputs.set(unit, { configClosure, options: compilerOptions });
+  const {
+    configClosure,
+    options: compilerOptions,
+    analysisGeneration,
+    references,
+    virtualFiles,
+  } = options.frozen.project;
+  configInputs.set(unit, {
+    configClosure,
+    options: compilerOptions,
+    direct: virtualFiles?.size ? undefined : { analysisGeneration, references },
+  });
   return unit;
 }

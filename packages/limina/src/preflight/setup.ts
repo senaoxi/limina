@@ -1,4 +1,5 @@
 import { type AnalysisProviderSet, createAnalysisProviders } from '#core';
+import { requestSignal } from '#utils/request-signal';
 import {
   type AnalysisMetricsRecorder,
   type AnalysisRun,
@@ -28,7 +29,7 @@ export function resolveSignal(
   options: LiminaPreflightManagerOptions,
 ): AbortSignal {
   return options.signal === undefined
-    ? new AbortController().signal
+    ? (requestSignal() ?? new AbortController().signal)
     : options.signal;
 }
 
@@ -56,6 +57,7 @@ export function resolveProviders(options: {
         {
           analysisCache: options.analysisCache,
           subscriptionPlan: options.managerOptions.subscriptionPlan,
+          workspace: { selection: options.managerOptions.workspaceSelection },
         },
       )
     : options.managerOptions.providers;
@@ -75,8 +77,10 @@ export function createAnalysisCache(
     ? new AnalysisCacheController(options.config, namespace, {
         blockReadFilter: options.cacheBlockReadFilter,
         metrics: options.metrics,
-        canPublish: options.analysisCache !== 'read-only',
+        publication:
+          options.analysisCache === true ? 'direct' : options.analysisCache,
         force: options.forceAnalysisCache,
+        sourceQueries: options.sourceQueries,
       })
     : undefined;
 }

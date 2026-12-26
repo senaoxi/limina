@@ -3,35 +3,13 @@ import { FALLBACK_CONTRACT_TEST, FAULT_FIXTURE_TEST } from './shared';
 import type { PartialDetectorCoverageRegistry } from './types';
 
 export const PROOF_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
-  [LIMINA_CHECK_ISSUE_CODES.proofAllowlistInvalid]: {
+  [LIMINA_CHECK_ISSUE_CODES.proofAncestorEntryMissing]: {
     kind: 'fixture',
-    producers: [
-      'packages/limina/src/proof/allowlist.ts#collectConfiguredAllowlistEntries',
-      'packages/limina/src/proof/allowlist.ts#addAllowlistFindings',
-    ],
+    producers: ['packages/limina/src/proof/plan.ts#missingAncestor'],
     task: 'proof:check',
     tests: [
-      'packages/limina/fixtures/detectors/proof/allowlist-file-empty/case.mts',
+      'packages/limina/fixtures/detectors/proof/ancestor-entry-missing/case.mts',
       'packages/limina/integration/tests/detector-fixtures.spec.ts',
-      'packages/limina/src/__tests__/proof-findings.spec.ts',
-      'packages/limina/src/__tests__/proof.spec.ts',
-    ],
-  },
-  [LIMINA_CHECK_ISSUE_CODES.proofCheckerCoverageInvalid]: {
-    kind: 'fixture',
-    producers: [
-      'packages/limina/src/proof/run-state.ts#createProofCheckerRouteFinding',
-      'packages/limina/src/proof/runner.ts#collectCheckerCoverageTargets',
-      'packages/limina/src/proof/runner.ts#addDtsConfigFindings',
-      'packages/limina/src/proof/runner.ts#addBuildGraphConfigFindings',
-      'packages/limina/src/proof/runner.ts#addSourceReferenceRoleFindings',
-    ],
-    task: 'proof:check',
-    tests: [
-      'packages/limina/fixtures/detectors/proof/checker-source-references/case.mts',
-      'packages/limina/integration/tests/detector-fixtures.spec.ts',
-      'packages/limina/src/__tests__/proof-findings.spec.ts',
-      'packages/limina/src/__tests__/proof.spec.ts',
     ],
   },
   [LIMINA_CHECK_ISSUE_CODES.proofCheckFailed]: {
@@ -48,64 +26,9 @@ export const PROOF_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
       FAULT_FIXTURE_TEST,
     ],
   },
-  [LIMINA_CHECK_ISSUE_CODES.proofDefaultTsconfigInvalid]: {
-    kind: 'fixture',
-    producers: [
-      'packages/limina/src/proof/runner.ts#addDefaultTsconfigShapeFindings',
-      'packages/limina/src/proof/runner.ts#addDefaultTsconfigEnvironmentFindings',
-    ],
-    task: 'proof:check',
-    tests: [
-      'packages/limina/fixtures/detectors/proof/default-tsconfig-missing/case.mts',
-      'packages/limina/integration/tests/detector-fixtures.spec.ts',
-      'packages/limina/src/__tests__/proof-findings.spec.ts',
-      'packages/limina/src/__tests__/proof.spec.ts',
-    ],
-  },
-  [LIMINA_CHECK_ISSUE_CODES.proofDuplicateGraphCoverage]: {
-    kind: 'fixture',
-    producers: [
-      'packages/limina/src/proof/runner.ts#addDuplicateGraphCoverageFindings',
-    ],
-    task: 'proof:check',
-    tests: [
-      'packages/limina/fixtures/detectors/proof/duplicate-graph-json/case.mts',
-      'packages/limina/integration/tests/detector-fixtures.spec.ts',
-      'packages/limina/src/__tests__/proof-findings.spec.ts',
-      'packages/limina/src/__tests__/proof.spec.ts',
-    ],
-  },
-  [LIMINA_CHECK_ISSUE_CODES.proofDuplicateSourceOwner]: {
-    kind: 'fixture',
-    producers: [
-      'packages/limina/src/proof/runner.ts#addDuplicateTypecheckOwnershipFindings',
-    ],
-    task: 'proof:check',
-    tests: [
-      'packages/limina/fixtures/detectors/proof/duplicate-source-owner/case.mts',
-      'packages/limina/integration/tests/detector-fixtures.spec.ts',
-      'packages/limina/src/__tests__/proof-findings.spec.ts',
-      'packages/limina/src/__tests__/proof.spec.ts',
-    ],
-  },
-  [LIMINA_CHECK_ISSUE_CODES.proofSourceBoundaryMismatch]: {
-    kind: 'fixture',
-    producers: [
-      'packages/limina/src/proof/runner.ts#addSourceBoundaryMismatchFindings',
-    ],
-    task: 'proof:check',
-    tests: [
-      'packages/limina/fixtures/detectors/proof/source-boundary-mismatch/case.mts',
-      'packages/limina/integration/tests/detector-fixtures.spec.ts',
-      'packages/limina/src/__tests__/proof-findings.spec.ts',
-      'packages/limina/src/__tests__/proof.spec.ts',
-    ],
-  },
   [LIMINA_CHECK_ISSUE_CODES.proofUncoveredSourceFile]: {
     kind: 'fixture',
-    producers: [
-      'packages/limina/src/proof/runner.ts#addUncoveredSourceFindings',
-    ],
+    producers: ['packages/limina/src/proof/plan.ts#missingCoverage'],
     task: 'proof:check',
     tests: [
       'packages/limina/fixtures/detectors/proof/coverage-missing/case.mts',

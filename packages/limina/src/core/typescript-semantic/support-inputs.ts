@@ -145,8 +145,7 @@ function moduleLiterals(
     includeCommentImports: canExpandJsDocumentImports(file.fileName),
   }).filter(
     (record) =>
-      isModuleImportRecord(record) &&
-      requestEligibility(file, record, options.tsModule).expansion,
+      isModuleImportRecord(record) && record.kind !== 'require-resolve',
   );
   if (records.length === 0) return [];
   const literals = findImportRecordLiterals({
@@ -156,7 +155,11 @@ function moduleLiterals(
   });
   return records.flatMap((record) => {
     const literal = literals.get(record);
-    return literal == null ? [] : [literal];
+    if (literal == null) return [];
+    return requestEligibility(file, record, options.tsModule, { literal })
+      .expansion
+      ? [literal]
+      : [];
   });
 }
 function resolveModules(

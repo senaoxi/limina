@@ -1,10 +1,12 @@
 import type {
   BuiltinTaskName,
+  ExecutableBuiltinTaskName,
   LiminaCommand,
   ResolvedLiminaConfig,
 } from '#config/runner';
 import { planCapabilitySubscriptions } from '#core';
 import { shouldUseColor } from '#utils/reporting';
+import { requestSignal } from '#utils/request-signal';
 import { currentProfile } from '../application/analysis/observability';
 import { defaultTaskFailureCode } from '../check-reporting/codes';
 import {
@@ -20,11 +22,21 @@ import {
   createStandaloneInvocationCommand,
   renderGeneratedCommandVariants,
 } from '../check-reporting/standalone-invocation-command';
-import { runObservedTask } from '../execution/task-observers';
-import { formatErrorMessage } from '../logger';
+import {
+  createTaskProgressReporter,
+  type TaskProgressReporter,
+} from '../execution/progress';
+import { firstIssueDetail, runObservedTask } from '../execution/task-observers';
+import { formatErrorMessage, withDeferredCommandReports } from '../logger';
 import { LiminaPreflightManager } from '../preflight';
+import {
+  beginDaemonFinish,
+  currentDaemonSession,
+  markDaemonPublished,
+} from '../preflight/daemon-bridge';
 import { loadStandaloneContext } from './command-runtime';
 import { createCliFlow, runCheckWithCliFlowCleanup } from './flow';
+import { currentInvocation, finishCommand } from './invocation';
 import type { GlobalFlags, StandaloneIssueSession } from './types';
 
 interface StandaloneOptions {
@@ -33,10 +45,12 @@ interface StandaloneOptions {
   flow: ReturnType<typeof createCliFlow>;
   issues: LiminaCheckIssue[];
   preflight: LiminaPreflightManager;
+  progress?: TaskProgressReporter;
   report: { command: string; verbose?: boolean };
 }
 
 interface StandaloneCommand {
+  command?: string;
   domain:
     | 'build'
     | 'checker'
@@ -45,12 +59,14 @@ interface StandaloneCommand {
     | 'proof'
     | 'release'
     | 'source';
-  task: BuiltinTaskName;
+  subscriptionTasks?: readonly BuiltinTaskName[];
+  task: ExecutableBuiltinTaskName;
   title: string;
   flags: GlobalFlags & { verbose?: boolean };
   configCommand?: LiminaCommand;
   analysisCache?: boolean | 'read-only';
   validate?(): void;
+  publish?(session: StandaloneIssueSession): Promise<void>;
   run(
     config: ResolvedLiminaConfig,
     options: StandaloneOptions,
@@ -107,6 +123,8 @@ async function writeStandaloneFailureSession(
     ],
     rootDir: session.config.rootDir,
   });
+  const active = currentInvocation();
+  if (active) active.result.invocationId = invocation.invocationId;
   const queryLines = formatInvocationQueryLines(
     session,
     invocation.invocationId,
@@ -126,7 +144,10 @@ async function isExecuteStandaloneCommand(
   const isExecute = async () => {
     const { domain, task, title, flags, analysisCache } = options;
     const command =
-      domain === 'build' ? 'limina build' : `limina ${task.replace(':', ' ')}`;
+      options.command ??
+      (domain === 'build'
+        ? 'limina build'
+        : `limina ${task.replace(':', ' ')}`);
     flow.intro(command);
     options.validate?.();
     const { commandContext, config } = await loadStandaloneContext(
@@ -145,14 +166,20 @@ async function isExecuteStandaloneCommand(
     const preflight = new LiminaPreflightManager({
       config,
       ...(analysisCache && { analysisCache }),
+      ...(domain === 'source' && {
+        sourceQueries: 'standalone' as const,
+        sourceOnly: true,
+      }),
       ...(analysisCache !== false &&
         domain !== 'package' &&
         domain !== 'release' && {
-          subscriptionPlan: planCapabilitySubscriptions([task]),
+          subscriptionPlan: planCapabilitySubscriptions(
+            options.subscriptionTasks ?? [task],
+          ),
         }),
     });
     const issues: LiminaCheckIssue[] = [];
-    state.session = {
+    const session = {
       command,
       commandContext,
       config,
@@ -161,15 +188,43 @@ async function isExecuteStandaloneCommand(
       task,
       title,
     };
+    state.session = session;
     if (observer !== undefined) state.profileTaskStartedAt = performance.now();
-    return options.run(config, {
-      clearScreen: false,
-      deferSnapshot: true,
-      flow,
-      issues,
-      preflight,
-      report: { command, verbose: flags.verbose },
-    });
+    const detail =
+      flags.verbose === true &&
+      ['graph:check', 'source:check', 'proof:check'].includes(task)
+        ? flow.tree(task.replace(':', ' '))
+        : undefined;
+    detail?.start();
+    const isActionPassed = async () => {
+      const didPass = await options.run(config, {
+        clearScreen: false,
+        deferSnapshot: true,
+        flow,
+        issues,
+        preflight,
+        progress: createTaskProgressReporter(detail),
+        report: { command, verbose: flags.verbose },
+      });
+      requestSignal()?.throwIfAborted();
+      // Completed policy failures still have valid compiler observations.
+      // Exceptions, cancellation and incomplete analysis cannot publish them.
+      if (domain === 'source')
+        await preflight.getAnalysisCache()?.publishSourceQueries();
+      await beginDaemonFinish();
+      await options.publish?.(session);
+      return didPass;
+    };
+    let isPassed = false;
+    try {
+      isPassed = await (currentDaemonSession()?.completion
+        ? withDeferredCommandReports(isActionPassed)
+        : isActionPassed());
+      return isPassed;
+    } finally {
+      if (isPassed) detail?.pass();
+      else detail?.fail();
+    }
   };
   let runnerCompletedAt: number | undefined;
   try {
@@ -187,6 +242,7 @@ async function isExecuteStandaloneCommand(
             }
           },
           isPassed: Boolean,
+          failureDetail: () => firstIssueDetail(state.session?.issues),
         }));
     return state.commandPassed;
   } catch (error) {
@@ -223,7 +279,11 @@ export async function runStandaloneCommand(
         isExecuteStandaloneCommand(options, flow, state),
       );
     } finally {
-      if (!state.commandPassed && state.session !== undefined) {
+      if (
+        !state.commandPassed &&
+        state.session !== undefined &&
+        !requestSignal()?.aborted
+      ) {
         await writeStandaloneFailureSession(state.session, state.commandError);
       }
     }
@@ -237,5 +297,6 @@ export async function runStandaloneCommand(
       state.session.preflight.dispose();
     }
   }
-  if (!state.commandPassed) process.exitCode = 1;
+  finishCommand(state.commandPassed, state.session?.issues ?? []);
+  markDaemonPublished();
 }

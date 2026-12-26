@@ -3,15 +3,20 @@ export {
   SPINNER_INTERVAL_MS,
   formatElapsedTime,
   formatInteractiveLine,
+  formatLiveFooterLine,
   formatMessageWithElapsed,
   indentMessage,
   toTreeFlowStatus,
 } from './render/format';
 export {
+  formatClippedOmissionSummary,
   hasRunningSnapshotWork,
   renderCompactSnapshotLines,
+  renderSnapshotEntries,
   renderSnapshotLines,
   toWritableText,
+  type RenderedSnapshotLine,
+  type RenderedSnapshotParts,
 } from './render/snapshot';
 export {
   fitRenderedLinesToTerminal,
@@ -20,6 +25,8 @@ export {
   type FitRenderedLinesOptions,
 } from './render/terminal';
 export type {
+  FlowFooterPhase,
+  FlowLiveFooter,
   FlowOutputMessage,
   FlowRenderFlowLine,
   FlowRenderHistoryEntry,

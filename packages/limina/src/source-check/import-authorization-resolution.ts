@@ -1,8 +1,11 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { PackageOwner, WorkspacePackage } from '#core/workspace/actions';
-import { isPathInsideDirectory, normalizeAbsolutePath } from '#utils/path';
+import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
-import { isDependencyAuthorized } from '../core/packages/authority';
+import {
+  isDependencyAuthorized,
+  workspacePackageAncestors,
+} from '../core/packages/authority';
 import { findMatchingWorkspaceRootDependencyGrant } from './import-authority-grants';
 import type {
   PackageImportAuthorizationResolution,
@@ -17,28 +20,16 @@ export function getWorkspacePackageJsonPath(
   );
 }
 
-function collectIntermediateWorkspacePackages(options: {
+export function collectIntermediateWorkspacePackages(options: {
   config: ResolvedLiminaConfig;
   owner: PackageOwner;
   packages: WorkspacePackage[];
 }): WorkspacePackage[] {
-  const ownerDirectory = normalizeAbsolutePath(options.owner.directory);
-  const rootDirectory = normalizeAbsolutePath(options.config.rootDir);
-
-  return options.packages
-    .filter((workspacePackage) => {
-      const directory = normalizeAbsolutePath(workspacePackage.directory);
-      return (
-        directory !== ownerDirectory &&
-        directory !== rootDirectory &&
-        isPathInsideDirectory(ownerDirectory, directory)
-      );
-    })
-    .sort(
-      (left, right) =>
-        normalizeAbsolutePath(right.directory).length -
-        normalizeAbsolutePath(left.directory).length,
-    );
+  const root = normalizeAbsolutePath(options.config.rootDir);
+  return workspacePackageAncestors(
+    options.packages,
+    options.owner.directory,
+  ).filter((item) => normalizeAbsolutePath(item.directory) !== root);
 }
 
 export function findWorkspaceRootPackage(options: {

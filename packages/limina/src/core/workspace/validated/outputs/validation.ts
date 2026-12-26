@@ -23,7 +23,7 @@ interface OutputIdentitySet {
 }
 
 async function collectOutputIdentities(options: {
-  activatedPackageRoots: readonly string[];
+  canonicalPackages: string[];
   configRoot: string;
   outputRoot: string;
 }): Promise<OutputIdentitySet> {
@@ -34,9 +34,7 @@ async function collectOutputIdentities(options: {
     canonicalConfig: await canonicalProjectedPath(configRoot),
     canonicalNamespace: await canonicalProjectedPath(namespaceRoot),
     canonicalOutput: await canonicalProjectedPath(outputRoot),
-    canonicalPackages: await Promise.all(
-      options.activatedPackageRoots.map(canonicalProjectedPath),
-    ),
+    canonicalPackages: options.canonicalPackages,
     configRoot,
     namespaceRoot,
     outputRoot,
@@ -134,6 +132,7 @@ function firstProblem(problems: readonly (string | null)[]): string | null {
 
 async function getOutputRootProblem(options: {
   activatedPackageRoots: readonly string[];
+  canonicalPackages: string[];
   configRoot: string;
   outputRoot: string;
 }): Promise<string | null> {
@@ -149,14 +148,54 @@ async function getOutputRootProblem(options: {
   ]);
 }
 
-export async function validateOutputRoot(options: {
+export type OutputRootValidator = (
+  declaredAt: string,
+  outputRoot: string,
+) => Promise<LiminaCheckIssue | null>;
+
+// Share package projections only within one validation pass. A workspace
+// with M output declarations and N active packages otherwise resolves the
+// same N roots M times on each structural change. Always resolve each output.
+export function createOutputRootValidator(
+  config: ResolvedLiminaInputs,
+  activatedPackageRoots: readonly string[],
+): OutputRootValidator {
+  let packages: Promise<string[]> | undefined;
+  return async (declaredAt, outputRoot) => {
+    packages ??= Promise.all(activatedPackageRoots.map(canonicalProjectedPath));
+    return validateProjectedOutput({
+      activatedPackageRoots,
+      canonicalPackages: await packages,
+      config,
+      declaredAt,
+      outputRoot,
+    });
+  };
+}
+
+export function validateOutputRoot(options: {
   activatedPackageRoots: readonly string[];
+  config: ResolvedLiminaInputs;
+  declaredAt: string;
+  outputRoot: string;
+}): Promise<LiminaCheckIssue | null> {
+  const validate = createOutputRootValidator(
+    options.config,
+    options.activatedPackageRoots,
+  );
+  return validate(options.declaredAt, options.outputRoot);
+}
+
+async function validateProjectedOutput(options: {
+  activatedPackageRoots: readonly string[];
+  canonicalPackages: string[];
   config: ResolvedLiminaInputs;
   declaredAt: string;
   outputRoot: string;
 }): Promise<LiminaCheckIssue | null> {
   const reason = await getOutputRootProblem({
     activatedPackageRoots: options.activatedPackageRoots,
+    canonicalPackages: options.canonicalPackages,
     configRoot: options.config.rootDir,
     outputRoot: options.outputRoot,
   });

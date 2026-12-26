@@ -63,9 +63,12 @@ function getStartedTaskProblem(task: LiminaCheckRunTaskSummary): string | null {
 function isSyntheticTaskCarriesRunnerData(
   task: LiminaCheckRunTaskSummary,
 ): boolean {
-  const hasTiming = [task.startedAt, task.completedAt, task.durationMs].some(
-    (value) => value !== undefined,
-  );
+  const hasTiming = [
+    task.startedAt,
+    task.completedAt,
+    task.durationMs,
+    task.daemon,
+  ].some((value) => value !== undefined);
   return hasTiming || hasRunnerStatistics(task);
 }
 

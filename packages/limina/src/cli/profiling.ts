@@ -97,8 +97,11 @@ function getCommandLabel(
         ? `limina graph ${action}`
         : 'limina graph';
     }
-    case 'source': {
-      return action === 'check' ? 'limina source check' : 'limina source';
+    case 'source':
+    case 'proof': {
+      return action === 'check'
+        ? `limina ${command} check`
+        : `limina ${command}`;
     }
     default: {
       return undefined;
@@ -138,7 +141,7 @@ export function getCliProfileOptionsError(cli: LiminaCli): Error | undefined {
   return (profile === true || cli.options?.profileOutput !== undefined) &&
     getProfileCommand(cli) === undefined
     ? new Error(
-        'Profiling is available for check, graph check, graph prepare, graph export and source check.',
+        'Profiling is available for check, graph check, graph prepare, graph export, source check and proof check.',
       )
     : undefined;
 }

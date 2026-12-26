@@ -15,12 +15,7 @@ import {
   getProjectCheckerName,
 } from './finding-utilities';
 import type { GraphWorkspaceImportUnresolvedFinding } from './findings';
-import { getResolvedPackageName } from './import-resolution-utilities';
 import type { ExpectedReferenceCollectionContext } from './reference-types';
-import {
-  getDeniedDepRuleForPackage as getDeniedDependencyRuleForPackage,
-  type GraphRuleDependencyDeny,
-} from './rules';
 
 const consumptionMessages = {
   unresolved: {
@@ -101,22 +96,4 @@ export function isAddWorkspaceConsumptionProblem(options: {
     task: 'graph:check',
   } satisfies GraphWorkspaceImportUnresolvedFinding);
   return true;
-}
-
-export function getDeniedDependencyRuleForResolvedPackage(options: {
-  context: ExpectedReferenceCollectionContext;
-  project: ProjectInfo;
-  resolvedFilePath: string;
-}): GraphRuleDependencyDeny | null {
-  const packageName = getResolvedPackageName(
-    options.resolvedFilePath,
-    options.context.workspaceLookup,
-  );
-  return packageName
-    ? getDeniedDependencyRuleForPackage(
-        options.context.graphRules,
-        options.project.labels,
-        packageName,
-      )
-    : null;
 }

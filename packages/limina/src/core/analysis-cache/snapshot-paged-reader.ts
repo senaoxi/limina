@@ -19,12 +19,18 @@ import {
   currentEvidenceSpool,
   retainEvidenceReservation,
 } from './evidence-scope';
+import {
+  bindInvalidationPages,
+  indexInvalidationPage,
+  type InvalidationPage,
+} from './invalidation';
 import { PagedAnalysisRecords } from './paged-analysis-records';
+import { profileSnapshot } from './profile-decisions';
+import { hasValidLocalRecords, readVerifiedRecords } from './resident-block';
 import {
   freezeStoredAnalysisRecords,
   markStoredSnapshot,
   parseAnalysisSnapshotRoot,
-  parseStoredSnapshotRecords,
 } from './snapshot-schema';
 import {
   analysisBlockKey,
@@ -118,6 +124,7 @@ function hasValidPages(
   blocks: ReadonlyMap<PageKey, AnalysisBlockReference>,
   pages: PagedAnalysisRecords,
   summaries: Map<string, StoredSourceScopeSummary>,
+  indexes: InvalidationPage[] | undefined,
   startup?: SnapshotStartupRecords,
 ): boolean {
   const ledger = pages.readScope(null);
@@ -155,7 +162,7 @@ function hasValidPages(
     }
     startup?.collect(rows, mergedInputs);
 
-    let isValidated = hasValidSnapshotRecords(rows, rows);
+    let isValidated = hasValidLocalRecords(rows, block);
     if (!isValidated) {
       let hasOutsideLookup = false;
       const available = lookup((group, id) => {
@@ -176,7 +183,10 @@ function hasValidPages(
       isValidated = hasValidSnapshotRecords(rows, available);
       if (!isValidated && !hasOutsideLookup) return false;
     }
-    if (isValidated) continue;
+    if (isValidated) {
+      indexes?.push(indexInvalidationPage(rows, block));
+      continue;
+    }
     // A shard describes storage placement. Validate cross-shard joins after
     // all keys are known, without turning the stored model into one large table.
     outside.push(pageKey);
@@ -185,9 +195,12 @@ function hasValidPages(
   const all = lookup((group, id) =>
     readAnalysisRecord(pages.rows[group] as Record<string, Row>, id),
   );
-  return outside.every((pageKey) =>
-    hasValidSnapshotRecords(pages.readScope(pageKey), all),
-  );
+  return outside.every((pageKey) => {
+    const rows = pages.readScope(pageKey);
+    if (!hasValidSnapshotRecords(rows, all)) return false;
+    indexes?.push(indexInvalidationPage(rows, blocks.get(pageKey)!));
+    return true;
+  });
 }
 
 export function openStoredAnalysisSnapshot(
@@ -258,8 +271,12 @@ export function openStoredAnalysisSnapshot(
   const blocks = new Map(
     source.facts.map((block) => [analysisBlockKey(block), block]),
   );
-  const load = (key: PageKey): SnapshotRecordGroups =>
-    parseStoredSnapshotRecords(source.read(blocks.get(key)!));
+  const load = (key: PageKey): SnapshotRecordGroups => {
+    const block = blocks.get(key)!;
+    return source.withVerifiedBlock(block, (bytes) =>
+      readVerifiedRecords(block, bytes),
+    );
+  };
   const pages = new PagedAnalysisRecords(load, undefined, {
     maxLoadedScopes: MAX_STORED_LOADED_SCOPES,
     maxLoadedBytes: MAX_STORED_DECODED_BYTES,
@@ -275,11 +292,14 @@ export function openStoredAnalysisSnapshot(
   };
   const summaries = new Map<string, StoredSourceScopeSummary>();
   const startup = options?.captureStartup && new SnapshotStartupRecords();
+  const indexes: InvalidationPage[] | undefined = startup && [];
   let isOpen = false;
   try {
     if (
-      !withNativeFingerprintRecords(() =>
-        hasValidPages(blocks, pages, summaries, startup),
+      !profileSnapshot('snapshot.validate-pages', () =>
+        withNativeFingerprintRecords(() =>
+          hasValidPages(blocks, pages, summaries, indexes, startup),
+        ),
       )
     )
       return undefined;
@@ -287,6 +307,7 @@ export function openStoredAnalysisSnapshot(
     const snapshot = markStoredSnapshot(
       pages.snapshot(root, freezeStoredAnalysisRecords),
     );
+    if (indexes) bindInvalidationPages(snapshot, indexes);
     registerStoredSourceScopeSummaries(snapshot, summaries, readCapturedBytes);
     if (startup !== undefined)
       options?.captureStartup?.({

@@ -1,12 +1,7 @@
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { createBenchmarkChildEnvironment } from '../cli-benchmark';
-import {
-  casesFor,
-  leafEdit,
-  memoryStats,
-  runFixtureBenchmark,
-} from '../fixture-runner';
+import { memoryStats, runFixtureBenchmark } from '../fixture-runner';
 import { isInside } from '../walltime-harness';
 
 const ASTRO_PIPELINE = 'astro-pilot';
@@ -79,21 +74,12 @@ function createAstroChildEnvironment(): NodeJS.ProcessEnv {
   return sanitized;
 }
 
-const check = casesFor({
-  kind: 'check',
-  pipeline: ASTRO_PIPELINE,
-  edits: [leafEdit('examples/blog/src/consts.ts')],
-  snapshot: { allowWarnings: true, requireAnalysisCache: false },
-});
-
 await runFixtureBenchmark(process.env, {
-  checkout: 'astro',
+  project: 'astro',
   usage: 'astro -- [--suite check|all]',
-  suites: { all: check, check },
   invocation() {
     const environment = createAstroChildEnvironment();
     return {
-      basePath: environment[resolvePathKey(environment)],
       env: environment,
     };
   },

@@ -203,7 +203,7 @@ function main() {
   }
   check(
     Object.hasOwn(suites, values.suite) && values.out,
-    'Use --check-map or --suite pilot|admission|cache|phase1|graph-ownership|stable|all --out NEW_DIRECTORY',
+    'Use --check-map or --suite pilot|admission|cache|daemon|phase1|graph-ownership|stable|all --out NEW_DIRECTORY',
   );
   const out = path.resolve(values.out);
   mkdirSync(out); // refuse even an empty existing directory: never replace evidence

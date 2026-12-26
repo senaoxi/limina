@@ -4,7 +4,7 @@ import {
   readAnalysisFileDigest,
 } from '#utils/analysis-input';
 import { configFileStamp } from '#utils/config-file-stamp';
-import { digestFile } from '#utils/file-digest';
+import { digestCheckInput, digestFile } from '#utils/file-digest';
 import { normalizeAbsolutePath } from '#utils/path';
 import { typeScriptBomText } from '#utils/typescript-bom';
 import { createHash } from 'node:crypto';
@@ -17,8 +17,14 @@ import {
   pathBinding,
   PathBindingReplay,
 } from '../analysis-cache/directory-fingerprint';
-import { graphExecutionInputScope } from '../analysis-cache/execution-inputs';
+import { EpochInputReplay } from '../analysis-cache/epoch-inputs';
+import {
+  getRemoteGraphExecutionInputData,
+  graphExecutionInputScope,
+} from '../analysis-cache/execution-inputs';
 import type { AnalysisInputs } from '../analysis-cache/inputs';
+import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
+import { canProject } from '../analysis-cache/resident-projection';
 import { vueExecutionInputs } from '../analysis-cache/vue-execution-inputs';
 import { observeWork } from '../analysis-profile';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
@@ -26,7 +32,10 @@ import { reserveProgram } from '../typescript-semantic/program-budget';
 import { parseTypeScriptProjectConfig } from '../typescript-semantic/project-references';
 import { observeNativeReferenceMapping } from '../typescript-semantic/reference-redirect';
 import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
-import { observeVueProducerOutputMappings } from '../vue-semantic/declaration-candidate';
+import {
+  hasVueCandidatePlugins,
+  observeVueProducerOutputMappings,
+} from '../vue-semantic/declaration-candidate';
 import { copyGeneratedFiles } from './artifact-writer';
 import { governedSourceConfig } from './governed-sources';
 import type { PreparedTsconfigGraph, ProducerBuildPlan } from './types';
@@ -144,7 +153,11 @@ export function producerSemantics(graph: PreparedTsconfigGraph): string {
         generated,
         configContent:
           generated === undefined ? null : graph.generatedFiles.get(generated),
-        toolchain: unit.context.vueSemanticIdentity?.toolchain.paths,
+        toolchain:
+          unit.context.vueSemanticIdentity?.toolchain.paths ??
+          getRemoteGraphExecutionInputData(graph)?.vueBySourceConfig.get(
+            unit.configPath,
+          )?.toolchainPaths,
         outgoing: outgoing.get(unit.configPath) ?? [],
       };
     }),
@@ -202,7 +215,11 @@ function sourceConfigClosureIdentity(graph: PreparedTsconfigGraph): string {
 export function captureProducerBuildInputs(
   plan: ProducerBuildPlan,
   analysisInputs?: AnalysisInputs,
+  options?: { readonly retainInputDigests: boolean },
 ): ProducerBuildInputs {
+  const readDigest = options?.retainInputDigests
+    ? digestCheckInput
+    : digestFile;
   const inputs = new Map<string, string>();
   const stamps = new Map<string, string>();
   const recordObservedDigest = (
@@ -232,7 +249,7 @@ export function captureProducerBuildInputs(
       stamps.set(file, before!);
       return;
     }
-    const digest = digestFile(file).hash;
+    const digest = readDigest(file).hash;
     const stamp =
       before !== undefined && before === configFileStamp(file)
         ? before
@@ -247,17 +264,35 @@ export function captureProducerBuildInputs(
     .filter((unit) => isBuildCapablePreset(unit.primaryCheckerName))
     .toArray();
   const configs = new Set(producers.map((unit) => unit.configPath));
+  const remoteData = getRemoteGraphExecutionInputData(plan);
   const scope = graphExecutionInputScope(plan, configs, new Set<string>());
   const observed = new Set(scope.paths);
   for (const unit of producers) {
     const generated = plan.sourceToDts
       .get(unit.primaryCheckerName)
       ?.get(unit.configPath);
-    if (generated !== undefined && unit.primaryCheckerName === 'vue-tsc')
-      generatedVueExecutionInputs(plan, generated).appendPathsTo(observed);
+    if (generated !== undefined && unit.primaryCheckerName === 'vue-tsc') {
+      if (remoteData === undefined) {
+        generatedVueExecutionInputs(plan, generated).appendPathsTo(observed);
+      } else {
+        const vuePaths =
+          remoteData.byGeneratedConfig.get(generated)?.vuePaths ?? [];
+        for (const file of vuePaths) {
+          observed.add(file);
+        }
+      }
+    }
     if (unit.semanticAuthority.family !== 'vue') continue;
-    const vueInputs = vueExecutionInputs(unit.context.vueSemanticIdentity);
-    for (const file of vueInputs.paths) observed.add(file);
+    if (remoteData === undefined) {
+      const vueInputs = vueExecutionInputs(unit.context.vueSemanticIdentity);
+      for (const file of vueInputs.paths) observed.add(file);
+    } else {
+      const inputPaths =
+        remoteData.vueBySourceConfig.get(unit.configPath)?.inputPaths ?? [];
+      for (const file of inputPaths) {
+        observed.add(file);
+      }
+    }
   }
   const outputs = new Set(
     plan.declarationOutputs?.map((entry) => entry.outputFile),
@@ -297,19 +332,26 @@ export function captureProducerBuildInputs(
   for (const units of plan.governedSources.values())
     for (const unit of units.values()) {
       const { configClosure } = governedSourceConfig(unit);
+      const vueRemote = remoteData?.vueBySourceConfig.get(unit.configPath);
+      const svelteClosure =
+        unit.svelteSemanticProject?.configClosure ??
+        remoteData?.svelteConfigClosures.get(unit.configPath) ??
+        [];
+      const vueClosure =
+        unit.context.vueSemanticIdentity?.configClosure ??
+        vueRemote?.configClosure ??
+        [];
       const files = [
         unit.configPath,
         ...unit.ownedFileNames,
         ...Object.values(
-          unit.context.vueSemanticIdentity?.toolchain.paths ?? {},
+          unit.context.vueSemanticIdentity?.toolchain.paths ??
+            vueRemote?.toolchainPaths ??
+            {},
         ),
         ...configClosure.map((entry) => entry.filePath),
-        ...(unit.svelteSemanticProject?.configClosure?.map(
-          (entry) => entry.filePath,
-        ) ?? []),
-        ...(unit.context.vueSemanticIdentity?.configClosure.map(
-          (entry) => entry.filePath,
-        ) ?? []),
+        ...svelteClosure.map((entry) => entry.filePath),
+        ...vueClosure.map((entry) => entry.filePath),
       ];
       for (const file of files) captureInput(file);
     }
@@ -333,10 +375,11 @@ function assertInputs(inputs: ReadonlyMap<string, string>): void {
     );
 }
 
-export function observeProducerOutputMappings(
+export async function observeProducerOutputMappings(
   plan: ProducerBuildPlan,
   projectRootDirectory: string,
-): ProducerOutputMapping[] {
+  analysis?: NativeAnalysisCache,
+): Promise<ProducerOutputMapping[]> {
   const declarations: ProducerOutputMapping[] = [];
   for (const [checker, configs] of plan.sourceToDts) {
     if (configs.size === 0) continue;
@@ -366,20 +409,34 @@ export function observeProducerOutputMappings(
       .toArray();
     const mappings =
       checker === 'vue-tsc'
-        ? observeVueProducerOutputMappings({
-            checker,
-            sourceConfig: configs.keys().toArray()[0]!,
-            generatedConfig: probe,
-            executionRoot: projectRootDirectory,
-            parsed,
-            files,
-            coverage: plan.sourceConfigCoverage!,
-            configs: files
-              .keys()
-              .filter((file) => file.endsWith('.json'))
-              .toArray(),
-            referenceInputs: sourceInputs,
-          })
+        ? await observeVueProducerOutputMappings(
+            {
+              checker,
+              sourceConfig: configs.keys().toArray()[0]!,
+              generatedConfig: probe,
+              executionRoot: projectRootDirectory,
+              parsed,
+              files,
+              coverage: plan.sourceConfigCoverage!,
+              configs: files
+                .keys()
+                .filter((file) => file.endsWith('.json'))
+                .toArray(),
+              referenceInputs: sourceInputs,
+            },
+            canProject(analysis) &&
+              configs.keys().every((source) => {
+                const identity = units.get(source)?.context.vueSemanticIdentity;
+                return (
+                  identity !== undefined && !hasVueCandidatePlugins(identity)
+                );
+              })
+              ? {
+                  analysis,
+                  replay: new EpochInputReplay({ strictConfigContents: true }),
+                }
+              : undefined,
+          )
         : (() => {
             const host = withVirtualResolutionFiles(
               ts.createCompilerHost(parsed.options),
@@ -455,17 +512,29 @@ export function observeProducerOutputMappings(
   return declarations;
 }
 
-export function issueProducerBuildReceipt(
+function assertProducerPlan(
   plan: ProducerBuildPlan,
   baseline: ProducerBuildInputs,
-  projectRootDirectory: string,
-): ProducerBuildReceipt {
-  assertInputs(baseline.inputs);
+): void {
   if (producerSemantics(plan) !== baseline.semantics)
     throw new Error('Producer compilation semantics changed during build.');
   if (sourceConfigClosureIdentity(plan) !== baseline.sourceConfigClosures)
     throw new Error('Producer Source Config closure changed during build.');
-  const mappings = observeProducerOutputMappings(plan, projectRootDirectory);
+}
+
+export async function issueProducerBuildReceipt(
+  plan: ProducerBuildPlan,
+  baseline: ProducerBuildInputs,
+  projectRootDirectory: string,
+): Promise<ProducerBuildReceipt> {
+  assertInputs(baseline.inputs);
+  assertProducerPlan(plan, baseline);
+  const mappings = await observeProducerOutputMappings(
+    plan,
+    projectRootDirectory,
+  );
+  // The isolated compiler may yield to a task that replaces the live plan.
+  assertProducerPlan(plan, baseline);
   if (JSON.stringify(mappings) !== JSON.stringify(plan.declarationOutputs))
     throw new Error(
       'Producer declaration output mapping changed during build.',

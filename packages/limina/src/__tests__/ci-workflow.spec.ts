@@ -56,7 +56,7 @@ describe('Limina CI product validation entry points', () => {
       expect(quality).toContain(`pnpm run ${command}`);
     const config = await loadConfig({
       configLoader: 'tsx',
-      configPath: path.join(root, 'limina.config.mts'),
+      configPath: path.join(root, 'limina.config.ts'),
       cwd: root,
     });
     expect(quality).not.toContain('pnpm run typecheck');
@@ -65,10 +65,10 @@ describe('Limina CI product validation entry points', () => {
         .tasks.filter((task) => task.kind === 'task')
         .map((task) => task.issueTask),
     ).toEqual([
-      'checker:build',
       'graph:check',
       'source:check',
       'proof:check',
+      'checker:build',
       'checker:typecheck',
     ]);
     for (const [script, pipeline, tool, requiredFlag, forbiddenFlag] of [

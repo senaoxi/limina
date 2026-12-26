@@ -216,6 +216,34 @@ const sourceConfig = z.strictObject({
   authority: sourceAuthority,
   projections: z.record(text, configProjection),
 });
+const sourceConfigHistory = z.strictObject({
+  packageScopes,
+  sourceConfigs: z.record(text, sourceConfig),
+});
+
+export function isSourceConfigHistory(value: unknown): boolean {
+  return sourceConfigHistory.safeParse(value).success;
+}
+
+const queryContext = z.strictObject({
+  source: text,
+  environment: z.array(dependency),
+});
+const sourceQueryHistory = z.strictObject({
+  identity: text,
+  discovery: sourceConfigHistory,
+  inputs: z.record(text, inputsRecord.pick({ path: true, kind: true })),
+  contexts: z.record(text, queryContext),
+  modules: z.record(
+    text,
+    z.strictObject({ record: queriesRecord, receipt: text }),
+  ),
+});
+
+export function isSourceQueryHistory(value: unknown): boolean {
+  return sourceQueryHistory.safeParse(value).success;
+}
+
 const astroContext = z.strictObject({
   configPath: text,
   identity: text,
@@ -297,6 +325,15 @@ export function parseStoredSnapshotRecords(
   for (const row of Object.values(parsed.importers))
     indexStoredImporterFacts(row);
   return parsed;
+}
+
+// Only freshly parsed detached data enters a resident block. Include inputs,
+// configuration and framework groups that the ordinary pager owns locally.
+export function sealResidentRecords(
+  rows: SnapshotRecordGroups,
+): SnapshotRecordGroups {
+  freezeStoredBinding(rows);
+  return rows;
 }
 
 export function freezeStoredAnalysisRecords(

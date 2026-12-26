@@ -1,0 +1,390 @@
+import { once } from 'node:events';
+import { createConnection, createServer, type Socket } from 'node:net';
+import { expect, it } from 'vitest';
+import {
+  AnalysisObserver,
+  runWithProfile,
+} from '../application/analysis/observability';
+import { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
+import { DaemonComputeClient } from '../daemon/compute-client';
+import { prepareReply } from '../daemon/ipc-profile';
+import { messages, send } from '../daemon/protocol';
+import { DaemonTelemetryCollector } from '../daemon/telemetry';
+import { withExecutionTaskContext } from '../execution/task-context';
+import { taskId } from '../execution/tasks';
+import { DaemonComputeDisconnectedError } from '../preflight/daemon-bridge';
+import { encodeAnalysisProfile } from '../profiling/report-schema';
+
+async function openChannel(telemetry?: DaemonTelemetryCollector) {
+  const connected = Promise.withResolvers<Socket>();
+  const server = createServer(connected.resolve);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('No listener.');
+  const socket = createConnection(address.port, address.address);
+  const peer = await connected.promise;
+  const input = messages(peer);
+  const abort = new AbortController();
+  const client = new DaemonComputeClient(
+    socket,
+    messages(socket),
+    abort.signal,
+    telemetry,
+  );
+  const validate = () =>
+    client.validateInputs({ mode: 'graph', snapshotId: 'private-snapshot' });
+  const nextMessage = async () => {
+    const frame = await input.next();
+    if (frame.done) throw new Error('Unexpected daemon channel close.');
+    return frame.value;
+  };
+  const next = async () => {
+    const frame = await nextMessage();
+    if (frame.kind !== 'validate-inputs')
+      throw new Error('Expected validation request.');
+    return frame;
+  };
+  return {
+    abort,
+    client,
+    peer,
+    next,
+    nextMessage,
+    validate,
+    close() {
+      client.close();
+      peer.destroy();
+      server.close();
+    },
+  };
+}
+
+it('joins out-of-order batches to request timings without exposing validation paths', async () => {
+  const { client, close, validate, peer, next } = await openChannel();
+  const observer = new AnalysisObserver('limina check', performance.now());
+  try {
+    const replay = new EpochInputReplay();
+    const select = (scopeId: string) =>
+      client.validateInputs(
+        { mode: 'selected', snapshotId: 'private-snapshot', scopeId },
+        replay,
+      );
+    const results = runWithProfile(observer, () =>
+      Promise.allSettled([validate(), select('a'), select('b')]),
+    );
+    const first = await next();
+    const second = await next();
+    const trace = prepareReply(peer, second);
+    trace.profile?.metric(
+      'daemon.execution.replay.unique',
+      ['invocation'],
+      'items',
+      9,
+    );
+    trace.profile?.metric(
+      'daemon.execution.private/path',
+      ['invocation'],
+      'items',
+      3,
+    );
+    trace.reply({
+      kind: 'validate-inputs-result',
+      id: second.id,
+      responses: [{ ok: false, driftPath: 'private/path' }, { ok: true }],
+    });
+    send(peer, {
+      kind: 'response-timing',
+      id: second.id,
+      workUs: 999,
+      encodeUs: 10,
+      decodeUs: 4,
+      metrics: [],
+    });
+    prepareReply(peer, first).reply({
+      kind: 'failed',
+      id: first.id,
+      message: 'private-failure',
+    });
+    expect(await results).toMatchObject([
+      { status: 'rejected' },
+      { status: 'fulfilled', value: { ok: false, driftPath: 'private/path' } },
+      { status: 'fulfilled', value: { ok: true } },
+    ]);
+    observer.stop(false);
+    const snapshot = observer.snapshot();
+    expect(encodeAnalysisProfile(snapshot)).not.toMatch(/private/);
+    const metrics = (id?: string) =>
+      Object.fromEntries(
+        snapshot.metrics
+          .filter((m) => m.scope[1] === id)
+          .map((m) => [m.key, m.value]),
+      );
+    expect(metrics(first.id)).toMatchObject({
+      'daemon.ipc.validate-inputs.failed': 1,
+      'daemon.ipc.failed.frames': 1,
+    });
+    expect(metrics(first.id)).not.toHaveProperty([
+      'daemon.execution.replay.unique',
+    ]);
+    expect(metrics(second.id)).toMatchObject({
+      'daemon.ipc.validate-inputs.queue': expect.any(Number),
+      'daemon.ipc.validate-inputs.merged': 1,
+      'daemon.ipc.validate-inputs.rejected.drift': 1,
+      'daemon.ipc.validate-inputs.server.encode': expect.any(Number),
+      'daemon.ipc.validate-inputs.server.decode': expect.any(Number),
+      'daemon.ipc.validate-inputs.server.work': expect.any(Number),
+      'daemon.ipc.validate-inputs.unattributed': expect.any(Number),
+      'daemon.execution.replay.unique': 9,
+    });
+    expect(metrics()).toMatchObject({
+      'daemon.ipc.validate-inputs.targets': 3,
+      'daemon.ipc.validate-inputs.batches': 2,
+      'daemon.ipc.response-timing.frames': 2,
+    });
+    expect(snapshot.work).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          scope: ['daemon-request', first.id],
+          end: 'failed',
+        }),
+        expect.objectContaining({
+          scope: ['daemon-request', second.id],
+          end: 'performed',
+        }),
+      ]),
+    );
+  } finally {
+    close();
+  }
+});
+
+it('distinguishes an unprofiled exchange, foreground fallback and cancellation before a reply', async () => {
+  const { abort, close, validate, peer, next } = await openChannel();
+  const observer = new AnalysisObserver('limina check', performance.now());
+  try {
+    const plain = validate();
+    const first = await next();
+    expect(first).not.toHaveProperty('trace');
+    prepareReply(peer, first).reply({
+      kind: 'validate-inputs-result',
+      id: first.id,
+      responses: [{ ok: true }],
+    });
+    await expect(plain).resolves.toEqual({ ok: true });
+    const fallback = runWithProfile(observer, validate);
+    const second = await next();
+    prepareReply(peer, second).reply({
+      kind: 'foreground-required',
+      id: second.id,
+    });
+    await expect(fallback).rejects.toBeInstanceOf(
+      DaemonComputeDisconnectedError,
+    );
+    const pending = runWithProfile(observer, validate);
+    const third = await next();
+    abort.abort();
+    await expect(pending).rejects.toBeInstanceOf(
+      DaemonComputeDisconnectedError,
+    );
+    observer.stop(false);
+    const { metrics, work } = observer.snapshot();
+    expect(work).toContainEqual(
+      expect.objectContaining({
+        scope: ['daemon-request', third.id],
+        end: 'cancelled',
+      }),
+    );
+    expect(metrics.some((row) => row.scope[1] === first.id)).toBe(false);
+    expect(
+      metrics.some(
+        (row) => row.scope[1] === third.id && row.key.includes('.server.'),
+      ),
+    ).toBe(false);
+    expect(metrics).toContainEqual(
+      expect.objectContaining({
+        scope: ['daemon-request', second.id],
+        key: 'daemon.ipc.validate-inputs.fallback',
+        value: 1,
+      }),
+    );
+  } finally {
+    close();
+  }
+});
+
+it('rejects raw identifiers in a daemon request profile scope', () => {
+  const observer = new AnalysisObserver('limina check', performance.now());
+  observer.metric(
+    'daemon.ipc.acquire.frames',
+    ['daemon-request', 'private-value'],
+    'calls',
+    1,
+  );
+  observer.stop(true);
+  expect(() => encodeAnalysisProfile(observer.snapshot())).toThrow();
+});
+
+it('records lightweight daemon telemetry with per-task attribution and non-overlapping IPC intervals without trace', async () => {
+  const telemetry = new DaemonTelemetryCollector({
+    connectDurationMs: 1.5,
+    spawnDurationMs: 30,
+    spawned: true,
+  });
+  const { client, close, peer, nextMessage } = await openChannel(telemetry);
+  const sourceTaskId = taskId('step:1:task:source:check');
+  try {
+    const acquirePromise = client.acquire();
+    const acquireMessage = await nextMessage();
+    expect(acquireMessage.kind).toBe('acquire');
+    expect(acquireMessage).not.toHaveProperty('trace');
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    if (acquireMessage.kind === 'acquire') {
+      prepareReply(peer, acquireMessage).reply({
+        id: acquireMessage.id,
+        kind: 'admitted',
+      });
+    }
+    await acquirePromise;
+    telemetry.recordQueue(25);
+    telemetry.recordBind(12, {
+      changedFiles: 2,
+      durationMs: 10,
+      mode: 'incremental',
+      rebuiltProjects: 1,
+      reusedProjects: 4,
+      totalProjects: 5,
+    });
+
+    const taskPromise = withExecutionTaskContext(sourceTaskId, () =>
+      Promise.all([
+        client.requestGovernanceTask({
+          cache: true,
+          checkId: 'check-1',
+          dependencies: ['source-routes'],
+          requestId: 'req-1',
+          subtaskId: 'source:routes',
+          taskId: 'source:check',
+        }),
+        client.requestGovernanceTask({
+          cache: true,
+          checkId: 'check-1',
+          dependencies: ['source-tsconfig-scope'],
+          requestId: 'req-2',
+          subtaskId: 'source:tsconfig-scope',
+          taskId: 'source:check',
+        }),
+      ]),
+    );
+    const [firstMessage, secondMessage] = [
+      await nextMessage(),
+      await nextMessage(),
+    ];
+    expect(firstMessage).not.toHaveProperty('trace');
+    expect(secondMessage).not.toHaveProperty('trace');
+    if (firstMessage.kind === 'request-governance-task') {
+      prepareReply(peer, firstMessage).reply({
+        id: firstMessage.id,
+        kind: 'governance-task-skip',
+        response: {
+          dataVersion: 'v1',
+          kind: 'skip',
+          summary: { checks: 3 },
+          versions: [{ commitId: 1, kind: 'source-routes' }],
+        },
+      });
+    }
+    if (secondMessage.kind === 'request-governance-task') {
+      prepareReply(peer, secondMessage).reply({
+        id: secondMessage.id,
+        kind: 'governance-task-execute',
+        response: {
+          dataVersion: 'v1',
+          kind: 'execute',
+          payload: { ok: true },
+          versions: [{ commitId: 1, kind: 'source-tsconfig-scope' }],
+        },
+      });
+    }
+    await taskPromise;
+
+    const snapshot = telemetry.snapshot();
+    expect(snapshot.run).toMatchObject({
+      analysisDurationMs: 10,
+      analysisMode: 'incremental',
+      bindDurationMs: 12,
+      changedFiles: 2,
+      connectDurationMs: 1.5,
+      ipcCalls: 3,
+      queueDurationMs: 25,
+      rebuiltProjects: 1,
+      reusedProjects: 4,
+      spawnDurationMs: 30,
+      spawned: true,
+      totalProjects: 5,
+    });
+    // Queue waiting must not enter run IPC. Only the two task requests
+    // contribute intervals; compare their measured durations, not wall time.
+    expect(snapshot.run.ipcDurationMs).toBe(
+      snapshot.tasks.get(sourceTaskId)?.ipcDurationMs,
+    );
+    expect(snapshot.run.ipcBytes).toBeGreaterThan(0);
+
+    const taskDaemon = snapshot.tasks.get(sourceTaskId);
+    expect(taskDaemon).toMatchObject({
+      cachedRules: 1,
+      calls: 2,
+      totalRules: 2,
+    });
+    expect(taskDaemon!.bytes).toBeGreaterThan(0);
+    expect(taskDaemon!.ipcDurationMs).toBeGreaterThanOrEqual(0);
+    expect(taskDaemon!.workDurationMs).toBeGreaterThanOrEqual(0);
+  } finally {
+    close();
+  }
+});
+
+it('excludes queue waiting and unions overlapping RPC intervals', () => {
+  const telemetry = new DaemonTelemetryCollector({
+    connectDurationMs: 0,
+    spawned: false,
+  });
+  const task = taskId('step:1:task:source:check');
+  const start = performance.now() + 10;
+  telemetry.recordQueue(25);
+  telemetry.recordRpc({
+    bytes: 10,
+    codecUs: 0,
+    requestKind: 'acquire',
+    startedAtMs: start,
+    endedAtMs: start + 25,
+    serverWorkUs: 0,
+  });
+  for (const [offset, duration, work] of [
+    [30, 12, 2000],
+    [36, 12, 3000],
+  ] as const) {
+    telemetry.recordRpc({
+      bytes: 10,
+      codecUs: 0,
+      requestKind: 'request-governance-task',
+      startedAtMs: start + offset,
+      endedAtMs: start + offset + duration,
+      serverWorkUs: work,
+      taskId: task,
+    });
+  }
+
+  const snapshot = telemetry.snapshot();
+  expect(snapshot.run).toMatchObject({
+    ipcCalls: 3,
+    ipcDurationMs: 13,
+    queueDurationMs: 25,
+    workDurationMs: 5,
+  });
+  expect(snapshot.tasks.get(task)).toMatchObject({
+    calls: 2,
+    ipcDurationMs: 13,
+    workDurationMs: 5,
+  });
+});

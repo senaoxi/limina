@@ -2,7 +2,6 @@ import {
   type CheckerProjectConfigCache,
   type CheckerProjectParseContext,
   isBuildCapablePreset,
-  isNativeTypeScriptProjectInput,
   parseCheckerProjectConfigForContext,
   type ParsedCheckerProjectConfig,
 } from '#checkers';
@@ -158,14 +157,6 @@ export function freezeSemanticProject(
       ? undefined
       : ['project', observer.project(input.candidate.configPath)],
   );
-  if (
-    input.authority.family === 'typescript' &&
-    parsed.fileNames.some((file) => !isNativeTypeScriptProjectInput(file))
-  ) {
-    throw new Error(
-      `Native TypeScript cannot compile an explicitly selected root in ${input.candidate.configPath}.`,
-    );
-  }
   return {
     frozen: {
       authority: { ...input.authority },

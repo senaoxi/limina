@@ -3,6 +3,7 @@ import type { ResolvedLiminaInputs } from '#config/runner';
 import {
   prepareGeneratedTsconfigGraph,
   prepareProducerBuildPlan,
+  prepareSourceGovernanceGraph,
 } from '#core/build-graph/runner';
 import { withSourceConfigTextScope } from '#utils/source-config-text';
 import { workflowMode } from '#utils/workflow-mode';
@@ -24,6 +25,8 @@ import type {
   GovernedSourceUnit,
   ObservedCheckerSelection,
   ProducerBuildPlan,
+  SourceCheckGraph,
+  SourceGovernanceGraph,
 } from './build-graph/types';
 import { prepareGovernedRuntime } from './facts/governance';
 import type { CoreOwnershipProvider } from './facts/ownership';
@@ -53,8 +56,9 @@ export class BuildGraphCore {
   readonly #ownership: CoreOwnershipProvider;
 
   #graphPromise: Promise<GeneratedTsconfigGraphResult> | undefined;
+  #sourcePromise?: Promise<SourceGovernanceGraph>;
   #producerPromise: Promise<ProducerBuildPlan> | undefined;
-  #ownershipConsumer: 'complete' | 'producer-build' | undefined;
+  #ownershipConsumer: 'complete' | 'producer-build' | 'source' | undefined;
   #svelteExclusion: Promise<boolean> | undefined;
   #producerReceipt: ProducerBuildReceipt | undefined;
 
@@ -88,15 +92,22 @@ export class BuildGraphCore {
     return dependencies;
   }
 
-  #prepareGraph(): Promise<GeneratedTsconfigGraphResult> {
+  #prepareGraph<T extends SourceCheckGraph>(
+    purpose: T['purpose'],
+    prepare: (
+      config: ResolvedLiminaInputs,
+      options: Parameters<typeof prepareGeneratedTsconfigGraph>[1],
+    ) => Promise<T>,
+  ): Promise<T> {
     const shouldReuseOwnership = this.#ownershipConsumer === undefined;
     if (shouldReuseOwnership) {
-      this.#ownershipConsumer = 'complete';
-      notifyGraph(
-        'buildStart',
-        'complete',
-        collectionGeneration(this.#projectDependencies),
-      );
+      this.#ownershipConsumer = purpose;
+      if (purpose === 'complete')
+        notifyGraph(
+          'buildStart',
+          'complete',
+          collectionGeneration(this.#projectDependencies),
+        );
     }
     const dependencies = shouldReuseOwnership
       ? this.#projectDependencies
@@ -114,7 +125,7 @@ export class BuildGraphCore {
         precomputedCheckerSelection,
       ]) => {
         const profile = currentProfile();
-        const graph = await prepareGeneratedTsconfigGraph(this.#config, {
+        const graph = await prepare(this.#config, {
           coreAnalysisWork:
             !shouldReuseOwnership || profile === undefined
               ? undefined
@@ -246,7 +257,7 @@ export class BuildGraphCore {
     this.#ownership.retainInferenceDiagnostics(caches);
   }
 
-  #requestCoreGraph<T extends GeneratedTsconfigGraphResult | ProducerBuildPlan>(
+  #requestCoreGraph<T extends SourceCheckGraph | ProducerBuildPlan>(
     purpose: T['purpose'],
     pending: Promise<T> | undefined,
     prepare: () => Promise<T>,
@@ -274,10 +285,19 @@ export class BuildGraphCore {
   getGraph(): Promise<GeneratedTsconfigGraphResult> {
     const request = this.#requestCoreGraph('complete', this.#graphPromise, () =>
       withProjectEvidence(this.#projectDependencies, () =>
-        this.#prepareGraph(),
+        this.#prepareGraph('complete', prepareGeneratedTsconfigGraph),
       ),
     );
     return (this.#graphPromise ??= request);
+  }
+
+  getSourceGraph(): Promise<SourceGovernanceGraph> {
+    const request = this.#requestCoreGraph('source', this.#sourcePromise, () =>
+      withProjectEvidence(this.#projectDependencies, () =>
+        this.#prepareGraph('source', prepareSourceGovernanceGraph),
+      ),
+    );
+    return (this.#sourcePromise ??= request);
   }
 
   useProducerBuildReceipt(receipt: ProducerBuildReceipt): void {

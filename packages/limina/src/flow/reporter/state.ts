@@ -18,6 +18,7 @@ import {
 import { cloneFlowTreeNode } from '../tree-state';
 import type {
   FlowOutput,
+  FlowRenderer,
   FlowReporterState,
   LiminaFlowReporterOptions,
 } from './types';
@@ -58,15 +59,16 @@ function shouldCreateProcessRenderer(options: {
 function createProcessRenderer(options: {
   interactive: boolean;
   reporterOptions: LiminaFlowReporterOptions;
+  reservedTopRows: number;
 }): FlowProcessRenderer | undefined {
   return shouldCreateProcessRenderer(options)
-    ? FlowProcessRenderer.start()
+    ? FlowProcessRenderer.start({ reservedTopRows: options.reservedTopRows })
     : undefined;
 }
 
 function isUnrenderedInteractive(options: {
   interactive: boolean;
-  processRenderer: FlowProcessRenderer | undefined;
+  processRenderer: FlowRenderer | undefined;
 }): boolean {
   return options.interactive && options.processRenderer === undefined;
 }
@@ -74,7 +76,7 @@ function isUnrenderedInteractive(options: {
 function shouldTrackProcessWrites(options: {
   interactive: boolean;
   outputInjected: boolean;
-  processRenderer: FlowProcessRenderer | undefined;
+  processRenderer: FlowRenderer | undefined;
   statusOnly: boolean;
 }): boolean {
   return (
@@ -147,30 +149,41 @@ export function createFlowReporterState(options: {
 }): FlowReporterState {
   const environment = resolveEnvironment(options.reporterOptions);
   const stdout = resolveStdout(options.reporterOptions);
-  const isInteractive = isResolveInteractive({
-    env: environment,
-    reporterOptions: options.reporterOptions,
-    stdout,
-  });
-  const processRenderer = createProcessRenderer({
-    interactive: isInteractive,
-    reporterOptions: options.reporterOptions,
-  });
+  const { renderer } = options.reporterOptions;
+  const injected = typeof renderer === 'object' ? renderer : undefined;
+  const isInteractive =
+    injected !== undefined ||
+    isResolveInteractive({
+      env: environment,
+      reporterOptions: options.reporterOptions,
+      stdout,
+    });
+  const reservedTopRows = resolveReservedTopRows(
+    options.reporterOptions.reservedTopRows,
+  );
+  const processRenderer =
+    injected ??
+    createProcessRenderer({
+      interactive: isInteractive,
+      reporterOptions: options.reporterOptions,
+      reservedTopRows,
+    });
   return {
     clack: resolveClack(options.reporterOptions),
     env: environment,
     hasInteractiveTree: false,
+    inlineResizeTimer: undefined,
     interactive: isInteractive,
     interactiveHistory: [],
+    liveFooter: undefined,
     nextProcessTransientEntryId: 0,
     nextProcessTransientTaskId: 0,
     outroMessage: undefined,
     output: resolveOutput({ reporterOptions: options.reporterOptions, stdout }),
     processRenderer,
     processTransientHistory: [],
-    reservedTopRows: resolveReservedTopRows(
-      options.reporterOptions.reservedTopRows,
-    ),
+    reservedTopRows,
+    restoreResizeListener: undefined,
     restoreWriteStreams: undefined,
     spinnerFrameIndex: 0,
     spinnerTimer: undefined,
@@ -235,6 +248,14 @@ function getOutroField(message: string | undefined): { outroMessage?: string } {
   return message === undefined ? {} : { outroMessage: message };
 }
 
+function getLiveFooterField(
+  state: FlowReporterState,
+): Pick<FlowRenderSnapshot, 'liveFooter'> {
+  return state.outroMessage === undefined && state.liveFooter !== undefined
+    ? { liveFooter: state.liveFooter }
+    : {};
+}
+
 export function createRenderSnapshot(
   state: FlowReporterState,
 ): FlowRenderSnapshot {
@@ -245,6 +266,7 @@ export function createRenderSnapshot(
       ...state.interactiveHistory,
       ...state.processTransientHistory.map(({ entry }) => entry),
     ],
+    ...getLiveFooterField(state),
     ...getOutroField(state.outroMessage),
     ...getTerminalDimensionField(dimensions),
     treeRoots: state.treeRoots.map(cloneFlowTreeNode),

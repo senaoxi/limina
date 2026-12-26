@@ -5,6 +5,7 @@ import type {
   AnalysisSnapshot,
   CaptureStoredStartup,
   ConfigModuleSnapshot,
+  SourceConfigHistory,
   StoredSnapshotStartup,
 } from './contracts';
 import { ANALYSIS_ADAPTER, ANALYSIS_SCHEMA } from './contracts';
@@ -24,6 +25,7 @@ import {
   type SnapshotScopes,
 } from './snapshot-shards';
 import { SnapshotStartupRecords } from './snapshot-startup';
+import type { SourceQueryHistory } from './source-query-history';
 
 export function currentSnapshotRecords(
   cache: NativeAnalysisCache,
@@ -200,6 +202,9 @@ function hasCompleteConfigModules(snapshot: AnalysisSnapshot): boolean {
   return snapshot.configModules?.complete ?? false;
 }
 export interface ConfigCacheOptions {
+  discoveryHistory?: SourceConfigHistory;
+  sourceQueries?: SourceQueryHistory;
+  allowResidentReuse?: boolean;
   startup?: StoredSnapshotStartup;
   previousOrigin?: CacheOrigin;
   liveConfigTimes?: ReadonlyMap<string, number>;

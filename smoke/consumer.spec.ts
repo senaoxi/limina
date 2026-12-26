@@ -10,6 +10,7 @@ import {
   type DistributionPackageJson,
   getPeerDependencyRange,
   packLiminaDistribution,
+  runCommand,
   runNodeScript,
   runPnpm,
 } from './helpers';
@@ -17,7 +18,12 @@ import {
 async function assertDefaultCheckWorkflow(
   fixture: ConsumerFixture,
 ): Promise<void> {
+  const binary = path.join(
+    fixture.fixtureDir,
+    'node_modules/limina/bin/limina.js',
+  );
   const cwd = path.join(fixture.fixtureDir, 'default-workflow');
+  const ci = { cwd, env: { CI: 'true', LIMINA_DAEMON: 'auto' } };
   await mkdir(path.join(cwd, 'src'), { recursive: true });
   await writeFile(
     path.join(cwd, 'package.json'),
@@ -43,17 +49,18 @@ async function assertDefaultCheckWorkflow(
       `export default ${JSON.stringify(
         isFull
           ? {
-              scope: { source: { include: ['src/**/*.ts'] } },
-              graph: { rules: {} },
+              regions: { checkers: { auto: {} } },
+              graph: { rules: [] },
               source: { knip: false },
               proof: { allowlist: [] },
             }
-          : { scope: { source: { include: ['src/**/*.ts'] } } },
+          : { regions: { checkers: { auto: {} } } },
       )};`,
     );
-    await runPnpm(['exec', 'limina', 'check'], { cwd });
-    const query = await runPnpm(
-      ['exec', 'limina', 'check', '--issues', '--format', 'json'],
+    await runCommand(process.execPath, [binary, 'check'], ci);
+    const query = await runCommand(
+      process.execPath,
+      [binary, 'check', '--issues', '--format', 'json'],
       { cwd },
     );
     const result = JSON.parse(query.stdout) as {
@@ -64,28 +71,68 @@ async function assertDefaultCheckWorkflow(
         .filter((task) => task.kind === 'task')
         .map((task) => [task.label, task.state]),
     ).toEqual([
-      ['checker:build', 'passed'],
       ['graph:check', 'passed'],
       ['source:check', 'passed'],
       ['proof:check', 'passed'],
+      ['checker:build', 'passed'],
       ['checker:typecheck', 'disabled'],
     ]);
   }
-  for (const command of ['graph', 'source'])
-    await runPnpm(['exec', 'limina', command, 'check'], { cwd });
-  await runPnpm(['exec', 'limina', 'proof', 'check'], { cwd });
+  const missingPeer = await runCommand(process.execPath, [binary, 'mcp'], {
+    cwd,
+    reject: false,
+  });
+  expect(missingPeer.exitCode, missingPeer.stdout + missingPeer.stderr).toBe(1);
+  expect(missingPeer.stderr + missingPeer.stdout).toContain(
+    '@modelcontextprotocol/server',
+  );
+  const environment = {
+    CI: '0',
+    CODEX_CI: '0',
+    LIMINA_DAEMON: undefined,
+    NODE_OPTIONS: '',
+  };
+  try {
+    const before = await runCommand(
+      process.execPath,
+      [binary, 'daemon', 'status', '--json'],
+      ci,
+    );
+    expect(JSON.parse(before.stdout)).toMatchObject({ running: false });
+    await runCommand(process.execPath, [binary, 'graph', 'check'], {
+      cwd,
+      env: environment,
+    });
+    const status = await runCommand(
+      process.execPath,
+      [binary, 'daemon', 'status', '--json'],
+      { cwd, env: environment },
+    );
+    expect(JSON.parse(status.stdout)).toMatchObject({
+      running: true,
+      requests: 1,
+    });
+  } finally {
+    await runCommand(process.execPath, [binary, 'daemon', 'stop'], {
+      cwd,
+      env: environment,
+    });
+  }
+  for (const command of ['graph', 'source', 'proof'])
+    await runCommand(process.execPath, [binary, command, 'check'], ci);
   await writeFile(
     path.join(cwd, 'uncovered.ts'),
     'export const uncovered = 1;\n',
   );
   await writeFile(config, 'export default {};');
-  const empty = await runPnpm(['exec', 'limina', 'check'], {
-    cwd,
+  const empty = await runCommand(process.execPath, [binary, 'check'], {
+    ...ci,
     reject: false,
   });
   expect(empty.exitCode, empty.stdout + empty.stderr).toBe(1);
-  const query = await runPnpm(
-    ['exec', 'limina', 'check', '--issues', '--format', 'json'],
+  const query = await runCommand(
+    process.execPath,
+    [binary, 'check', '--issues', '--format', 'json'],
     { cwd },
   );
   const inventory = JSON.parse(query.stdout);
@@ -94,10 +141,10 @@ async function assertDefaultCheckWorkflow(
       .filter((task: { kind: string }) => task.kind === 'task')
       .map((task: { label: string }) => task.label),
   ).toEqual([
-    'checker:build',
     'graph:check',
     'source:check',
     'proof:check',
+    'checker:build',
     'checker:typecheck',
   ]);
   expect(inventory.issues).toContainEqual(

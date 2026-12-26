@@ -2,36 +2,10 @@ import type { ResolvedLiminaInputs } from '#config/runner';
 import { readJsonConfig } from '#core/tsconfig/actions';
 import { uniqueValues } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
-import { isPlainRecord } from '#utils/values';
 import { existsSync } from 'node:fs';
 import path from 'pathe';
 
-export function isDefaultTsconfigPath(configPath: string): boolean {
-  return path.basename(configPath) === 'tsconfig.json';
-}
-
-function getGraphRulesValue(configObject: Record<string, unknown>): unknown {
-  const options = configObject.liminaOptions;
-  return isPlainRecord(options) ? options.graphRules : undefined;
-}
-
-function isGraphRuleLabel(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0;
-}
-
-export function readGraphRules(
-  config: ResolvedLiminaInputs,
-  sourceConfigPath: string,
-): string[] {
-  const graphRules = getGraphRulesValue(
-    readJsonConfig(config, sourceConfigPath),
-  );
-  return Array.isArray(graphRules)
-    ? uniqueValues(graphRules.filter(isGraphRuleLabel)).map((label) =>
-        label.trim(),
-      )
-    : [];
-}
+export { isDefaultTsconfigPath } from '../../tsconfig/config-paths';
 
 export function addSourceReferenceConfigProblems(options: {
   config: ResolvedLiminaInputs;

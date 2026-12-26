@@ -75,10 +75,8 @@ export function shouldResolveThroughGraph(
   );
 }
 
-export function formatArtifactDependencyPolicy(
-  targetPackage: WorkspacePackage,
-): string {
-  return targetPackage.manifest.private === true
+export function formatArtifactDependencyPolicy(isPrivate: boolean): string {
+  return isPrivate
     ? 'private workspace packages cannot be consumed from a registry, so artifact consumers should use the dependency graph export with an external task tool instead of keeping a source project reference.'
     : 'artifact consumers should use the dependency graph export with an external task tool, or consume the published production package, instead of keeping a source project reference.';
 }

@@ -1,5 +1,6 @@
 import { readAnalysisInput } from '#utils/analysis-input';
 import { compareCodeUnits } from '#utils/collections';
+import { ResidentAnalysis } from '#utils/resident-analysis';
 import { spawnSync } from 'node:child_process';
 import fs, {
   mkdirSync,
@@ -41,6 +42,10 @@ import {
   unpackRecordTable,
 } from '../core/analysis-cache/record-table';
 import {
+  readVerifiedRecords,
+  stageResidentPublication,
+} from '../core/analysis-cache/resident-block';
+import {
   decodeShardPayload,
   encodeShardPayload,
   type ShardPayloadV6,
@@ -66,12 +71,16 @@ import {
   analysisBlockDigest,
   type AnalysisBlockReference,
   type AnalysisSnapshotIndex,
+  captureProjectBlocks,
+  checkBlockDigest,
+  emptyRecords,
   encodeAnalysisBlocks,
   type EncodedBlock,
   encodeScopedAnalysisBlocks,
   readAnalysisBlocks,
 } from '../core/analysis-cache/snapshot-shards';
 import { VUE_ANALYSIS_ADAPTER } from '../core/analysis-cache/vue-identity';
+import { nativeFingerprint } from '../core/typescript-semantic/native-file-identity';
 import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
 import { NATIVE_EVIDENCE_VERSION } from '../domain/analysis/native-evidence';
 import {
@@ -1093,6 +1102,27 @@ it('enforces LMNA container header, codec, zip-bomb maxOutputLength, and Evidenc
   }
 });
 
+it('preserves v6 relative paths and literal escapes across project boundaries', () => {
+  const scope = '/repo/app/tsconfig.json';
+  const paths = [
+    ['/repo/app', ''],
+    ['/repo/app/.pnpm/包/index.ts', '.pnpm/包/index.ts'],
+    ['/repo/app2/index.ts', '../app2/index.ts'],
+    ['/repo/App/index.ts', '../App/index.ts'],
+    ['/repo', '..'],
+    ['/', '../..'],
+    ['/repo/app/C:/file.ts', '\0/repo/app/C:/file.ts'],
+    ['/repo/app/\0name', '\0/repo/app/\0name'],
+    ['/repo/app/./file.ts', '\0/repo/app/./file.ts'],
+  ] as const;
+  const projects = { app: createProjectRecord(paths.map(([file]) => file)) };
+  const payload = encodeShardPayload(scope, 'src', { projects });
+  expect(payload.p).toEqual(paths.map(([, encoded]) => encoded));
+  expect(decodeShardPayload(payload, { scope, kind: 'src' }).projects).toEqual(
+    projects,
+  );
+});
+
 it('interns Vue DataNode DAGs into dn[] and normalizes importer nativeEvidence through $ne without losing non-matching evidence', () => {
   const workspace = createFixture();
   const projectConfig = workspace.file('app', 'tsconfig.json');
@@ -1540,6 +1570,45 @@ it('marks lastWriteFailed and rolls back newly written blocks when destination c
   }
 });
 
+it('keeps a shared query bound when its config also belongs to an unopened project', () => {
+  const { file, records } = createFixture();
+  const snapshot = records();
+  const config = file('b', 'tsconfig.dts.json');
+  const inputId = JSON.stringify(['physical', 'config-mtime', config]);
+  const binding = JSON.stringify(['physical', 'binding', config]);
+  snapshot.inputs[inputId] = {
+    kind: 'config-mtime',
+    path: config,
+    version: 'm',
+  };
+  snapshot.inputs[binding] = { kind: 'binding', path: config, version: 'b' };
+  const dependencies = [{ inputId, expectedVersion: 'm' }];
+  snapshot.queries['declaration-0']!.dependencies = dependencies;
+  snapshot.queries.shared = {
+    ...snapshot.queries['declaration-0']!,
+    contextId: 'shared',
+  };
+  const { read } = createBlockStore(snapshot, [
+    ...encodeAnalysisBlocks(snapshot),
+  ]);
+  const opened: (string | null)[] = [];
+  const selected = read(
+    undefined,
+    { filter: { scopes: new Set([file('a', 'tsconfig.json')]) } },
+    (block) => {
+      opened.push(block.scope);
+    },
+  );
+  expect(opened).not.toContain(config);
+  expect(selected).toMatchObject({
+    inputs: {
+      [inputId]: snapshot.inputs[inputId],
+      [binding]: snapshot.inputs[binding],
+    },
+    queries: { shared: snapshot.queries.shared },
+  });
+});
+
 it('filters already-emitted inputs and files before building the global ledger shard', () => {
   const { file, records } = createFixture();
   const snapshot = records();
@@ -1639,12 +1708,8 @@ it('produces a compact collision-resistant WorkspaceSourceBoundary identity with
   expect(withCoverage.identity).not.toBe(first.identity);
 });
 
-it('brands decoded native snapshot and inventory as published data and rejects extra keys in fast-parsed records', () => {
-  const workspace = createFixture();
-  const projectConfig = workspace.file('pkg', 'tsconfig.json');
-  const sourceFile = workspace.file('pkg', 'src', 'a.ts');
-  const snapshot = emptySnapshot('id', 'cfg');
-  snapshot.contexts.ctx1 = createContextRecord(projectConfig, {
+function nativeContextRecord(projectConfig: string, sourceFile: string) {
+  return createContextRecord(projectConfig, {
     native: {
       snapshot: {
         version: NATIVE_EVIDENCE_VERSION,
@@ -1699,6 +1764,197 @@ it('brands decoded native snapshot and inventory as published data and rejects e
       boundaryIdentity: 'b1',
     },
   });
+}
+
+it('keeps project references identical in resident and persisted source blocks', () => {
+  const { file } = createFixture();
+  const scope = file('app', 'tsconfig.json');
+  const parsed = ts.parseJsonConfigFileContent(
+    {
+      files: ['main.ts'],
+      references: [
+        { path: '../lib/tsconfig.json' },
+        { path: '../more/tsconfig.json', prepend: false, circular: true },
+      ],
+    },
+    ts.sys,
+    file('app'),
+    {},
+    scope,
+  );
+  expect(parsed.errors).toEqual([]);
+  const references = parsed.projectReferences!;
+  const context = nativeContextRecord(scope, file('app', 'main.ts'));
+  context.project = {
+    ...context.project,
+    projectReferences: references,
+    sourceConfigPath: undefined,
+    compilationObligationScope: undefined,
+  };
+  const cache = new ResidentAnalysis(() => {});
+  const blocks = cache.run(() => {
+    const publication = stageResidentPublication()!;
+    try {
+      const captured = captureProjectBlocks(
+        {
+          projectScopes: [scope],
+          readScope(key) {
+            const rows = emptyRecords();
+            if (key !== null) {
+              rows.projects.app = { ...createProjectRecord(), references };
+              rows.contexts.app = context;
+            }
+            return rows;
+          },
+        },
+        (block, rows) => {
+          publication.capture(block, rows!);
+          return block;
+        },
+      );
+      publication.commit();
+      return captured;
+    } finally {
+      publication.close();
+    }
+  }, 'publication');
+  const { reference, bytes } = blocks.find((b) => b.reference.kind === 'src')!;
+  checkBlockDigest(reference, bytes);
+  function read() {
+    const rows = readVerifiedRecords(reference, bytes);
+    return {
+      references: rows.projects.app!.references,
+      project: rows.contexts.app!.project,
+    };
+  }
+  const expected = read();
+  expect(expected.references).toStrictEqual([
+    { path: references[0]!.path, originalPath: '../lib/tsconfig.json' },
+    {
+      path: references[1]!.path,
+      originalPath: '../more/tsconfig.json',
+      prepend: false,
+      circular: true,
+    },
+  ]);
+  expect(expected.project.projectReferences).toStrictEqual(expected.references);
+  expect(cache.status().entries).toBe(blocks.length);
+  expect(cache.run(read)).toStrictEqual(expected);
+  expect(cache.run(read)).toStrictEqual(expected);
+  expect(context.project).toHaveProperty('sourceConfigPath');
+  expect(references[0]).toHaveProperty('prepend');
+  expect(references[0]).toHaveProperty('circular');
+});
+
+it.each(['staged', 'decoded'])(
+  'shares only equal frozen coverage across %s pages and isolates each receipt root',
+  (mode) => {
+    const { file } = createFixture();
+    const scopes = ['a', 'b', 'c'].map((name) => file(name, 'tsconfig.json'));
+    const original = file('a', 'index.ts');
+    const replacement = file('a', 'new.ts');
+    const cache = new ResidentAnalysis(() => {});
+    const blocks = cache.run(() => {
+      const publication =
+        mode === 'staged' ? stageResidentPublication() : undefined;
+      try {
+        const captured = captureProjectBlocks(
+          {
+            projectScopes: scopes,
+            readScope(scope) {
+              const rows = emptyRecords();
+              if (scope === null) return rows;
+              const source = scope === scopes[2] ? replacement : original;
+              const context = nativeContextRecord(
+                scope,
+                file('src', 'index.ts'),
+              );
+              const native = context.native!;
+              native.snapshot = {
+                ...native.snapshot,
+                coverageIndexes: [
+                  {
+                    inputVersion: 'v',
+                    universe: {
+                      id: 'u',
+                      revision: 'r',
+                      inputVersion: 'v',
+                      selectionEvidenceId: 'selection',
+                      scopeFingerprint: 'scope',
+                      sourceConfigIds: scopes,
+                      discovery: 'open',
+                    },
+                    configurations: [
+                      {
+                        configId: scopes[0]!,
+                        inputVersion: 'v',
+                        state: 'enumerated',
+                        evidenceId: 'proof',
+                        complete: true,
+                        members: [
+                          {
+                            lexicalPath: source,
+                            physical: {
+                              state: 'unavailable',
+                              reason: 'fixture',
+                            },
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              };
+              rows.contexts[scope] = context;
+              return rows;
+            },
+          },
+          (block, records) => {
+            publication?.capture(block, records!);
+            return block;
+          },
+        );
+        publication?.commit();
+        return captured.filter(({ reference }) => reference.kind === 'src');
+      } finally {
+        publication?.close();
+      }
+    }, 'publication');
+    const read = () =>
+      blocks.map(({ reference, bytes }) => {
+        checkBlockDigest(reference, bytes);
+        return readVerifiedRecords(reference, bytes).contexts[reference.scope!]!
+          .native!.snapshot;
+      });
+    const expected = read();
+    expect(cache.status().entries).toBe(
+      mode === 'staged' ? scopes.length + 1 : 0,
+    );
+    const snapshots = cache.run(read);
+    expect(snapshots).toStrictEqual(expected);
+    const [a, b, changed] = snapshots;
+    const indexes = a!.coverageIndexes;
+    expect(b!.coverageIndexes).toBe(indexes);
+    expect(changed!.coverageIndexes).not.toBe(indexes);
+    expect(changed!.coverageIndexes[0]!.configurations).toMatchObject([
+      { members: [{ lexicalPath: replacement }] },
+    ]);
+    expect(Object.isFrozen(indexes[0]!.configurations[0])).toBe(true);
+    const again = cache.run(read);
+    expect(again[0]).not.toBe(a);
+    expect(again[0]!.coverageIndexes).toBe(indexes);
+    expect(
+      new ResidentAnalysis(() => {}).run(read)[0]!.coverageIndexes,
+    ).not.toBe(indexes);
+  },
+);
+
+it('brands decoded native snapshot and inventory as published data and rejects extra keys in fast-parsed records', () => {
+  const workspace = createFixture();
+  const projectConfig = workspace.file('pkg', 'tsconfig.json');
+  const sourceFile = workspace.file('pkg', 'src', 'a.ts');
+  const snapshot = emptySnapshot('id', 'cfg');
+  snapshot.contexts.ctx1 = nativeContextRecord(projectConfig, sourceFile);
   const {
     header: _header,
     configModules: _configModules,
@@ -1966,4 +2222,245 @@ it('detects orphan pruning in isUnchangedCache and reuses untouched src blocks o
     readStoredAnalysisSnapshot(seeded.path).inputs[nextDependencyB.inputId]
       ?.version,
   ).toBe(nextDependencyB.expectedVersion);
+});
+
+it('reuses an untouched source block after another project recaptures a shared declaration', async () => {
+  const workspace = createFixture();
+  const shared = workspace.file('globals.d.ts');
+  const text = 'declare const count: number;\n';
+  writeFileSync(shared, text);
+  const seed = workspace.cache();
+  const a = workspace.file('a', 'tsconfig.json');
+  const b = workspace.file('b', 'tsconfig.json');
+  const project = (configPath: string) => ({
+    ...createContextRecord(configPath).project,
+    fileNames: [shared],
+    workspaceSourceBoundary: createWorkspaceSourceBoundary([shared]),
+  });
+  seed.files[shared] = seed.captureFileSyntax(shared, text, project(a));
+  for (const scope of [a, b]) {
+    seed.writeProjectRecord('projects', scope, createProjectRecord([shared]));
+    seed.writeProjectRecord('contexts', scope, createContextRecord(scope));
+    seed.finishProjectRecords(scope);
+  }
+  const stored = await workspace.seedStore(seed);
+  const previous = openStoredAnalysisSnapshot(
+    JSON.parse(readFileSync(stored.path, 'utf8')),
+    (reference) => readFileSync(analysisBlockPath(stored.path, reference)),
+    'fixture',
+    'fixture-config',
+  );
+  assert(previous);
+  const next = workspace.cache(previous);
+  next.inputs.observe(shared, 'content');
+  next.writeProjectRecord(
+    'projects',
+    a,
+    readAnalysisRecord(previous.projects, a)!,
+  );
+  next.writeProjectRecord(
+    'contexts',
+    a,
+    readAnalysisRecord(previous.contexts, a)!,
+  );
+  next.finishProjectRecords(a);
+  const restored = readAnalysisRecord(previous.files, shared)!;
+  next.retainSyntax(restored, nativeFingerprint(restored));
+  const readReusableBlock = () =>
+    snapshotPublication(next).readUntouchedSrcBlock?.(a);
+  expect(readReusableBlock()).toBeDefined();
+
+  // B was invalidated. Its fresh syntax agrees with A's restored witness.
+  const fresh = next.captureFileSyntax(shared, text, project(b));
+  expect(fresh).not.toBe(restored);
+  expect(nativeFingerprint(fresh)).toBe(nativeFingerprint(restored));
+  next.retainSyntax(fresh, nativeFingerprint(fresh));
+  expect(readReusableBlock()).toBeDefined();
+
+  const updated = text.replace('number', 'string');
+  writeFileSync(shared, updated);
+  const changed = workspace
+    .cache()
+    .captureFileSyntax(shared, updated, project(b));
+  next.retainSyntax(changed, nativeFingerprint(changed));
+  expect(readReusableBlock()).toBeUndefined();
+});
+
+it('reuses untouched pure-Vue src blocks on incremental publication and rejects changed Vue inputs', async () => {
+  const workspace = createFixture();
+  const scopeA = workspace.file('vue-a', 'tsconfig.json');
+  const scopeB = workspace.file('vue-b', 'tsconfig.json');
+  const inputA = workspace.file('vue-a', 'src', 'index.ts');
+  const moduleDependencyA = workspace.file('vue-a', 'src', 'dep.ts');
+  const inputB = workspace.file('vue-b', 'src', 'index.ts');
+  mkdirSync(path.dirname(inputA), { recursive: true });
+  mkdirSync(path.dirname(inputB), { recursive: true });
+  writeFileSync(inputA, 'export const a = 1;\n');
+  writeFileSync(moduleDependencyA, 'export const dep = 1;\n');
+  writeFileSync(inputB, 'export const b = 2;\n');
+
+  const makeVueRecord = (
+    configPath: string,
+    member: string,
+    dependency: ReturnType<NativeAnalysisCache['inputs']['observe']>,
+    moduleDependency?: ReturnType<NativeAnalysisCache['inputs']['observe']>,
+  ): { id: string; record: AnalysisSnapshot['vueContexts'][string] } => {
+    const identity = encodeData({ kind: 'vue', configPath });
+    const id = analysisHash(identity);
+    return {
+      id,
+      record: {
+        adapter: VUE_ANALYSIS_ADAPTER,
+        project: { configPath },
+        identity,
+        dependencies:
+          moduleDependency === undefined
+            ? [dependency]
+            : [dependency, moduleDependency],
+        environment: createEnvironmentRecord(),
+        members: [member],
+        generated: {},
+        declarationCoverage: {},
+        queries: {},
+        queryIds: [],
+        moduleResolutions:
+          moduleDependency === undefined
+            ? {}
+            : {
+                m1: {
+                  members: [member],
+                  dependencies: [moduleDependency],
+                  result: encodeData({ ok: true }),
+                  targetOwners: [configPath],
+                },
+              },
+        moduleContextId: id,
+        complete: true,
+      },
+    };
+  };
+
+  const seedCache = workspace.cache();
+  const dependencyA = seedCache.inputs.observe(inputA, 'content');
+  const resolutionDependencyA = seedCache.inputs.observe(
+    moduleDependencyA,
+    'content',
+  );
+  const dependencyB = seedCache.inputs.observe(inputB, 'content');
+  const vueA = makeVueRecord(
+    scopeA,
+    inputA,
+    dependencyA,
+    resolutionDependencyA,
+  );
+  const vueB = makeVueRecord(scopeB, inputB, dependencyB);
+  seedCache.vue.records[vueA.id] = vueA.record;
+  seedCache.vue.records[vueB.id] = vueB.record;
+  const seeded = await workspace.seedStore(seedCache);
+  const indexBefore = JSON.parse(
+    readFileSync(seeded.path, 'utf8'),
+  ) as AnalysisSnapshotIndex;
+  const reopened = openStoredAnalysisSnapshot(
+    indexBefore,
+    (reference) => readFileSync(analysisBlockPath(seeded.path, reference)),
+    'fixture',
+    'fixture-config',
+  );
+  expect(reopened).toBeDefined();
+
+  const blockABefore = indexBefore.storage.blocks.find(
+    (block) => block.scope === scopeA && block.kind === 'src',
+  )!;
+  const blockBBefore = indexBefore.storage.blocks.find(
+    (block) => block.scope === scopeB && block.kind === 'src',
+  )!;
+  const blockAMtimeBefore = statSync(
+    analysisBlockPath(seeded.path, blockABefore),
+  ).mtimeMs;
+
+  // Unchanged pair reports unchanged.
+  const sameCache = workspace.cache(reopened);
+  sameCache.inputs.observe(inputA, 'content');
+  sameCache.inputs.observe(moduleDependencyA, 'content');
+  sameCache.inputs.observe(inputB, 'content');
+  sameCache.vue.records[vueA.id] = readAnalysisRecord(
+    reopened!.vueContexts,
+    vueA.id,
+  )!;
+  sameCache.vue.records[vueB.id] = readAnalysisRecord(
+    reopened!.vueContexts,
+    vueB.id,
+  )!;
+  expect(isUnchangedCache(sameCache)).toBe(true);
+
+  // Removing a pure-Vue scope is never treated as unchanged.
+  const deletedCache = workspace.cache(reopened);
+  deletedCache.inputs.observe(inputB, 'content');
+  deletedCache.vue.records[vueB.id] = readAnalysisRecord(
+    reopened!.vueContexts,
+    vueB.id,
+  )!;
+  expect(isUnchangedCache(deletedCache)).toBe(false);
+  expect(
+    snapshotPublication(deletedCache).readUntouchedSrcBlock?.(scopeA),
+  ).toBeUndefined();
+
+  // Changing scopeB reuses scopeA's stored Vue src block directly.
+  writeFileSync(inputB, 'export const b = 22;\n');
+  const changedBCache = workspace.cache(reopened);
+  changedBCache.inputs.observe(inputA, 'content');
+  changedBCache.inputs.observe(moduleDependencyA, 'content');
+  const nextDependencyB = changedBCache.inputs.observe(inputB, 'content');
+  changedBCache.vue.records[vueA.id] = readAnalysisRecord(
+    reopened!.vueContexts,
+    vueA.id,
+  )!;
+  changedBCache.vue.records[vueB.id] = makeVueRecord(
+    scopeB,
+    inputB,
+    nextDependencyB,
+  ).record;
+  const pubB = snapshotPublication(changedBCache);
+  expect(pubB.readUntouchedSrcBlock?.(scopeA)?.block.reference.digest).toBe(
+    blockABefore.digest,
+  );
+  expect(pubB.readUntouchedSrcBlock?.(scopeB)).toBeUndefined();
+
+  const publisher = workspace.store();
+  publisher.read({ restore: false });
+  await publisher.publish(changedBCache);
+  const indexAfter = JSON.parse(
+    readFileSync(seeded.path, 'utf8'),
+  ) as AnalysisSnapshotIndex;
+  const blockAAfter = indexAfter.storage.blocks.find(
+    (block) => block.scope === scopeA && block.kind === 'src',
+  )!;
+  const blockBAfter = indexAfter.storage.blocks.find(
+    (block) => block.scope === scopeB && block.kind === 'src',
+  )!;
+  expect(blockAAfter.digest).toBe(blockABefore.digest);
+  expect(statSync(analysisBlockPath(seeded.path, blockAAfter)).mtimeMs).toBe(
+    blockAMtimeBefore,
+  );
+  expect(blockBAfter.digest).not.toBe(blockBBefore.digest);
+
+  // Changing a moduleResolutions dependency invalidates scopeA's Vue src block reuse.
+  writeFileSync(moduleDependencyA, 'export const dep = 99;\n');
+  const changedModuleDependencyCache = workspace.cache(reopened);
+  changedModuleDependencyCache.inputs.observe(inputA, 'content');
+  changedModuleDependencyCache.inputs.observe(moduleDependencyA, 'content');
+  changedModuleDependencyCache.inputs.observe(inputB, 'content');
+  changedModuleDependencyCache.vue.records[vueA.id] = readAnalysisRecord(
+    reopened!.vueContexts,
+    vueA.id,
+  )!;
+  changedModuleDependencyCache.vue.records[vueB.id] = readAnalysisRecord(
+    reopened!.vueContexts,
+    vueB.id,
+  )!;
+  expect(
+    snapshotPublication(changedModuleDependencyCache).readUntouchedSrcBlock?.(
+      scopeA,
+    ),
+  ).toBeUndefined();
 });

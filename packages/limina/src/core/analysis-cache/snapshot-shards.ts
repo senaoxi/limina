@@ -11,6 +11,8 @@ import type {
   AnalysisSnapshot,
   InputDependency,
 } from './contracts';
+import { requiresPriorBinding } from './physical-entry';
+import { profileSnapshot } from './profile-decisions';
 import {
   type AnalysisBlockKind,
   decodeShardPayload,
@@ -37,7 +39,7 @@ export interface ReusableSourceBlock {
   readonly emittedInputs: Iterable<string>;
   readonly emittedFiles: Iterable<string>;
 }
-// One synchronous capture. Read each project before the global ledger.
+// One snapshot per capture. Read each project before the global ledger.
 export interface SnapshotScopes {
   readonly projectScopes: readonly string[];
   readScope(scope: string | null, exclude?: SnapshotLedgerExclude): Records;
@@ -433,11 +435,38 @@ function filterLedgerRecords(
  */
 export function captureProjectBlocks<T>(
   source: SnapshotScopes,
-  capture: (block: EncodedBlock) => T,
+  capture: (block: EncodedBlock, rows?: SnapshotRecordGroups) => T,
+  remembered?: readonly EncodedBlock[],
 ): T[] {
+  const scopes = captureProjectScopes(source, capture, remembered);
+  let step = scopes.next();
+  while (!step.done) step = scopes.next();
+  return step.value;
+}
+
+// Each scope consumes its rows synchronously. A resident reader can yield
+// between complete scopes without exposing a partial index.
+export function* captureProjectScopes<T>(
+  source: SnapshotScopes,
+  capture: (block: EncodedBlock, rows?: SnapshotRecordGroups) => T,
+  remembered?: readonly EncodedBlock[],
+): Generator<string, T[]> {
   const emittedInputs = new Set<string>();
   const emittedFiles = new Set<string>();
   const capturedProjects: T[] = [];
+  function captureRows(
+    scope: string | null,
+    kind: AnalysisBlockKind,
+    rows: Records,
+  ) {
+    const saved =
+      remembered?.[scope === null ? 0 : capturedProjects.length + 1];
+    const block =
+      saved?.reference.scope === scope && saved.reference.kind === kind
+        ? saved
+        : encodeShard(scope, kind, rows);
+    return capture(block, rows);
+  }
   for (const scope of source.projectScopes) {
     const reused = source.readUntouchedSrcBlock?.(scope);
     if (reused !== undefined) {
@@ -450,8 +479,9 @@ export function captureProjectBlocks<T>(
         for (const group of PROJ_GROUPS) proj[group] = projRows[group] as never;
         if (source.resolveInput !== undefined)
           collectProjShardEvidence(proj, source.resolveInput, emittedInputs);
-        capturedProjects.push(capture(encodeShard(scope, 'proj', proj)));
+        capturedProjects.push(captureRows(scope, 'proj', proj));
       }
+      yield scope;
       continue;
     }
     const rows = source.readScope(scope);
@@ -463,17 +493,49 @@ export function captureProjectBlocks<T>(
       emittedFiles,
     );
     if (src !== undefined)
-      capturedProjects.push(capture(encodeShard(scope, 'src', src)));
+      capturedProjects.push(captureRows(scope, 'src', src));
     if (proj !== undefined)
-      capturedProjects.push(capture(encodeShard(scope, 'proj', proj)));
+      capturedProjects.push(captureRows(scope, 'proj', proj));
+    yield scope;
   }
   const ledger = filterLedgerRecords(
     source.readScope(null, { inputs: emittedInputs, files: emittedFiles }),
     emittedInputs,
     emittedFiles,
   );
-  const capturedLedger = capture(encodeShard(null, 'ledger', ledger));
+  // A filtered reader can see a global query without the project that
+  // emitted its binding. Keep both halves of every bound read together.
+  if (source.resolveInput)
+    for (const { kind, path } of Object.values(ledger.inputs)) {
+      if (!requiresPriorBinding(kind)) continue;
+      const id = JSON.stringify(['physical', 'binding', path]);
+      const binding = source.resolveInput(id);
+      if (binding) ledger.inputs[id] = binding;
+    }
+  const capturedLedger = captureRows(null, 'ledger', ledger);
   return [capturedLedger, ...capturedProjects];
+}
+
+// Re-encode only recertified Native scopes. Neither a compiler receipt
+// nor references to the temporary pager can cross a Source checkpoint.
+export function captureSourceUpdate(
+  source: SnapshotScopes,
+  scope: string,
+  previous: AnalysisSnapshot,
+): EncodedBlock | undefined {
+  const rows = source.readScope(scope);
+  // A content edit does not reparse the configuration. Preserve the
+  // validated projection for a later reader that needs project discovery.
+  const config = previous.sourceConfigs[scope];
+  if (config) rows.sourceConfigs = { [scope]: config };
+  const { src } = splitProjectShard(
+    rows,
+    source.resolveInput,
+    source.resolveFile,
+    new Set(),
+    new Set(),
+  );
+  return src && encodeShard(scope, 'src', src);
 }
 
 export function* encodeAnalysisBlocks(
@@ -555,16 +617,23 @@ function mergeRecords(target: Records, source: Record<string, unknown>): void {
   }
 }
 
-function readBlock(
+export function checkBlockDigest(
   block: AnalysisBlockReference,
   bytes: Buffer,
-): Record<string, unknown> {
+): void {
   const matches = [
     bytes.length === block.bytes,
-    analysisBlockDigest(bytes) === block.digest,
+    profileSnapshot('snapshot.verify-digest', () =>
+      analysisBlockDigest(bytes),
+    ) === block.digest,
   ];
   if (!matches.every(Boolean))
     throw new Error('Analysis block content changed.');
+}
+export function decodeCheckedBlock(
+  block: AnalysisBlockReference,
+  bytes: Buffer,
+): Record<string, unknown> {
   const raw = decodeShardContainer(bytes);
   return decodeShardPayload(raw, { scope: block.scope, kind: block.kind });
 }
@@ -592,6 +661,10 @@ export interface AnalysisBlockReader {
   readonly root: Record<string, unknown>;
   readonly facts: readonly AnalysisBlockReference[];
   read(reference: AnalysisBlockReference): Record<string, unknown>;
+  withVerifiedBlock<T>(
+    reference: AnalysisBlockReference,
+    decode: (bytes: Buffer) => T,
+  ): T;
 }
 
 export function analysisBlockKey(block: AnalysisBlockReference): string | null {
@@ -630,6 +703,15 @@ export function analysisBlockReader(
     }
   }
 
+  function withVerifiedBlock<T>(
+    block: AnalysisBlockReference,
+    decode: (bytes: Buffer) => T,
+  ): T {
+    return readReserved(block, (bytes) => {
+      checkBlockDigest(block, bytes);
+      return decode(bytes);
+    });
+  }
   const allowedScopes = options?.filter?.scopes;
   return {
     root,
@@ -639,6 +721,11 @@ export function analysisBlockReader(
         scope === null ||
         allowedScopes.has(scope),
     ),
-    read: (block) => readReserved(block, (bytes) => readBlock(block, bytes)),
+    read(block) {
+      return withVerifiedBlock(block, (bytes) =>
+        decodeCheckedBlock(block, bytes),
+      );
+    },
+    withVerifiedBlock,
   };
 }

@@ -53,9 +53,12 @@ async function executePipelinePlan(options: {
   return runExecutionPlan(options.plan, {
     checkRunRecorder: options.pipelineOptions.checkRunRecorder,
     command: options.command,
+    daemonBacked: options.pipelineOptions.daemonBacked,
     flow: options.pipelineOptions.flow,
     preflight: options.preflight,
+    preplannedFlowNodes: options.pipelineOptions.preplannedFlowNodes,
     rootDir: options.config.rootDir,
+    verbose: options.pipelineOptions.verbose,
     ...getSnapshotWriterOptions(options.pipelineOptions),
   });
 }

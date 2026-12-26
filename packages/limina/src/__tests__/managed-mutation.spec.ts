@@ -1,5 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import { mkdir, readFile, rm, symlink, utimes } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, symlink, utimes } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { LiminaPreflightManager } from '../preflight';
@@ -14,7 +14,7 @@ import { normalizeAbsolutePath } from '../utils/path';
 import { createTemporaryDirectory, writeText } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 
-async function createFixture(): Promise<{
+async function createFixture(extendedConfig = './tsconfig.base.json'): Promise<{
   cleanup: () => Promise<void>;
   config: ResolvedLiminaConfig;
   rootDir: string;
@@ -56,7 +56,7 @@ async function createFixture(): Promise<{
   await writeText(
     sourceConfigPath,
     `${JSON.stringify({
-      extends: './tsconfig.base.json',
+      extends: extendedConfig,
       include: ['src/**/*.ts'],
       liminaOptions: {
         outputs: {
@@ -78,7 +78,7 @@ async function createFixture(): Promise<{
         path.join(rootDirectory, 'limina.config.mjs'),
       ),
       rootDir: rootDirectory,
-      scope: {
+      regions: {
         checkers: {
           tsc: {
             include: ['packages/app/tsconfig.json'],
@@ -324,6 +324,87 @@ describe('managed checker mutation proof', () => {
         'emit proof drifted immediately before runner',
       );
     } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('rechecks a previously absent extends candidate before launching the target', async () => {
+    const fixture = await createFixture('./tsconfig.base');
+    const { coordinator, manager, target } =
+      await prepareManagedTarget(fixture);
+    try {
+      await coordinator.beforeLayerRun([target]);
+      await writeText(
+        path.join(fixture.rootDir, 'packages/app/tsconfig.base'),
+        JSON.stringify({
+          compilerOptions: { unknownOption: true, outFile: 'bundle.js' },
+        }),
+      );
+
+      await expect(coordinator.beforeTargetRun(target)).rejects.toThrow(
+        'effective compiler options contain outFile',
+      );
+    } finally {
+      manager.dispose();
+      await fixture.cleanup();
+    }
+  });
+
+  it('rechecks package resolution when a closer package supplies the base config', async () => {
+    const fixture = await createFixture('@fixture/base');
+    async function installBase(directory: string, contents: string) {
+      const dependency = path.join(directory, 'node_modules/@fixture/base');
+      await writeText(
+        path.join(dependency, 'package.json'),
+        JSON.stringify({
+          name: '@fixture/base',
+          exports: { '.': './config.json' },
+        }),
+      );
+      await writeText(path.join(dependency, 'config.json'), contents);
+    }
+    await installBase(
+      fixture.rootDir,
+      await readFile(
+        path.join(fixture.rootDir, 'packages/app/tsconfig.base.json'),
+        'utf8',
+      ),
+    );
+    const { coordinator, manager, target } =
+      await prepareManagedTarget(fixture);
+    try {
+      await coordinator.beforeLayerRun([target]);
+      await installBase(
+        path.dirname(fixture.sourceConfigPath),
+        JSON.stringify({
+          compilerOptions: { outFile: 'bundle.js' },
+        }),
+      );
+
+      await expect(coordinator.beforeTargetRun(target)).rejects.toThrow(
+        'effective compiler options contain outFile',
+      );
+    } finally {
+      manager.dispose();
+      await fixture.cleanup();
+    }
+  });
+
+  it('rejects a replacement of an inherited config with identical contents', async () => {
+    const fixture = await createFixture();
+    const base = path.join(fixture.rootDir, 'packages/app/tsconfig.base.json');
+    const { coordinator, manager, target } =
+      await prepareManagedTarget(fixture);
+    try {
+      await coordinator.beforeLayerRun([target]);
+      await writeText(`${base}.new`, await readFile(base, 'utf8'));
+      await rename(`${base}.new`, base);
+
+      await expect(coordinator.beforeTargetRun(target)).rejects.toThrow(
+        'emit proof drifted immediately before runner',
+      );
+    } finally {
+      manager.dispose();
       await fixture.cleanup();
     }
   });

@@ -91,7 +91,7 @@ function createPlanItem(configPath: string): MigrationWritePlanItem {
     configPath,
     originalBytes: null,
     originalContent: null,
-    nextContent: 'export default { scope: { regions: { exclude: [] } } };\n',
+    nextContent: 'export default { regions: { scope: { exclude: [] } } };\n',
     status: 'modified',
   };
 }

@@ -1,5 +1,5 @@
 import { formatConfigFileStamp } from '#utils/config-file-stamp';
-import { digestAnalysisTool, nodeExecutableIdentity } from '#utils/file-digest';
+import { digestCheckInput, nodeExecutableIdentity } from '#utils/file-digest';
 import { isNormalizedPosixAbsolutePath } from '#utils/path';
 import {
   canonicalFileBinding,
@@ -15,7 +15,6 @@ import { findNearestPackageManifest } from '../utils/governance-manifest';
 
 const requireFromLimina = createRequire(import.meta.url);
 const moduleDirectory = path.dirname(fileURLToPath(import.meta.url));
-const nativeExecutableName = process.platform === 'win32' ? 'tsgo.exe' : 'tsgo';
 interface ToolFile {
   path: string;
   version: string;
@@ -69,7 +68,7 @@ function observation(file: string) {
 }
 function capture(file: string): ToolFile {
   const before = observation(file);
-  const version = before.version ?? digestAnalysisTool(file).hash;
+  const version = before.version ?? digestCheckInput(file).hash;
   if (observation(file).binding !== before.binding)
     throw new Error('Analysis tool changed during observation.');
   return { path: file, version, observation: before.binding };
@@ -77,30 +76,6 @@ function capture(file: string): ToolFile {
 function optionalFile(name: string, resolver = requireFromLimina): string[] {
   try {
     return [resolver.resolve(name)];
-  } catch {
-    return [];
-  }
-}
-function nativeCheckerFiles(resolver = requireFromLimina): string[] {
-  try {
-    const manifest = resolver.resolve(
-      '@typescript/native-preview/package.json',
-    );
-    const local = createRequire(manifest);
-    const platform = local.resolve(
-      `@typescript/native-preview-${process.platform}-${process.arch}/package.json`,
-    );
-    const binary = path.join(
-      path.dirname(platform),
-      'lib',
-      nativeExecutableName,
-    );
-    return [
-      manifest,
-      path.join(path.dirname(manifest), 'lib/getExePath.js'),
-      platform,
-      binary,
-    ];
   } catch {
     return [];
   }
@@ -130,6 +105,8 @@ function resolverSelection(): unknown {
     process.env.OXC_RESOLVER_YARN_PNP,
   ];
 }
+export class AnalysisToolDriftError extends Error {}
+
 export class AnalysisToolObservation {
   readonly #files: ToolFile[];
   readonly #selection: string;
@@ -146,10 +123,8 @@ export class AnalysisToolObservation {
       packageManifest,
       ...optionalFile('typescript'),
       ...optionalFile('typescript/lib/_tsc.js'),
-      ...nativeCheckerFiles(),
       ...optionalFile('typescript', project),
       ...optionalFile('typescript/lib/_tsc.js', project),
-      ...nativeCheckerFiles(project),
       ...resolverFiles(),
       process.execPath,
     ];
@@ -159,20 +134,20 @@ export class AnalysisToolObservation {
   }
   #assertFile(file: ToolFile): void {
     if (observation(file.path).binding !== file.observation)
-      throw new Error(
+      throw new AnalysisToolDriftError(
         'Limina analysis tool identity changed during execution. Run the command again.',
       );
   }
   #assertPackageBinding(): void {
     if (findNearestPackageManifest(moduleDirectory) !== this.#packageManifest)
-      throw new Error(
+      throw new AnalysisToolDriftError(
         'Analysis tool package binding changed. Run the command again.',
       );
   }
   assertStable(): void {
     this.#assertPackageBinding();
     if (analysisHash(resolverSelection()) !== this.#selection)
-      throw new Error(
+      throw new AnalysisToolDriftError(
         'Analysis resolver selection changed. Run the command again.',
       );
     new PathBindingReplay().run(() => {

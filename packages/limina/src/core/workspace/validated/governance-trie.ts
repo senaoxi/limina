@@ -10,6 +10,7 @@ export interface GovernanceTrieNode {
   children: GovernanceTrieNode | Map<string, GovernanceTrieNode> | undefined;
   owner: WorkspacePackageIdentity | null;
   boundary: WorkspaceRegionBoundary | null;
+  output?: WorkspacePathClassification['output'];
 }
 
 export interface GovernanceTrieEvent {
@@ -140,7 +141,9 @@ function findActiveBoundary(
     : (activeCuts.get(identity.canonicalDirectory) ?? null);
 }
 
-function childNodes(node: GovernanceTrieNode): Iterable<GovernanceTrieNode> {
+export function childNodes(
+  node: GovernanceTrieNode,
+): Iterable<GovernanceTrieNode> {
   if (node.children instanceof Map) return node.children.values();
   return node.children === undefined ? [] : [node.children];
 }
@@ -171,6 +174,9 @@ function precomputeNode(
   node.boundary = findActiveBoundary(identity, state.activeCuts);
   assignOwner(node, identity);
   for (const child of childNodes(node)) {
+    // A package can re-enter after a scope cut, but never restore source
+    // ownership inside an output. Retain the closest declaration for errors.
+    if (node.output) child.output ??= node.output;
     precomputeNode(child, { ...state, identity });
   }
   restore?.();
@@ -219,13 +225,27 @@ function findDeepestNode(options: {
 
 export function classifyGovernancePath(options: {
   canonicalPath: string;
+  compilerPath?: string;
   metrics?: WorkspaceIndexMetricsRecorder;
   root: GovernanceTrieNode;
 }): WorkspacePathClassification {
   const node = findDeepestNode(options);
+  // A symlink may enter an output or point back out of one. Neither
+  // spelling is eligible as a direct input, even if both share a package.
+  let output = node.output;
+  if (
+    !output &&
+    options.compilerPath &&
+    options.compilerPath !== options.canonicalPath
+  )
+    output = findDeepestNode({
+      ...options,
+      canonicalPath: options.compilerPath,
+    }).output;
   return {
     boundary: node.boundary,
     canonicalPath: options.canonicalPath,
+    output,
     package: node.owner?.package ?? null,
   };
 }

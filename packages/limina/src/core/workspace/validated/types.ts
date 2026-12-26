@@ -61,6 +61,11 @@ export interface WorkspacePackageIdentity {
 export interface WorkspacePathClassification {
   readonly boundary: WorkspaceRegionBoundary | null;
   readonly canonicalPath: string;
+  // Excludes direct source ownership without disabling package or import lookup.
+  readonly output?: {
+    readonly rootDir: string;
+    readonly declaredBy: readonly string[];
+  };
   readonly package: WorkspacePackage | null;
 }
 

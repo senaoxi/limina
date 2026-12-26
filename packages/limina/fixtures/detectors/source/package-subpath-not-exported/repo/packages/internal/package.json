@@ -1,0 +1,5 @@
+{
+  "name": "@fixture/source-subpath-internal",
+  "private": true,
+  "type": "module"
+}

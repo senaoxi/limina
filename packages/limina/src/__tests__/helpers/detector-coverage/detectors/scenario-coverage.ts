@@ -116,6 +116,13 @@ export const LIMINA_DETECTOR_SCENARIO_COVERAGE: DetectorScenarioCoverageRegistry
       kind: 'passing-control',
       reason: 'Confirms a valid release tarball emits no issue.',
     },
+    'source/sibling-config-member': {
+      fixturePath:
+        'packages/limina/fixtures/detectors/source/sibling-config-member/case.mts',
+      kind: 'passing-control',
+      reason:
+        'Source uses direct membership without searching for a nearer tsconfig.',
+    },
     'source/knip-usage-valid': {
       fixturePath:
         'packages/limina/fixtures/detectors/source/knip-usage-valid/case.mts',

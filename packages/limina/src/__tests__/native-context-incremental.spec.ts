@@ -17,6 +17,12 @@ import path from 'node:path';
 import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
+import { InputCheckpoint } from '../core/analysis-cache/input-checkpoint';
+import {
+  AnalysisInvalidation,
+  bindInvalidationPages,
+  InvalidationPage,
+} from '../core/analysis-cache/invalidation';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { registerAnalysisRecordScan } from '../core/analysis-cache/record-iteration';
 import { bindResolutionExecutionInputs } from '../core/analysis-cache/resolution-execution-inputs';
@@ -25,7 +31,9 @@ import {
   parseAnalysisSnapshot,
   parseStoredAnalysisSnapshot,
 } from '../core/analysis-cache/snapshot-schema';
+import { emptyRecords } from '../core/analysis-cache/snapshot-shards';
 import { validatedSnapshot } from '../core/analysis-cache/snapshot-validation';
+import { compareSourceInputs } from '../core/analysis-cache/source-impact';
 import { createImportAnalysisContext } from '../core/import-analysis/runner';
 import { projectNativeReferenceFacts } from '../core/project-dependencies/native-reference-facts';
 import {
@@ -513,6 +521,71 @@ it('keeps generated checker targets mutable without sharing origin edits or merg
   }
 });
 
+describe('checkpoint guards for unreported inputs', () => {
+  it('detects a nested type manifest change without a type root membership change', () => {
+    const manifest = 'node_modules/@types/probe/package.json';
+    const { file, write } = fixture({ [manifest]: '{"version":"1.0.0"}' });
+    const cache = newCache();
+    const archive = new Date('2020-01-01T00:00:00Z');
+    utimesSync(file(manifest), archive, archive);
+    cache.inputs.observe(file('node_modules/@types'), 'type-packages');
+    const guard = InputCheckpoint.capture(cache, new Map())!;
+    expect(guard.current()).toBe(true);
+    write(manifest, '{"version":"2.0.0"}');
+    utimesSync(file(manifest), archive, archive);
+    expect(guard.current()).toBe(false);
+  });
+
+  it('guards a content input even if a plan owns the same output', () => {
+    const name = 'generated/tsconfig.json';
+    const { file, write } = fixture({ [name]: '{}' });
+    const cache = newCache();
+    cache.inputs.observe(file(name), 'content');
+    const guard = InputCheckpoint.capture(
+      cache,
+      new Map(),
+      new Set([file(name)]),
+    )!;
+    expect(guard.current()).toBe(true);
+    write(name, '{"files":[]}');
+    expect(guard.current()).toBe(false);
+  });
+
+  it('accepts a new lexical parent only while the file probe still misses', () => {
+    const { file, write } = fixture();
+    const cache = newCache();
+    cache.inputs.observe(file('out/sub/package.json'), 'file');
+    const guard = InputCheckpoint.capture(cache, new Map())!;
+    expect(guard.current()).toBe(true);
+    write('out/sub/index.d.ts', 'export {};');
+    expect(guard.current()).toBe(true);
+    write('out/sub/package.json', '{}');
+    expect(guard.current()).toBe(false);
+  });
+
+  it('rejects a newly linked ancestor even if the file probe still misses', () => {
+    const { file } = fixture();
+    const cache = newCache();
+    mkdirSync(file('target'));
+    cache.inputs.observe(file('out/package.json'), 'file');
+    const guard = InputCheckpoint.capture(cache, new Map())!;
+    expect(guard.current()).toBe(true);
+    symlinkSync(file('target'), file('out'), 'junction');
+    expect(guard.current()).toBe(false);
+  });
+
+  it('rejects new directories that were probed directly', () => {
+    const { file } = fixture();
+    const cache = newCache();
+    cache.inputs.observe(file('out/package.json'), 'file');
+    cache.inputs.observe(file('out'), 'directory');
+    const guard = InputCheckpoint.capture(cache, new Map())!;
+    expect(guard.current()).toBe(true);
+    mkdirSync(file('out'));
+    expect(guard.current()).toBe(false);
+  });
+});
+
 describe('bounded compiler context replacement and incremental inputs', () => {
   it('preserves module specifier code units in stored and restored compiler facts', () => {
     const names = [
@@ -644,6 +717,67 @@ describe('bounded compiler context replacement and incremental inputs', () => {
     });
   });
 
+  it('rebuilds occurrence positions without resolving unchanged module requests after a body edit', () => {
+    const f = fixture({
+      'a.ts': 'import { version } from "./one"; export const n = version;',
+      'one.ts': 'export const version = 1;',
+    });
+    const project = f.project(['a.ts', 'one.ts']);
+    const first = collect(project);
+    f.write(
+      'a.ts',
+      '// shifted\nimport { version } from "./one"; export const n = version + 1;',
+    );
+    const warm = collect(project, first.cache);
+    const cold = collect(project);
+    expect(warm.records).not.toEqual(first.records);
+    expect(warm.records).toEqual(cold.records);
+    expect(warm.facts.map((fact) => fact.resolution.target)).toEqual(
+      cold.facts.map((fact) => fact.resolution.target),
+    );
+    expect(warm.targets).toEqual(cold.targets);
+    expect(warm.cache.metrics.syntaxFactBuilds).toBe(1);
+    expect(warm.cache.metrics.resolverCalls).toBe(0);
+    expect(warm.cache.metrics.queryHits).toBe(1);
+    expect(collect(project, warm.cache).cache.metrics.semanticPrograms).toBe(0);
+  });
+
+  it('distinguishes require and import conditions for a repeated module specifier', () => {
+    const f = fixture({
+      'a.mts':
+        'import type { V } from "conditional" with { "resolution-mode": "import" }; export type T = V;',
+      'node_modules/conditional/package.json': {
+        name: 'conditional',
+        type: 'module',
+        exports: { '.': { import: './index.d.mts', require: './index.d.cts' } },
+      },
+      'node_modules/conditional/index.d.mts': 'export type V = 1;',
+      'node_modules/conditional/index.d.cts': 'export type V = 2;',
+    });
+    const project = f.project(['a.mts'], {
+      module: ts.ModuleKind.NodeNext,
+      moduleResolution: ts.ModuleResolutionKind.NodeNext,
+    });
+    const first = collect(project);
+    f.write(
+      'a.mts',
+      'import type { V } from "conditional" with { "resolution-mode": "require" }; export type T = V;',
+    );
+    const warm = collect(project, first.cache);
+    const cold = collect(project);
+    expect(first.facts[0]?.resolution.target?.resolvedFileName).toBe(
+      f.file('node_modules/conditional/index.d.mts'),
+    );
+    expect(warm.facts[0]?.resolution.target?.resolvedFileName).toBe(
+      f.file('node_modules/conditional/index.d.cts'),
+    );
+    expect(warm.facts.map((fact) => fact.resolution.target)).toEqual(
+      cold.facts.map((fact) => fact.resolution.target),
+    );
+    expect(warm.targets).toEqual(cold.targets);
+    expect(warm.cache.metrics.resolverCalls).toBe(1);
+  });
+
   it('reuses the unchanged peer callback and rebuilds the edited import in the current Program', () => {
     const f = fixture({
       'a.ts': 'import "./one";',
@@ -668,6 +802,90 @@ describe('bounded compiler context replacement and incremental inputs', () => {
     const replay = collect(project, warm.cache);
     expect(replay.cache.metrics.semanticPrograms).toBe(0);
     expect(replay.facts).toEqual(warm.facts);
+  });
+
+  it('propagates a shared query across pages and keeps runtime-only dependencies local', () => {
+    const f = fixture({
+      'a.ts': 'import "./value";',
+      'value.ts': 'export {};',
+    });
+    const snapshot = parseCache(
+      collect(f.project(['a.ts', 'value.ts'])).cache,
+    )!;
+    const context = Object.values(snapshot.contexts)[0]!;
+    const query = Object.values(snapshot.queries)[0]!;
+    const importer = Object.values(snapshot.importers)[0]!;
+    const input = (inputId: string) => ({
+      inputId,
+      expectedVersion: 'previous',
+    });
+    const writer = emptyRecords();
+    const reader = emptyRecords();
+    const ledger = emptyRecords();
+    writer.contexts.writer = {
+      ...context,
+      environment: {
+        ...context.environment,
+        dependencies: [input('environment')],
+      },
+    };
+    writer.importers.writer = {
+      ...importer,
+      contextId: 'writer',
+      queryIds: ['shared'],
+    };
+    reader.contexts.reader = {
+      ...context,
+      sharedEnvironment: {
+        ...context.sharedEnvironment,
+        dependencies: [input('types')],
+        queryIds: ['shared'],
+      },
+    };
+    reader.importers.reader = {
+      ...importer,
+      contextId: 'reader',
+      queryIds: [],
+    };
+    reader.importers.unrelated = {
+      ...importer,
+      contextId: 'unrelated',
+      queryIds: [],
+    };
+    ledger.queries.shared = {
+      ...query,
+      contextId: 'writer',
+      dependencies: [input('lookup')],
+    };
+    ledger.runtimeQueries.runtime = {
+      ...query,
+      contextId: 'writer',
+      dependencies: [input('runtime')],
+    };
+    // The consumer precedes both the producer and the shared query.
+    // Invalidating pages independently would miss the reader.
+    bindInvalidationPages(
+      snapshot,
+      [reader, writer, ledger].map((page) => new InvalidationPage(page)),
+    );
+    const changed = (id: string) =>
+      new AnalysisInvalidation(snapshot, newCache().inputs, new Set([id]), []);
+    for (const event of ['environment', 'lookup']) {
+      const dirty = changed(event);
+      expect(dirty.resolutionDirty).toEqual(new Set(['shared']));
+      expect(dirty.semanticDirty).toEqual(new Set(['reader', 'writer']));
+      expect(dirty.runtimeResolutionDirty.size).toBe(0);
+    }
+    const types = changed('types');
+    expect(types.semanticDirty).toEqual(new Set(['reader']));
+    expect(types.resolutionDirty.size).toBe(0);
+    const runtime = changed('runtime');
+    expect(runtime.runtimeResolutionDirty).toEqual(new Set(['runtime']));
+    expect(runtime.resolutionDirty.size).toBe(0);
+    expect(runtime.semanticDirty.size).toBe(0);
+    runtime.invalidateContext('writer');
+    expect(runtime.resolutionDirty).toEqual(new Set(['shared']));
+    expect(runtime.semanticDirty).toEqual(new Set(['writer']));
   });
 
   it('invalidates a stored project through transient scans without pinning its rows', () => {
@@ -957,6 +1175,63 @@ describe('bounded compiler context replacement and incremental inputs', () => {
     expect(cache.metrics.syntaxFactBuilds - priorBuilds).toBe(4);
     expect(cache.metrics.resolverCalls - priorCalls).toBe(4);
   });
+
+  it.each([
+    {
+      edit: 'an ES2022 module body',
+      before: 'export const a = 1;',
+      after: 'export const a = 2;',
+      target: ts.ScriptTarget.ES2022,
+      accepted: true,
+      requests: [],
+    },
+    {
+      edit: 'an ES5 identifier adjacent to require',
+      before: 'export {};',
+      after: 'export {}; 𐀀require("./a");',
+      target: ts.ScriptTarget.ES5,
+      accepted: false,
+      requests: ['./a'],
+    },
+    {
+      edit: 'a forced module with a top-level await regular expression',
+      before: 'require("pkg");',
+      after: 'await /require("pkg")/g;',
+      target: ts.ScriptTarget.ES2022,
+      accepted: false,
+      requests: [],
+    },
+  ])(
+    'compares $edit against the current bounded Program',
+    ({ before, after, target, accepted, requests }) => {
+      const f = fixture({ 'index.ts': before });
+      const file = f.file('index.ts');
+      const project = f.project(['index.ts'], {
+        target,
+        moduleDetection: ts.ModuleDetectionKind.Force,
+      });
+      const { configPath, workspaceSourceBoundary } = project;
+      const { cache } = runClosure([project], undefined, (context) =>
+        context.getFileDependencyFacts!(file),
+      );
+      const snapshot = parseCache(cache, 'test', 60_000);
+      f.write('index.ts', after);
+      const current = newCache(snapshot);
+      current.configClosures.set(configPath, [configPath]);
+      const moves = compareSourceInputs(
+        current,
+        workspaceSourceBoundary!,
+        new Map([[configPath, new Set([file])]]),
+      );
+      expect(moves).toEqual(accepted ? new Map() : undefined);
+      expect(current.metrics.semanticPrograms).toBe(1);
+      const facts = current.files[file]!;
+      expect(facts.sourceVersion).toBe(nativeSourceTextVersion(after));
+      expect(facts.requests.map((item) => item.occurrence.specifier)).toEqual(
+        requests,
+      );
+    },
+  );
 
   it('reuses neutral text facts while Pending and Locked retain independent compiler evidence', () => {
     const f = fixture({
@@ -1595,6 +1870,59 @@ describe('bounded compiler context replacement and incremental inputs', () => {
     expect(run4.contexts[0]!.members).not.toContain(inner);
   });
 
+  it.each([
+    ['ordinary', '', 0],
+    ['no-default-lib', '/// <reference no-default-lib="true" />\n', 'compiler'],
+    ['explicit library', '/// <reference lib="es2015.collection" />\n', 1],
+  ] as const)(
+    'rechecks the library environment on deletion of a root with %s syntax',
+    (_name, directive, programs) => {
+      const f = fixture({
+        'src/keep.ts': 'export const keep = 1;',
+        'src/retire.ts': `${directive}export const retire = 2;`,
+        'tsconfig.json': tsconfig({
+          compilerOptions: { ...TSCONFIG_OPTIONS, noLib: false, lib: ['ES5'] },
+          include: ['src'],
+        }),
+      });
+      const observe = (files: string[], previous?: NativeAnalysisCache) =>
+        runClosure(
+          [
+            f.semanticProject(files, {
+              options: { noLib: false, lib: ['lib.es5.d.ts'] },
+            }),
+          ],
+          previous,
+          (context) =>
+            context.nativeEvidence?.requests
+              .filter((request) => request.channel === 'library')
+              .map((request) => request.specifier),
+        );
+      const seed = observe(['src/keep.ts', 'src/retire.ts']);
+      rmSync(f.file('src/retire.ts'));
+      const incremental = observe(['src/keep.ts'], seed.cache);
+      const cold = observe(['src/keep.ts']);
+      expect(cold.contexts[0]).toContain('lib.es5.d.ts');
+      // Some supported compilers parse the directive but leave hasNoDefaultLib false.
+      const expected =
+        programs === 'compiler'
+          ? Number(
+              ts.createSourceFile(
+                'retire.ts',
+                directive,
+                ts.ScriptTarget.Latest,
+              ).hasNoDefaultLib,
+            )
+          : programs;
+      expect(incremental.cache.metrics.semanticPrograms).toBe(expected);
+      expect(incremental.contexts).toEqual(cold.contexts);
+      expect(validatedSnapshot(incremental.cache.snapshot())).toBeDefined();
+      const restored = observe(['src/keep.ts'], incremental.cache);
+      expectRestored(restored.cache);
+      expect(restored.contexts).toEqual(cold.contexts);
+    },
+  );
+
   it('incrementally observes added and deleted governed roots without editing tsconfig and restores cleanly on the next run', () => {
     const f = fixture({
       'src/clean.ts': 'export const clean = 1;',
@@ -1656,7 +1984,12 @@ describe('bounded compiler context replacement and incremental inputs', () => {
     ];
     const afterDeleteProject = f.semanticProject(afterDeleteFiles);
     const run3 = runStep(afterDeleteProject, run2.cache);
-    expectPartial(run3.cache, 3);
+    expect(run3.cache.metrics).toMatchObject({
+      semanticPrograms: 0,
+      partialContexts: 1,
+      restoredImporters: 4,
+    });
+    expect(run3.importerTarget).toBe(f.file('src/helper.ts'));
     expect(run3.members).toEqual(sortedFiles(afterDeleteFiles));
     expect(validatedSnapshot(run3.cache.snapshot())).toBeDefined();
 

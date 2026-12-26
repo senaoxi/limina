@@ -1,4 +1,11 @@
-import { lstat, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import {
+  appendFile,
+  lstat,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -12,6 +19,7 @@ import {
   runFixtureLimina,
 } from '../helpers/assertions';
 import { type PreparedFixture, prepareFixture } from '../helpers/fixture';
+import { withTscWatch } from '../helpers/tsc-watch';
 
 interface DeclarationMap {
   file: string;
@@ -88,6 +96,73 @@ afterEach(async () => {
 });
 
 describe('managed outputs public CLI integration', () => {
+  it('recovers an implementation edit between tsc reading the file and starting its watchers', async () => {
+    const fixture = fixtureState.current!;
+    const source = fixture.path('repo/packages/library/src/index.ts');
+    await writeFile(
+      fixture.path('repo/edit-on-emit.cjs'),
+      `const fs = require('node:fs');
+const open = fs.openSync;
+fs.openSync = (file, flags, ...args) => {
+  if (flags === 'w' && String(file).endsWith('.tsbuildinfo')) {
+    fs.openSync = open;
+    const source = 'packages/library/src/index.ts';
+    if (fs.readFileSync(source, 'utf8').includes("'initial'"))
+      fs.writeFileSync(source, 'export const managedValue: number = false;');
+  }
+  return open(file, flags, ...args);
+};`,
+    );
+    await appendFile(
+      fixture.configPath,
+      "\nprocess.env.NODE_OPTIONS = '--require=./edit-on-emit.cjs';\n",
+    );
+    await withTscWatch(
+      fixture,
+      ['build', 'packages/library/tsconfig.json'],
+      async (waitForCycle) => {
+        await waitForCycle(/Found 0 errors/u);
+        const failure = await waitForCycle(
+          /index\.ts\(\d+,\d+\): error TS2322/u,
+        );
+        expect(failure).toContain('Found 1 error.');
+        await writeFile(source, 'export const managedValue: number = 1;\n');
+        await waitForCycle(/Found 0 errors/u);
+      },
+    );
+  });
+
+  it('updates watched output membership when an unimported source is added and removed', async () => {
+    const fixture = fixtureState.current!;
+    const extra = fixture.path('repo/packages/library/src/extra.ts');
+    const config = fixture.path(
+      'repo/.limina/tsconfig/checkers/tsc/outputs/projects/packages/library/tsconfig.output.json',
+    );
+    const members = async () =>
+      (await readJson<GeneratedOutputConfig>(config)).files.map((file) =>
+        resolveGeneratedPath(config, file),
+      );
+    await withTscWatch(
+      fixture,
+      ['build', 'packages/library/tsconfig.json'],
+      async (waitForCycle) => {
+        await waitForCycle(/Found 0 errors/u);
+        expect(await members()).not.toContain(extra);
+
+        await writeFile(extra, "export const extra: number = 'bad';\n");
+        const failure = await waitForCycle(
+          /extra\.ts\(\d+,\d+\): error TS2322/u,
+        );
+        expect(failure).toContain('Found 1 error.');
+        expect(await members()).toContain(extra);
+
+        await rm(extra);
+        await waitForCycle(/Found 0 errors/u);
+        expect(await members()).not.toContain(extra);
+      },
+    );
+  });
+
   it('builds and rebuilds the user artifact lifecycle', async () => {
     const preparedFixture = fixtureState.current!;
     const sourceConfigPath = preparedFixture.path(

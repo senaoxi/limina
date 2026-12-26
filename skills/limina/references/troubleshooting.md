@@ -13,7 +13,7 @@ insufficient. Run the narrow command that can distinguish competing explanations
 | Unexpected governance root                                     | Locate the nearest manifest above the selected config      | Choose the correct config anchor; do not add a fake workspace descriptor           |
 | Invalid nearest manifest or conflicting manager                | Inspect that manifest, descriptor, and same-root lockfiles | Repair the actual metadata; do not escape to a parent root                         |
 | Old `config`, `execution`, or checker `mode` rejected          | Compare with the target version's public schema            | Apply the domain mapping in [config-schema.md](config-schema.md)                   |
-| `preset`, custom checker name, or named leaf selector rejected | Inspect `scope.checkers` and the selected entry            | Use fixed checker keys and default `tsconfig.json` entries                         |
+| `preset`, custom checker name, or named leaf selector rejected | Inspect `regions.checkers` and the selected entry          | Use fixed checker keys and default `tsconfig.json` entries                         |
 | TypeScript config loading fails                                | Check Node support, module format, and installed loader    | Preserve the format; use supported `tsx` only if the native loader is insufficient |
 
 Do not upgrade the package or rewrite project structure merely because this skill
@@ -28,8 +28,9 @@ describes a newer contract than the installed version.
 | Package import unauthorized              | Importing owner's dependency fields and any scoped root grant                | Declare the real dependency or correct the import                     |
 | Cross-owner relative import              | Both package owners and the checker-resolved target                          | Use a valid package entry point where that is the intended dependency |
 | Unexpected source/artifact relation      | Actual resolution, export conditions, managed-output attribution             | Correct the manifest or refs that contradict intended consumption     |
-| Uncovered source                         | `scope.source`, checker-owned file sets, solution memberships                | Add valid coverage; use an allowlist only for a justified exception   |
-| Already-covered allowlist entry          | Reported owner and exact allowlisted path                                    | Remove the obsolete exception                                         |
+| Uncovered source                         | Required suffixes, direct checker roots, solution memberships                | Add valid coverage; use an allowlist only for a justified exception   |
+| No associated ancestor entry             | All directly owned files and associated `tsconfig.json` paths                | Use one reachable ancestor, including for `allowJs` members           |
+| Package subpath not exported             | Provider's `exports` and the most specific matching key                      | Use a public entry or expose the supported subpath                    |
 | Redundant implicit reference             | Inferred edge evidence versus `liminaOptions.implicitRefs`                   | Remove the duplicate; preserve only justified non-inferable relations |
 
 Do not infer missing references from `workspace:` or from a filename alone.

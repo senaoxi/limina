@@ -24,6 +24,8 @@ import {
   retainNativeAnalysis,
   retainNativeEntry,
 } from './native-analysis-evidence';
+import { selectReferenceInputs } from './producer-reference-inputs';
+import { projectProducerReferences } from './producer-references';
 import { formatReferenceBoundaryProblem } from './reference-boundary';
 import type {
   ReferenceImportContext,
@@ -74,6 +76,7 @@ function recordRequestGovernanceProblems(
 
 export function processDeclarationProviderImport(
   options: ReferenceImportOptions,
+  record: typeof addMappedReference = addMappedReference,
 ): void {
   if (options.projectDependency.referenceRequirement === null) return;
   const requiredFile =
@@ -90,7 +93,7 @@ export function processDeclarationProviderImport(
   const provider = resolveUsableProvider(options);
   const target = createReferenceTarget({ base: options, provider });
   if (isValidReferenceTarget(options.project.configPath, target)) {
-    addMappedReference({ base: options, target });
+    record({ base: options, target });
   }
 }
 
@@ -150,10 +153,9 @@ function addProjectDependencyFailures(options: {
     indexes?.audit.dependencies.map((row) => row.value) ??
     collection.dependencies
   ).filter(isActiveSource);
-  const dependencies = (
-    indexes?.declarationReference.map((row) => row.value) ??
-    collection.referenceInputs
-  ).filter(isActiveSource);
+  const dependencies = indexes
+    ? selectReferenceInputs(indexes.declarationReference, declaration)
+    : collection.referenceInputs.filter(isActiveSource);
   observeReferencePurposeParity(collection, (indexes) => {
     compareIndexedDependencies(
       'reference-governance',
@@ -173,7 +175,9 @@ function addProjectDependencyFailures(options: {
   const entry = collection.archivedEvidence;
   if (entry && analysis) retainNativeEntry(analysis, entry);
   else retainNativeAnalysis(analysis, collection.nativeEvidence);
-  processReferenceDependencies(options, dependencies);
+  projectProducerReferences(options, dependencies, (record) =>
+    processReferenceDependencies(options, dependencies, record),
+  );
   processReferenceDependencies(
     options,
     collectSupplementalReferenceInputs({ ...options, dependencies }).filter(
@@ -271,28 +275,33 @@ function retainDependencyCollectionFailure(
 function processReferenceDependencies(
   options: Parameters<typeof addProjectDependencyFailures>[0],
   dependencies: ReferenceGraphFacts['dependencies'],
+  record: typeof addMappedReference = addMappedReference,
 ): void {
   for (const dependency of dependencies) {
-    processReferenceDependency(options, dependency);
+    processReferenceDependency(options, dependency, record);
   }
 }
 
 function processReferenceDependency(
   options: Parameters<typeof addProjectDependencyFailures>[0],
   dependency: ReferenceGraphFacts['dependencies'][number],
+  record: typeof addMappedReference,
 ): void {
   if (
     !shouldInferDeclarationReferenceFromImportRecord(dependency.importRecord)
   ) {
     return;
   }
-  processDeclarationProviderImport({
-    context: options.context,
-    fileName: dependency.importRecord.filePath,
-    importRecord: dependency.importRecord,
-    project: options.project,
-    projectDependency: dependency,
-  });
+  processDeclarationProviderImport(
+    {
+      context: options.context,
+      fileName: dependency.importRecord.filePath,
+      importRecord: dependency.importRecord,
+      project: options.project,
+      projectDependency: dependency,
+    },
+    record,
+  );
 }
 
 function processMissingReferenceObservations(

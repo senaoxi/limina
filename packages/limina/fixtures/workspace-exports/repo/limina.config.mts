@@ -1,3 +1,3 @@
 export default {
-  scope: { checkers: { tsc: { include: ['packages/*/tsconfig.json'] } } },
+  regions: { checkers: { tsc: { include: ['packages/*/tsconfig.json'] } } },
 };

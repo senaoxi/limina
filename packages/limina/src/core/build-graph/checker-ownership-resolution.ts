@@ -137,7 +137,7 @@ function finalizeOwnership(options: {
   config: ResolvedLiminaInputs;
   discovery: CheckerOwnershipDiscovery;
 }): void {
-  const { plan, autoChecker, activeEntryPaths } = options.discovery;
+  const { plan, autoChecker } = options.discovery;
   const observer = currentProfile();
   for (const state of plan.typeConfigs.values()) {
     state.finalOwner =
@@ -152,14 +152,6 @@ function finalizeOwnership(options: {
       role: 'source',
       seenVia: 'checker-ownership',
     });
-  for (const entry of activeEntryPaths) {
-    const sources =
-      plan.solutions.get(entry)?.sourceConfigPaths ??
-      (plan.typeConfigs.has(entry) ? [entry] : undefined);
-    if (sources === undefined)
-      throw new Error(`Missing source entry: ${entry}`);
-    plan.sourceConfigPathsByEntry.set(entry, [...sources]);
-  }
 }
 
 interface CheckerOwnershipOptions {
@@ -265,7 +257,11 @@ async function resolveCheckerOwnership(
     ]);
   withSyncPhase(options.onPhase, 'ownership-finalization', () =>
     observeWork(observer, 'checker-ownership-finalization', () =>
-      finalizeLockedOwnership({ config: options.config, discovery }),
+      finalizeLockedOwnership({
+        config: options.config,
+        discovery,
+        analysis: options.projectDependencyCaches?.analysisCache,
+      }),
     ),
   );
   return {
@@ -279,6 +275,7 @@ async function resolveCheckerOwnership(
 }
 
 export function finalizeLockedOwnership(options: {
+  analysis?: ProjectDependencyCaches['analysisCache'];
   config: ResolvedLiminaInputs;
   discovery: CheckerOwnershipDiscovery;
 }): void {
@@ -300,6 +297,7 @@ export function finalizeLockedOwnership(options: {
     config: options.config,
     fallback: 'Failed to color build checker declaration components.',
     problems: colorBuildCheckerComponents({
+      analysis: options.analysis,
       config: options.config,
       discovery,
     }),

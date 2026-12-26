@@ -252,85 +252,73 @@ function resolveOutputPath(
   );
 }
 
-function createOutputOptions(options: {
-  config: ResolvedLiminaInputs;
-  declarationMap: boolean;
-  sourceConfigPath: string;
-  values: Partial<Record<OutputStringField, string>>;
-}): OutputOptions {
-  const sourceDirectory = path.dirname(options.sourceConfigPath);
-  return {
-    declarationMap: options.declarationMap,
-    outDir: resolveOutputPath(sourceDirectory, options.values.outDir, './dist'),
-    rootDir: resolveOutputPath(sourceDirectory, options.values.rootDir, '.'),
-    target: resolveOutputTarget({
-      config: options.config,
-      configuredTarget: options.values.target,
-      sourceConfigPath: options.sourceConfigPath,
-    }),
-  };
-}
-
-function createEmptyResult(context: OutputReaderContext): {
-  diagnostics: OutputOptionsProblem[];
-  outputs: null;
-  problems: string[];
-} {
-  return {
-    diagnostics: context.diagnostics,
-    outputs: null,
-    problems: context.problems,
-  };
-}
-
-function createOutputResult(options: {
-  context: OutputReaderContext;
+interface OutputDeclaration {
   declarationMap: boolean;
   values: Partial<Record<OutputStringField, string>>;
-}): {
-  diagnostics: OutputOptionsProblem[];
-  outputs: OutputOptions | null;
-  problems: string[];
-} {
-  return {
-    diagnostics: options.context.diagnostics,
-    outputs:
-      options.context.problems.length === 0
-        ? createOutputOptions({
-            config: options.context.config,
-            declarationMap: options.declarationMap,
-            sourceConfigPath: options.context.sourceConfigPath,
-            values: options.values,
-          })
-        : null,
-    problems: options.context.problems,
-  };
 }
 
-export function readOutputOptions(
+interface OutputOptionsResult<T> {
+  diagnostics: OutputOptionsProblem[];
+  outputs: T | null;
+  problems: string[];
+}
+
+// Discovery needs field validation and presence only. Resolving an inherited
+// target here would parse the project before its checker and scope are known.
+export function readOutputDeclaration(
   config: ResolvedLiminaInputs,
   sourceConfigPath: string,
   configObject: JsonObject = readJsonConfig(config, sourceConfigPath),
-): {
-  diagnostics: OutputOptionsProblem[];
-  outputs: OutputOptions | null;
-  problems: string[];
-} {
+): OutputOptionsResult<OutputDeclaration> {
   const context: OutputReaderContext = {
     config,
     diagnostics: [],
     problems: [],
     sourceConfigPath,
   };
+  const { diagnostics, problems } = context;
   const outputRecord = resolveOutputRecord(configObject, context);
-  if (outputRecord.kind !== 'value') {
-    return createEmptyResult(context);
-  }
+  if (outputRecord.kind !== 'value')
+    return { diagnostics, outputs: null, problems };
 
   validateAllowedFields(outputRecord.value, context);
-  return createOutputResult({
-    context,
-    declarationMap: isReadDeclarationMap(outputRecord.value, context),
-    values: readStringOutputFields(outputRecord.value, context),
-  });
+  const hasDeclarationMap = isReadDeclarationMap(outputRecord.value, context);
+  const values = readStringOutputFields(outputRecord.value, context);
+  return {
+    diagnostics,
+    outputs:
+      problems.length > 0
+        ? null
+        : { declarationMap: hasDeclarationMap, values },
+    problems,
+  };
+}
+
+export function readOutputOptions(
+  config: ResolvedLiminaInputs,
+  sourceConfigPath: string,
+  configObject?: JsonObject,
+): OutputOptionsResult<OutputOptions> {
+  const { diagnostics, outputs, problems } = readOutputDeclaration(
+    config,
+    sourceConfigPath,
+    configObject,
+  );
+  if (!outputs) return { diagnostics, outputs: null, problems };
+  const sourceDirectory = path.dirname(sourceConfigPath);
+  const { declarationMap, values } = outputs;
+  return {
+    diagnostics,
+    outputs: {
+      declarationMap,
+      outDir: resolveOutputPath(sourceDirectory, values.outDir, './dist'),
+      rootDir: resolveOutputPath(sourceDirectory, values.rootDir, '.'),
+      target: resolveOutputTarget({
+        config,
+        configuredTarget: values.target,
+        sourceConfigPath,
+      }),
+    },
+    problems,
+  };
 }

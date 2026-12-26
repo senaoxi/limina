@@ -3115,7 +3115,7 @@ describe('runPackageCheck and runReleaseCheck', () => {
       const config = createConfig(rootDirectory, [
         { name: '@example/a', outDir: outDirectory },
       ]);
-      (config.scope ??= {}).regions = {
+      (config.regions ??= {}).scope = {
         exclude: [
           {
             include: ['packages/a'],

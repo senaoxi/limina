@@ -10,7 +10,12 @@ import {
   formatFrameworkInferenceWarnings,
 } from '../check-reporting/framework-inference';
 import { DEFAULT_VISIBLE_ISSUE_LIMIT } from '../check-reporting/inventory-presentation';
+import {
+  abortCheckAttempt,
+  publishCheckAttempt,
+} from '../check-reporting/snapshot/check-attempt-io';
 import { formatCheckRunSummaryHuman } from '../check-reporting/summary';
+import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import type { RunExecutionResult } from '../execution/executor';
 import { createCheckRunRecorder } from '../execution/run-recorder';
 import { ExecutionTrace } from '../execution/trace';
@@ -20,17 +25,16 @@ import {
   runDefaultCheckWithResult,
   runPipelineWithResult,
 } from '../pipeline/runner';
-import {
-  planPipelineSubscriptions,
-  requiresPipelineSemanticFacts,
-} from '../pipeline/steps';
+import { planPipelineSubscriptions } from '../pipeline/steps';
 import { LiminaPreflightManager } from '../preflight';
+import { currentDaemonSession } from '../preflight/daemon-bridge';
 import {
   qualifyProfileRuntime,
   readProfileRuntimeExpectations,
 } from '../profiling/runtime-expectations';
 import { loadCliConfig } from './command-runtime';
 import { createCliFlow, runCheckWithCliFlowCleanup } from './flow';
+import { currentInvocation, finishCommand } from './invocation';
 import { createGlobalQueryContext } from './issue-inventory';
 import { createSourceIssueReportOptions, parseRepeatedStrings } from './parse';
 import { observeCliPhase } from './profiling';
@@ -48,9 +52,11 @@ type CheckFlow = ReturnType<typeof createCliFlow>;
 
 interface CheckExecutionContext {
   command: string;
+  daemonBacked: boolean;
   trace?: ExecutionTrace;
   config: ResolvedLiminaConfig;
   flow: CheckFlow;
+  introAlreadyRendered: boolean;
   pipeline: string | undefined;
   plan: CheckPlan;
   planOptions: CheckPlanOptions;
@@ -59,6 +65,7 @@ interface CheckExecutionContext {
 
 function writeCheckSummary(options: {
   configPath: string;
+  daemonBacked: boolean;
   flags: CheckFlags;
   rootDir: string;
   state: CheckRunState;
@@ -74,6 +81,7 @@ function writeCheckSummary(options: {
   process.stdout.write(
     `\n${formatCheckRunSummaryHuman({
       color: shouldUseColor(),
+      daemonBacked: options.daemonBacked,
       issues: execution.issues,
       queryContext: {
         effectiveFormat: 'human',
@@ -92,6 +100,23 @@ function writeCheckSummary(options: {
 
 function createCommandLabel(pipeline: string | undefined): string {
   return pipeline === undefined ? 'limina check' : `limina check ${pipeline}`;
+}
+
+// Admission and workspace binding precede the executor's normal attempt.
+export async function recordEarlyCheckAbort(
+  rootDirectory: string,
+  pipeline: string | undefined,
+  error: unknown,
+): Promise<void> {
+  const namespace = createLiminaArtifactNamespace({
+    rootDir: rootDirectory,
+    generation: 0,
+  });
+  const attempt = await publishCheckAttempt({
+    command: createCommandLabel(pipeline),
+    namespace,
+  });
+  await abortCheckAttempt({ attempt, error, namespace });
 }
 
 async function observeExpectedProfileRuntime(): Promise<void> {
@@ -155,7 +180,15 @@ async function isExecuteCheckFlow(
   context: CheckExecutionContext,
   state: CheckRunState,
 ): Promise<boolean> {
-  context.flow.intro(context.command);
+  if (!context.introAlreadyRendered) {
+    context.flow.intro(context.command);
+    if (context.flow.interactive) {
+      context.flow.setLiveFooter({
+        command: context.command,
+        phase: context.daemonBacked ? 'syncing' : 'preparing',
+      });
+    }
+  }
   state.recorder = createRecorder(context);
   state.executionResult = await executePlannedCheck({
     context,
@@ -185,20 +218,24 @@ function finalizeCheckRun(
 }
 
 async function createExecutionContext(options: {
+  config: ResolvedLiminaConfig;
   flags: CheckFlags;
   pipeline: string | undefined;
   trace?: ExecutionTrace;
 }): Promise<CheckExecutionContext> {
-  const config = await loadCliConfig(options.flags, 'check');
+  const { config } = options;
   const command = createCommandLabel(options.pipeline);
   const profile = currentProfile();
+  const session = currentDaemonSession();
   const subscriptionPlan = observeWork(profile, 'cli.subscriptions', () =>
-    planPipelineSubscriptions(config, options.pipeline),
+    session?.config === config &&
+    session.command.name === 'check' &&
+    session.command.pipeline === options.pipeline &&
+    session.subscriptionPlan !== undefined
+      ? session.subscriptionPlan
+      : planPipelineSubscriptions(config, options.pipeline),
   );
-  const requiresSemanticCache = requiresPipelineSemanticFacts(
-    config,
-    options.pipeline,
-  );
+  const requiresSemanticCache = subscriptionPlan.requiresSemanticFacts;
   profile?.setPolicy(
     !requiresSemanticCache || config.cache === false
       ? 'disabled'
@@ -219,6 +256,11 @@ async function createExecutionContext(options: {
       ...createSourceIssueReportOptions(options.flags, command),
       defer: true,
     };
+    const preinitialized = currentInvocation()?.preinitializedFlow;
+    const hasReusableFlow =
+      preinitialized !== undefined && !preinitialized.adopted;
+    if (hasReusableFlow) preinitialized.adopted = true;
+    const isDaemonBacked = session !== undefined;
     const planOptions: CheckPlanOptions = {
       checkIssueReport: {
         command,
@@ -226,9 +268,14 @@ async function createExecutionContext(options: {
         verbose: options.flags.verbose,
       },
       cwd: process.cwd(),
+      daemonBacked: isDaemonBacked,
       packageNames: parseRepeatedStrings(options.flags.package),
       preflight,
+      preplannedFlowNodes: hasReusableFlow
+        ? preinitialized.preplannedNodes
+        : undefined,
       sourceIssueReport,
+      verbose: options.flags.verbose,
     };
     const plan = observeWork(profile, 'cli.check-plan', () =>
       createPlan({
@@ -237,13 +284,17 @@ async function createExecutionContext(options: {
         planOptions,
       }),
     );
-    const flow = createCliFlow({ check: true });
+    const flow = hasReusableFlow
+      ? preinitialized.flow
+      : createCliFlow({ check: true });
     await observeExpectedProfileRuntime();
     return {
       command,
+      daemonBacked: isDaemonBacked,
       trace: options.trace,
       config,
       flow,
+      introAlreadyRendered: hasReusableFlow,
       pipeline: options.pipeline,
       plan,
       planOptions,
@@ -256,12 +307,15 @@ async function createExecutionContext(options: {
 }
 
 export async function runConfiguredCheck(options: {
+  config?: ResolvedLiminaConfig;
   flags: CheckFlags;
   pipeline: string | undefined;
 }): Promise<void> {
   const trace =
     currentProfile() === undefined ? undefined : new ExecutionTrace();
-  const context = await createExecutionContext({ ...options, trace });
+  const config =
+    options.config ?? (await loadCliConfig(options.flags, 'check'));
+  const context = await createExecutionContext({ ...options, config, trace });
   const state: CheckRunState = { passed: false };
   try {
     try {
@@ -269,6 +323,14 @@ export async function runConfiguredCheck(options: {
         context.flow,
         context.command,
         () => isExecuteCheckFlow(context, state),
+        () => {
+          const outcome = state.executionResult?.outcome;
+          if (outcome?.state !== 'blocked') return null;
+          const blocker = outcome.blocker?.label.replaceAll(':', ' ');
+          return blocker === undefined
+            ? `${context.command} blocked`
+            : `${context.command} blocked · ${blocker}`;
+        },
       );
     } finally {
       finalizeCheckRun(context, state);
@@ -281,10 +343,15 @@ export async function runConfiguredCheck(options: {
     if (warnings.length > 0) process.stderr.write(`\n${warnings}\n`);
     throw error;
   }
-  if (!state.passed) process.exitCode = 1;
+  finishCommand(
+    state.passed,
+    state.executionResult?.issues ?? [],
+    state.recorder?.getRunSummary(),
+  );
   observeWork(currentProfile(), 'cli.summary', () =>
     writeCheckSummary({
       configPath: context.config.configPath,
+      daemonBacked: context.daemonBacked,
       flags: options.flags,
       rootDir: context.config.rootDir,
       state,

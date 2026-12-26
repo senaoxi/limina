@@ -1,10 +1,10 @@
 import { isBuiltin } from 'node:module';
 import { describe, expect, it } from 'vitest';
+import { validatePublishedSpecifier } from '../package-check/published-boundary-specifier';
 import {
   createNormalizedDependency,
   isNodeBuiltinSpecifier,
-} from '../graph-check/dependency-rules';
-import { validatePublishedSpecifier } from '../package-check/published-boundary-specifier';
+} from '../source-check/dependency-rules';
 
 describe('Node builtin specifiers', () => {
   it('recognizes prefix-only builtins without inventing bare aliases', () => {
@@ -15,11 +15,15 @@ describe('Node builtin specifiers', () => {
     expect(isNodeBuiltinSpecifier('node:fs')).toBe(true);
     expect(isNodeBuiltinSpecifier('fs')).toBe(true);
 
-    expect(createNormalizedDependency('node:test', 'test rule')).toMatchObject({
+    expect(
+      createNormalizedDependency('node:test', 'test rule', 'rule[0]'),
+    ).toMatchObject({
       kind: 'node-builtin',
       normalizedName: 'test',
     });
-    expect(createNormalizedDependency('test', 'test rule')).toMatchObject({
+    expect(
+      createNormalizedDependency('test', 'test rule', 'rule[0]'),
+    ).toMatchObject({
       kind: 'package',
       normalizedName: 'test',
     });

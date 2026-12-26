@@ -529,7 +529,7 @@ it('retains physical input observations for an equivalent output leaf', async ()
     config: withFixtureGovernanceRoot({
       rootDir: fixture.path(),
       configPath: fixture.path('limina.config.mjs'),
-      scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+      regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
     }),
   });
   try {
@@ -782,7 +782,7 @@ it('restores physical inputs for the generated output before a real build', asyn
       "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  packages/a: {}\n",
     'node_modules/.modules.yaml': 'packageManager: pnpm@12.10.1\n',
     'limina.config.mjs':
-      'export default {scope:{checkers:{tsc:{include:["tsconfig.json"]}}}};',
+      'export default {regions:{checkers:{tsc:{include:["tsconfig.json"]}}}};',
     'tsconfig.json': { files: [], references: [{ path: './packages/a' }] },
     'packages/a/package.json': {
       name: '@fixture/a',
@@ -817,7 +817,7 @@ import { loadConfig } from ${moduleUrl('config/loader')};
 import {nativeAnalysisContexts} from ${moduleUrl('core/build-graph/native-analysis-payload')};
 import { LiminaPreflightManager } from ${moduleUrl('preflight/manager')};
 import { runBuildImpl } from ${moduleUrl('typecheck/build/runner')};
-import { ExecutionAdmission } from ${moduleUrl('typecheck/admission/execution-admission')};
+import { ManagedCheckerMutationCoordinator } from ${moduleUrl('typecheck/managed/coordinator')};
 import {channel} from 'node:diagnostics_channel';
 const events = [];
 const workflow = channel('limina.workflow.lifecycle');
@@ -839,14 +839,15 @@ try {
   let build;
   if (process.argv[2] === 'drift') {
     let changed = false;
-    const assertPermit = ExecutionAdmission.prototype.assertPermit;
-    ExecutionAdmission.prototype.assertPermit = function(permit, target, stage) {
-      if (!changed && stage === 'launch') {
+    const { beforeTargetRun } = ManagedCheckerMutationCoordinator.prototype;
+    ManagedCheckerMutationCoordinator.prototype.beforeTargetRun = async function(target) {
+      await beforeTargetRun.call(this, target);
+      // Mutation was authorized. Only the independent launch check can catch this edit.
+      if (!changed) {
         changed = true;
         writeFileSync(${JSON.stringify(library)},
           '/// <reference lib="es2019" />\\ndeclare const outputOnlyValue: "changed";');
       }
-      return assertPermit.call(this, permit, target, stage);
     };
     const {passed, failureKind, targetResults} = await runBuildImpl({
       config, preflight, configPath: source, cwd: process.cwd(), clearScreen: false,

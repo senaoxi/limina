@@ -3,7 +3,7 @@ EXTENDS Naturals, FiniteSets
 CONSTANTS Fault, Policy, Writers, ReadScope, ReadRuntime, RefreshBeforeAnalysis
 VARIABLES input, disk, blocks, lease, writer, reader, candidate, adopted, lastCommit, refresh
 vars == <<input,disk,blocks,lease,writer,reader,candidate,adopted,lastCommit,refresh>>
-Scoped == ReadScope # "full"
+Scoped == ReadScope \notin {"full","governance"}
 ScopeSelected == ReadScope # "excluded"
 Ids == 1..Writers
 RecentOrphan == Writers+1
@@ -16,7 +16,8 @@ Init == /\ input = 0 /\ lease = 0 /\ blocks = {0,RecentOrphan}
         /\ writer = [w \in Ids |-> [phase |-> "new", base |-> 0, seen |-> 0, retries |-> 0]]
         /\ reader = "new" /\ candidate = Empty /\ adopted = [config |-> Observation(FALSE,0,Empty,FALSE),
                                         semantic |-> Observation(FALSE,0,Empty,FALSE),
-                                        runtimeHit |-> FALSE, runtimeQualified |-> FALSE]
+                                        runtimeHit |-> FALSE, runtimeQualified |-> FALSE,
+                                        verdict |-> [hits |-> {}, matches |-> {}, enabled |-> FALSE, at |-> 0]]
         /\ lastCommit = [did |-> FALSE, base |-> 0, before |-> 0, seen |-> 0, at |-> 0, backed |-> FALSE]
         /\ refresh = [kind |-> "none", base |-> 0, at |-> 0]
 Open(w) == /\ writer[w].phase = "new"
@@ -64,11 +65,27 @@ Rollback(w,cleaned) == /\ lease=w /\ writer[w].phase="aborting"
                        /\ UNCHANGED <<input,disk,lease,reader,candidate,adopted,lastCommit,refresh>>
 ReadIndex == /\ reader="new" /\ candidate'=disk /\ reader'="index"
              /\ UNCHANGED <<input,disk,blocks,lease,writer,adopted,lastCommit,refresh>>
-ReadBlocks == /\ reader="index"
+ReadBlocks == /\ reader="index" /\ ReadScope # "governance"
               /\ LET load == Policy \in {"write","readonly"} /\ candidate.id \in blocks
                               /\ (ScopeSelected \/ Fault="ignore-scope")
                  IN reader'=IF load THEN "loaded" ELSE "cold"
               /\ UNCHANGED <<input,disk,blocks,lease,writer,candidate,adopted,lastCommit,refresh>>
+\* The forwarded subset is one work target. Inventory covers both its owner
+\* and another project that can change resolution. Independent signatures
+\* may match after an edit even when the underlying source bytes differ.
+Consumers == {"graph","source"}
+\* Identical facts can reach clients with different cache policies.
+ReplayVerdicts(matches,enabled) ==
+    /\ reader="index" /\ ReadScope="governance"
+    /\ LET current == candidate.id=disk.id \/ Fault="replace-verdict"
+           covered == candidate.inventory \/ Fault="subset-boundary"
+           selected == IF Fault="shared-hit" /\ "graph" \in matches THEN Consumers ELSE matches
+           hits == IF current /\ covered /\ candidate.context /\ Policy \in {"write","readonly"}
+                      /\ (enabled \/ Fault="trust-facts")
+                   THEN selected ELSE {}
+       IN adopted'=[adopted EXCEPT !.verdict=[hits |-> hits, matches |-> matches, enabled |-> enabled, at |-> disk.id]]
+    /\ reader'="done"
+    /\ UNCHANGED <<input,disk,blocks,lease,writer,candidate,lastCommit,refresh>>
 \* This refresh happens before analysis. It reuses an already loaded packet
 \* only if the physical index still matches; otherwise read the fresh index.
 RefreshCandidate == /\ RefreshBeforeAnalysis /\ reader="loaded" /\ refresh.kind="none"
@@ -98,6 +115,7 @@ ReplayRuntime(qualified) == /\ reader="runtime"
 Finish == /\ reader \in {"hit","cold","done"} /\ \A w \in Ids : writer[w].phase = "closed"
           /\ UNCHANGED vars
 Next == Drift \/ ReadIndex \/ ReadBlocks \/ RefreshCandidate \/ ReplayConfig \/ Reopen \/ (\E q \in BOOLEAN : ReplayRuntime(q)) \/ Finish
+        \/ (\E matches \in SUBSET Consumers, enabled \in BOOLEAN : ReplayVerdicts(matches,enabled))
         \/ (\E w \in Ids : Open(w) \/ Retry(w) \/ Acquire(w) \/ Stage(w) \/ Publish(w)
                          \/ (\E b \in blocks : Sweep(w,b)) \/ Release(w) \/ Abandon(w)
                          \/ (\E cleaned \in BOOLEAN : Rollback(w,cleaned)))
@@ -113,6 +131,11 @@ IndexLast == ~lastCommit.did \/ lastCommit.backed
 ActiveBlockSurvives == (~lastCommit.did \/ lastCommit.backed) => disk.id \in blocks
 RecentBlockSurvives == RecentOrphan \in blocks
 RuntimeAdoption == ~adopted.runtimeHit \/ (ScopeSelected /\ adopted.runtimeQualified)
+ClientPolicy == adopted.verdict.hits # {} => adopted.verdict.enabled
+ConsumerSignatures == adopted.verdict.hits \subseteq adopted.verdict.matches
+CompleteBoundary == adopted.verdict.hits # {} => candidate.inventory /\ candidate.context
+VerdictRevision == adopted.verdict.hits # {} => candidate.id=adopted.verdict.at
+NoIndependentHit == adopted.verdict.hits # {"graph"}
 NoScopedHit == ~(Scoped /\ adopted.semantic.hit)
 NoRuntimeHit == ~adopted.runtimeHit
 NoOrphanReclaimed == 0 \in blocks

@@ -288,7 +288,7 @@ it.each([
       const config = withFixtureGovernanceRoot({
         rootDir: fixture.root,
         configPath: fixture.path('limina.config.mjs'),
-        scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+        regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
       });
       const evidence = await analyzeProjectDependencies(config, {
         artifactNamespace: createLiminaArtifactNamespace({
@@ -451,19 +451,31 @@ function assertRelationIdentity(
     candidateAdmission({ ...evidence, candidate }, evidence.outcome!).state;
   const serialized = JSON.stringify(original);
   expect(assess(JSON.parse(serialized))).not.toBe('admitted');
-  for (const replacement of [
-    reference,
-    { ...reference, kind: 'framework-schedule' },
-    { ...reference, to: { ...reference.to, checkerName: 'wrong-checker' } },
-    { ...reference, toConfigPath: source.buildProjection.dtsConfigPath },
-  ]) {
+  const otherChecker = {
+    ...reference,
+    to: { ...reference.to, checkerName: 'wrong-checker' },
+  };
+  for (const [references, admitted] of [
+    [[reference], true],
+    // A pair can have several Checker bindings. Neither order nor an empty
+    // execution projection may substitute for an exact match.
+    [[otherChecker, reference], true],
+    [[reference, otherChecker], true],
+    [[], false],
+    [[{ ...reference, kind: 'framework-schedule' }], false],
+    [[otherChecker], false],
+    [
+      [{ ...reference, toConfigPath: source.buildProjection.dtsConfigPath }],
+      false,
+    ],
+  ] as const) {
     const candidate = { ...original, references: [pair], schedules: [pair] };
     bindExecutionCompilationProjection(original, candidate, {
       sources: projection.sources,
-      references: [replacement],
+      references,
       consumers: [reference.from],
     });
-    expect(assess(candidate) === 'admitted').toBe(replacement === reference);
+    expect(assess(candidate) === 'admitted').toBe(admitted);
   }
   const current = projection.contexts;
   bindCurrentCompilationContexts(

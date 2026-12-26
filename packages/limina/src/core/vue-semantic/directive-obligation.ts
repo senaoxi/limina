@@ -12,6 +12,7 @@ import {
   nativeTypeReferenceMode,
 } from '../typescript-semantic/native-program-api';
 import { observeProjectReferenceRedirect } from '../typescript-semantic/reference-redirect';
+import { findVueCompilerDirective } from './compiler-source';
 import type { VueSemanticContext } from './context';
 import { getVueMappedRangeIdentities } from './dependency';
 
@@ -30,17 +31,16 @@ export function vueDirectiveObligation(
   const isPath = record.kind === 'triple-slash-path';
   const ranges = context.identity.profilesByFileName.has(record.filePath)
     ? getVueMappedRangeIdentities({ context, importRecord: record })
-    : new Set([
-        rangeIdentity(record.locator.sourceStart, record.locator.sourceEnd),
-      ]);
+    : undefined;
   if (ranges === null) return proof;
-  const reference = (
-    isPath ? source.referencedFiles : source.typeReferenceDirectives
-  ).find(
-    (entry) =>
-      entry.fileName === record.specifier &&
-      ranges.has(rangeIdentity(entry.pos - 1, entry.end + 1)),
-  );
+  const reference =
+    ranges === undefined
+      ? findVueCompilerDirective(source, record)
+      : (isPath ? source.referencedFiles : source.typeReferenceDirectives).find(
+          (entry) =>
+            entry.fileName === record.specifier &&
+            ranges.has(rangeIdentity(entry.pos - 1, entry.end + 1)),
+        );
   if (reference === undefined)
     return { ...proof, state: 'absent', reason: 'not-a-compiler-directive' };
   proof.requests.push({

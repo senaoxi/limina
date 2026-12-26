@@ -18,6 +18,7 @@ import {
   readJsonConfigFile,
   TsconfigInputError,
 } from '../core/tsconfig/config-paths';
+import { ResidentAnalysis } from '../utils/resident-analysis';
 import { withRawSourceConfigCache } from '../utils/source-config-text';
 import { createFixturePathResolver } from './helpers/path';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
@@ -92,6 +93,45 @@ describe('workspace-relative Limina artifact paths', () => {
 });
 
 describe('observed raw source config', () => {
+  it('watches physical fallback inputs without invalidating a staged config on installation', async () => {
+    const fixture = await createSemanticRepairFixture({
+      'tsconfig.json': '{"files":["source.ts"]}',
+    });
+    const observed = new Set<string>();
+    const cache = new ResidentAnalysis((file) => observed.add(file));
+    const source = fixture.path('tsconfig.json');
+    const output = fixture.path('generated.json');
+    const overlay = new Map([[output, '{"extends":"./tsconfig.json"}']]);
+    const read = (file: string) =>
+      readJsonConfigFile(fixture.root, file, overlay);
+    try {
+      await cache.run(() =>
+        withRawSourceConfigCache(async () => {
+          expect(read(output)).toEqual({ extends: './tsconfig.json' });
+          expect(read(source)).toEqual({ files: ['source.ts'] });
+        }),
+      );
+      const before = cache.generation;
+      writeFileSync(output, overlay.get(output)!);
+      cache.invalidate(output);
+      expect(cache.generation).toBe(before);
+      expect(observed).toEqual(new Set([source]));
+      writeFileSync(source, '{"files":["changed.ts"]}');
+      cache.invalidate(source);
+      expect(cache.generation).toBeGreaterThan(before);
+      overlay.clear();
+      await cache.run(() =>
+        withRawSourceConfigCache(async () => {
+          expect(read(source)).toEqual({ files: ['changed.ts'] });
+          expect(read(output)).toEqual({ extends: './tsconfig.json' });
+        }),
+      );
+      expect(observed.has(output)).toBe(true);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   it('isolates raw results while later read rounds observe changed files and overlays', async () => {
     const original = '{"include":["src/*.ts"],}';
     const fixture = await createSemanticRepairFixture({

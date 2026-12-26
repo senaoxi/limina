@@ -4,6 +4,7 @@ import {
 } from '#utils/evidence-budget';
 import { normalizeAbsolutePath } from '#utils/path';
 import { reserveProcessTree } from '#utils/process-budget';
+import { requestSignal } from '#utils/request-signal';
 import { workflowMode } from '#utils/workflow-mode';
 import { type ChildProcess, execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -80,10 +81,15 @@ function createKnipArguments(options: KnipCliInvocation): string[] {
   }
   appendOptionalArgument(arguments_, '--tsConfig', options.tsConfigFile);
   appendWorkspaceArguments(arguments_, options.workspaceNames);
+  appendOptionalArgument(arguments_, '--reporter', options.coverageReporter);
+  if (options.cacheLocation !== undefined) {
+    arguments_.push('--cache', '--cache-location', options.cacheLocation);
+  }
   arguments_.push(
     '--reporter',
     'json',
     '--no-exit-code',
+    '--no-gitignore',
     '--no-progress',
     '--no-config-hints',
   );
@@ -118,7 +124,11 @@ async function runOwnedKnip(
   let tree: ReturnType<typeof reserveProcessTree>;
   try {
     const controller = new AbortController();
-    tree = reserveProcessTree(controller.signal);
+    const request = requestSignal();
+    const signal = request
+      ? AbortSignal.any([request, controller.signal])
+      : controller.signal;
+    tree = reserveProcessTree(signal);
     const streams = { stdout: '', stderr: '' };
     const result = await spawnAndMeasure(
       {
@@ -130,7 +140,7 @@ async function runOwnedKnip(
         shell: false,
       },
       {
-        signal: tree?.signal ?? controller.signal,
+        signal: tree?.signal ?? signal,
         onChild(child) {
           tree?.onChild(child);
           captureOutput(child, streams, output, controller);
@@ -159,8 +169,16 @@ async function runOwnedKnip(
 export const runKnipCli: KnipCliRunner = (
   options: KnipCliInvocation,
 ): Promise<string> => {
+  requestSignal()?.throwIfAborted();
   const arguments_ = createKnipArguments(options);
-  const environment = { ...process.env, FORCE_COLOR: '0', NO_COLOR: '1' };
+  // Jiti otherwise creates node_modules/.cache on first use. That changes
+  // a directory the compiler observed for workspace package resolution.
+  const environment = {
+    ...process.env,
+    FORCE_COLOR: '0',
+    NO_COLOR: '1',
+    JITI_FS_CACHE: 'false',
+  };
   if (workflowMode() === 'active')
     return runOwnedKnip(arguments_, options.rootDir, environment);
   return new Promise((resolve, reject) => {

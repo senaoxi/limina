@@ -118,6 +118,7 @@ jobs:
         run: |
           node --import tsx verification/formal/evidence/managed-cache/replay.mjs "$RUNNER_TEMP/bridge"
           node --import tsx verification/formal/evidence/epoch/replay.mjs "$RUNNER_TEMP/epoch"
+          node --import tsx verification/formal/evidence/governance/replay.mjs "$RUNNER_TEMP/governance"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
@@ -125,5 +126,6 @@ jobs:
           path: |
             ${{ runner.temp }}/bridge/observations.json
             ${{ runner.temp }}/epoch/observations.json
+            ${{ runner.temp }}/governance/observations.json
           retention-days: 14
           if-no-files-found: warn

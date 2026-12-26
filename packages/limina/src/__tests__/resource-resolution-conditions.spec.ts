@@ -1,7 +1,9 @@
 import { execFileSync } from 'node:child_process';
+import { mkdir, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { expect, it } from 'vitest';
+import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { ResourceResolver } from '../core/facts/resource-resolver';
 import { collectTypeScriptSourceTextImports } from '../core/import-analysis/typescript-imports';
 import { toPortablePath } from './helpers/path';
@@ -159,7 +161,8 @@ it.each([
             '--input-type=module',
             '--eval',
             `
-      import { createRequire } from 'node:module';
+      import { mkdir, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
       import { pathToFileURL } from 'node:url';
       const result = ${mode === 'import' ? `import.meta.resolve(${JSON.stringify(specifier)})` : `pathToFileURL(createRequire(import.meta.url).resolve(${JSON.stringify(specifier)})).href`};
       console.log(JSON.stringify(result));
@@ -234,6 +237,43 @@ it('preserves complete package-import keys at physical resolution', async () => 
     expect(records).toHaveLength(Object.keys(imports).length);
   } finally {
     resolver.dispose();
+    await fixture.cleanup();
+  }
+});
+
+it('replays local file hits and rejects a missing or replaced resource', async () => {
+  const fixture = await createSemanticRepairFixture({ 'style.css': '' });
+  const [importRecord] = collectTypeScriptSourceTextImports({
+    filePath: fixture.path('index.ts'),
+    sourceText: "import './style.css';",
+  });
+  function collect() {
+    const inputs = new EpochInputs();
+    const resolver = new ResourceResolver();
+    try {
+      inputs.collect(() =>
+        resolver.resolve({
+          importRecord: importRecord!,
+          resolutionMode: 'import',
+          options: {},
+        }),
+      );
+      return inputs.snapshot({ physicalOnly: true });
+    } finally {
+      resolver.dispose();
+    }
+  }
+  try {
+    const observed = collect()!;
+    expect(observed).toHaveLength(1);
+    expect(await new EpochInputs().validate(observed)).toBe(true);
+    await rm(fixture.path('style.css'));
+    expect(await new EpochInputs().validate(observed)).toBe(false);
+    expect(collect()).toBeUndefined();
+    await mkdir(fixture.path('style.css'));
+    expect(await new EpochInputs().validate(observed)).toBe(false);
+    expect(collect()).toBeUndefined();
+  } finally {
     await fixture.cleanup();
   }
 });

@@ -1,3 +1,4 @@
+import headless from '@xterm/headless';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -12,13 +13,9 @@ import {
   type LiminaFlowReporterOptions,
 } from '../flow';
 import { resolveRendererEntryForTesting } from '../flow/process-renderer';
-import { ANSI_ESCAPE, stripAnsi } from './helpers/terminal';
+import { ANSI_ESCAPE } from './helpers/terminal';
 
 const CURSOR_UP_PATTERN = new RegExp(String.raw`${ANSI_ESCAPE}\[(\d+)A`, 'gu');
-const CLEAR_FRAME_PATTERN = new RegExp(
-  String.raw`\r?${ANSI_ESCAPE}\[\d+A${ANSI_ESCAPE}\[J`,
-  'u',
-);
 const FLOW_MODULE_URL = new URL('../flow.ts', import.meta.url).href;
 const CLI_FLOW_MODULE_URL = new URL('../cli/flow.ts', import.meta.url).href;
 const requireFromTest = createRequire(import.meta.url);
@@ -211,7 +208,7 @@ async function withTemporaryDirectory<T>(
 }
 
 async function withFakeTimers<T>(run: () => Promise<T> | T): Promise<T> {
-  vi.useFakeTimers();
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   try {
     return await run();
   } finally {
@@ -270,8 +267,29 @@ const getMaxCursorUpLineCount = (output: string): number =>
     ),
   );
 
-const getLastRenderedFrame = (output: string): string =>
-  stripAnsi(output.split(CLEAR_FRAME_PATTERN).at(-1) ?? '');
+async function getLastRenderedFrame(
+  output: string,
+  cols = 80,
+  rows = 80,
+): Promise<string> {
+  const term = new headless.Terminal({
+    cols,
+    rows,
+    scrollback: 0,
+    convertEol: true,
+    allowProposedApi: true,
+  });
+  try {
+    await new Promise<void>((done) => term.write(output, done));
+    const screen = term.buffer.active;
+    const lines = Array.from({ length: screen.length }, (_, index) =>
+      screen.getLine(index)!.translateToString(true),
+    );
+    return `${lines.join('\n').trimEnd()}\n`;
+  } finally {
+    term.dispose();
+  }
+}
 
 function expectText(
   output: string,
@@ -365,7 +383,7 @@ describe('LiminaFlowReporter', () => {
 
   it.each(['plain', 'inline'] as const)(
     'renders only measured task durations in %s output',
-    (renderer) => {
+    async (renderer) => {
       const isInteractive = renderer === 'inline';
       const { chunks, flow } = createBufferedFlow({ forceTty: isInteractive });
       const flatTaskOptions = { collapseOnSuccess: false };
@@ -398,7 +416,9 @@ describe('LiminaFlowReporter', () => {
       parent.pass(undefined, { elapsedTimeMs: 1250 });
 
       const output = chunks.join('');
-      const lines = (isInteractive ? getLastRenderedFrame(output) : output)
+      const lines = (
+        isInteractive ? await getLastRenderedFrame(output) : output
+      )
         .trimEnd()
         .split('\n')
         .filter((line) => !line.trimStart().startsWith('[start]'));
@@ -629,7 +649,7 @@ describe('LiminaFlowReporter', () => {
       );
 
       expect(getMaxCursorUpLineCount(stdout)).toBeLessThanOrEqual(maxCursorUp);
-      expectText(getLastRenderedFrame(stdout), {
+      expectText(await getLastRenderedFrame(stdout, 36, 9), {
         contains,
         excludes: ['project routes and configs', 'framework checker entries'],
       });
@@ -669,7 +689,7 @@ describe('LiminaFlowReporter', () => {
     );
 
     expect(getMaxCursorUpLineCount(stdout)).toBeLessThanOrEqual(8);
-    expectText(getLastRenderedFrame(stdout), {
+    expectText(await getLastRenderedFrame(stdout, 36, 9), {
       contains: [
         '┌  limina check\n',
         '◆    default check (14.12s)\n',
@@ -677,10 +697,11 @@ describe('LiminaFlowReporter', () => {
         '◆      source check (9.31s)\n',
         '◆      proof check (5.78s)\n',
         '◆      checker build (14.01s)\n',
-        '│  ...\n',
+        '◆      checker typecheck (1ms)\n',
         '└  limina check passed\n',
       ],
       excludes: [
+        '│  ...',
         'source graph routes',
         'project routes and configs',
         'framework checker entries',
@@ -693,20 +714,19 @@ describe('LiminaFlowReporter', () => {
       buildStagedCheckScript(SHORT_STAGED_CHECK, 8870),
     );
 
-    expectText(getLastRenderedFrame(stdout), {
+    expectText(await getLastRenderedFrame(stdout), {
       contains: [
         '┌  limina check\n',
         '◆    default check (8.87s)\n',
         '◆      graph check (3.87s)\n',
         '◆      source check (8.84s)\n',
-        '│  ...\n',
         '└  limina check passed\n',
       ],
-      excludes: ['source graph routes'],
+      excludes: ['│  ...', 'source graph routes'],
     });
   });
 
-  it('compacts inline check-flow history with the outro in short terminals', () => {
+  it('compacts inline check-flow history with the outro in short terminals', async () => {
     const { chunks, flow } = createInlineReporter('check', {
       columns: 80,
       isTTY: true,
@@ -735,7 +755,7 @@ describe('LiminaFlowReporter', () => {
 
     const output = chunks.join('');
     expect(getMaxCursorUpLineCount(output)).toBeLessThanOrEqual(9);
-    expectText(getLastRenderedFrame(output), {
+    expectText(await getLastRenderedFrame(output, 80, 9), {
       contains: [
         '┌  limina check\n',
         '◆    default check (8.68s)\n',
@@ -743,10 +763,11 @@ describe('LiminaFlowReporter', () => {
         '◆      source check (8.65s)\n',
         '◆      proof check (4.28s)\n',
         '◆      checker build (2.62s)\n',
-        '│  ...\n',
+        '◆      checker typecheck (1ms)\n',
         '└  limina check passed\n',
       ],
       excludes: [
+        '│  ...',
         'source graph routes',
         'project references',
         'reference completeness',
@@ -755,7 +776,7 @@ describe('LiminaFlowReporter', () => {
     });
   });
 
-  it('marks height-clipped check-flow tree frames as omitted', () => {
+  it('marks height-clipped check-flow tree frames with semantic hidden task counts', async () => {
     const { chunks, flow } = createInlineReporter('check', {
       columns: 160,
       isTTY: true,
@@ -800,13 +821,13 @@ describe('LiminaFlowReporter', () => {
     defaultCheck.pass('default check', { elapsedTimeMs: 9770 });
     flow.outro('limina check passed');
 
-    const lastFrame = getLastRenderedFrame(chunks.join(''));
+    const lastFrame = await getLastRenderedFrame(chunks.join(''), 160, 9);
     expectText(lastFrame, {
       contains: [
         '┌  limina check\n',
         '◆    default check (9.77s)\n',
         '◆      graph check (4.58s total)\n',
-        '│  ...\n',
+        '│  ... +4 tasks hidden (4 passed)\n',
         '└  limina check passed\n',
       ],
       excludes: ['checker typecheck'],
@@ -816,7 +837,7 @@ describe('LiminaFlowReporter', () => {
     );
   });
 
-  it('compacts the final check-flow frame when terminal rows are unavailable', () => {
+  it('compacts the final check-flow frame when terminal rows are unavailable', async () => {
     const { chunks, flow } = createInlineReporter('check', {
       columns: 80,
       isTTY: true,
@@ -824,7 +845,7 @@ describe('LiminaFlowReporter', () => {
 
     runStagedCheckFlow(flow, SHORT_STAGED_CHECK, 8870);
 
-    expectText(getLastRenderedFrame(chunks.join('')), {
+    expectText(await getLastRenderedFrame(chunks.join('')), {
       contains: [
         '┌  limina check\n',
         '◆    default check (8.87s)\n',
@@ -862,7 +883,7 @@ describe('LiminaFlowReporter', () => {
     });
   });
 
-  it('collapses successful task details in TTY mode', () => {
+  it('collapses successful task details in TTY mode', async () => {
     const calls: string[] = [];
     const record = (prefix: string) => (message: string) => {
       calls.push(`${prefix}:${message}`);
@@ -891,16 +912,16 @@ describe('LiminaFlowReporter', () => {
       'intro:limina checker typecheck',
       'outro:limina checker passed',
     ]);
-    expect(chunks).toEqual([
+    expect(chunks.slice(0, 2)).toEqual([
       `${spinner}    proof check\n`,
       '│      proof check started\n',
-      '\r\u{1B}[3A\u{1B}[J',
-      '┌  limina checker typecheck\n',
-      `${green('◆')}    proof check (1.00s)\n`,
     ]);
+    expect(await getLastRenderedFrame(chunks.join(''))).toBe(
+      '┌  limina checker typecheck\n◆    proof check (1.00s)\n',
+    );
   });
 
-  it('collapses process stdout writes emitted while a TTY task runs', () => {
+  it('collapses process stdout writes emitted while a TTY task runs', async () => {
     const chunks: string[] = [];
     const stdout = {
       columns: 80,
@@ -919,15 +940,17 @@ describe('LiminaFlowReporter', () => {
     stdout.write('limina[task.proof]: proof check started\n');
     task.pass('proof check', { elapsedTimeMs: 1000 });
 
-    expect(chunks).toEqual([
+    expect(chunks.join('')).not.toContain('\r\u{1B}[2A\u{1B}[J');
+    expect(chunks.slice(0, 2)).toEqual([
       `${spinner}    proof check\n`,
       'limina[task.proof]: proof check started\n',
-      '\r\u{1B}[2A\u{1B}[J',
-      `${green('◆')}    proof check (1.00s)\n`,
     ]);
+    expect(await getLastRenderedFrame(chunks.join(''))).toBe(
+      '◆    proof check (1.00s)\n',
+    );
   });
 
-  it('redraws successful top-level tasks without nested task details', () => {
+  it('redraws successful top-level tasks without nested task details', async () => {
     const { chunks, flow } = createTtyReporter('flow');
 
     flow.start('pipeline: typecheck', { collapseOnSuccess: false });
@@ -939,25 +962,27 @@ describe('LiminaFlowReporter', () => {
     target.pass('tsc: tsconfig.lib.json', { depth: 1, elapsedTimeMs: 1000 });
     task.pass('tsc check', { elapsedTimeMs: 2000 });
 
-    expect(chunks).toEqual([
+    expect(chunks.slice(0, 4)).toEqual([
       `${spinner}    pipeline: typecheck\n`,
       `${spinner}    tsc check\n`,
       `${spinner}      tsc: tsconfig.lib.json\n`,
       `${green('◆')}      tsc: tsconfig.lib.json (1.00s)\n`,
-      '\r\u{1B}[4A\u{1B}[J',
-      `${spinner}    pipeline: typecheck\n`,
-      `${green('◆')}    tsc check (2.00s)\n`,
     ]);
+    expect(await getLastRenderedFrame(chunks.join(''))).toBe(
+      '⠋    pipeline: typecheck\n◆    tsc check (2.00s)\n',
+    );
   });
 
   it('redraws persisted start lines before tree nodes exist', async () => {
-    await withFakeTimers(() => {
+    await withFakeTimers(async () => {
       const { chunks, flow } = createTtyReporter('flow');
 
       flow.intro('limina check');
       const task = flow.start('default check', { collapseOnSuccess: false });
       vi.advanceTimersByTime(80);
-      expect(chunks.join('')).toContain('⠙    default check\n');
+      expect(await getLastRenderedFrame(chunks.join(''))).toContain(
+        '⠙    default check\n',
+      );
 
       task.pass('default check', { elapsedTimeMs: 1000 });
       expect(chunks.join('')).toContain(
@@ -982,12 +1007,12 @@ describe('LiminaFlowReporter', () => {
       expect(chunks.join('')).toBe(pausedOutput);
 
       task.resume();
-      expect(getLastRenderedFrame(chunks.join(''))).toBe(
+      expect(await getLastRenderedFrame(chunks.join(''))).toBe(
         `${spinner}      migrate tsconfig files\n`,
       );
 
       vi.advanceTimersByTime(80);
-      expect(getLastRenderedFrame(chunks.join(''))).toBe(
+      expect(await getLastRenderedFrame(chunks.join(''))).toBe(
         '⠙      migrate tsconfig files\n',
       );
 
@@ -995,7 +1020,7 @@ describe('LiminaFlowReporter', () => {
     });
   });
 
-  it('keeps inline live frames within the terminal height', () => {
+  it('keeps inline live frames within the terminal height', async () => {
     const { chunks, flow } = createInlineReporter('flow', {
       columns: 80,
       isTTY: true,
@@ -1005,6 +1030,7 @@ describe('LiminaFlowReporter', () => {
     flow.intro('limina check');
     const root = flow.tree('default check');
     const graph = root.child('graph check');
+    const source = root.child('source check');
     const [routes, references, completeness] = graph.children([
       'source graph routes',
       'project references',
@@ -1018,18 +1044,59 @@ describe('LiminaFlowReporter', () => {
     references.pass(undefined, { elapsedTimeMs: 12 });
     completeness.pass(undefined, { elapsedTimeMs: 0 });
     graph.fail(undefined, { elapsedTimeMs: 200 });
+    source.start();
+    source.pass(undefined, { elapsedTimeMs: 20 });
     root.fail(undefined, { elapsedTimeMs: 220 });
 
     const output = chunks.join('');
     expect(getMaxCursorUpLineCount(output)).toBeLessThanOrEqual(3);
-    expectText(getLastRenderedFrame(output), {
+    expectText(await getLastRenderedFrame(output, 80, 4), {
       contains: [
         '┌  limina check\n',
         '✕    default check (220ms total)\n',
-        '│  ...\n',
+        '│  ... +2 items hidden\n',
       ],
       excludes: ['project references'],
     });
+  });
+
+  it('auto-collapses passed top-level check children while keeping running and failed children visible', async () => {
+    const { chunks, flow } = createInlineReporter('check', {
+      columns: 100,
+      isTTY: true,
+      rows: 24,
+    });
+
+    flow.intro('limina check');
+    const graph = flow.tree('graph check');
+    const source = flow.tree('source check');
+    const graphRoute = graph.child('source graph routes');
+    const knip = source.child('knip source usage');
+
+    graph.start();
+    graphRoute.start();
+    expect(await getLastRenderedFrame(chunks.join(''), 100, 24)).toContain(
+      'source graph routes',
+    );
+    graphRoute.pass(undefined, { elapsedTimeMs: 12 });
+    graph.pass(undefined, { elapsedTimeMs: 25 });
+
+    source.start();
+    knip.start();
+    const midFrame = await getLastRenderedFrame(chunks.join(''), 100, 24);
+    expect(midFrame).toContain('◆    graph check (25ms total)');
+    expect(midFrame).not.toContain('source graph routes');
+    expect(midFrame).toContain('knip source usage');
+
+    knip.fail(undefined, { elapsedTimeMs: 40 });
+    source.fail(undefined, { elapsedTimeMs: 55 });
+    flow.outro('limina check failed');
+    const finalFrame = await getLastRenderedFrame(chunks.join(''), 100, 24);
+    expect(finalFrame).toContain('◆    graph check (25ms total)');
+    expect(finalFrame).not.toContain('source graph routes');
+    expect(finalFrame).toContain('✕    source check (55ms total)');
+    expect(finalFrame).toContain('✕      knip source usage (40ms)');
+    expect(finalFrame).not.toContain('│  ...');
   });
 
   it('renders tree nodes with running and completed states', () => {
@@ -1083,7 +1150,7 @@ describe('LiminaFlowReporter', () => {
     });
   });
 
-  it('keeps persisted warnings in the final TTY history', () => {
+  it('keeps persisted warnings in the final TTY history', async () => {
     const { chunks, flow } = createTtyReporter('flow');
 
     flow.intro('limina check');
@@ -1091,14 +1158,13 @@ describe('LiminaFlowReporter', () => {
     flow.warn('cache warning', { depth: 1, persistInteractive: true });
     task.pass('checker build', { elapsedTimeMs: 1000 });
 
-    expect(chunks).toEqual([
+    expect(chunks.slice(0, 2)).toEqual([
       `${spinner}    checker build\n`,
       `${yellow('▲')}      cache warning\n`,
-      '\r\u{1B}[3A\u{1B}[J',
-      '┌  limina check\n',
-      `${yellow('▲')}      cache warning\n`,
-      `${green('◆')}    checker build (1.00s)\n`,
     ]);
+    expect(await getLastRenderedFrame(chunks.join(''))).toBe(
+      '┌  limina check\n▲      cache warning\n◆    checker build (1.00s)\n',
+    );
   });
 
   it('keeps failed task details in TTY mode', () => {
@@ -1142,7 +1208,7 @@ describe('LiminaFlowReporter', () => {
     ]);
   });
 
-  it('does not clear the whole screen in check-flow TTY mode', () => {
+  it('does not clear the whole screen in check-flow TTY mode', async () => {
     const { chunks, flow } = createTtyReporter('check');
 
     flow.intro('limina check');
@@ -1152,10 +1218,13 @@ describe('LiminaFlowReporter', () => {
     flow.outro('limina check passed');
 
     expect(chunks.join('')).not.toContain('\u{1B}[H\u{1B}[2J\u{1B}[3J');
-    expect(chunks).toContain(`${green('◆')}    source check (1.00s)\n`);
+    expect(chunks.join('')).toContain(`${green('◆')}    source check (1.00s)`);
+    expect(await getLastRenderedFrame(chunks.join(''))).toContain(
+      '◆    source check (1.00s)\n',
+    );
   });
 
-  it('replaces failed check-flow task start lines in TTY mode', () => {
+  it('replaces failed check-flow task start lines in TTY mode', async () => {
     const { chunks, flow } = createTtyReporter('check');
 
     flow.intro('limina check');
@@ -1173,6 +1242,9 @@ describe('LiminaFlowReporter', () => {
         'detailed failure',
       ],
     });
-    expect(chunks).toContain(`${red('✕')}    source check (2.97s)\n`);
+    expect(chunks.join('')).toContain(`${red('✕')}    source check (2.97s)`);
+    expect(await getLastRenderedFrame(chunks.join(''))).toContain(
+      '✕    source check (2.97s)\n',
+    );
   });
 });

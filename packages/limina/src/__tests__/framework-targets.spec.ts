@@ -4,6 +4,7 @@ import type {
   GeneratedTsconfigGraphResult,
   GovernedSourceUnit,
 } from '#core/build-graph/runner';
+import { ResidentAnalysis } from '#utils/resident-analysis';
 import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { chmod, mkdir, readFile, rm, symlink } from 'node:fs/promises';
@@ -11,12 +12,18 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  AnalysisObserver,
+  runWithProfile,
+} from '../application/analysis/observability';
 import { createCheckerFailureIssues } from '../commands/checker-failure-issues';
 import { runCheckerTypecheck } from '../commands/typecheck';
 import {
   collectFrameworkExecutionInputs,
   frameworkExecutionInputs,
 } from '../core/analysis-cache/framework-execution-inputs';
+import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
+import { emptyConfigModules } from '../core/analysis-cache/snapshot-records';
 import { createImportAnalysisContext } from '../core/import-analysis/context';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import type {
@@ -276,86 +283,168 @@ describe('framework checker targets', () => {
     ]);
   });
 
-  it('tracks JSDoc imports through an execution overlay and rejects root drift during collection', async () => {
-    const fixture = await createFixture();
-    const descriptor = fixture.leafDescriptor('a', 'svelte');
-    const graph = fixture.createGraph({
-      descriptorsByChecker: { tsc: [descriptor] },
-    });
-    const source = graph.governedSources
-      .get('tsc')!
-      .get(descriptor.sourceConfigPath)!;
-    const root = fixture.path('packages/a/src/main.ts');
-    const bridge = fixture.path('packages/a/src/bridge.js');
-    const types = fixture.path('packages/a/src/only.d.ts');
-    await writeText(root, 'import "./bridge.js";');
-    await writeText(bridge, 'export {};');
-    await writeText(types, 'export type T = 1;');
-    const analysis = createImportAnalysisContext();
-    const options = {
-      module: ts.ModuleKind.ESNext,
-      moduleResolution: ts.ModuleResolutionKind.Bundler,
-      noLib: true,
-      types: [],
-      allowJs: true,
-    };
-    const collect = (duringCollection?: () => void) => {
-      collectFrameworkExecutionInputs(
-        {
-          analysis,
-          source,
-          project: {
-            ...source,
-            checkerName: source.primaryCheckerName,
-            configClosure: [],
-            dtsConfigPath: fixture.path('packages/a/dts.json'),
-            fileNames: [root],
-            graphRules: [],
-            outputConfigPath: fixture.path('packages/a/output.json'),
-            outputOptions: null,
-            outputReferences: new Set(),
-            options,
-            references: new Set(),
-            sourceConfigReferences: [],
-            executionConfig: {
-              configPath: fixture.path('packages/a/check.json'),
+  it.each(['physical', 'projected'] as const)(
+    'revalidates %s framework execution inputs, including JSDoc dependencies and root drift',
+    async (mode) => {
+      const isProjected = mode === 'projected';
+      const fixture = await createFixture();
+      const descriptor = fixture.leafDescriptor(
+        'a',
+        isProjected ? 'svelte' : 'astro',
+      );
+      const graph = fixture.createGraph({
+        descriptorsByChecker: { tsc: [descriptor] },
+      });
+      const source = graph.governedSources
+        .get('tsc')!
+        .get(descriptor.sourceConfigPath)!;
+      if (!isProjected)
+        source.semanticAuthority = {
+          family: 'astro',
+          kind: 'locked',
+          source: 'explicit',
+        };
+      const root = fixture.path('packages/a/src/main.ts');
+      const bridge = fixture.path('packages/a/src/bridge.js');
+      const types = fixture.path('packages/a/src/only.d.ts');
+      const imported = fixture.path('packages/a/src/imported.json');
+      const unused = fixture.path('packages/a/src/manifest.json');
+      await writeText(
+        root,
+        isProjected
+          ? 'import "./bridge.js"; import "./imported.json";'
+          : 'import "./bridge.js";',
+      );
+      const script = '/** @type {import("./only.js").T} */ export let item;';
+      await writeText(bridge, isProjected ? 'export {};' : script);
+      await writeText(types, 'export type T = 1;');
+      const analysis = createImportAnalysisContext();
+      const options = {
+        module: ts.ModuleKind.ESNext,
+        moduleResolution: ts.ModuleResolutionKind.Bundler,
+        noLib: true,
+        types: [],
+        allowJs: true,
+        resolveJsonModule: true,
+      };
+      const resident = new ResidentAnalysis(() => {});
+      const virtualFiles = new Map([
+        [bridge, script],
+        [imported, '{"value":1}'],
+        [unused, '{"generation":1}'],
+      ]);
+      const collect = (
+        duringCollection?: () => void,
+        cache?: NativeAnalysisCache,
+      ) => {
+        collectFrameworkExecutionInputs(
+          {
+            analysis,
+            cache,
+            source,
+            project: {
+              ...source,
+              checkerName: source.primaryCheckerName,
+              configClosure: [],
+              dtsConfigPath: fixture.path('packages/a/dts.json'),
+              fileNames: [root],
+              outputConfigPath: fixture.path('packages/a/output.json'),
+              outputOptions: null,
+              outputReferences: new Set(),
               options,
-              references: [],
-              virtualFiles: new Map([
-                [
-                  bridge,
-                  '/** @type {import("./only.js").T} */ export let item;',
-                ],
-              ]),
+              references: new Set(),
+              sourceConfigReferences: [],
+              executionConfig: isProjected
+                ? {
+                    configPath: fixture.path('packages/a/check.json'),
+                    options,
+                    references: [],
+                    virtualFiles,
+                  }
+                : undefined,
             },
           },
-        },
-        () => {
-          duringCollection?.();
-          return { dependencies: [], observations: [] };
-        },
-      );
-      return frameworkExecutionInputs(source);
-    };
-    try {
-      const inputs = collect();
-      await writeText(bridge, 'export const other = true;');
-      await inputs.assertStable();
-      await writeText(types, 'export type T = 2;');
-      await expect(inputs.assertStable()).rejects.toMatchObject({
-        name: 'AnalysisInputDriftError',
-        inputPath: types,
-      });
-      expect(() => collect(() => writeFileSync(root, 'export {};'))).toThrow(
-        expect.objectContaining({
+          () => {
+            duringCollection?.();
+            return { dependencies: [], observations: [] };
+          },
+        );
+        return frameworkExecutionInputs(source);
+      };
+      const request = ({ canReuse = true, complete = true } = {}) => {
+        const observer = new AnalysisObserver('check', performance.now());
+        const cache = new NativeAnalysisCache('overlay', undefined, {
+          configVersion: 'fixture',
+          configModules: { ...emptyConfigModules(), complete },
+          allowResidentReuse: canReuse,
+        });
+        const inputs = resident.run(() =>
+          runWithProfile(observer, () => collect(undefined, cache)),
+        );
+        const wasCreated = observer
+          .snapshot()
+          .work.some(
+            (work) => work.op === 'framework-execution-input-program-create',
+          );
+        return { inputs, wasCreated };
+      };
+      try {
+        const fresh = request();
+        expect(fresh.wasCreated).toBe(true);
+        virtualFiles.set(unused, '{"generation":2}');
+        const { inputs, wasCreated } = request();
+        expect(inputs.snapshot()).toEqual(fresh.inputs.snapshot());
+        expect(wasCreated).toBe(false);
+        expect(request({ canReuse: false }).wasCreated).toBe(true);
+        expect(request({ complete: false }).wasCreated).toBe(true);
+        if (isProjected) {
+          virtualFiles.set(imported, '{"value":2}');
+          expect(request().wasCreated).toBe(true);
+          const shadow = fixture.path('packages/a/src/only.ts');
+          virtualFiles.set(shadow, 'export type T = 7;');
+          const shadowed = request();
+          expect(shadowed.wasCreated).toBe(true);
+          virtualFiles.delete(shadow);
+          expect(request().wasCreated).toBe(true);
+          await writeText(bridge, 'export const other = true;');
+        }
+        await inputs.assertStable();
+        await writeText(types, 'export type T = 2;');
+        await expect(inputs.assertStable()).rejects.toMatchObject({
           name: 'AnalysisInputDriftError',
-          inputPath: root,
-        }),
-      );
-    } finally {
-      analysis.dispose?.();
-    }
-  });
+          inputPath: types,
+        });
+        expect(request().wasCreated).toBe(true);
+        const replacement = fixture.path('packages/a/src/replacement.d.ts');
+        await writeText(replacement, 'export type T = 3;');
+        const nextScript = 'import "./replacement.js";';
+        if (isProjected) virtualFiles.set(bridge, nextScript);
+        else await writeText(bridge, nextScript);
+        const updated = request();
+        expect(updated.wasCreated).toBe(true);
+        await writeText(types, 'export type T = 4;');
+        await updated.inputs.assertStable();
+        const candidate = fixture.path('packages/a/src/replacement.ts');
+        await writeText(candidate, 'export type T = 5;');
+        expect(request().wasCreated).toBe(true);
+        const promoted = request();
+        expect(promoted.wasCreated).toBe(false);
+        await writeText(candidate, 'export type T = 6;');
+        await expect(promoted.inputs.assertStable()).rejects.toMatchObject({
+          name: 'AnalysisInputDriftError',
+          inputPath: candidate,
+        });
+        expect(() => collect(() => writeFileSync(root, 'export {};'))).toThrow(
+          expect.objectContaining({
+            name: 'AnalysisInputDriftError',
+            inputPath: root,
+          }),
+        );
+      } finally {
+        analysis.dispose?.();
+      }
+    },
+  );
 
   it('deduplicates descriptors and creates separate Astro and Svelte targets for one config', async () => {
     const fixture = await createFixture();
@@ -395,7 +484,7 @@ describe('framework checker targets', () => {
     });
     const config: ResolvedLiminaConfig = {
       ...fixture.config,
-      scope: {
+      regions: {
         checkers: {
           astro: { include: ['packages/a/tsconfig.json'] },
           'svelte-check': {
@@ -404,7 +493,7 @@ describe('framework checker targets', () => {
           },
           tsc: { include: ['packages/**/tsconfig.json'] },
         },
-        regions: fixture.config.scope?.regions,
+        scope: fixture.config.regions?.scope,
       },
     };
 

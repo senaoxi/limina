@@ -1,6 +1,6 @@
 import type { FlowWritableChunk } from '../render-model';
 import { patchWriteStream } from '../terminal-frame';
-import { redrawInteractiveHistory, writeControl } from './rendering';
+import { writeControl } from './rendering';
 import type { FlowReporterState } from './types';
 
 function recordProcessWrite(
@@ -40,17 +40,12 @@ export function endTerminalTracking(state: FlowReporterState): void {
 }
 
 export function clearInteractiveTaskBlock(options: {
-  redrawHistory?: boolean;
   startLine: number;
   state: FlowReporterState;
 }): void {
   const linesToClear =
     options.state.terminalFrame.lineCount - options.startLine;
   if (linesToClear <= 0) return;
-  if (options.redrawHistory === true) {
-    redrawInteractiveHistory(options.state);
-    return;
-  }
   writeControl(options.state, `\r\u{1B}[${linesToClear}A\u{1B}[J`);
   options.state.terminalFrame.setLineCount(options.startLine);
 }

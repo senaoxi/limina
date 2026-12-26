@@ -97,7 +97,7 @@ function createOutsideGraphFinding(options: {
   packageName: string;
   targetPackage: WorkspacePackage;
 }): GraphWorkspaceImportOutsideGraphFinding {
-  const reason = `source dependency edges must resolve to files owned by the source graph; ${formatArtifactDependencyPolicy(options.targetPackage)}`;
+  const reason = `source dependency edges must resolve to files owned by the source graph; ${formatArtifactDependencyPolicy(options.targetPackage.manifest.private === true)}`;
   const detailLines = [
     'Workspace source import resolved outside the workspace graph:',
     `  importing project: ${toRelativePath(options.importOptions.context.config.rootDir, options.importOptions.project.configPath)}`,

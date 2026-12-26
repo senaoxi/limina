@@ -1,0 +1,686 @@
+import { digestFile } from '#utils/file-digest';
+import { isInsideNodeModules, normalizeAbsolutePath } from '#utils/path';
+import { ResidentAnalysis } from '#utils/resident-analysis';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
+import path from 'pathe';
+import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
+import {
+  isIgnoredWatchPath,
+  type ValidatedWorkspaceContext,
+  type WorkspaceRegionPathIndex,
+  WorkspaceWatchScope,
+} from '../core/workspace/validated-context';
+import { ChangeJournal, type WorkspaceChangeKind } from './change-journal';
+import { DirectoryWatches, type WatchEvent } from './directory-watches';
+import { type SourceIdentity, WatchInputs } from './watch-inputs';
+
+type Invalidate = (file: string | undefined) => void;
+
+function ordinaryIdentity(file: string): SourceIdentity | undefined {
+  if (
+    !/\.(?:tsx?|mts|cts|vue|astro|svelte)$/u.test(file) ||
+    /\.d\.(?:ts|mts|cts)$/u.test(file)
+  )
+    return undefined;
+  try {
+    const before = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (!before?.isFile() || before.nlink !== 1n || !before.ino)
+      return undefined;
+    const { hash } = digestFile(file);
+    const after = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    if (
+      !after ||
+      after.dev !== before.dev ||
+      after.ino !== before.ino ||
+      after.mtimeNs !== before.mtimeNs ||
+      after.ctimeNs !== before.ctimeNs
+    )
+      return undefined;
+    return {
+      binding: [
+        before.dev,
+        before.ino,
+        before.birthtimeNs,
+        before.mode,
+        before.uid,
+        before.gid,
+      ].join('/'),
+      hash,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+// The journal is authoritative for ordinary reads of a covered generation.
+// Publication, mutation and new receipts independently qualify their inputs.
+export class WorkspaceSession {
+  readonly #watches = new DirectoryWatches({
+    change: (directory, name, event) => this.#notify(directory, name, event),
+    lost: (directory) => this.#lost(directory),
+    unknown: () => {
+      if (this.#failure) return;
+      if (!this.#unknown || this.#draftVersion === this.changes.version)
+        this.recordChange(undefined, 'unknown');
+    },
+  });
+  readonly #onInvalidate?: Invalidate;
+  #current = new WatchInputs(this.#watches);
+  #draft?: WatchInputs;
+  #draftVersion?: number;
+  #installedVersion?: number;
+  #root?: string;
+  #clientInputs = new Set<string>();
+  readonly #latest = new Map<string, SourceIdentity | undefined>();
+  readonly #missing = new Map<string, NodeJS.Timeout>();
+  #lastStructuralChange = 0;
+  #closed = false;
+  #unknown = false;
+  readonly #detached = new Set<string>();
+  #failure?: Error;
+  readonly cache: ResidentAnalysis = new ResidentAnalysis();
+  readonly changes: ChangeJournal = new ChangeJournal();
+
+  constructor(onInvalidate?: Invalidate) {
+    this.#onInvalidate = onInvalidate;
+  }
+
+  get #writing(): WatchInputs {
+    return this.#draft ?? this.#current;
+  }
+
+  #lost(directory: string): void {
+    if (this.#closed) return;
+    this.#watches.releaseSubtree(directory);
+    const prefix = `${directory}/`;
+    const scope = this.#current.scope;
+    for (const child of this.#watches.directories()) {
+      if (!(child === directory || child.startsWith(prefix))) {
+        continue;
+      }
+
+      this.#detached.add(scope?.directories.get(child)?.logical ?? child);
+      this.#current.forget(child);
+      this.#draft?.forget(child);
+      this.#watches.release(child);
+    }
+    this.#detached.add(scope?.directories.get(directory)?.logical ?? directory);
+    const roots = scope?.roots ?? [];
+    for (const [root, logical] of roots) {
+      if (root === directory || root.startsWith(prefix))
+        this.#recoverRoot(root, logical);
+    }
+    this.#recordDirectory(
+      scope?.directories.get(directory)?.logical ?? directory,
+    );
+  }
+
+  // A detached root cannot report its own reappearance on every platform.
+  // Check only that known missing binding. Never poll healthy directories or
+  // promote an excluded parent into a discovery root.
+  #recoverRoot(root: string, logical: string, delay = 50): void {
+    if (this.#closed || this.#missing.has(root)) return;
+    try {
+      if (statSync(logical, { throwIfNoEntry: false })?.isDirectory()) {
+        if (delay !== 50) this.#recordDirectory(logical);
+        return;
+      }
+    } catch {
+      // Keep the gap sealed until the package path is accessible again.
+    }
+    const timer = setTimeout(() => {
+      this.#missing.delete(root);
+      this.#recoverRoot(root, logical, Math.min(delay * 2, 2000));
+    }, delay).unref();
+    this.#missing.set(root, timer);
+  }
+
+  #recordDirectory(file: string): void {
+    this.cache.invalidate(file, true);
+    this.changes.record(file, 'directory');
+    this.#lastStructuralChange = this.changes.version;
+    this.#onInvalidate?.(file);
+  }
+
+  #notify(directory: string, name: string, event: WatchEvent): void {
+    const file = path.join(directory, name);
+    if (isIgnoredWatchPath(file)) return;
+    const targets = new Set<string>();
+    const members = new Set<string>();
+    const lost = new Set<string>();
+    for (const plan of [this.#current, this.#draft]) {
+      if (!plan) continue;
+      const parent = plan.scope?.directories.get(directory)?.logical;
+      const logical =
+        parent && parent !== directory ? path.join(parent, name) : file;
+      const role = plan.scope?.classifyEvent(file, logical);
+      if (role === 'ignored') continue;
+      const matches = plan.targets(file) ?? [];
+      for (const target of matches) {
+        const physical = plan.linkedRoots.get(target);
+        if (physical) lost.add(physical);
+        else targets.add(target);
+      }
+      if (parent && role === 'member') members.add(logical);
+      else if (plan.contains(file)) targets.add(file);
+    }
+    for (const root of lost) this.#lost(root);
+    if (this.#watches.has(file)) {
+      if (!this.#watches.isCurrent(file)) this.#lost(file);
+      return;
+    }
+    if (members.size === 0 && targets.size === 0) return;
+    let kind: WorkspaceChangeKind = 'updated';
+    if (event !== 'update') {
+      try {
+        const entry = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+        if (entry?.isDirectory()) {
+          kind = 'directory';
+          if (
+            event === 'create' &&
+            process.platform === 'linux' &&
+            members.size > 0
+          )
+            this.#current.noteArrival(file, entry);
+        } else kind = entry ? 'created' : 'deleted';
+      } catch {
+        this.recordChange(undefined, 'unknown');
+        return;
+      }
+    }
+    for (const target of targets.union(members)) {
+      const change =
+        kind === 'directory' && !members.has(target) ? 'updated' : kind;
+      this.recordChange(target, change);
+    }
+  }
+
+  #isRelevant(file: string, kind: WorkspaceChangeKind): boolean {
+    const parent = path.dirname(file);
+    for (const plan of [this.#current, this.#draft]) {
+      if (!plan || plan.ignores(file)) continue;
+      if (plan.contains(file)) return true;
+      if (this.#clientInputs.has(file)) continue;
+      const scope = plan.scope;
+      if (!scope) continue;
+      if (kind === 'directory' || kind === 'unknown') {
+        if (
+          scope.directory(parent) ||
+          scope.directory(file) ||
+          scope.roots.has(file)
+        )
+          return true;
+      } else if (scope.acceptsChild(parent, path.basename(file))) return true;
+    }
+    return false;
+  }
+
+  #install(operation: () => void): void {
+    if (this.#failure) throw this.#failure;
+    try {
+      operation();
+    } catch (error) {
+      this.#failRegistration(error);
+    }
+  }
+
+  #failRegistration(error: unknown): never {
+    if (error instanceof AnalysisInputDriftError) throw error;
+    // A setup failure belongs to its caller. Publishing a
+    // synthetic edit here would abort the command and hide the OS error.
+    const recovery =
+      error instanceof Error && error.message.includes('@parcel/watcher')
+        ? 'Reinstall Limina with the @parcel/watcher platform binary and restart the daemon.'
+        : 'Restore directory access or available handles and run limina check --force.';
+    this.#failure = new Error(
+      `Daemon watcher coverage is incomplete. ${recovery} ${String(error)}`,
+      { cause: error },
+    );
+    this.cache.clear();
+    throw this.#failure;
+  }
+
+  #clear(shouldPreserveWatches = false): void {
+    // Forced rebinds must also refresh Parcel's native directory inventory.
+    // On Windows, healthy non-forced config resets keep live handles parked
+    // until the next bind's retain() re-adopts unchanged roots or drops stale
+    // ones, avoiding unnecessary @parcel/watcher 2.6.0 unsubscribe teardown.
+    if (shouldPreserveWatches) this.#watches.detachForRebind();
+    else this.#watches.close();
+    for (const timer of this.#missing.values()) clearTimeout(timer);
+    this.#missing.clear();
+    this.#draft = undefined;
+    this.#draftVersion = undefined;
+    this.#installedVersion = undefined;
+    this.#current = new WatchInputs(this.#watches);
+    this.#root = undefined;
+    this.#clientInputs.clear();
+    this.#latest.clear();
+    this.#failure = undefined;
+    this.#unknown = false;
+    this.#detached.clear();
+    this.cache.clear();
+  }
+
+  assertAvailable(): void {
+    if (this.#failure) throw this.#failure;
+    const missing = this.#missing.keys().next().value;
+    if (missing)
+      throw new Error(`Missing active workspace directory: ${missing}`);
+    if (this.#closed) throw new Error('Workspace session closed.');
+  }
+
+  bindWorkspaceInputs(root: string, clientInputs: Iterable<string> = []): void {
+    if (this.#closed) return;
+    this.#clientInputs = new Set(
+      Array.from(clientInputs, normalizeAbsolutePath),
+    );
+    this.#root = normalizeAbsolutePath(root);
+  }
+
+  get hasCurrentRegions(): boolean {
+    return (
+      this.#installedVersion === this.changes.version &&
+      this.covers(this.#installedVersion)
+    );
+  }
+
+  async observeRegions(
+    context: ValidatedWorkspaceContext,
+    index: WorkspaceRegionPathIndex,
+  ): Promise<void> {
+    this.assertAvailable();
+    const draft = this.#draft;
+    if (draft) {
+      try {
+        await draft.install(
+          new WorkspaceWatchScope(context, index),
+          this.#current,
+          () => this.#draft === draft,
+        );
+      } catch (error) {
+        if (this.#draft !== draft) throw error;
+        this.#failRegistration(error);
+      }
+      return;
+    }
+    // A standalone preparation can be the first operation after binding.
+    // Stage subscriptions and directory identities before committing coverage.
+    const batch = this.beginBatch();
+    try {
+      await this.observeRegions(context, index);
+      batch.commit();
+    } finally {
+      batch.discard();
+    }
+  }
+
+  async observeLookups(
+    paths: Iterable<ReadonlySet<string>>,
+    key: (file: string) => string,
+  ): Promise<void> {
+    if (this.#closed) return;
+    this.#install(() => this.#writing.observeLookups(paths, key));
+    await this.flushWatches();
+  }
+
+  beginBatch(shouldRefresh = false): {
+    commit(admit?: () => void): void;
+    discard(): void;
+  } {
+    this.assertAvailable();
+    if (this.#draft) throw new Error('Concurrent workspace analysis.');
+    const draft = new WatchInputs(
+      this.#watches,
+      shouldRefresh || this.#unknown,
+    );
+    this.#draft = draft;
+    this.#draftVersion = this.changes.version;
+    const finish = () => {
+      if (this.#draft !== draft) return;
+      this.#draft = undefined;
+      this.#draftVersion = undefined;
+      this.#watches.retain(this.#current.required, this.#current.trees);
+    };
+    const root = this.#root;
+    try {
+      if (root)
+        this.#install(() => draft.observe(path.join(root, 'knip.json')));
+    } catch (error) {
+      finish();
+      throw error;
+    }
+    return {
+      commit: (admit) => {
+        if (!admit && this.#draft !== draft) return;
+        if (
+          this.#draft !== draft ||
+          this.#draftVersion !== this.changes.version
+        )
+          throw new AnalysisInputDriftError(root!);
+        this.assertAvailable();
+        // All fallible watcher checks precede the scheduler's commit. A
+        // rejected admission leaves the candidate available for rollback.
+        draft.verify();
+        admit?.();
+        this.#current = draft;
+        this.#installedVersion = this.changes.version;
+        this.#latest.clear();
+        this.#detached.clear();
+        this.#unknown = false;
+        finish();
+      },
+      discard: finish,
+    };
+  }
+
+  batchChanges(
+    version: number,
+  ): ReturnType<ChangeJournal['batchSince']> & { contentOnly: boolean } {
+    const changes = this.changes.batchSince(version);
+    return {
+      ...changes,
+      contentOnly:
+        !changes.overflow &&
+        version >= this.#lastStructuralChange &&
+        changes.files.every(
+          (file) =>
+            this.#current.identities.has(file) && this.#latest.has(file),
+        ),
+    };
+  }
+
+  coversMembership(
+    since: number,
+    stamps: ReadonlyMap<string, string>,
+    readBinding: (file: string, previous: string) => string,
+  ): boolean {
+    if (this.isDegraded || !this.#current.scope || this.#draft) return false;
+    const changes = this.changes.since(since);
+    if (changes.overflow) return false;
+    return changes.files.every((file) => {
+      const stamp = stamps.get(file);
+      // A standalone Proof run knows direct members by inode, without
+      // reading source text. Qualify just the reported bindings, including
+      // rename events, if Source has not already proved a body-only edit.
+      return (
+        stamp?.startsWith('b:') &&
+        (since >= this.#lastStructuralChange ||
+          readBinding(file, stamp) === stamp)
+      );
+    });
+  }
+
+  // Only reuse covered listings from the last committed observation. A
+  // moved subtree or a new name must be enumerated at its actual location.
+  listingReuse(
+    changes: ReturnType<WorkspaceSession['batchChanges']>,
+  ): ((directory: string) => string | undefined) | undefined {
+    const scope = this.#current.scope;
+    if (!scope || this.#unknown || this.#failure || changes.overflow)
+      return undefined;
+    const parents = new Set(changes.files.map((file) => path.dirname(file)));
+    const moved = changes.directories;
+    return (directory) => {
+      // Creation of ignored tool state can update the root's timestamp
+      // without delivering a membership event. Reuse its stamped listing.
+      return directory === this.#root ||
+        this.#detached.has(directory) ||
+        (!changes.contentOnly &&
+          (parents.has(directory) ||
+            moved.some(
+              (root) => root === directory || directory.startsWith(`${root}/`),
+            )))
+        ? undefined
+        : scope.directory(directory);
+    };
+  }
+
+  recordChange(
+    input: string | undefined,
+    kind: WorkspaceChangeKind = 'updated',
+  ): void {
+    if (this.#closed) return;
+    const file = input === undefined ? undefined : normalizeAbsolutePath(input);
+    if (file === undefined) {
+      this.#unknown = true;
+      this.cache.clear();
+      this.changes.record(undefined, 'unknown');
+    } else {
+      if (!this.#isRelevant(file, kind)) return;
+      const known = this.#current.identities.get(file);
+      let isContentOnly = false;
+      if (
+        known &&
+        kind !== 'unknown' &&
+        kind !== 'directory' &&
+        !this.#writing.observed.has(file)
+      ) {
+        const prior = this.#latest.has(file) ? this.#latest.get(file) : known;
+        const next = kind === 'deleted' ? undefined : ordinaryIdentity(file);
+        if (next && next.binding === prior?.binding && next.hash === prior.hash)
+          return;
+        isContentOnly =
+          next !== undefined &&
+          next.binding === known.binding &&
+          prior?.binding === known.binding &&
+          kind !== 'deleted';
+        this.#latest.set(file, next);
+      }
+      this.cache.invalidate(file, true);
+      this.changes.record(
+        file,
+        kind,
+        this.#current.observed.has(file) || this.#current.sources.has(file),
+      );
+      if (!isContentOnly) this.#lastStructuralChange = this.changes.version;
+      const dependents = new Set(this.#current.extendedDependents.get(file));
+      const added = this.#draft?.extendedDependents.get(file) ?? [];
+      for (const dependent of added) dependents.add(dependent);
+      for (const dependent of dependents) {
+        this.cache.invalidate(dependent, true);
+        this.changes.record(dependent, 'updated', true);
+      }
+    }
+    this.#onInvalidate?.(file);
+  }
+
+  // A missed second edit can leave a newer file behind the journal entry.
+  // Only adopt the identity whose bytes were observed in this batch.
+  hasCurrentSourceChanges(files: readonly string[]): boolean {
+    return files.every((file) => {
+      const expected = this.#latest.get(file);
+      if (!expected) return false;
+      const current = ordinaryIdentity(file);
+      return (
+        current?.binding === expected.binding && current.hash === expected.hash
+      );
+    });
+  }
+
+  // An equivalent Source update keeps the existing subscriptions. Advance
+  // only identities covered by the committed change journal.
+  commitSourceChanges(files: readonly string[]): void {
+    this.#installedVersion = this.changes.version;
+    for (const file of files) {
+      const latest = this.#latest.get(file);
+      if (latest) this.#current.identities.set(file, latest);
+      this.#latest.delete(file);
+    }
+  }
+
+  matchesOrdinarySource(file: string): boolean {
+    const expected = this.#writing.identities.get(file);
+    if (!expected) return false;
+    const current = ordinaryIdentity(file);
+    return (
+      current?.binding === expected.binding && current.hash === expected.hash
+    );
+  }
+
+  observePaths(files: Iterable<string>): void {
+    if (this.#closed) return;
+    this.#install(() => {
+      for (const file of files) this.#writing.observe(file);
+    });
+  }
+
+  async flushWatches(): Promise<void> {
+    const plan = this.#writing;
+    if (!plan.hasPending) return;
+    try {
+      await plan.flush(() => !this.#closed && this.#writing === plan);
+      if (plan === this.#current && !this.#draft)
+        this.#watches.retainTrees(plan.trees);
+    } catch (error) {
+      if (plan !== this.#writing) throw error;
+      this.#failRegistration(error);
+    }
+  }
+
+  /**
+  Watch local `tsconfig` `extends` closure entries (including symlinked local
+  workspace config packages) while skipping external packages whose `realpath`
+  lives inside `node_modules` (aligned with `tsc -b`). Maintains a reverse index
+  `baseConfig -> Set<dependentConfig>` for targeted invalidation, and tracks the
+  nearest existing ancestor directory when an `extends` target is missing.
+  */
+  observeExtendedConfigs(
+    dependentConfig: string,
+    extendedFiles: Iterable<string>,
+    unresolvedFiles: Iterable<string> = [],
+  ): void {
+    if (this.#closed) return;
+    const dependent = normalizeAbsolutePath(dependentConfig);
+    // Admission can find unresolved bases before the resolved graph adds
+    // its closure. Both own this generation until the next batch replaces it.
+    const link = (basePath: string) => {
+      if (basePath === dependent || this.#writing.ignores(basePath)) return;
+      const dependents =
+        this.#writing.extendedDependents.get(basePath) ?? new Set<string>();
+      dependents.add(dependent);
+      this.#writing.extendedDependents.set(basePath, dependents);
+      this.#install(() => this.#writing.observe(basePath));
+    };
+    for (const rawFile of extendedFiles) {
+      const normalized = normalizeAbsolutePath(rawFile);
+      let realPath: string;
+      try {
+        realPath = normalizeAbsolutePath(realpathSync.native(normalized));
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (
+          (code === 'ENOENT' || code === 'ENOTDIR') &&
+          !isInsideNodeModules(normalized)
+        ) {
+          link(normalized);
+        }
+        continue;
+      }
+      if (isInsideNodeModules(realPath)) continue;
+      link(realPath);
+      if (realPath !== normalized && !isInsideNodeModules(normalized)) {
+        link(normalized);
+      }
+    }
+    for (const rawMissing of unresolvedFiles) {
+      const missing = normalizeAbsolutePath(rawMissing);
+      if (isInsideNodeModules(missing)) continue;
+      link(missing);
+    }
+  }
+
+  getExtendedDependents(baseConfig: string): readonly string[] {
+    return [
+      ...(this.#current.extendedDependents.get(
+        normalizeAbsolutePath(baseConfig),
+      ) ?? []),
+    ];
+  }
+
+  watchedDirectories(): readonly string[] {
+    return this.#watches.directories().toArray();
+  }
+
+  membershipDirectories(): readonly string[] {
+    return this.#writing.scope?.plan.membershipDirectories ?? [];
+  }
+
+  observeSources(files: Iterable<string>): void {
+    if (this.#closed) return;
+    const plan = this.#writing;
+    const previous = this.#current.identities;
+    const identities = new Map<string, SourceIdentity>();
+    plan.sources.clear();
+    for (const file of files) {
+      if (plan.observed.has(file) || plan.ignores(file)) continue;
+      plan.sources.add(file);
+      const identity =
+        plan.shouldRefresh ||
+        (this.#detached.size > 0 && this.#detached.has(path.dirname(file)))
+          ? ordinaryIdentity(file)
+          : this.#latest.has(file)
+            ? this.#latest.get(file)
+            : (previous.get(file) ?? ordinaryIdentity(file));
+      if (identity) identities.set(file, identity);
+    }
+    plan.identities = identities;
+    if (!this.#draft) this.#latest.clear();
+  }
+
+  get isDegraded(): boolean {
+    return (
+      this.#closed ||
+      Boolean(this.#failure) ||
+      this.#unknown ||
+      this.#detached.size > 0 ||
+      this.#missing.size > 0
+    );
+  }
+
+  isObservedInput(file: string): boolean {
+    return this.#current.contains(file) || this.#draft?.contains(file) === true;
+  }
+
+  covers(version: number): boolean {
+    return (
+      Boolean(this.#current.scope) &&
+      !this.isDegraded &&
+      !this.#draft &&
+      version === this.changes.version
+    );
+  }
+
+  resetForConfigChange(options?: { readonly isForced?: boolean }): void {
+    if (this.#closed) return;
+    const shouldPreserveWatches =
+      options?.isForced === false &&
+      process.platform === 'win32' &&
+      !this.isDegraded;
+    this.#clear(shouldPreserveWatches);
+    this.changes.record(undefined, 'unknown');
+  }
+
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#clear();
+  }
+
+  status(): Record<string, unknown> {
+    return {
+      cache: this.cache.status(),
+      journal: this.changes.status(),
+      watch: {
+        directories: this.#watches.size,
+        regionSubscriptions: this.#watches.regionCount,
+        anchorSubscriptions: this.#watches.anchorCount,
+        degraded: this.isDegraded,
+        limited: Boolean(this.#failure),
+        missingRoots: this.#missing.size,
+        releaseErrors: this.#watches.releaseErrors,
+        observedFiles: this.#current.observed.size + this.#current.sources.size,
+      },
+    };
+  }
+}

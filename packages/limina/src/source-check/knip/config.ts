@@ -1,10 +1,19 @@
 import type { WorkspacePackage } from '#core/workspace/actions';
 import { toRelativePath } from '#utils/path';
+import { escapePath } from 'tinyglobby';
 import {
   getPackageOwnerIdentity,
   type PackageOwnerIdentity,
 } from '../../core/workspace/owner-identity';
 import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-context';
+import {
+  collectDefaultIgnoreWorkspaces,
+  createBaseKnipConfigFromRoot,
+  hasDefinedProperty,
+  type KnipConfiguredFields,
+  type LoadedRootKnipConfig,
+  resolveRootKnipWorkspaceConfig,
+} from './root-config';
 import type {
   KnipConfig,
   KnipOwnerProject,
@@ -44,66 +53,6 @@ function getIgnoredDependenciesForPackage(options: {
   );
 }
 
-function addIgnoredWorkspaceConfig(options: {
-  ignoredKeys: ReadonlySet<string>;
-  rootDir: string;
-  workspaceContext: ValidatedWorkspaceContext;
-  workspacePackage: WorkspacePackage;
-  workspaces: Record<string, KnipWorkspaceConfig>;
-}): void {
-  const dependencies = getIgnoredDependenciesForPackage({
-    ignoredKeys: options.ignoredKeys,
-    ownerIdentity: getPackageOwnerIdentity(
-      options.workspaceContext,
-      options.workspacePackage.directory,
-    ),
-  });
-  options.workspaces[
-    toRelativePath(options.rootDir, options.workspacePackage.directory)
-  ] = {
-    ignoreDependencies: dependencies,
-  };
-}
-
-function createIgnoredDependenciesByWorkspace(options: {
-  ignoredKeys: ReadonlySet<string>;
-  rootDir: string;
-  workspaceContext: ValidatedWorkspaceContext;
-  workspacePackages: readonly WorkspacePackage[];
-}): Record<string, KnipWorkspaceConfig> {
-  const workspaces: Record<string, KnipWorkspaceConfig> = {};
-
-  for (const workspacePackage of options.workspacePackages) {
-    addIgnoredWorkspaceConfig({ ...options, workspacePackage, workspaces });
-  }
-
-  return workspaces;
-}
-
-function ensureWorkspaceMap(
-  config: KnipConfig,
-): Record<string, KnipWorkspaceConfig> {
-  if (config.workspaces === undefined) {
-    config.workspaces = {};
-  }
-
-  return config.workspaces;
-}
-
-function ensureWorkspaceConfig(
-  workspaces: Record<string, KnipWorkspaceConfig>,
-  workspaceKey: string,
-): KnipWorkspaceConfig {
-  const existing = workspaces[workspaceKey];
-  if (existing !== undefined) {
-    return existing;
-  }
-
-  const created: KnipWorkspaceConfig = {};
-  workspaces[workspaceKey] = created;
-  return created;
-}
-
 const literalProjectFile = /^((?:[\w-]+\/)*)([\w-]+(?:\.[\w-]+)+)$/u;
 const maxProjectPatternLength = 1024;
 
@@ -111,7 +60,7 @@ const maxProjectPatternLength = 1024;
 // disabled. Only plain ASCII siblings can share a bounded brace alternative.
 function createProjectPatterns(workspace: string, files: string[]): string[] {
   if (workspace !== '.' && !/^[\w-]+(?:\/[\w-]+)*$/u.test(workspace)) {
-    return files;
+    return files.map((file) => escapePath(file));
   }
   const patterns: string[] = [];
   let directory = '';
@@ -127,7 +76,7 @@ function createProjectPatterns(workspace: string, files: string[]): string[] {
     const match = literalProjectFile.exec(file);
     if (match === null) {
       flush();
-      patterns.push(file);
+      patterns.push(escapePath(file));
       continue;
     }
     const name = match[2]!;
@@ -148,72 +97,192 @@ function createProjectPatterns(workspace: string, files: string[]): string[] {
   return patterns;
 }
 
-function addOwnerProjectsToKnipConfig(options: {
-  knipConfig: KnipConfig;
-  ownerProjects: readonly KnipOwnerProject[];
-  rootDir: string;
+function applyIgnoreDependencies(options: {
+  configured: KnipConfiguredFields | undefined;
+  hasConfiguredMap: boolean;
+  isWorkspacePackage: boolean;
+  liminaIgnoredDependencies: string[];
+  userWorkspace: KnipWorkspaceConfig | undefined;
+  workspace: KnipWorkspaceConfig;
 }): void {
-  for (const ownerProject of options.ownerProjects) {
-    const key = toRelativePath(options.rootDir, ownerProject.directory);
-    const workspace = ensureWorkspaceConfig(
-      ensureWorkspaceMap(options.knipConfig),
-      key,
-    );
-    workspace.entry = ownerProject.entryFiles;
-    if (ownerProject.projectFiles.length > 0) {
-      workspace.project = createProjectPatterns(key, ownerProject.projectFiles);
-    }
-    if (ownerProject.ignoreFiles.length > 0) {
-      workspace.ignoreFiles = ownerProject.ignoreFiles;
-    }
+  const isTier1IgnoreDependencies =
+    options.configured?.hasIgnoreDependencies ??
+    (!options.hasConfiguredMap && options.liminaIgnoredDependencies.length > 0);
+  if (isTier1IgnoreDependencies) {
+    options.workspace.ignoreDependencies = options.liminaIgnoredDependencies;
+    return;
+  }
+  if (hasDefinedProperty(options.userWorkspace, 'ignoreDependencies')) {
+    return;
+  }
+  if (options.isWorkspacePackage) {
+    options.workspace.ignoreDependencies = options.liminaIgnoredDependencies;
   }
 }
 
-export function createVirtualEntryContent(
-  sourceFiles: readonly string[],
-  entryDirectory: string,
-): string {
-  const imports = sourceFiles
-    .map((sourceFile) => {
-      const relativePath = toRelativePath(entryDirectory, sourceFile);
-      const specifier = relativePath.startsWith('.')
-        ? relativePath
-        : `./${relativePath}`;
-      return `import ${JSON.stringify(specifier)};`;
-    })
-    .sort((left, right) => Number(left > right) - Number(left < right));
+function applyOwnerProjectFields(options: {
+  configured: KnipConfiguredFields | undefined;
+  hasConfiguredMap: boolean;
+  ownerProject: KnipOwnerProject;
+  userWorkspace: KnipWorkspaceConfig | undefined;
+  workspace: KnipWorkspaceConfig;
+  workspaceKey: string;
+}): void {
+  const { configured, ownerProject, userWorkspace, workspace, workspaceKey } =
+    options;
 
-  return [
-    '// Generated temporarily by Limina for Knip source analysis.',
-    ...imports,
-    '',
-  ].join('\n');
+  if (
+    configured?.hasEntry ||
+    (!hasDefinedProperty(userWorkspace, 'entry') &&
+      ownerProject.entryFiles.length > 0)
+  ) {
+    workspace.entry = configured?.hasEntry
+      ? ownerProject.entryFiles
+      : ownerProject.entryFiles.map((file) => escapePath(file));
+  }
+
+  if (
+    !hasDefinedProperty(userWorkspace, 'project') &&
+    ownerProject.projectFiles.length > 0
+  ) {
+    workspace.project = createProjectPatterns(
+      workspaceKey,
+      ownerProject.projectFiles,
+    );
+  }
+
+  const isTier1IgnoreFiles =
+    configured?.hasIgnoreFiles ??
+    (!options.hasConfiguredMap && ownerProject.ignoreFiles.length > 0);
+  if (isTier1IgnoreFiles) {
+    if (ownerProject.ignoreFiles.length > 0) {
+      workspace.ignoreFiles = ownerProject.ignoreFiles.map((file) =>
+        escapePath(file),
+      );
+    } else {
+      delete workspace.ignoreFiles;
+    }
+  } else if (!hasDefinedProperty(userWorkspace, 'ignoreFiles')) {
+    delete workspace.ignoreFiles;
+  }
 }
 
 export function createKnipConfigForSourceAnalysis(options: {
+  configuredFieldsByOwner?: ReadonlyMap<
+    PackageOwnerIdentity,
+    KnipConfiguredFields
+  >;
   ignoredKeys: ReadonlySet<string>;
   ownerProjects: readonly KnipOwnerProject[];
   rootDir: string;
+  rootKnipConfig?: LoadedRootKnipConfig | null;
   workspaceContext: ValidatedWorkspaceContext;
   workspacePackages: readonly WorkspacePackage[];
 }): KnipConfig {
-  const knipConfig: KnipConfig = {
-    $schema: 'https://unpkg.com/knip@6/schema.json',
-  };
-  const workspaces = createIgnoredDependenciesByWorkspace({
-    ignoredKeys: options.ignoredKeys,
-    rootDir: options.rootDir,
-    workspacePackages: options.workspacePackages,
-    workspaceContext: options.workspaceContext,
+  const workspacePackageKeys = new Set<string>();
+  const ownerIdentityByKey = new Map<string, PackageOwnerIdentity>();
+  const ownerProjectByKey = new Map<string, KnipOwnerProject>();
+  const orderedKeys: string[] = [];
+  const seenKeys = new Set<string>();
+
+  for (const workspacePackage of options.workspacePackages) {
+    const key = toRelativePath(options.rootDir, workspacePackage.directory);
+    workspacePackageKeys.add(key);
+    ownerIdentityByKey.set(
+      key,
+      getPackageOwnerIdentity(
+        options.workspaceContext,
+        workspacePackage.directory,
+      ),
+    );
+    if (seenKeys.has(key)) {
+      continue;
+    }
+    seenKeys.add(key);
+    orderedKeys.push(key);
+  }
+
+  for (const ownerProject of options.ownerProjects) {
+    const key = toRelativePath(options.rootDir, ownerProject.directory);
+    ownerProjectByKey.set(key, ownerProject);
+    if (!ownerIdentityByKey.has(key)) {
+      ownerIdentityByKey.set(
+        key,
+        getPackageOwnerIdentity(
+          options.workspaceContext,
+          ownerProject.directory,
+        ),
+      );
+    }
+    if (seenKeys.has(key)) {
+      continue;
+    }
+    seenKeys.add(key);
+    orderedKeys.push(key);
+  }
+
+  const knipConfig = createBaseKnipConfigFromRoot({
+    activeWorkspaceKeys: seenKeys,
+    defaultIgnoreWorkspaces: collectDefaultIgnoreWorkspaces({
+      rootDir: options.rootDir,
+      workspaceContext: options.workspaceContext,
+    }),
+    hasRootWorkspace: seenKeys.has('.'),
+    rootConfig: options.rootKnipConfig,
   });
+
+  const isSingleWorkspace = seenKeys.size <= 1;
+  const hasConfiguredMap = options.configuredFieldsByOwner !== undefined;
+  const workspaces: Record<string, KnipWorkspaceConfig> = {};
+
+  for (const key of orderedKeys) {
+    const ownerIdentity = ownerIdentityByKey.get(key);
+    const configured =
+      ownerIdentity === undefined
+        ? undefined
+        : options.configuredFieldsByOwner?.get(ownerIdentity);
+    const userWorkspace = resolveRootKnipWorkspaceConfig(
+      options.rootKnipConfig,
+      key,
+      { isSingleWorkspace },
+    );
+    const workspace: KnipWorkspaceConfig =
+      userWorkspace === undefined ? {} : { ...userWorkspace };
+    const liminaIgnoredDependencies =
+      ownerIdentity === undefined
+        ? []
+        : getIgnoredDependenciesForPackage({
+            ignoredKeys: options.ignoredKeys,
+            ownerIdentity,
+          });
+
+    applyIgnoreDependencies({
+      configured,
+      hasConfiguredMap,
+      isWorkspacePackage: workspacePackageKeys.has(key),
+      liminaIgnoredDependencies,
+      userWorkspace,
+      workspace,
+    });
+
+    const ownerProject = ownerProjectByKey.get(key);
+    if (ownerProject !== undefined) {
+      applyOwnerProjectFields({
+        configured,
+        hasConfiguredMap,
+        ownerProject,
+        userWorkspace,
+        workspace,
+        workspaceKey: key,
+      });
+    }
+
+    workspaces[key] = workspace;
+  }
+
   if (Object.keys(workspaces).length > 0) {
     knipConfig.workspaces = workspaces;
   }
 
-  addOwnerProjectsToKnipConfig({
-    knipConfig,
-    ownerProjects: options.ownerProjects,
-    rootDir: options.rootDir,
-  });
   return knipConfig;
 }

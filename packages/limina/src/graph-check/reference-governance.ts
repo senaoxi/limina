@@ -1,94 +1,111 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { createDeniedProjectReferenceFinding } from './access-denied';
 import type { GraphFinding } from './findings';
-import { getDeniedReferenceRule } from './reference-rules';
-import { normalizeGraphRules } from './rule-normalization';
+import { getDeniedReferenceRules } from './reference-rules';
+import { normalizeGraphRulesInScope } from './rule-normalization';
+import { buildSourceConfigUniverse } from './rule-normalization-shared';
 
 export interface GovernedReference {
   checkerName: string;
   from: string;
+  fromSourceConfigPath: string;
   to: string;
-  labels: string[];
 }
+
 export interface ReferenceGovernanceVerdict {
   state: 'clear' | 'denied' | 'unavailable';
   findings: GraphFinding[];
 }
 
+export function hasReferenceRules(config: ResolvedLiminaConfig): boolean {
+  const rules = config.graph?.rules;
+  return rules !== undefined && (!Array.isArray(rules) || rules.length > 0);
+}
+
+interface ReferencePaths {
+  aliases: ReadonlyMap<string, string | readonly string[]>;
+  config: ResolvedLiminaConfig;
+  solutionConfigPaths?: ReadonlySet<string>;
+  sourceConfigPaths?: Iterable<string>;
+}
+
+function referenceRuleScope(paths: ReferencePaths) {
+  return buildSourceConfigUniverse({
+    config: paths.config,
+    projectPathAliases: paths.aliases,
+    projectPaths: [],
+    solutionConfigPaths: paths.solutionConfigPaths,
+    sourceConfigPaths: paths.sourceConfigPaths,
+  });
+}
+
+type SharedReferenceRuleScope = ReturnType<typeof buildSourceConfigUniverse> & {
+  readonly aliases: ReferencePaths['aliases'];
+};
+
+export function sharedReferenceRuleScope(
+  paths: ReferencePaths,
+): SharedReferenceRuleScope {
+  const { allowRawProjectPaths, universe } = referenceRuleScope(paths);
+  return {
+    aliases: paths.aliases,
+    allowRawProjectPaths,
+    universe: {
+      ...universe,
+      globMatches: new Map<string, readonly string[]>(),
+    },
+  };
+}
+
 /**
 Policy owner shared with graph:check. The caller supplies its actual reference scope.
 */
-export function adjudicateReferences(options: {
-  config: ResolvedLiminaConfig;
-  references: readonly GovernedReference[];
-  aliases: ReadonlyMap<string, string | readonly string[]>;
-}): ReferenceGovernanceVerdict {
-  const findings: GraphFinding[] = [];
-  const labels = new Set(
-    options.references.flatMap((reference) => reference.labels),
-  );
-  if (labels.size === 0) return { state: 'clear', findings };
-  const rules = normalizeGraphRules({
-    config: options.config,
-    selectedLabels: labels,
-    denyReferencesOnly: true,
-    include: { deps: false, refs: true },
-    packages: [],
-    findings,
-    projectPathAliases: options.aliases,
-    projectPaths: options.aliases.values().toArray().flat(),
-  });
-  if (findings.length > 0) return { state: 'unavailable', findings };
-  appendReferenceFindings(options.references, {
-    config: options.config,
-    findings,
-    rules,
-  });
-  return { state: verdictState(findings), findings };
-}
-
-function appendReferenceFinding(
-  context: {
-    config: ResolvedLiminaConfig;
-    findings: GraphFinding[];
-    rules: ReturnType<typeof normalizeGraphRules>;
+export function adjudicateReferences(
+  options: ReferencePaths & {
+    references: readonly GovernedReference[];
+    scope?: SharedReferenceRuleScope;
   },
-  reference: GovernedReference,
-): void {
-  const rule = getDeniedReferenceRule(
-    context.rules,
-    reference.labels,
-    reference.to,
+): ReferenceGovernanceVerdict {
+  const findings: GraphFinding[] = [];
+  if (options.references.length === 0 || !hasReferenceRules(options.config)) {
+    return { state: 'clear', findings };
+  }
+  const selectedSourceConfigPaths = new Set(
+    options.references.map((reference) => reference.fromSourceConfigPath),
   );
-  if (rule === null) return;
-  context.findings.push(
-    createDeniedProjectReferenceFinding(
-      {
-        config: context.config,
-        project: {
-          configPath: reference.from,
-          labels: reference.labels,
-        },
-        projectCheckerNamesByPath: new Map([
-          [reference.from, reference.checkerName],
-        ]),
-      },
+  const rules = normalizeGraphRulesInScope(
+    {
+      config: options.config,
+      findings,
+      selectedSourceConfigPaths,
+      warnOnUnmatched: false,
+    },
+    options.scope?.aliases === options.aliases
+      ? options.scope
+      : referenceRuleScope(options),
+  );
+  if (findings.length > 0) return { state: 'unavailable', findings };
+  for (const reference of options.references) {
+    const violations = getDeniedReferenceRules(
+      rules,
+      reference.fromSourceConfigPath,
       reference.to,
-      rule,
-    ),
-  );
-}
-
-function verdictState(
-  findings: GraphFinding[],
-): ReferenceGovernanceVerdict['state'] {
-  return findings.length > 0 ? 'denied' : 'clear';
-}
-
-function appendReferenceFindings(
-  references: readonly GovernedReference[],
-  context: Parameters<typeof appendReferenceFinding>[0],
-): void {
-  for (const reference of references)
-    appendReferenceFinding(context, reference);
+    );
+    for (const rule of violations) {
+      findings.push(
+        createDeniedProjectReferenceFinding(
+          {
+            config: options.config,
+            project: { configPath: reference.from },
+            projectCheckerNamesByPath: new Map([
+              [reference.from, reference.checkerName],
+            ]),
+          },
+          reference.to,
+          rule,
+        ),
+      );
+    }
+  }
+  return { state: findings.length > 0 ? 'denied' : 'clear', findings };
 }

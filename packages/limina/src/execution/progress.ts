@@ -14,6 +14,7 @@ export interface TaskProgressItem {
 }
 
 export interface TaskProgressReporter {
+  readonly interactive?: boolean;
   planItem: (
     name: string,
     options?: LiminaFlowMessageOptions,
@@ -22,10 +23,74 @@ export interface TaskProgressReporter {
     names: readonly string[],
     options?: LiminaFlowMessageOptions,
   ) => TaskProgressItem[];
+  reset?: () => void;
   startItem: (
     name: string,
     options?: LiminaFlowMessageOptions,
   ) => TaskProgressItem;
+}
+
+export interface LivePhaseTracker {
+  failActive(): void;
+  finish(name: string, isPassed: boolean, durationMs?: number): void;
+  reset(): void;
+  skip(name: string, message?: string): void;
+  start(name: string): void;
+}
+
+export function createInteractiveLivePhaseTracker(
+  progress: TaskProgressReporter | undefined,
+  plannedNames: readonly string[],
+): LivePhaseTracker | undefined {
+  if (progress?.interactive !== true) return undefined;
+  const items = new Map<string, TaskProgressItem>();
+  const planned = progress.planItems(plannedNames);
+  for (const [index, name] of plannedNames.entries()) {
+    const item = planned[index];
+    if (item !== undefined) items.set(name, item);
+  }
+  const active = new Map<string, number>();
+
+  return {
+    failActive() {
+      const now = performance.now();
+      for (const [name, startedAt] of active) {
+        items.get(name)?.fail(undefined, { elapsedTimeMs: now - startedAt });
+      }
+      active.clear();
+    },
+    finish(name, isPassed, durationMs) {
+      const startedAt = active.get(name);
+      active.delete(name);
+      const elapsedTimeMs =
+        durationMs ??
+        (startedAt === undefined ? undefined : performance.now() - startedAt);
+      const item = items.get(name);
+      if (item === undefined) return;
+      if (isPassed) {
+        item.pass(undefined, { elapsedTimeMs });
+      } else {
+        item.fail(undefined, { elapsedTimeMs });
+      }
+    },
+    reset() {
+      active.clear();
+      progress.reset?.();
+    },
+    skip(name, message) {
+      active.delete(name);
+      items.get(name)?.skip(message);
+    },
+    start(name) {
+      let item = items.get(name);
+      if (item === undefined) {
+        item = progress.planItem(name);
+        items.set(name, item);
+      }
+      active.set(name, performance.now());
+      item.start();
+    },
+  };
 }
 
 export function startTaskProgressTiming(
@@ -115,9 +180,13 @@ export function createTaskProgressReporter(
   }
 
   return {
+    interactive: parent.interactive,
     planItem: (name, options) => toProgressItem(parent.child(name, options)),
     planItems: (names, options) =>
       parent.children(names, options).map(toProgressItem),
+    reset: () => {
+      parent.resetChildren?.();
+    },
     startItem: (name, options) => {
       const item = toProgressItem(parent.child(name, options));
 
@@ -126,4 +195,38 @@ export function createTaskProgressReporter(
       return item;
     },
   };
+}
+
+type GovernanceWork =
+  | { unit: 'project' | 'import file'; reused: number; checked: number }
+  | { unit: 'coverage'; reused: boolean }
+  | { unit: 'facts'; collected: number; adopted: number };
+
+function countSubjects(amount: number, unit: string): string {
+  return `${amount.toLocaleString('en-US')} ${unit}${amount === 1 ? '' : 's'}`;
+}
+
+function describeGovernanceWork(work: GovernanceWork): string {
+  if (work.unit === 'coverage')
+    return work.reused ? 'Coverage reused' : 'Coverage checked';
+  if (work.unit === 'facts') {
+    const collected = `Collected facts for ${countSubjects(work.collected, 'project')}`;
+    return work.adopted === 0
+      ? collected
+      : `${collected} · adopted background facts for ${countSubjects(work.adopted, 'project')}`;
+  }
+  return `${countSubjects(work.reused, work.unit)} reused · ${countSubjects(work.checked, work.unit)} checked`;
+}
+
+// These rows describe completed work. They are neither checks nor timed phases.
+export function reportGovernanceWork(
+  options: { progress?: TaskProgressReporter; report?: { verbose?: boolean } },
+  work: GovernanceWork,
+): void {
+  if (options.report?.verbose !== true || !options.progress) return;
+  try {
+    options.progress.planItem(describeGovernanceWork(work)).pass();
+  } catch {
+    // Rendering a detail must not change the outcome of the check.
+  }
 }

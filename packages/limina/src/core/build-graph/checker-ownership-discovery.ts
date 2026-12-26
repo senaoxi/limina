@@ -137,8 +137,7 @@ export async function discoverCheckerOwnership(options: {
       resolveOwnershipEntries({
         config: options.config,
         sourceConfigPaths: options.workspaceSourceConfigPaths,
-        packageRootForPath: (configPath) =>
-          options.activatedRegions.findPackageForPath(configPath)?.directory,
+        activatedRegions: options.activatedRegions,
       }),
   );
   for (const configPath of activeEntryPaths)
@@ -169,6 +168,7 @@ export async function discoverCheckerOwnership(options: {
   const cache = options.cache ?? options.projectDependencyCaches?.analysisCache;
   const directReferences = createDirectSolutionReferences(scopes);
   const plan = createOwnershipPlan({
+    config: options.config,
     directReferences,
     candidates,
   });
@@ -190,6 +190,10 @@ export async function discoverCheckerOwnership(options: {
     }),
   );
   collectionProblems.push(...authorities.problems);
+  const autoChecker = getAutoCheckerConfig(options.config.regions?.checkers)
+    .useTsgo
+    ? 'tsgo'
+    : 'tsc';
   const {
     coverage: sourceCoverage,
     frozenProjectsByConfigPath,
@@ -200,6 +204,7 @@ export async function discoverCheckerOwnership(options: {
   } = prepareSourceConfigProjects({
     ...options,
     activeEntryPaths,
+    autoChecker,
     cache,
     candidates,
     plan,
@@ -217,6 +222,12 @@ export async function discoverCheckerOwnership(options: {
     (entryPath) =>
       plan.typeConfigs.has(entryPath) || plan.solutions.has(entryPath),
   );
+  // Entry ancestry is fixed by the user's solution references before any
+  // generated references or Checker promotion can affect the build graph.
+  for (const entry of managedEntryPaths) {
+    const sources = plan.solutions.get(entry)?.sourceConfigPaths ?? [entry];
+    plan.sourceConfigPathsByEntry.set(entry, [...sources]);
+  }
   if (observer !== undefined) {
     for (const configPath of plan.typeConfigs.keys())
       observer.project(configPath, {
@@ -277,9 +288,7 @@ export async function discoverCheckerOwnership(options: {
     sourceConfigCoverage: sourceCoverage,
     activatedRegions: options.activatedRegions,
     activeEntryPaths: managedEntryPaths,
-    autoChecker: getAutoCheckerConfig(options.config.scope?.checkers).useTsgo
-      ? 'tsgo'
-      : 'tsc',
+    autoChecker,
     explicitOwnerByEntryPath,
     plan,
     projectByConfigPath,

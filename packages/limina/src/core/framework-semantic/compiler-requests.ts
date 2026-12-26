@@ -1,5 +1,6 @@
 import { normalizeAbsolutePath } from '#utils/path';
 import type ts from 'typescript';
+import { activeProjectBatch } from '../analysis-cache/batch-observation';
 import type { ImportRecord } from '../import-analysis/records';
 import { compilerModuleRecord } from '../typescript-semantic/compiler-module-record';
 import { nativeCompilerPathPolicy } from '../typescript-semantic/compiler-path-key';
@@ -116,6 +117,21 @@ export class FrameworkCompilerRequests {
   }
   observeType(input: FrameworkTypeResolution): void {
     this.typeResolutions.push(input);
+    const batch = activeProjectBatch();
+    if (batch) {
+      const { reference, mode, result, source } = input;
+      batch.frameworkResolution(
+        this.configPath,
+        source?.fileName ?? this.configPath,
+        {
+          kind: 'type',
+          mode,
+          name: typeof reference === 'string' ? reference : reference.fileName,
+          start: typeof reference === 'string' ? undefined : reference.pos,
+        },
+        result,
+      );
+    }
     if (input.source !== undefined)
       this.observeOptions({ ...input, source: input.source });
   }
@@ -126,6 +142,17 @@ export class FrameworkCompilerRequests {
       input.source,
       input.literal,
       this.optionsBySource.get(input.source)!,
+    );
+    activeProjectBatch()?.frameworkResolution(
+      this.configPath,
+      input.source.fileName,
+      {
+        kind: 'module',
+        name: input.literal.text,
+        start: input.literal.pos,
+        mode,
+      },
+      input.result,
     );
     const raw = this.#raw.get(input.source) ?? new Map();
     raw.set(key(input.source, input.literal, mode), input.result);

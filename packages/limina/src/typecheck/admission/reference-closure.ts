@@ -2,10 +2,10 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import { EpochInputs } from '../../core/analysis-cache/epoch-inputs';
+import { getRemoteGraphExecutionInputData } from '../../core/analysis-cache/execution-inputs';
 import { frameworkExecutionInputs } from '../../core/analysis-cache/framework-execution-inputs';
 import { generatedExecutionInputs } from '../../core/analysis-cache/generated-execution-inputs';
 import { vueExecutionInputs } from '../../core/analysis-cache/vue-execution-inputs';
-import { readGraphRules } from '../../core/build-graph/generated/config-readers';
 import { governedSourceConfig } from '../../core/build-graph/governed-sources';
 import { libraryProjectionFiles } from '../../core/build-graph/library-projection';
 import type {
@@ -14,10 +14,7 @@ import type {
 } from '../../core/build-graph/types';
 import { generatedVueExecutionInputs } from '../../core/build-graph/vue-execution-receipt';
 import type { GovernedReference } from '../../graph-check/reference-governance';
-import {
-  collectLeafClassifications,
-  collectTargetLeafConfigs,
-} from '../managed/config';
+import { collectTargetLeafConfigs } from '../managed/config';
 import type { TypecheckTarget } from '../targets';
 
 export interface ProjectKey {
@@ -99,15 +96,21 @@ function frameworkSource(
 function frameworkClosure(
   graph: PreparedTsconfigGraph,
   target: TypecheckTarget,
-  config: ResolvedLiminaConfig,
 ): ExecutionReferenceClosure {
   const source = frameworkSource(graph, target);
   if (source.checkConfigPath !== undefined)
-    return svelteCheckClosure(graph, source, config);
+    return svelteCheckClosure(graph, source);
   const parsed = governedSourceConfig(source);
+  const remoteData = getRemoteGraphExecutionInputData(graph);
+  const frameworkObservations =
+    remoteData === undefined ? frameworkExecutionInputs(source) : undefined;
+  const frameworkPaths =
+    frameworkObservations === undefined
+      ? (remoteData?.frameworkBySourceConfig.get(source.configPath) ?? [])
+      : frameworkObservations.paths;
   // Framework source commands consume their own inputs. A schedule does not add a process.
   return {
-    observations: frameworkExecutionInputs(source),
+    observations: frameworkObservations ?? new EpochInputs(),
     projects: [
       {
         sourceConfigPath: source.configPath,
@@ -118,7 +121,7 @@ function frameworkClosure(
     executedConfigs: new Set([source.configPath]),
     inputs: new Set([
       ...source.ownedFileNames,
-      ...frameworkExecutionInputs(source).paths,
+      ...frameworkPaths,
       ...parsed.configClosure.map((entry) => entry.filePath),
     ]),
     references: [],
@@ -129,7 +132,6 @@ function frameworkClosure(
 function svelteCheckClosure(
   graph: PreparedTsconfigGraph,
   source: GovernedSourceUnit,
-  config: ResolvedLiminaConfig,
 ): ExecutionReferenceClosure {
   const identities = projectIdentities(graph);
   const aliases = referenceAliases(graph);
@@ -168,8 +170,18 @@ function svelteCheckClosure(
     result.configs.add(unit.configPath);
     result.inputs.add(unit.configPath);
     for (const input of unit.ownedFileNames) result.inputs.add(input);
-    if (unit.frameworkCapabilities.length > 0)
-      result.observations!.append(frameworkExecutionInputs(unit));
+    const remoteData = getRemoteGraphExecutionInputData(graph);
+    if (unit.frameworkCapabilities.length > 0) {
+      if (remoteData === undefined) {
+        result.observations!.append(frameworkExecutionInputs(unit));
+      } else {
+        const frameworkPaths =
+          remoteData.frameworkBySourceConfig.get(unit.configPath) ?? [];
+        for (const frameworkPath of frameworkPaths) {
+          result.inputs.add(frameworkPath);
+        }
+      }
+    }
     const { configClosure } = governedSourceConfig(unit);
     for (const entry of configClosure) result.inputs.add(entry.filePath);
     const text = graph.generatedFiles.get(file);
@@ -196,8 +208,8 @@ function svelteCheckClosure(
         reference: {
           checkerName: identity.checkerName,
           from: file,
+          fromSourceConfigPath: unit.configPath,
           to,
-          labels: readGraphRules(config, unit.configPath),
         },
       });
       pending.push(to);
@@ -224,7 +236,7 @@ export function collectExecutionReferenceClosure(
 ): ExecutionReferenceClosure {
   return target.checkerFamily === undefined
     ? nativeClosure({ graph, target, config })
-    : frameworkClosure(graph, target, config);
+    : frameworkClosure(graph, target);
 }
 function nativeClosure(options: {
   graph: PreparedTsconfigGraph;
@@ -232,7 +244,7 @@ function nativeClosure(options: {
   config: ResolvedLiminaConfig;
 }): ExecutionReferenceClosure {
   const physical = collectTargetLeafConfigs({
-    classifications: collectLeafClassifications(options.graph),
+    graph: options.graph,
     rootConfigPath: options.target.configPath,
   });
   const result: ExecutionReferenceClosure = {
@@ -278,6 +290,16 @@ function appendGeneratedLeafInputs(
   config: string,
   identity: MappedProject,
 ): void {
+  const remoteData = getRemoteGraphExecutionInputData(graph);
+  if (remoteData !== undefined) {
+    const entry = remoteData.byGeneratedConfig.get(config);
+    if (entry !== undefined) {
+      for (const file of entry.paths) closure.inputs.add(file);
+      for (const file of entry.stagedFiles) closure.inputs.add(file);
+      for (const file of entry.vuePaths) closure.inputs.add(file);
+    }
+    return;
+  }
   const receipt = generatedExecutionInputs(graph.dependencyAnalysis, config);
   if (receipt !== undefined) {
     closure.observations!.append(receipt.inputs);
@@ -302,10 +324,18 @@ function appendVueInputs(
   context: ClosureContext,
   source: GovernedSourceUnit,
 ): void {
-  if (source.semanticAuthority.family === 'vue')
-    context.result.observations!.append(
-      vueExecutionInputs(source.context.vueSemanticIdentity),
-    );
+  if (source.semanticAuthority.family !== 'vue') return;
+  const remoteData = getRemoteGraphExecutionInputData(context.graph);
+  if (remoteData !== undefined) {
+    const vueEntry = remoteData.vueBySourceConfig.get(source.configPath);
+    if (vueEntry !== undefined) {
+      for (const file of vueEntry.inputPaths) context.result.inputs.add(file);
+    }
+    return;
+  }
+  context.result.observations!.append(
+    vueExecutionInputs(source.context.vueSemanticIdentity),
+  );
 }
 function declarationConfig(
   graph: PreparedTsconfigGraph,
@@ -354,8 +384,8 @@ function recordReference(
     reference: {
       checkerName: from.checkerName,
       from: fromDts,
+      fromSourceConfigPath: from.sourceConfigPath,
       to: toDts,
-      labels: readGraphRules(context.config, from.sourceConfigPath),
     },
   });
 }

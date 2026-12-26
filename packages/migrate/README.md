@@ -17,7 +17,9 @@ pnpm exec limina-migrate --dry-run --yes
 pnpm exec limina-migrate --yes
 ```
 
-Both modes display the complete file operation list derived from frozen patches, including schema, references, implicitRefs, outputs and exact exclusions. Normal execution writes only an authorized subset of that plan. Defaults remain in memory unless isolation requires `scope.regions.exclude`; then the plan creates a minimal static `limina.config.mjs` beside the root manifest. It never creates an empty config, performs init, or changes dependencies/scripts.
+Both modes show the planned changes to schemas, `references`, `implicitRefs`, outputs and automatic entry selection. Execution writes only authorized operations in that plan. The tool leaves dependencies and scripts unchanged.
+
+Migration preserves unreadable files. It can add an exact `regions.checkers.auto.exclude` rule for a broken automatic entry when the remaining projects and required relationships stay intact. A named selection or required reference that still reaches the file makes adoption incomplete. With no existing Limina config, migration uses in-memory defaults and creates a minimal static `limina.config.mjs` beside the root manifest only when it must save a safe exclusion.
 
 `--dry-run` produces a Preview without migration-controlled creates/updates, transaction artifacts, graph/cache publication, audit publication (including failure reports), or post-write verification. It needs no Git worktree or write authorization. Complete plans with governed sources return zero; incomplete or failed plans return nonzero. User config modules and existing third-party entrypoints can execute code: preview is not a JavaScript side-effect sandbox. Each later invocation replans independently.
 

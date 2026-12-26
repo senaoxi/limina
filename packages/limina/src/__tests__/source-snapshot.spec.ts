@@ -505,15 +505,25 @@ describe('check issue snapshots', () => {
     );
   });
 
-  it.each([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, CHECK_ISSUE_SNAPSHOT_VERSION + 1])(
-    'returns null for check snapshot version %i',
-    async (version) => {
-      await expectRejectedRawSnapshot(() => ({
-        ...createCheckSnapshot(),
-        version,
-      }));
-    },
-  );
+  it.each([
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    CHECK_ISSUE_SNAPSHOT_VERSION + 1,
+  ])('returns null for check snapshot version %i', async (version) => {
+    await expectRejectedRawSnapshot(() => ({
+      ...createCheckSnapshot(),
+      version,
+    }));
+  });
 
   it.each([
     [
@@ -989,6 +999,135 @@ describe('check issue snapshots', () => {
         ).rejects.toThrow();
       }
     }, 'limina-snapshot-v11-');
+  });
+
+  it('validates v12 daemon telemetry on run and task summaries and rejects malformed shapes', async () => {
+    await withTemporaryDirectory(async (rootDirectory) => {
+      const validTask = {
+        ...createCompletedTask({
+          checksPassed: 3,
+          checksTotal: 3,
+          id: 'task:graph',
+          issueTask: 'graph:check',
+          label: 'graph:check',
+        }),
+        daemon: {
+          bytes: 49_152,
+          cachedRules: 2,
+          calls: 3,
+          codecDurationMs: 1.5,
+          ipcDurationMs: 2.8,
+          totalRules: 3,
+          workDurationMs: 4.2,
+        },
+      };
+      const validRun = {
+        ...createCompletedRun([validTask]),
+        daemon: {
+          analysisDurationMs: 42.5,
+          analysisMode: 'incremental' as const,
+          bindDurationMs: 44,
+          changedFiles: 2,
+          connectDurationMs: 1.2,
+          consumerPrepareDurationMs: 120,
+          ipcBytes: 128_000,
+          ipcCalls: 9,
+          ipcCodecDurationMs: 3.1,
+          ipcDurationMs: 6.4,
+          queueDurationMs: 0.5,
+          rebuiltProjects: 2,
+          reusedProjects: 16,
+          spawnDurationMs: 48,
+          spawned: true,
+          totalProjects: 18,
+          workDurationMs: 55.2,
+        },
+      };
+
+      await writeCheckSnapshot(
+        rootDirectory,
+        createCheckSnapshot([], { run: validRun }),
+      );
+      const restored = await readCheckIssueSnapshot(rootDirectory);
+      expect(restored?.version).toBe(CHECK_ISSUE_SNAPSHOT_VERSION);
+      expect(restored?.run?.daemon).toEqual(validRun.daemon);
+      expect(restored?.run?.tasks[0]?.daemon).toEqual(validTask.daemon);
+
+      const invalidRuns = [
+        {
+          ...validRun,
+          daemon: { ...validRun.daemon, spawned: false },
+        },
+        {
+          ...validRun,
+          daemon: { ...validRun.daemon, analysisMode: 'unknown' },
+        },
+        {
+          ...validRun,
+          daemon: { ...validRun.daemon, extraField: 1 },
+        },
+        {
+          ...validRun,
+          tasks: [
+            {
+              ...validTask,
+              daemon: { ...validTask.daemon, cachedRules: 5, totalRules: 3 },
+            },
+          ],
+        },
+        {
+          ...validRun,
+          result: 'blocked',
+          blockedBy: { id: 'task:root', label: 'workspace:validate' },
+          tasks: [
+            createCompletedTask({
+              id: 'task:root',
+              issueTask: 'workspace:validate',
+              kind: 'preparation',
+              label: 'workspace:validate',
+              reason: 'failed',
+              state: 'failed',
+            }),
+            {
+              daemon: validTask.daemon,
+              generation: 0,
+              id: 'task:blocked',
+              issueTask: 'graph:check',
+              kind: 'task',
+              label: 'graph:check',
+              state: 'blocked',
+              blockedBy: { id: 'task:root', label: 'workspace:validate' },
+            },
+          ],
+        },
+      ];
+
+      for (const invalidRun of invalidRuns) {
+        await expect(
+          writeCheckSnapshot(rootDirectory, {
+            ...createCheckSnapshot(),
+            run: invalidRun,
+          } as unknown as CheckIssueSnapshot),
+        ).rejects.toThrow();
+      }
+
+      await expect(
+        writeCheckSnapshot(rootDirectory, {
+          command: 'limina check',
+          createdAt: '2026-07-17T00:00:00.000Z',
+          issues: [],
+          run: {
+            command: 'limina check',
+            createdAt: '2026-07-17T00:00:00.000Z',
+            daemon: validRun.daemon,
+            result: 'not-run',
+            tasks: [],
+          },
+          status: 'not-run',
+          version: CHECK_ISSUE_SNAPSHOT_VERSION,
+        } as unknown as CheckIssueSnapshot),
+      ).rejects.toThrow();
+    }, 'limina-snapshot-v12-');
   });
 
   it('keeps task ids and checker target ids in separate identity spaces', async () => {

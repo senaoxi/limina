@@ -4,7 +4,14 @@ import {
   type AstroTestPackage,
   readAstroTestToolchain,
 } from '@limina/gates/test-support/astro-toolchain';
-import { mkdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  rename,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,7 +24,10 @@ import {
 import { isRunSourceCheck } from '../commands/source';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
-import { readFrameworkTools } from '../core/analysis-cache/framework-tools';
+import {
+  observeFrameworkTools,
+  readFrameworkTools,
+} from '../core/analysis-cache/framework-tools';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { isUnchangedCache } from '../core/analysis-cache/snapshot-records';
 import { parseAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
@@ -501,6 +511,7 @@ describe('Astro semantic toolchain', () => {
       'src/Component.astro': [
         '---',
         'import { value } from "./render";',
+        'require.resolve("./render");',
         '---',
         '<output>{value}</output>',
         '<script>import "./client";</script>',
@@ -536,15 +547,30 @@ describe('Astro semantic toolchain', () => {
     const preparation = prepareAstroSemanticDependencies({
       context,
       filePath: component,
+      includeRuntimeOnly: true,
     });
     if (preparation.kind === 'unsupported') throw new Error(preparation.reason);
     const requests = new Map(
-      preparation.facts.map(({ importRecord, target }) => [
-        importRecord.specifier,
-        target?.resolvedFileName,
-      ]),
+      preparation.facts
+        .filter((fact) => !fact.runtimeOnly)
+        .map(({ importRecord, target }) => [
+          importRecord.specifier,
+          target?.resolvedFileName,
+        ]),
     );
     expect(requests.get('./render')).toBe(render);
+    expect(preparation.facts.filter((fact) => fact.runtimeOnly)).toMatchObject([
+      {
+        importRecord: {
+          filePath: component,
+          kind: 'require-resolve',
+          line: 3,
+          specifier: './render',
+        },
+        provenance: 'strict-source-map',
+        target: { resolvedFileName: render },
+      },
+    ]);
     if (explicitRoot) expect(requests.get('./client')).toBe(client);
     else expect(requests.has('./client')).toBe(false);
   });
@@ -555,7 +581,7 @@ describe('Astro semantic toolchain', () => {
     const config: ResolvedLiminaConfig = withFixtureGovernanceRoot({
       configPath: fixture.path('limina.config.mjs'),
       rootDir: fixture.rootDir,
-      scope: { checkers: { astro: { include: ['tsconfig.json'] } } },
+      regions: { checkers: { astro: { include: ['tsconfig.json'] } } },
       source: { knip: false },
     });
     const createProjectConfig = (file: string) =>
@@ -810,6 +836,35 @@ describe('Astro semantic toolchain', () => {
         expect.stringContaining('@napi-rs/wasm-runtime/helper.js'),
       ]),
     );
+  });
+
+  it('rechecks a same-size Astro transform change after its mtime is restored', async () => {
+    const fixture = await createToolchainFixture({
+      astro2tsxBackend: true,
+      selfContainedTypeScript: true,
+    });
+    const tools = readFrameworkTools('astro', fixture.rootDir)!;
+    const wasm = tools.files.find((file) =>
+      file.endsWith('astro2tsx.wasm32-wasi.wasm'),
+    )!;
+    const date = new Date('2024-04-01T10:22:33Z');
+    const observe = (previous?: EpochInputs) => {
+      const inputs = new EpochInputs();
+      inputs.run(() => observeFrameworkTools(tools, previous));
+      return inputs;
+    };
+    await utimes(wasm, date, date);
+    const previous = observe();
+    const current = observe(previous);
+    expect(current.snapshot()).toEqual(previous.snapshot());
+    await writeFile(wasm, 'next-wasm');
+    await utimes(wasm, date, date);
+    await expect(current.assertStable()).rejects.toThrow(
+      AnalysisInputDriftError,
+    );
+    const fresh = observe();
+    expect(fresh.snapshot()).not.toEqual(previous.snapshot());
+    expect(observe(previous).snapshot()).toEqual(fresh.snapshot());
   });
 
   it('fails closed in framework tool fingerprinting when ESM @astrojs/astro2tsx uses dynamic import', async () => {

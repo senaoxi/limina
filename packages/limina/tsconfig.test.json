@@ -3,6 +3,7 @@
   "extends": "../../tsconfig.test.base.json",
   "compilerOptions": {
     "allowJs": true,
+    "rewriteRelativeImportExtensions": true,
     "types": ["node", "vitest/globals"]
   },
   "include": [

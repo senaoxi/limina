@@ -1,0 +1,178 @@
+{
+  "scope": "One pure-compute daemon prepare session, one foreground side-effect boundary, one competing command, one observed generation change and one competing writer. Pure-compute loss falls back safely before foreground effects; a later read can reopen a read-only delta or borrow retained rows until disposal. One snapshot supplies two ordered fact pages in one subscribed domain. A late edit must remain visible to the next computation.",
+  "sourceMapping": {
+    "packages/limina/src/daemon/derived-graph-fast-path.ts": "class DerivedGraphFastPath",
+    "packages/limina/src/core/workspace/validated/descriptor-stamp.ts": "function descriptorStamp(",
+    ".agents/docs/system-model.md": "Only the foreground reads governance verdicts",
+    ".agents/docs/lifecycle.md": "## Workspace daemon",
+    ".agents/docs/invariants.md": "I09",
+    "packages/limina/src/daemon/publication-blocks.ts": "publicationForTransfer",
+    "packages/limina/src/daemon/governance-context.ts": "class GovernanceContext",
+    "packages/limina/src/daemon/selected-execution-inputs.ts": "SelectedExecutionInputs",
+    "packages/limina/src/daemon/client.ts": "export async function dispatch",
+    "packages/limina/src/daemon/compute-client.ts": "class DaemonComputeClient",
+    "packages/limina/src/daemon/compute-service.ts": "class DaemonComputeService",
+    "packages/limina/src/core/build-graph/types.ts": "interface SourceGovernanceGraph",
+    "packages/limina/src/daemon/server.ts": "async function runSerializedCommand",
+    "packages/limina/src/preflight/manager.ts": "DaemonComputeDisconnectedError",
+    "packages/limina/src/utils/resident-analysis.ts": "class ResidentAnalysis",
+    "packages/limina/src/preflight/analysis-cache-store.ts": "physicalRevision(bytes)",
+    "packages/limina/src/__tests__/resident-analysis.spec.ts": "keeps late continuations",
+    "packages/limina/src/__tests__/daemon-prewarm.spec.ts": "refuses commitPublication retention after generation drift",
+    "packages/limina/integration/tests/daemon.spec.ts": "falls back safely in foreground when pure-compute daemon disconnects",
+    "packages/limina/src/__tests__/analysis-cache-lifecycle.spec.ts": "bounds repeated drift",
+    "packages/limina/src/core/analysis-cache/resident-data.ts": "detachResidentData",
+    "packages/limina/src/core/analysis-cache/resident-block.ts": "class ResidentPublication",
+    "packages/limina/src/__tests__/analysis-cache-paged-reader.spec.ts": "discards the staged publication",
+    "packages/limina/src/daemon/protocol.ts": "kind: 'admitted'",
+    "packages/limina/src/daemon/snapshot-wire.ts": "function restoreSnapshot(",
+    "packages/limina/src/__tests__/daemon-snapshot-wire.spec.ts": "ordered execution inputs local to one preparation",
+    "packages/limina/src/preflight/daemon-bridge.ts": "async function readGovernanceFacts(",
+    "packages/limina/src/__tests__/daemon-protocol.spec.ts": "holds command admission until disconnect",
+    "packages/limina/src/daemon/prewarm.ts": "active.controller.abort(",
+    "packages/limina/src/core/analysis-cache/project-batch.ts": "class ProjectBatch",
+    "packages/limina/src/core/build-graph/checker-ownership-dependency-facts.ts": "batch?.collected(configPath)",
+    "packages/limina/src/__tests__/daemon-batch.spec.ts": "drops a superseded candidate",
+    "packages/limina/src/__tests__/derived-graph-fast-path.spec.ts": "publishes the derived graph only after source facts commit",
+    "packages/limina/src/__tests__/resident-project-scheduling.spec.ts": "keeps shared lookup paths",
+    "packages/limina/src/daemon/change-journal.ts": "since(version: number)",
+    "packages/limina/src/daemon/session.ts": "new ChangeJournal()",
+    "packages/limina/src/daemon/governance-evidence.ts": "class GovernanceEvidence",
+    "verification/formal/evidence/governance/replay.mjs": "runImplementationReplay('governance')",
+    "packages/limina/integration/formal/governance.mjs": "new LiveFactSet(",
+    "verification/formal/run-implementation.mjs": "spawnSync",
+    "packages/limina/src/__tests__/daemon-change-journal.spec.ts": "coalesces repeated paths",
+    "packages/limina/src/daemon/snapshot-facts.ts": "class LiveFactSet",
+    "packages/limina/src/daemon/fact-manifest.ts": "interface FactManifest",
+    "packages/limina/src/daemon/compute-snapshot.ts": "interface GovernanceFactsResponse",
+    "packages/limina/src/daemon/endpoint.ts": "export const protocol",
+    "packages/limina/src/daemon/ipc-profile.ts": "function prepareReply(",
+    "packages/limina/src/__tests__/daemon-governance-workflow.spec.ts": "rediscovers Proof directories after lost events",
+    "packages/limina/src/__tests__/daemon-watch.spec.ts": "observes the first delayed file",
+    "packages/limina/src/daemon/governance-data.ts": "function buildProofCoverageEntry(",
+    "packages/limina/src/governance/subscriptions.ts": "'proof:ancestor-entry'",
+    "packages/limina/src/source-check/daemon-source-check.ts": "function isRunDaemonSourceCheck(",
+    "packages/limina/src/proof/runner.ts": "function isReportAccepted(",
+    "packages/limina/src/source-check/knip/member-evidence.ts": "function observeKnipMembers(",
+    "packages/limina/src/daemon/knip-governance-state.ts": "commitReport(",
+    "packages/limina/src/config/transfer.ts": "function daemonKnipConfig(",
+    "packages/limina/src/source-check/knip/workspace-config.ts": "function collectSourceKnipWorkspaceConfigs(",
+    "packages/limina/src/source-check/knip/cache-dependencies.ts": "function resolveKnipCacheDependencies(",
+    "packages/limina/src/daemon/source-checkpoint.ts": "class SourceCheckpoint",
+    "packages/limina/src/core/analysis-cache/input-checkpoint.ts": "class InputCheckpoint",
+    "packages/limina/src/core/analysis-cache/source-impact.ts": "function compareSourceInputs(",
+    "packages/limina/src/preflight/analysis-cache.ts": "async stageSourceChanges(",
+    "packages/limina/src/__tests__/native-context-incremental.spec.ts": "checkpoint guards for unreported inputs"
+  },
+  "stateVariables": {
+    "phase,attempts": "Client/daemon phase and count of foreground side-effect executions, including a hypothetical replay after effects begin.",
+    "generation,captured,retained": "Observed invalidation and eligibility to retain a detached candidate.",
+    "disk,baseline,overwritten": "Physical baseline change and wrongful replacement.",
+    "cancelled,staleDelta,charged": "Observed cancellation before commit, wrongful adoption against a replaced parent and memory still charged to a reader.",
+    "waiter": "A second command can queue, withdraw or obtain admission.",
+    "pending,cursor": "Remaining ordered input batches and the journal version consumed by this computation.",
+    "validation": "The live fact set enters validation before the first await. A second completion violates the one-shot protocol. Validation grants no execution or publication rights."
+  },
+  "initialState": "Connecting, zero foreground side-effect executions, empty session and initial physical version. The competing client is absent. The journal has one prior change. Neither obligation has been discharged.",
+  "actions": {
+    "Fallback": "packages/limina/src/daemon/client.ts::return executeGovernance(",
+    "Dispatch": "packages/limina/src/daemon/compute-client.ts::kind: 'prepare', request",
+    "Begin": "packages/limina/src/daemon/compute-service.ts::this.#session.cache.run",
+    "Invalidate": "packages/limina/src/utils/resident-analysis.ts::this.#generation++",
+    "ExternalWrite": "packages/limina/src/preflight/analysis-cache-store.ts::physicalRevision(bytes)",
+    "Commit": "packages/limina/src/preflight/analysis-cache-store.ts::publishDetachedAnalysisCache",
+    "PureFallback": "packages/limina/src/preflight/manager.ts::error instanceof DaemonComputeDisconnectedError",
+    "Disconnect": "packages/limina/src/daemon/compute-client.ts::DaemonComputeDisconnectedError",
+    "Reply": "packages/limina/src/daemon/server.ts::kind: 'prepared'",
+    "Stay": "packages/limina/src/daemon/server.ts::state.active = false",
+    "Stage": "packages/limina/src/core/analysis-cache/resident-block.ts::this.#staged.push",
+    "Cancel": "packages/limina/src/daemon/prewarm.ts::active.controller.abort(",
+    "Remember": "packages/limina/src/preflight/analysis-cache-store.ts::async remember(",
+    "Reopen": "packages/limina/src/preflight/analysis-cache-store.ts::candidate.parent !== parent",
+    "Borrow": "packages/limina/src/utils/resident-analysis.ts::entry.borrowers++",
+    "Evict": "packages/limina/src/utils/resident-analysis.ts::if (!entry.borrowers)",
+    "Release": "packages/limina/src/utils/resident-analysis.ts::entry.borrowers--",
+    "Enqueue": "packages/limina/src/daemon/server.ts::state.queued++",
+    "Withdraw": "packages/limina/src/daemon/server.ts::signal.aborted || socket.destroyed",
+    "Admit": "packages/limina/src/daemon/server.ts::kind: 'admitted'",
+    "Resolve": "packages/limina/src/daemon/snapshot-facts.ts::this.#offset += batch.length",
+    "AdvanceCursor": "packages/limina/src/daemon/prewarm.ts::this.#stats.consumedThrough = version",
+    "BeginValidation": "packages/limina/src/daemon/snapshot-facts.ts::this.#state = 'validating'",
+    "EndValidation": "packages/limina/src/daemon/snapshot-facts.ts::this.#state = 'completed'"
+  },
+  "assumptions": "Read-only publication requests borrow bytes from the live connection-owned snapshot. They cannot authorize an effect or acknowledge a publication. Daemon prepare performs pure computation with zero workspace side effects, so disconnecting during sent, running or staged permits one local foreground fallback without duplicating workspace effects. Once foreground effects start (Commit or Reopen), loss cannot replay effects. Commit combines the foreground analysis-cache write under lease and daemon retention after commit-publication. Only the analysis cache has a post-rename acknowledgement. Disk publication additionally needs current input and writer authority. A watcher notification is an eviction hint. A qualified bind or an edit can start pure computation. A waiting command can join a batch. AdvanceCursor checks the upper bound on acknowledged changes. The implementation also discards the whole draft on supersession, which the model abstracts as Cancel before retention. The model excludes timers, repeated supersession and per-project planning. With matching configuration, capabilities and generation, healthy coverage and no pending relevant changes, a read-only request without checker:build or publication rights can reuse the last complete answer before notification. New success receipts, persistent publications and managed writes still require independent input checks. The competing client tests admission only. Its checker and effects are outside the model. The model starts at a single request and excludes endpoint ownership recovery, environment compatibility, compiler behavior and uncooperative writers. Staging has no authority. Cancellation denotes an abort or superseded prewarm already visible at the last synchronous boundary. The later read projects only the parent comparison and one borrower. RSS is diagnostic only. A validated managed write may discard publication without admitting a stale snapshot. Digest and input proofs, actual byte sizes and independent disk write authority are tested separately. Resolve advances the delivery offset by one batch. A failed or missing batch cannot authorize completion. The client checks snapshot and project identities, qualifies its own verdicts and executes the rules. A fact signature can replace one payload. CacheReopen checks independent client eligibility. The cursor is per reader. A version is an invalidation hint, never proof of input stability.",
+  "safety": {
+    "TypeOK": "Small finite value domains.",
+    "NoReplay": "Foreground side-effect execution starts at most once.",
+    "CurrentGeneration": "Retention cannot overtake an observed generation change.",
+    "NoStaleReplacement": "A changed physical baseline prevents replacement.",
+    "DiscardCancelled": "Staged facts cannot be retained after observed cancellation.",
+    "CurrentParent": "A read-only delta cannot conceal a subsequent physical replacement.",
+    "ReaderCharge": "Removing a borrowed entry from the lookup table cannot refund its bytes early.",
+    "ExclusiveCommand": "A competing command may be admitted only once its predecessor has released the foreground session.",
+    "CompleteFacts": "Validation may begin only after every required input batch has been delivered.",
+    "PreserveLaterEdits": "A delayed completion cannot consume events newer than its captured journal version.",
+    "SingleCompletion": "Only one caller can complete a fact set, even while its input validation is suspended."
+  },
+  "liveness": "None: no service availability or cancellation latency guarantee.",
+  "fairness": "None; terminal stuttering represents completion.",
+  "profiles": {
+    "governed.cfg": {
+      "breaks": [],
+      "stable": true
+    },
+    "mutation-replay.cfg": {
+      "breaks": ["NoReplay"],
+      "stable": true
+    },
+    "mutation-stale-memory.cfg": {
+      "breaks": ["CurrentGeneration"],
+      "stable": true
+    },
+    "mutation-stale-disk.cfg": {
+      "breaks": ["NoStaleReplacement"],
+      "stable": true
+    },
+    "mutation-cancelled.cfg": {
+      "breaks": ["DiscardCancelled"],
+      "stable": true
+    },
+    "mutation-parent.cfg": {
+      "breaks": ["CurrentParent"],
+      "stable": true
+    },
+    "mutation-refund.cfg": {
+      "breaks": ["ReaderCharge"],
+      "stable": true
+    },
+    "mutation-early-release.cfg": {
+      "breaks": ["ExclusiveCommand"],
+      "stable": true
+    },
+    "mutation-incomplete-facts.cfg": {
+      "breaks": ["CompleteFacts"],
+      "stable": true
+    },
+    "mutation-clear-new.cfg": {
+      "breaks": ["PreserveLaterEdits"],
+      "stable": true
+    },
+    "mutation-repeat-completion.cfg": {
+      "breaks": ["SingleCompletion"],
+      "stable": true
+    }
+  },
+  "bounds": {
+    "maxStates": 1000,
+    "dimensions": "One pure-compute prepare session, one foreground side-effect boundary, one competing command, one staged publication or delta, one notification, one concurrent replacement and a single later reader. Two ordered batches and a cursor with one intervening change.",
+    "pruning": "None."
+  },
+  "counterexamples": "Replaying foreground effects after Commit or Reopen duplicates execution. Ignoring invalidation retains obsolete facts. Ignoring a physical change supersedes a concurrent publication. Additional controls retain a cancelled stage, reopen a stale delta or refund an evicted row before the borrower releases it. Releasing the command at Stage admits a second client before the first finishes. Beginning validation before Resolve has delivered both batches accepts incomplete facts. An edit after Begin exposes an acknowledgement that advances past the captured version. A second completion can overtake suspended validation if acceptance is recorded only after the await.",
+  "empiricalVerification": "Use daemon-protocol.spec.ts for command admission and cancellation of a queued client. Run daemon.spec.ts with the built CLI for pure-compute disconnect fallback, idle read-only analysis, incremental governance verdict reuse, changed managed declarations, automatic restart after a legacy memory exit and parent replacement. Use daemon-governance-workflow.spec.ts to check reuse of the last complete Proof inventory before notification and rediscovery after a journal gap. Use daemon-batch.spec.ts for collection deadlines, failure and the separation of preemption from post-commit edits. Use daemon-prewarm.spec.ts for real project and validation boundaries, cancellation, high RSS and commitPublication generation guards. Use derived-graph-fast-path.spec.ts to interrupt source preparation after the graph is built and check that the waiting reader observes the merged commit. Use resident-project-scheduling.spec.ts for old lookup paths, ownership changes and comparison with cold collection. Replay cancellation and a single eviction with analysis-cache-paged-reader.spec.ts, late writes and borrower lifetimes with resident-analysis.spec.ts and competing publication with analysis-cache-lifecycle.spec.ts. Run evidence/governance/replay.mjs for two consumers of the same journal, a later edit and a lost notification. In the same replay, stage removal of a consumer before a second edit. Require both projects to remain pending after late completion and only the provider to remain subscribed after a current pass. Challenge missing pages, an unknown signature, a detached generation, an unsubscribed domain and replaced or released fact handles. Try a second completion while validation is suspended and after success. In daemon.spec.ts, check the collection counts after a body edit followed by a new project reference. The batch protocol treats the selected rows as input. Use daemon.spec.ts to advance Source across consecutive edits, relocate repeated imports and retire a generated context before another build. Reject a changed parent block even when the selected project does not read it. Check unreported inputs in native-context-incremental.spec.ts. Exercise declared Knip file changes at report acceptance, repeated reads and final approval in daemon-governance-workflow.spec.ts. Check disconnected publication with and without a declared input. These are implementation witnesses outside the bounded file model.",
+  "driftReview": {
+    "baseline": "20438213f915f92daef22176dc3c75d4fc77263d",
+    "committedSourceHash": "1ffead3093d7d0da4128cd56f97ce7cbbd58d471bbe567a1d2ae20db891164de",
+    "sourceHash": "a8401b2ced6dd5f2bc6993649b61b8738bcc115cd1f9b9573e60562d2ba10f5d",
+    "modelHash": "3c4214ac9b788238ebc2dc7e5c6e22443029a73d9d6bdae69daa7e17ec13ed80"
+  }
+}

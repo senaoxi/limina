@@ -51,7 +51,6 @@ export function analysisCacheIdentity(
     implementation: ANALYSIS_ADAPTER,
     executables: tools,
     typescript: ts.version,
-    tsgo: toolVersion(config.configPath, '@typescript/native-preview'),
     resolver: toolVersion(config.configPath, 'oxc-resolver'),
     host: [
       process.platform,
@@ -85,7 +84,11 @@ export function observeGovernanceBinding(config: ResolvedLiminaConfig): {
   assertSelection(): void;
 } {
   const sources = new Map<string, string>();
-  const root = resolveGovernanceRoot(config.configPath, sources);
+  const root = resolveGovernanceRoot(
+    config.configPath,
+    sources,
+    config.governanceRoot,
+  );
   const version = analysisHash(root);
   assertRootVersion(config, version);
   const inputs = configInputs(config);

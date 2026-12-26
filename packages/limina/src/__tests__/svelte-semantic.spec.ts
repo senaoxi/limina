@@ -382,6 +382,112 @@ describe('Svelte public bounded semantic adapter', () => {
     ).toBe(true);
   });
 
+  it('keeps NodeNext component observations for both package conditions under noResolve', async () => {
+    const { appPath, project } = await createProject();
+    const file = createFixturePathResolver(project.packageRootDir);
+    const dual = createFixturePathResolver(file('node_modules/dual'));
+    await mkdir(dual(), { recursive: true });
+    await writeFile(file('package.json'), '{"type":"module"}');
+    await writeFile(
+      dual('package.json'),
+      JSON.stringify({
+        name: 'dual',
+        type: 'module',
+        exports: {
+          './widget.svelte': {
+            import: './import.svelte',
+            require: './require.svelte',
+          },
+        },
+      }),
+    );
+    await writeFile(dual('import.svelte'), '<p>import</p>');
+    await writeFile(dual('require.svelte'), '<p>require</p>');
+    const sourceText = [
+      '<script lang="ts">',
+      'import First from "dual/widget.svelte";',
+      'import Second from "dual/widget.svelte";',
+      '</script><First /><Second />',
+    ].join('\n');
+    await writeFile(appPath, sourceText);
+    const reads = new EpochInputs();
+    const preparation = reads.collect(() =>
+      prepareSvelteSemanticDependencies({
+        filePath: appPath,
+        project: {
+          ...project,
+          options: {
+            ...project.options,
+            noLib: true,
+            noResolve: true,
+            types: [],
+          },
+        },
+        sourceText,
+        toolchain: createToolchain(),
+      }),
+    );
+    if (preparation.kind === 'unsupported') throw new Error(preparation.reason);
+    expect(preparation.facts).toHaveLength(2);
+    for (const fact of preparation.facts)
+      expect(fact).toMatchObject({
+        compilationObligation: {
+          state: 'absent',
+          reason: 'compiler-noResolve-disables-module-input',
+        },
+        provenance: 'strict-source-map',
+        resolutionMode: String(ts.ModuleKind.ESNext),
+        target: {
+          resolvedBy: 'checker-source',
+          resolvedFileName: dual('import.svelte'),
+        },
+      });
+    await reads.assertStable();
+    await rm(dual('require.svelte'));
+    await expect(reads.assertStable()).rejects.toThrow(AnalysisInputDriftError);
+  });
+
+  it('keeps type imports and repeated runtime occurrences at their original Svelte locations', async () => {
+    const { appPath, project } = await createProject();
+    const sourceText = [
+      '<script lang="ts">',
+      'import type { T } from "./shared";',
+      'const one = require("./shared");',
+      'const two = require.resolve("./shared");',
+      'const three = require("./shared");',
+      '</script>',
+    ].join('\r\n');
+    await writeFile(appPath, sourceText);
+    const preparation = prepareSvelteSemanticDependencies({
+      filePath: appPath,
+      includeRuntimeOnly: true,
+      project: {
+        ...project,
+        options: { ...project.options, noLib: true, types: [] },
+      },
+      sourceText,
+      toolchain: createToolchain(),
+    });
+    if (preparation.kind === 'unsupported') throw new Error(preparation.reason);
+    expect(
+      preparation.facts.map(({ importRecord, runtimeOnly }) => {
+        const { kind, line, locator } = importRecord;
+        return [
+          kind,
+          line,
+          locator.occurrence,
+          sourceText.slice(locator.sourceStart, locator.sourceEnd),
+          runtimeOnly === true,
+        ];
+      }),
+    ).toEqual([
+      ['import-type', 2, 0, '"./shared"', false],
+      ['commonjs', 3, 0, '"./shared"', true],
+      ['require-resolve', 4, 0, '"./shared"', true],
+      ['commonjs', 5, 1, '"./shared"', true],
+    ]);
+  });
+
   it('reuses the transform across project views and resolves their imports independently', async () => {
     const { appPath, project } = await createProject();
     const file = createFixturePathResolver(project.packageRootDir);

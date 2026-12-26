@@ -14,7 +14,8 @@ same-root lockfiles resolve workspace capabilities. npm, Yarn, Bun, and pnpm
 support does not imply that every manager-specific capability is interchangeable.
 
 Nested manifests and nested workspace declarations affect owner boundaries.
-`scope.regions` controls explicit exclusions and nested package-scope extension.
+`regions.scope` selects packages and controls nested package-scope extension.
+Use `regions.checkers` to select project entries.
 Neither checker selectors nor `../` paths grant authority over unactivated owners.
 Inspect the region and resolved target when diagnosing a boundary failure.
 
@@ -34,13 +35,20 @@ be a solution member, but a named config is not a supported intermediate solutio
 Do not add ordinary source-to-source `references` indiscriminately: source edges
 are inferred; solution membership and extra implicit relations have distinct roles.
 
-`liminaOptions.graphRules` activates labels from `graph.rules`.
+`graph.rules` selects source configs centrally via `from` globs in the Limina config (there is no `liminaOptions.graphRules` field in `tsconfig`).
 `liminaOptions.implicitRefs` adds relations that static evidence cannot establish,
 using `{ path, reason }` relative to the declaring config. Do not duplicate an
 already inferred edge. `liminaOptions.outputs` declares managed artifact options
 (`rootDir`, `outDir`, `target`, `declarationMap`) on source configs; it is separate
 from `package.entries[].outDir`, which locates a built package. Internal markers
 such as `generated`, `checker`, and `sourceConfig` are not source-authoring knobs.
+
+Only Source Configs reached by automatic discovery, a named checker or solution
+membership contribute `liminaOptions.outputs`. Package outputs apply independently.
+Native `compilerOptions.outDir` alone does not declare a Limina output. An output
+can sit outside the declaring config directory. Keep source files separate.
+Proof skips output directories, but directly selecting an output file as source
+fails ownership validation. Imports can still resolve to package artifacts.
 
 ## Authorization is separate from resolution
 

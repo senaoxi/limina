@@ -2,11 +2,10 @@ import { z } from 'zod';
 import {
   autoCheckerKeys,
   checkerNames,
-  legacyAutoCheckerConfigReason,
   unsupportedCheckerNameReason,
 } from './checker-schema-constants';
 import { checkerConfigShapeSchema } from './checker-scope-schema';
-import { validateRegionsConfig } from './regions';
+import { validateRegionScopeConfig } from './regions';
 import {
   addConfigIssue,
   addUnknownFieldIssues,
@@ -15,16 +14,9 @@ import {
   isNonEmptyString,
   isPlainConfigRecord,
 } from './shared';
-import { validateSourceBoundary } from './source-boundary';
-
-export {
-  legacyAutoCheckerConfigReason,
-  unsupportedCheckerNameReason,
-} from './checker-schema-constants';
-export { checkerConfigShapeSchema } from './checker-scope-schema';
 
 const checkerConfigReason =
-  'scope.checkers must be an object keyed by auto or checker name.';
+  'regions.checkers must be an object keyed by auto or checker name.';
 
 function addCheckerIssue(
   context: ConfigValidationContext,
@@ -125,22 +117,6 @@ function addNamedCheckerIssues(options: {
   }
 }
 
-function validateNamedChecker(options: {
-  checker: unknown;
-  checkerName: string;
-  ctx: ConfigValidationContext;
-}): void {
-  if (checkerNames.has(options.checkerName)) {
-    addNamedCheckerIssues(options);
-    return;
-  }
-  addCheckerIssue(
-    options.ctx,
-    ['checkers', options.checkerName],
-    unsupportedCheckerNameReason,
-  );
-}
-
 function validateAutoCheckerValue(
   checker: unknown,
   context: ConfigValidationContext,
@@ -152,44 +128,8 @@ function validateAutoCheckerValue(
   addCheckerIssue(
     context,
     ['checkers', 'auto'],
-    'scope.checkers.auto must be an object when configured.',
+    'regions.checkers.auto must be an object when configured.',
   );
-}
-
-function validateCheckerValue(options: {
-  checker: unknown;
-  checkerName: string;
-  ctx: ConfigValidationContext;
-}): void {
-  if (options.checkerName === 'auto') {
-    validateAutoCheckerValue(options.checker, options.ctx);
-    return;
-  }
-  validateNamedChecker(options);
-}
-
-function validateNamedCheckers(
-  checkers: Record<string, unknown>,
-  context: ConfigValidationContext,
-): void {
-  for (const [checkerName, checker] of Object.entries(checkers)) {
-    validateCheckerValue({ checker, checkerName, ctx: context });
-  }
-}
-
-function validateCheckerRecord(
-  value: Record<string, unknown>,
-  context: ConfigValidationContext,
-): void {
-  if (Object.hasOwn(value, 'mode')) {
-    addCheckerIssue(
-      context,
-      ['checkers', 'mode'],
-      legacyAutoCheckerConfigReason,
-    );
-    return;
-  }
-  validateNamedCheckers(value, context);
 }
 
 function validateCheckers(
@@ -201,24 +141,35 @@ function validateCheckers(
     addCheckerIssue(context, ['checkers'], checkerConfigReason);
     return;
   }
-  validateCheckerRecord(value, context);
+  for (const checkerName of Object.getOwnPropertyNames(value)) {
+    if (checkerName === 'auto') validateAutoCheckerValue(value.auto, context);
+    else if (checkerNames.has(checkerName))
+      addNamedCheckerIssues({
+        checkerName,
+        checker: value[checkerName],
+        ctx: context,
+      });
+    else
+      addCheckerIssue(
+        context,
+        ['checkers', checkerName],
+        unsupportedCheckerNameReason,
+      );
+  }
 }
 
-export const scopeConfigShapeSchema: z.ZodType<Record<string, unknown>> = z
-  .looseObject({
-    checkers: z.unknown().optional(),
-    source: z.unknown().optional(),
-    regions: z.unknown().optional(),
-  })
+const regionKeys = new Set(['scope', 'checkers']);
+
+export const regionsConfigShapeSchema: z.ZodType<Record<string, unknown>> = z
+  .custom<Record<string, unknown>>(isPlainConfigRecord)
   .superRefine((config, context) => {
     addUnknownFieldIssues({
-      allowed: new Set(['regions', 'source', 'checkers']),
+      allowed: regionKeys,
       ctx: context,
-      message: 'unknown scope config field.',
+      message: 'unknown regions config field.',
       path: [],
       value: config,
     });
-    validateRegionsConfig(config.regions, context);
+    validateRegionScopeConfig(config.scope, context);
     validateCheckers(config.checkers, context);
-    validateSourceBoundary(config.source, context);
   });

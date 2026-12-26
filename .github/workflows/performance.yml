@@ -1,0 +1,99 @@
+name: CLI performance
+on:
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: CLI workload
+        type: choice
+        options: [all, vue, pnpm, astro, xyflow, typescript]
+        default: all
+      baseline:
+        description: Optional full BASE commit SHA (defaults to Limina 0.6.0)
+        type: string
+      profile:
+        description: Also collect process and Vue phase profiles
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Same-runner comparison (${{ matrix.suite }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(inputs.suite == 'all' && '["vue","pnpm","astro","xyflow","typescript"]' || format('[{0}]', toJSON(inputs.suite))) }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-env
+        with:
+          node-version: ${{ matrix.suite == 'astro' && '24.15.0' || '22.22.3' }}
+      - run: pnpm run build
+      - name: Prepare the pinned external checkout
+        if: matrix.suite != 'vue'
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: pnpm run ecosystem-ci --project "$SUITE" --prepare "$RUNNER_TEMP/$SUITE-fixture"
+      - uses: ./.github/actions/paired-walltime
+        with:
+          suite: ${{ matrix.suite }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: comparison-${{ matrix.suite }}
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/compare/*.json
+            ${{ runner.temp }}/compare/pair-*/*/*.json
+            ${{ runner.temp }}/compare/pair-*/*/*/verify-build-outputs.json
+            ${{ runner.temp }}/compare/pair-*/*/*/child.log
+            ${{ runner.temp }}/compare/pair-*/*/*/last-run.json
+            ${{ runner.temp }}/compare/pair-*/*/*/checker-build-diagnostic.log
+
+  cli-baseline:
+    if: inputs.profile
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-env
+      - name: Build the CLI
+        run: pnpm run build
+      - name: Install Hyperfine 2.0.0
+        working-directory: ${{ runner.temp }}
+        shell: bash
+        run: |
+          archive=hyperfine-v2.0.0-x86_64-unknown-linux-musl
+          curl --fail --location --proto '=https' --proto-redir '=https' --retry 2 \
+            "https://github.com/sharkdp/hyperfine/releases/download/v2.0.0/$archive.tar.gz" -o "$archive.tar.gz"
+          echo "38e59087bd65520930a13cf513d8a493b7043741e8ad62349a8a9929eb61bc5c  $archive.tar.gz" | sha256sum --check
+          tar -xzf "$archive.tar.gz" "$archive/hyperfine"
+          echo "$RUNNER_TEMP/$archive" >> "$GITHUB_PATH"
+      - name: Check process accounting and paired statistics
+        run: node --import tsx --test packages/limina/bench/analysis-profile/measurement.spec.ts
+      - name: Sample cold and warm CLI runs at the selected revision
+        run: |
+          pnpm run bench:analysis-profile --entry dist \
+            --baseline . --candidate . --cases cold warm --pairs 5 \
+            --output "$RUNNER_TEMP/cli-benchmark"
+      - name: Measure Vue reference updates from the same warm cache
+        run: pnpm run bench:vue-incremental --output "$RUNNER_TEMP/cli-benchmark"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !cancelled() }}
+        with:
+          name: cli-benchmark
+          retention-days: 14
+          path: |
+            ${{ runner.temp }}/cli-benchmark/*/*.json
+            ${{ runner.temp }}/cli-benchmark/*/*/sample.json
+            ${{ runner.temp }}/cli-benchmark/*/*/profile.json
+            ${{ runner.temp }}/cli-benchmark/*/*/*.log
+          if-no-files-found: error

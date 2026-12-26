@@ -18,6 +18,7 @@ import {
   recordCacheMiss,
 } from './profile-decisions';
 import { QueryTrace } from './query-trace';
+import type { replaySourceQueries } from './source-query-history';
 import { type StoredHashIndex, storedHashIndex } from './stored-key-index';
 
 export interface ResolutionQueryBinding<T> {
@@ -35,10 +36,11 @@ export type ResolutionQuery<T> = {
   receipts?: Set<string>;
   owners?(target: string): string[] | undefined;
   configPaths?: readonly string[];
-  observeSource?: boolean;
+  runtimeSource?: string;
 } & (ResolutionQueryBinding<T> | { prepare(): ResolutionQueryBinding<T> });
 interface QueryOptions {
   records?: Record<string, ResolutionRecord>;
+  replayModule?: ReturnType<typeof replaySourceQueries>;
   write?(id: string, value: ResolutionRecord, isBorrowed?: true): void;
   inputs: AnalysisInputs;
   previous: Record<string, ResolutionRecord>;
@@ -178,7 +180,7 @@ export class ResolutionQueries {
     for (const path of configPaths) trace.add(path, 'config-mtime');
     const formatManifests = binding.formatManifests ?? [];
     for (const path of formatManifests) trace.add(path, 'manifest');
-    if (query.observeSource) {
+    if (query.runtimeSource !== undefined) {
       trace.add(query.file, 'content');
       trace.add(query.file, 'binding');
     }
@@ -242,6 +244,23 @@ export class ResolutionQueries {
       return this.#resolve(query, id);
     }
     if (old === undefined) {
+      const module = query.receipts
+        ? this.#options.replayModule?.(id)
+        : query.runtimeSource !== undefined && query.configPaths
+          ? this.#options.replayModule?.(id, {
+              source: query.runtimeSource,
+              configs: query.configPaths,
+            })
+          : undefined;
+      if (module && this.#rejection(module, query) === undefined) {
+        this.#options.metrics.queryHits += 1;
+        recordCacheHit(
+          'native-resolution',
+          this.#options.origin ?? 'unknown',
+          query.file,
+        );
+        return this.#restore<T>(id, module);
+      }
       this.#recordRejected(query.file, 'resolution-record-absent');
       return this.#resolve(query, id);
     }

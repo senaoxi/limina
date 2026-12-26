@@ -8,13 +8,9 @@ import {
   validateRelativeSelectors,
 } from './shared';
 
-const regionKeys = new Set(['exclude', 'extendNestedPackageScopes']);
+const regionScopeKeys = new Set(['exclude', 'extendNestedPackageScopes']);
 const regionEntryKeys = new Set(['include', 'kind', 'reason']);
-const regionExcludeKinds = [
-  'workspace-package',
-  'package-scope',
-  'tsconfig',
-] as const;
+const regionExcludeKinds = ['workspace-package', 'nested-package'] as const;
 type RegionExcludeKind = (typeof regionExcludeKinds)[number];
 
 function isRegionExcludeKind(value: unknown): value is RegionExcludeKind {
@@ -34,7 +30,7 @@ function validateRegionKind(options: {
     addConfigIssue(
       options.ctx,
       [...options.path, 'kind'],
-      `scope.regions.exclude[${options.index}].kind is required.`,
+      `regions.scope.exclude[${options.index}].kind is required.`,
     );
     return;
   }
@@ -43,7 +39,7 @@ function validateRegionKind(options: {
     options.ctx,
     [...options.path, 'kind'],
     [
-      `scope.regions.exclude[${options.index}].kind must be one of:`,
+      `regions.scope.exclude[${options.index}].kind must be one of:`,
       ...regionExcludeKinds.map((kind) => `  ${kind}`),
     ].join('\n'),
   );
@@ -60,12 +56,12 @@ function validateRegionIncludes(options: {
     path: includePath,
     required: true,
     value: options.value.include,
-    valueName: 'scope.regions.exclude.include',
+    valueName: 'regions.scope.exclude.include',
   });
   validateRelativeSelectors({
     ctx: options.ctx,
     message:
-      'scope.regions.exclude.include entries must be config.rootDir-relative paths; ../ is allowed.',
+      'regions.scope.exclude.include entries must be config.rootDir-relative paths; ../ is allowed.',
     path: includePath,
     values: options.value.include,
   });
@@ -89,19 +85,19 @@ function validateRegionEntry(options: {
   index: number;
   value: unknown;
 }): void {
-  const path = ['regions', 'exclude', options.index];
+  const path = ['scope', 'exclude', options.index];
   if (!isPlainConfigRecord(options.value)) {
     addConfigIssue(
       options.ctx,
       path,
-      'scope.regions.exclude entries must be objects with kind, include, and reason fields.',
+      'regions.scope.exclude entries must be objects with kind, include, and reason fields.',
     );
     return;
   }
   addUnknownFieldIssues({
     allowed: regionEntryKeys,
     ctx: options.ctx,
-    message: 'unknown scope.regions.exclude entry field.',
+    message: 'unknown regions.scope.exclude entry field.',
     path,
     value: options.value,
   });
@@ -113,7 +109,6 @@ function validateRegionEntry(options: {
   };
   validateRegionKind(entryOptions);
   validateRegionIncludes(entryOptions);
-  validateExactTsconfigSelectors(entryOptions);
   validateRegionReason(entryOptions);
 }
 
@@ -125,8 +120,8 @@ function getRegionExclusions(
   if (Array.isArray(value)) return value;
   addConfigIssue(
     context,
-    ['regions', 'exclude'],
-    'scope.regions.exclude must be an array.',
+    ['scope', 'exclude'],
+    'regions.scope.exclude must be an array.',
   );
   return null;
 }
@@ -149,60 +144,31 @@ function validateNestedPackageScopeFlag(
   if (value === undefined || typeof value === 'boolean') return;
   addConfigIssue(
     context,
-    ['regions', 'extendNestedPackageScopes'],
-    'scope.regions.extendNestedPackageScopes must be a boolean.',
+    ['scope', 'extendNestedPackageScopes'],
+    'regions.scope.extendNestedPackageScopes must be a boolean.',
   );
 }
 
-export function validateRegionsConfig(
+export function validateRegionScopeConfig(
   value: unknown,
   context: ConfigValidationContext,
 ): void {
   if (value === undefined) return;
   if (!isPlainConfigRecord(value)) {
-    addConfigIssue(context, ['regions'], 'regions config must be an object.');
+    addConfigIssue(
+      context,
+      ['scope'],
+      'regions.scope config must be an object.',
+    );
     return;
   }
   addUnknownFieldIssues({
-    allowed: regionKeys,
+    allowed: regionScopeKeys,
     ctx: context,
-    message: 'unknown regions config field.',
-    path: ['regions'],
+    message: 'unknown regions.scope config field.',
+    path: ['scope'],
     value,
   });
   validateNestedPackageScopeFlag(value.extendNestedPackageScopes, context);
   validateRegionExclusions(value.exclude, context);
-}
-
-function isInvalidExactTsconfigPath(value: unknown): boolean {
-  return (
-    typeof value === 'string' &&
-    (/[*?{}]/u.test(value) ||
-      !/(?:^|[\\/])tsconfig(?:\.[^.\\/]+)*\.json$/u.test(value))
-  );
-}
-function validateExactTsconfigSelectors(options: {
-  ctx: ConfigValidationContext;
-  path: PropertyKey[];
-  value: Record<string, unknown>;
-}): void {
-  if (
-    options.value.kind !== 'tsconfig' ||
-    !Array.isArray(options.value.include)
-  )
-    return;
-  addExactSelectorIssues(options, options.value.include);
-}
-function addExactSelectorIssues(
-  options: { ctx: ConfigValidationContext; path: PropertyKey[] },
-  values: unknown[],
-): void {
-  for (const [index, value] of values.entries()) {
-    if (isInvalidExactTsconfigPath(value))
-      addConfigIssue(
-        options.ctx,
-        [...options.path, 'include', index],
-        'tsconfig exclusions require exact tsconfig.json or tsconfig.*.json file paths, not directory or glob selectors.',
-      );
-  }
 }

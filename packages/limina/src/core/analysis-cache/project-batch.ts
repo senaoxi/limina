@@ -1,0 +1,512 @@
+import { analysisHash } from '#utils/analysis-hash';
+import {
+  readReplayStat,
+  resolvePhysicalPath,
+} from '#utils/physical-file-identity';
+import { isPlainRecord } from '#utils/values';
+import type { CheckerOwnershipDiscovery } from '../build-graph/checker-ownership-discovery';
+import type { AnalyzedTsconfigGraph } from '../build-graph/types';
+import { effectiveCompilerOptions } from '../typescript-semantic/compiler-options';
+import { nativeCompilerPathPolicy } from '../typescript-semantic/compiler-path-key';
+import { observeBatch } from './batch-observation';
+import type { EpochInputs } from './epoch-inputs';
+import { peekFrameworkExecutionInputs } from './framework-execution-inputs';
+import type { NativeAnalysisCache } from './native-cache';
+import { packageLocation } from './package-inputs';
+import { peekVueExecutionInputs } from './vue-execution-inputs';
+import { decodeVueModuleResult } from './vue-module-result';
+
+interface ProjectDefinition {
+  readonly environment: string;
+  readonly roots: ReadonlyMap<string, string>;
+  readonly native: boolean;
+}
+
+interface ProjectSnapshot extends ProjectDefinition {
+  readonly paths: ReadonlySet<string>;
+  readonly reads: ReadonlySet<string>;
+  readonly complete: boolean;
+  readonly frameworkReceipts?: ReadonlyMap<string, readonly FrameworkReceipt[]>;
+}
+
+export interface ProjectVersion {
+  readonly projects: ReadonlyMap<string, ProjectSnapshot>;
+  readonly owners: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+export interface ProjectBatchSummary {
+  discoveries: number;
+  lookups: number;
+  programs: number;
+  fallbacks: number;
+  full: number;
+  incremental: number;
+  reused: number;
+  removed: number;
+}
+
+export interface BatchChanges {
+  readonly files: readonly string[];
+  readonly directories?: readonly string[];
+  readonly contentOnly: boolean;
+  readonly overflow: boolean;
+}
+
+interface FrameworkRequest {
+  readonly kind: 'module' | 'type';
+  readonly name: string;
+  readonly start?: number;
+  readonly mode?: number;
+}
+
+interface ResolutionPaths {
+  readonly resolvedFileName?: string;
+  readonly originalPath?: string;
+  readonly failedLookupLocations?: readonly string[];
+  readonly affectingLocations?: readonly string[];
+}
+
+type FrameworkReceipt = FrameworkRequest & ResolutionPaths;
+
+// A path set is an index over the qualified, per-importer cache records. Do
+// not retain a Program, host, transient decoded row, or a second copy of them.
+class LookupPaths {
+  readonly key = nativeCompilerPathPolicy().key;
+  readonly paths = new Set<string>();
+  readonly reads = new Set<string>();
+  complete = true;
+  hasInputs = false;
+  readonly receipts = new Map<string, FrameworkReceipt[]>();
+
+  #locations(value: unknown): readonly string[] | undefined {
+    if (value === undefined) return undefined;
+    if (!Array.isArray(value)) {
+      this.complete = false;
+      return undefined;
+    }
+    for (const path of value) {
+      if (typeof path !== 'string') {
+        this.complete = false;
+        return undefined;
+      }
+      this.paths.add(this.key(path));
+    }
+    return value;
+  }
+
+  add(result: unknown, shouldCapture = false): ResolutionPaths | undefined {
+    if (!isPlainRecord(result)) {
+      this.complete = false;
+      return undefined;
+    }
+    const target =
+      result.resolvedModule ?? result.resolvedTypeReferenceDirective;
+    if (isPlainRecord(target)) {
+      for (const path of [target.resolvedFileName, target.originalPath])
+        if (typeof path === 'string') this.paths.add(this.key(path));
+    }
+    const failed = this.#locations(result.failedLookupLocations);
+    const affecting = this.#locations(result.affectingLocations);
+    // Compiler resolution objects can refer to host caches. Keep the paths
+    // and positional request only, never the compiler or its syntax nodes.
+    return shouldCapture
+      ? {
+          resolvedFileName:
+            isPlainRecord(target) && typeof target.resolvedFileName === 'string'
+              ? target.resolvedFileName
+              : undefined,
+          originalPath:
+            isPlainRecord(target) && typeof target.originalPath === 'string'
+              ? target.originalPath
+              : undefined,
+          failedLookupLocations: failed?.slice(),
+          affectingLocations: affecting?.slice(),
+        }
+      : undefined;
+  }
+
+  // Keep both spellings of linked packages, including missing children. A
+  // restored checker may report a physical manifest instead of its alias.
+  linkPackageInputs(packages: Map<string, string | null>): void {
+    for (const paths of [this.paths, this.reads]) {
+      const aliases: string[] = [];
+      for (const file of paths) {
+        if (!file.includes('/node_modules/')) continue;
+        const location = packageLocation(file);
+        if (!location) continue;
+        let physical = packages.get(location);
+        if (physical === undefined) {
+          try {
+            const target = readReplayStat(location)?.isDirectory()
+              ? resolvePhysicalPath(location)
+              : undefined;
+            physical = target ? this.key(target) : null;
+            if (physical === location) physical = null;
+            packages.set(location, physical);
+          } catch {
+            this.complete = false;
+            continue;
+          }
+        }
+        if (physical) aliases.push(physical + file.slice(location.length));
+      }
+      for (const alias of aliases) paths.add(alias);
+    }
+  }
+
+  native(cache: NativeAnalysisCache, config: string, isPrimary: boolean): void {
+    const rows = cache.currentScopeRecords(config);
+    const queries = new Set<string>();
+    const contexts = Object.values(rows.contexts);
+    if (isPrimary && contexts.length === 0) this.complete = false;
+    for (const context of contexts) {
+      // A framework project can restore its nested TypeScript context. Its
+      // host probes then reach the epoch without a fresh framework callback.
+      if (!isPrimary) {
+        const probes = context.native?.discovery ?? [];
+        for (const read of probes) {
+          const path = this.key(read.path);
+          this.paths.add(path);
+          if (read.descriptor.kind === 'typescript-content')
+            this.reads.add(path);
+        }
+      }
+      if (!context.complete) this.complete = false;
+      for (const [file, id] of Object.entries(context.sources)) {
+        this.reads.add(this.key(file));
+        const importer = id === null ? undefined : rows.importers[id];
+        if (!importer || importer.coverage !== 'complete') {
+          this.complete = false;
+          continue;
+        }
+        for (const query of importer.queryIds) queries.add(query);
+      }
+      for (const id of context.queryIds) queries.add(id);
+      for (const id of context.sharedEnvironment.queryIds) queries.add(id);
+      const resolutions = context.native?.snapshot.resolutions ?? [];
+      for (const resolution of resolutions) {
+        if (resolution.target)
+          this.paths.add(this.key(resolution.target.lexicalPath));
+        const selection = resolution.pathSelection;
+        if (!selection) continue;
+        this.paths.add(this.key(selection.lexicalPath));
+        if (selection.logicalTarget)
+          this.paths.add(this.key(selection.logicalTarget));
+        for (const candidate of selection.candidates) {
+          this.paths.add(this.key(candidate.lexicalPath));
+          this.paths.add(this.key(candidate.physicalPath));
+        }
+      }
+    }
+    for (const id of queries) {
+      const query = rows.queries[id];
+      if (query?.coverage !== 'complete') this.complete = false;
+      this.add(query?.result);
+    }
+  }
+
+  framework(inputs: EpochInputs): void {
+    this.hasInputs ||= inputs.hasReads;
+    for (const path of inputs.paths) this.paths.add(this.key(path));
+    for (const path of inputs.contentPaths()) this.reads.add(this.key(path));
+  }
+}
+
+type Action = 'full' | 'incremental' | 'reused' | 'removed';
+
+export class ProjectBatch {
+  readonly #key = nativeCompilerPathPolicy().key;
+  readonly #previous: ProjectVersion | undefined;
+  readonly #changes: BatchChanges;
+  readonly #definitions = new Map<string, ProjectDefinition>();
+  readonly #framework = new Map<string, LookupPaths>();
+  readonly #owners = new Map<string, Set<string>>();
+  readonly #actions = new Map<string, Action>();
+  readonly #plannedActions = new Map<string, Action>();
+  readonly #counts = { discoveries: 0, lookups: 0, programs: 0, fallbacks: 0 };
+
+  constructor(previous: ProjectVersion | undefined, changes: BatchChanges) {
+    this.#previous = previous;
+    this.#changes = changes;
+  }
+
+  #frameworkLookup(config: string): LookupPaths {
+    const lookup = this.#framework.get(config) ?? new LookupPaths();
+    this.#framework.set(config, lookup);
+    return lookup;
+  }
+
+  #hasLookupChange(
+    paths: ReadonlySet<string>,
+    probes: ReadonlySet<string>,
+  ): boolean {
+    for (const file of probes) {
+      this.#counts.lookups++;
+      if (paths.has(file)) return true;
+    }
+    return false;
+  }
+
+  async run<T>(execute: () => Promise<T>): Promise<T> {
+    const scope = {
+      current: this as ProjectBatch | undefined,
+      counts: this.#counts,
+    };
+    try {
+      return await observeBatch(scope, execute);
+    } finally {
+      scope.current = undefined;
+    }
+  }
+
+  frameworkInputs(
+    config: string,
+    inputs: EpochInputs | undefined,
+    dependencies: readonly { resolvedFilePath: string }[],
+  ): void {
+    const lookup = this.#frameworkLookup(config);
+    if (inputs) lookup.framework(inputs);
+    for (const dependency of dependencies)
+      lookup.paths.add(this.#key(dependency.resolvedFilePath));
+  }
+
+  frameworkResolution(
+    config: string,
+    source: string,
+    request: FrameworkRequest,
+    raw: unknown,
+  ): void {
+    const lookup = this.#frameworkLookup(config);
+    const paths = lookup.add(raw, true);
+    if (!paths) return;
+    const file = this.#key(source);
+    const rows = lookup.receipts.get(file) ?? [];
+    rows.push({ ...request, ...paths });
+    lookup.receipts.set(file, rows);
+  }
+
+  // Compare both sides before dropping anything. An unchanged file can move
+  // between owners when a Solution reference or an include pattern changes.
+  plan(
+    discovery: CheckerOwnershipDiscovery,
+    cache?: NativeAnalysisCache,
+  ): void {
+    if (this.#counts.discoveries > 0) this.#framework.clear();
+    this.#counts.discoveries++;
+    this.#definitions.clear();
+    this.#owners.clear();
+    this.#actions.clear();
+    this.#plannedActions.clear();
+    const previous = this.#previous;
+    const directories =
+      this.#changes.directories?.map((file) => `${this.#key(file)}/`) ?? [];
+    const isInsideDirectory = (file: string) =>
+      directories.some((prefix) => file.startsWith(prefix));
+    const changed = new Set(this.#changes.files.map(this.#key));
+    const probes = this.#changes.contentOnly
+      ? new Set<string>()
+      : new Set(changed);
+    for (const config of discovery.plan.typeConfigs.keys()) {
+      const frozen = discovery.frozenProjectsByConfigPath.get(config);
+      if (!frozen) continue;
+      const { project, authority } = frozen;
+      const roots = new Map<string, string>();
+      for (const file of project.fileNames) {
+        const path = this.#key(file);
+        roots.set(
+          path,
+          project.packageRootByFileName.get(file) ?? project.packageRootDir,
+        );
+        const owners = this.#owners.get(path) ?? new Set<string>();
+        owners.add(config);
+        this.#owners.set(path, owners);
+      }
+      const scope = cache?.packageScopes.configs[config]?.scope;
+      const environment = analysisHash([
+        authority,
+        scope,
+        scope && cache?.packageScopes.manifests[scope],
+        project.context.checkerPresets,
+        project.context.extensions,
+        project.context.vueSemanticIdentity?.id,
+        effectiveCompilerOptions(project.options),
+        project.references,
+        project.svelteOptions,
+        project.packageRootDir,
+        project.configClosure,
+      ]);
+      this.#definitions.set(config, {
+        roots,
+        environment,
+        native: authority.family === 'typescript',
+      });
+    }
+    if (previous) {
+      for (const config of previous.projects.keys())
+        if (!this.#definitions.has(config)) {
+          this.#actions.set(config, 'removed');
+          this.#plannedActions.set(config, 'removed');
+        }
+      for (const [file, owners] of previous.owners) {
+        const current = this.#owners.get(file);
+        if (
+          !current ||
+          owners.size !== current.size ||
+          !owners.isSubsetOf(current)
+        )
+          probes.add(file);
+      }
+      for (const file of this.#owners.keys())
+        if (!previous.owners.has(file)) probes.add(file);
+    }
+    const invalidated: string[] = [];
+    for (const [config, definition] of this.#definitions) {
+      const prior = previous?.projects.get(config);
+      let shouldInvalidate =
+        !prior ||
+        this.#changes.overflow ||
+        prior.environment !== definition.environment;
+      let isDirty = false;
+      let hasLookup = false;
+      if (prior && !shouldInvalidate) {
+        const roots = definition.roots;
+        isDirty = roots.size !== prior.roots.size;
+        for (const [file, scope] of roots) {
+          const priorScope = prior.roots.get(file);
+          if (priorScope === undefined || changed.has(file)) isDirty = true;
+          if (priorScope !== undefined && priorScope !== scope)
+            shouldInvalidate = true;
+        }
+        for (const file of changed) {
+          if (!prior.reads.has(file) || roots.has(file)) continue;
+          if (!prior.roots.has(file)) shouldInvalidate = true;
+        }
+        if (!prior.complete && (isDirty || changed.size > 0 || probes.size > 0))
+          shouldInvalidate = true;
+        if (
+          directories.length > 0 &&
+          (isInsideDirectory(this.#key(config)) ||
+            prior.paths.values().some(isInsideDirectory) ||
+            prior.reads.values().some(isInsideDirectory))
+        )
+          shouldInvalidate = true;
+        if (!shouldInvalidate)
+          hasLookup = this.#hasLookupChange(prior.paths, probes);
+      }
+      // A lookup hit schedules the consumer. For complete Native projects the
+      // same root diff, input versions, target owners and query receipts as a
+      // disk restore decide which importers need another observation.
+      const action: Action =
+        shouldInvalidate || hasLookup
+          ? 'full'
+          : isDirty
+            ? 'incremental'
+            : 'reused';
+      this.#actions.set(config, action);
+      this.#plannedActions.set(config, action);
+      if (previous && (shouldInvalidate || (hasLookup && !definition.native)))
+        invalidated.push(config);
+    }
+    if (invalidated.length > 0) cache?.invalidateSourceConfigs(invalidated);
+  }
+
+  requiresWork(config: string): boolean {
+    return this.#actions.get(config) !== 'reused';
+  }
+
+  classifiedConfigs(): {
+    readonly incremental: readonly string[];
+    readonly invalidated: readonly string[];
+  } {
+    const incremental: string[] = [];
+    const invalidated: string[] = [];
+    // Report the planned invalidation impact rather than post-collection
+    // capability widenings (e.g. `source` -> `complete`), which re-collect an
+    // unchanged project without any input or config change.
+    for (const [config, action] of this.#plannedActions) {
+      if (action === 'full' || action === 'removed') invalidated.push(config);
+      else if (action === 'incremental') incremental.push(config);
+    }
+    return { incremental, invalidated };
+  }
+
+  collected(config: string): void {
+    if (this.#actions.get(config) === 'reused')
+      this.#actions.set(config, 'incremental');
+  }
+
+  finish(
+    cache: NativeAnalysisCache | undefined,
+    graph: AnalyzedTsconfigGraph,
+  ): ProjectVersion {
+    const projects = new Map<string, ProjectSnapshot>();
+    const updated = new Map<string, LookupPaths>();
+    for (const [config, definition] of this.#definitions) {
+      const prior = this.#previous?.projects.get(config);
+      if (prior && !this.requiresWork(config)) {
+        projects.set(config, prior);
+        continue;
+      }
+      const lookup = this.#framework.get(config) ?? new LookupPaths();
+      if (cache) lookup.native(cache, config, definition.native);
+      else if (definition.native) lookup.complete = false;
+      updated.set(config, lookup);
+    }
+    const vueRecords = Object.values(cache?.vue.records ?? {});
+    for (const record of vueRecords) {
+      const lookup = updated.get(
+        record.project.sourceConfigPath ?? record.project.configPath,
+      );
+      if (!lookup) continue;
+      if (!record.complete) lookup.complete = false;
+      for (const module of Object.values(record.moduleResolutions))
+        lookup.add(decodeVueModuleResult(module.result));
+    }
+    for (const units of graph.governedSources.values()) {
+      for (const [config, unit] of units) {
+        const lookup = updated.get(config);
+        if (!lookup || this.#definitions.get(config)?.native) continue;
+        const vue = peekVueExecutionInputs(unit.context.vueSemanticIdentity);
+        const framework = peekFrameworkExecutionInputs(unit);
+        if (vue) lookup.framework(vue);
+        if (framework) lookup.framework(framework);
+      }
+    }
+    const packages = new Map<string, string | null>();
+    for (const [config, lookup] of updated) {
+      lookup.linkPackageInputs(packages);
+      const { paths, reads, complete, receipts, hasInputs } = lookup;
+      const definition = this.#definitions.get(config)!;
+      projects.set(config, {
+        ...definition,
+        paths,
+        reads,
+        complete: complete && (definition.native || hasInputs),
+        ...(receipts.size > 0 && { frameworkReceipts: receipts }),
+      });
+    }
+    return { projects, owners: this.#owners };
+  }
+
+  sourceSummary(affected: ReadonlySet<string>): ProjectBatchSummary {
+    return {
+      ...this.#counts,
+      full: 0,
+      incremental: affected.size,
+      reused: this.#previous!.projects.size - affected.size,
+      removed: 0,
+    };
+  }
+
+  summary(): ProjectBatchSummary {
+    const result = {
+      ...this.#counts,
+      full: 0,
+      incremental: 0,
+      reused: 0,
+      removed: 0,
+    };
+    for (const action of this.#actions.values()) result[action]++;
+    return result;
+  }
+}

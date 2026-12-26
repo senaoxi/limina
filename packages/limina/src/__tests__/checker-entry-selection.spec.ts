@@ -2,6 +2,7 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { glob } from 'tinyglobby';
+import ts from 'typescript';
 import { afterEach, describe, expect, it } from 'vitest';
 import { resolveCheckerEntrySelection } from '../core/checkers/entry-selection';
 import { createTemporaryDirectory, writeText } from './helpers/fixture-files';
@@ -42,7 +43,7 @@ async function createFixture(): Promise<{
     config: withFixtureGovernanceRoot({
       configPath: path.join(rootDirectory, 'limina.config.mjs'),
       rootDir: rootDirectory,
-      scope: {},
+      regions: {},
     }),
     rootDir: rootDirectory,
   };
@@ -57,7 +58,7 @@ async function resolveSelection(options: {
   const config: ResolvedLiminaConfig = withFixtureGovernanceRoot({
     configPath: path.join(options.rootDir, 'limina.config.mjs'),
     rootDir: options.rootDir,
-    scope: {},
+    regions: {},
   });
   const sourceConfigPaths =
     options.sourceConfigPaths ??
@@ -114,6 +115,77 @@ afterEach(async () => {
 });
 
 describe('checker entry selection', () => {
+  it('matches TypeScript directory discovery for each wildcard and explicit dot segment', async () => {
+    const fixture = await createFixture();
+    const candidates = [
+      '.tools',
+      'web.tools',
+      '.web.tools',
+      'tools',
+      '.tools/.cache',
+      '.tools/scripts',
+      'packages/a',
+      'packages/a/.hidden',
+      'b/.tools',
+      'b/.tools/.cache',
+    ];
+    for (const directory of candidates) {
+      await writeText(
+        path.join(fixture.rootDir, directory, 'tsconfig.json'),
+        '{}',
+      );
+    }
+    const all = await glob('**/tsconfig.json', {
+      absolute: true,
+      cwd: fixture.rootDir,
+      dot: true,
+    });
+    for (const pattern of [
+      '**/tsconfig.json',
+      '*/tsconfig.json',
+      '?tools/tsconfig.json',
+      '*.tools/**/tsconfig.json',
+      '*.*/*/tsconfig.json',
+      '.*/**/tsconfig.json',
+      '**/.tools/**/tsconfig.json',
+      '**/.tools/.cache/tsconfig.json',
+    ]) {
+      const expected = ts.sys
+        .readDirectory(fixture.rootDir, ['.json'], [], [pattern])
+        .map(toPortablePath)
+        .sort((left, right) => left.localeCompare(right));
+      const selection = await resolveSelection({
+        rootDir: fixture.rootDir,
+        sourceConfigPaths: all,
+        include: [pattern],
+        exclude: [],
+      });
+      expect(selection.effectiveEntryPaths, pattern).toEqual(expected);
+    }
+
+    const narrowed = await resolveSelection({
+      rootDir: fixture.rootDir,
+      sourceConfigPaths: all,
+      include: ['.tools/**/tsconfig.json', '!**/scripts/**'],
+      exclude: [],
+    });
+    expect(narrowed.effectiveEntryPaths).toEqual([
+      toPortablePath(path.join(fixture.rootDir, '.tools/tsconfig.json')),
+    ]);
+
+    const excluded = await resolveSelection({
+      rootDir: fixture.rootDir,
+      sourceConfigPaths: all,
+      include: ['**/.tools/**/tsconfig.json'],
+      exclude: ['**/tsconfig.json', '!.tools/scripts/tsconfig.json'],
+    });
+    expect(excluded.effectiveEntryPaths).toEqual([
+      toPortablePath(
+        path.join(fixture.rootDir, '.tools/scripts/tsconfig.json'),
+      ),
+    ]);
+  });
+
   it.each([
     ['positive only', ['packages/a/test/tsconfig.json']],
     [

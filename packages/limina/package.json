@@ -57,11 +57,13 @@
     "clean": "del-cli dist .tsbuild .smoke coverage"
   },
   "dependencies": {
+    "@parcel/watcher": "catalog:prod",
     "picomatch": "catalog:prod",
     "tinyglobby": "catalog:prod",
     "oxc-resolver": "catalog:prod"
   },
   "devDependencies": {
+    "@modelcontextprotocol/server": "catalog:dev",
     "@limina/gates": "workspace:*",
     "ini": "catalog:dev",
     "@types/ini": "catalog:dev",
@@ -105,12 +107,15 @@
     "@codspeed/vitest-plugin": "catalog:test",
     "tinybench": "catalog:test",
     "@limina/build-tools": "workspace:*",
+    "@limina/ecosystem-ci": "workspace:*",
     "vue": "catalog:prod",
     "vue-tsc": "catalog:dev",
     "@typescript/native-preview": "catalog:dev",
+    "@xterm/headless": "catalog:dev",
     "jsdom": "catalog:test"
   },
   "peerDependencies": {
+    "@modelcontextprotocol/server": "^2.5.0",
     "@arethetypeswrong/core": "^0.18.3",
     "knip": ">=6.0.0 <7.0.0",
     "npm-package-json-lint": ">=9.1.0 <10.0.0",
@@ -124,6 +129,9 @@
     "svelte2tsx": "^0.7.61"
   },
   "peerDependenciesMeta": {
+    "@modelcontextprotocol/server": {
+      "optional": true
+    },
     "@arethetypeswrong/core": {
       "optional": true
     },

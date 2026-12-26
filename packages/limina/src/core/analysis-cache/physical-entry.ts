@@ -1,4 +1,9 @@
 import { readReplayStat } from '#utils/physical-file-identity';
+import type { InputKind } from './contracts';
+
+export function requiresPriorBinding(kind: InputKind): boolean {
+  return ['content', 'bytes', 'config-mtime', 'affecting-mtime'].includes(kind);
+}
 
 export function physicalEntry(file: string): unknown {
   const stat = readReplayStat(file);

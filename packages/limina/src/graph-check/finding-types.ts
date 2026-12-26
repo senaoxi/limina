@@ -61,14 +61,6 @@ interface GraphFindingBase<Code extends GraphSemanticIssueCode, Facts> {
 
 export type GraphAccessDeniedFacts =
   | {
-      readonly deniedDependency: string;
-      readonly import: GraphImportFact;
-      readonly importingProjectPath: string;
-      readonly kind: 'import-dependency';
-      readonly labels: readonly string[];
-      readonly ruleReason: string;
-    }
-  | {
       readonly deniedReferencePath: string;
       readonly import: GraphImportFact;
       readonly importingProjectPath: string;
@@ -82,18 +74,15 @@ export type GraphAccessDeniedFacts =
       readonly labels: readonly string[];
       readonly referencedProjectPath: string;
       readonly referencingProjectPath: string;
-      readonly ruleKind: 'dependency' | 'reference';
+      readonly ruleKind: 'reference';
       readonly ruleReason: string;
       readonly ruleValue: string;
     };
 
-export interface GraphAccessDeniedFinding
-  extends GraphFindingBase<
-    typeof LIMINA_CHECK_ISSUE_CODES.graphAccessDenied,
-    GraphAccessDeniedFacts
-  > {
-  readonly packageName?: string;
-}
+export type GraphAccessDeniedFinding = GraphFindingBase<
+  typeof LIMINA_CHECK_ISSUE_CODES.graphAccessDenied,
+  GraphAccessDeniedFacts
+>;
 
 export type GraphConfigInvalidFacts =
   | {
