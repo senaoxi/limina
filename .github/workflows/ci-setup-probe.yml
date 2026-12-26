@@ -1,4 +1,4 @@
-name: Compare dependency setup on Linux and Windows
+name: Repeat Linux setup with eight concurrent builds
 on:
   push:
     branches: [ci/limina-setup-probe-5e74acb3]
@@ -11,11 +11,11 @@ jobs:
     timeout-minutes: 15
     strategy:
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 8
       matrix:
-        os: [ubuntu-latest, windows-latest]
-        pair: [1, 2, 3, 4, 5]
-        store: [fresh, hosted]
+        os: [ubuntu-latest]
+        pair: [6, 7, 8, 9, 10]
+        store: [hosted, fresh]
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
