@@ -1,0 +1,61 @@
+name: Measure CI contract reads
+on:
+  push:
+    branches: [ci/limina-git-batch-probe-5e74acb3]
+permissions:
+  contents: read
+jobs:
+  read:
+    name: Read contract on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-15-intel, macos-15]
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: 22.22.3
+          package-manager-cache: false
+      - name: Compare both readers with an archived contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=5e74acb3f811448822b721b7e8d2b83b2ac645e4
+          test "$(git rev-parse HEAD^)" = "$base"
+          git show "$base:packages/gates/src/ci/git.ts" >packages/gates/src/ci/serial.ts
+          node --input-type=module - "$base" <<'JS'
+          import assert from 'node:assert/strict';
+          import child from 'node:child_process';
+          import { syncBuiltinESMExports } from 'node:module';
+          const original = child.execFileSync;
+          let calls;
+          child.execFileSync = function (command, args, options) {
+            assert.equal(command, 'git');
+            calls[args[0]] = 1 + (calls[args[0]] ?? 0);
+            return original(command, args, options);
+          };
+          syncBuiltinESMExports();
+          const serial = await import('./packages/gates/src/ci/serial.ts');
+          const batch = await import('./packages/gates/src/ci/git.ts');
+          const target = process.argv[2];
+          const expected = '04b97f279b55e10c53d11a077a36b083525bb7153af9fe9df468e51b5d3b1336';
+          for (let trial = 1; trial <= 6; trial++) {
+            for (const method of trial % 2 ? ['serial', 'batch'] : ['batch', 'serial']) {
+              calls = {};
+              const reader = method === 'serial' ? serial : batch;
+              const start = performance.now();
+              const hash = reader.contractHash(target, '24.24.0');
+              const elapsed = Math.round((performance.now() - start) * 1000) / 1000;
+              assert.equal(hash, expected);
+              if (method === 'serial') assert.equal(calls.show, 880);
+              else assert.ok(Object.values(calls).reduce((a, b) => a + b) < 10);
+              console.log('contract-read', JSON.stringify({ trial, method, ms: elapsed, hash, calls }));
+            }
+          }
+          JS

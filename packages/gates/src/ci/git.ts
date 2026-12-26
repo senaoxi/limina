@@ -3,12 +3,19 @@ import { readFileSync } from 'node:fs';
 import { TextDecoder } from 'node:util';
 import { digest, hashObject, invariant, sha } from './io.ts';
 
-export function git(arguments_: string[], cwd = process.cwd()): Buffer {
+const maxGitOutput = 32 * 1024 * 1024;
+
+export function git(
+  arguments_: string[],
+  cwd = process.cwd(),
+  input?: string,
+): Buffer {
   return execFileSync('git', arguments_, {
     cwd,
-    maxBuffer: 32 * 1024 * 1024,
+    input,
+    maxBuffer: maxGitOutput,
     timeout: 15_000,
-    stdio: ['ignore', 'pipe', 'pipe'],
+    stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     env: { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' },
   });
 }
@@ -132,30 +139,73 @@ export function diff(
   }
   return { paths, diffDigest: digest(bytes) };
 }
-export function contractHash(target: string, rollingNode: string): string {
-  const paths = nul(git(['ls-tree', '-r', '--name-only', '-z', sha(target)]));
-  const controls = paths.filter(
-    (name) =>
-      name.startsWith('.github/') ||
-      name.startsWith('packages/gates/src/ci/') ||
-      /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig[^/]*\.jsonc?)$/.test(
-        name,
-      ) ||
-      /(?:^|\/)[^/]*\.config\.[^/]+$/.test(name) ||
-      name.startsWith('scripts/') ||
-      [
-        'packages/limina/packagePlugin.ts',
-        'packages/migrate/packagePlugin.ts',
-      ].includes(name),
-  );
-  return hashObject({
-    version: 1,
-    rollingNode,
-    files: controls.map((name) => [
+function isControl(name: string): boolean {
+  return (
+    name.startsWith('.github/') ||
+    name.startsWith('packages/gates/src/ci/') ||
+    /(?:^|\/)(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|tsconfig[^/]*\.jsonc?)$/.test(
       name,
-      digest(git(['show', target + ':' + name])),
-    ]),
-  });
+    ) ||
+    /(?:^|\/)[^/]*\.config\.[^/]+$/.test(name) ||
+    name.startsWith('scripts/') ||
+    [
+      'packages/limina/packagePlugin.ts',
+      'packages/migrate/packagePlugin.ts',
+    ].includes(name)
+  );
+}
+export function contractHash(target: string, rollingNode: string): string {
+  const files: [string, string][] = [];
+  const batch: { name: string; oid: string; size: number; header: Buffer }[] =
+    [];
+  let bytes = 0;
+  function flush(): void {
+    if (batch.length === 0) return;
+    const output = git(
+      ['cat-file', '--batch'],
+      undefined,
+      batch.map(({ oid }) => oid + '\n').join(''),
+    );
+    let offset = 0;
+    for (const { name, header, size } of batch) {
+      const start = offset + header.length;
+      const end = start + size;
+      invariant(
+        output.subarray(offset, start).equals(header) && output[end] === 10,
+        'Invalid Git blob batch record',
+      );
+      files.push([name, digest(output.subarray(start, end))]);
+      offset = end + 1;
+    }
+    invariant(offset === output.length, 'Trailing Git blob batch data');
+    batch.length = 0;
+    bytes = 0;
+  }
+  const entries = nul(git(['ls-tree', '-r', '-l', '-z', sha(target)]));
+  for (const entry of entries) {
+    const match =
+      /^[0-7]{6} (blob|commit) ([a-f0-9]{40}) +(\d+|-)\t(.+)$/su.exec(entry);
+    invariant(match, 'Malformed Git tree entry');
+    const [, type, oid, length, name] = match;
+    if (!isControl(name)) continue;
+    const size = Number(length);
+    invariant(
+      type === 'blob' ? Number.isSafeInteger(size) : length === '-',
+      'Invalid Git object size',
+    );
+    const header = Buffer.from(oid + ' blob ' + length + '\n');
+    const recordBytes = header.length + size + 1;
+    if (type === 'commit' || recordBytes > maxGitOutput) {
+      flush();
+      files.push([name, digest(git(['show', target + ':' + name]))]);
+      continue;
+    }
+    if (bytes + recordBytes > maxGitOutput) flush();
+    batch.push({ name, oid, size, header });
+    bytes += recordBytes;
+  }
+  flush();
+  return hashObject({ version: 1, rollingNode, files });
 }
 export function lockHash(): string {
   return digest(readFileSync('pnpm-lock.yaml'));
