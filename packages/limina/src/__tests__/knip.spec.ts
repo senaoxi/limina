@@ -15,8 +15,8 @@ import {
   resolveKnipCliPath,
 } from '../source-check/knip';
 import {
-  prepareKnipPackageCacheDirectory,
   resolveKnipPackageCacheDirectory,
+  withKnipPackageCache,
 } from '../source-check/knip/cache-location';
 import { createTemporaryDirectory } from './helpers/fixture-files';
 import { createFixturePathResolver } from './helpers/path';
@@ -382,35 +382,34 @@ describe('collectKnipSourceIssues', () => {
       generation: 0,
       rootDir: fixture.path(),
     });
-    const cacheDirectory = resolveKnipPackageCacheDirectory({
+    const cache = {
       configPath: fixture.config.configPath,
       namespace,
       packageDirectory: fixture.path(),
-    });
-    const runWithCache = async (shouldClearCache: boolean) => {
-      const cacheLocation = await prepareKnipPackageCacheDirectory({
-        cacheDirectory,
-        clearCache: shouldClearCache,
-        namespace,
-      });
-      return collectKnipSourceIssues({
-        ...fixture,
-        analysisGroups: [{ workspaceNames: ['.'] }],
-        cacheLocation,
-        ignoredKeys: new Set(),
-        includeFiles: true,
-        ownerProjects: [
-          {
-            directory: fixture.path(),
-            entryFiles: ['src/index.ts'],
-            ignoreFiles: [],
-            projectFiles: ['src/index.ts', 'src/unused.ts'],
-          },
-        ],
-      });
     };
+    const cacheDirectory = resolveKnipPackageCacheDirectory(cache);
+    const runWithCache = (policy: 'refresh' | 'reuse') =>
+      withKnipPackageCache({ ...cache, policy }, async (cacheLocation) => {
+        expect(existsSync(cacheDirectory)).toBe(false);
+        expect(cacheLocation).toBeDefined();
+        return collectKnipSourceIssues({
+          ...fixture,
+          analysisGroups: [{ workspaceNames: ['.'] }],
+          cacheLocation,
+          ignoredKeys: new Set(),
+          includeFiles: true,
+          ownerProjects: [
+            {
+              directory: fixture.path(),
+              entryFiles: ['src/index.ts'],
+              ignoreFiles: [],
+              projectFiles: ['src/index.ts', 'src/unused.ts'],
+            },
+          ],
+        });
+      });
     try {
-      const first = await runWithCache(true);
+      const first = await runWithCache('refresh');
       expect(first.unusedSourceFiles).toEqual([
         { externalCode: 'files', filePath: fixture.path('src/unused.ts') },
       ]);
@@ -420,11 +419,11 @@ describe('collectKnipSourceIssues', () => {
 
       const sentinel = path.join(cacheDirectory, 'sentinel.txt');
       await writeFile(sentinel, 'keep');
-      const second = await runWithCache(false);
+      const second = await runWithCache('reuse');
       expect(second).toEqual(first);
       expect(existsSync(sentinel)).toBe(true);
 
-      const third = await runWithCache(true);
+      const third = await runWithCache('refresh');
       expect(third).toEqual(first);
       expect(existsSync(sentinel)).toBe(false);
       expect((await readdir(cacheDirectory)).length).toBeGreaterThan(0);

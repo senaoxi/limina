@@ -471,7 +471,15 @@ Daemon 选包时核对声明文件，不把它们的内容并入 `configHash`，
 
 无 Daemon 的独立模式下，Source 订阅 Knip 时前台可复用本次检查为生产者回执读取的[摘要](../../../packages/limina/src/utils/file-digest.ts)。读取前后的文件描述符必须具有相同的高精度标识，复用时再次核对当前路径。标识精度不足、文件被替换或重新调用时都要重新读取。保留回执校验与最终输入复核。
 
-[Knip 执行器](../../../packages/limina/src/source-check/knip/source-validation.ts)区分[包计划](../../../packages/limina/src/source-check/knip/project-plan.ts)和[执行证据](../../../packages/limina/src/source-check/knip/evidence.ts)。按已校验的包身份分组，包含只检查依赖的包。计划涵盖成员、入口路径及选中的解决方案闭包。在 Daemon 模式下，每个待治理包通过 [cache-location](../../../packages/limina/src/source-check/knip/cache-location.ts) 将 `--cache --cache-location` 隔离至 `.limina/cache/knip-v1/<configHash>/<packageHash>`（当 `clearKnipCache` 为真、全局缓存关闭或包声明 `cache: false` 时先清理该包缓存产物，缓存关闭时不传入 `--cache`）；无 Daemon 的独立执行不传入 Knip `--cache`，且在运行 `cache: false` 的包前同样先清理已有包缓存目录。包内文件与插件缓存复用遵循 Knip 自身语义，不再施加硬编码插件白名单限制。包进程并发同时受 `concurrency.packageEntries` 和四个进程的上限约束，按计划顺序合并。[Knip 子进程](../../../packages/limina/src/source-check/knip/cli.ts)关闭 Jiti 磁盘缓存，避免创建 `node_modules/.cache` 改变工作区导入所观察的安装目录。仍须完整校验该目录。用[独立覆盖回执](../../../packages/limina/src/source-check/knip/temporary.ts)核对选中的工作区、配置、检查项和问题数。独立模式的结论复用仍在执行前后比较物理输入戳，捕获期间重写又还原内容的情况，不把这些戳写入跨命令稳定键，并拒绝过期、不完整和已取消的回执。
+[Knip 执行器](../../../packages/limina/src/source-check/knip/source-validation.ts)区分[包计划](../../../packages/limina/src/source-check/knip/project-plan.ts)和[执行证据](../../../packages/limina/src/source-check/knip/evidence.ts)。按已校验的包身份分组，包含只检查依赖的包。计划涵盖成员、入口路径及选中的解决方案闭包。
+
+[Knip 缓存管理](../../../packages/limina/src/source-check/knip/cache-location.ts)对同一份已发布缓存 `.limina/cache/knip-v1/<configHash>/<packageHash>` 的所有操作使用同一个[跨进程写租约](../../../packages/limina/src/utils/mutation/cross-process-lease.ts)。租约按规范化的产物根目录和缓存相对路径区分。独立检查不传入 Knip 的 `--cache` 参数，包声明 `cache: false` 时会清理该包缓存。Daemon 客户端在全局缓存关闭或强制检查时也会清理缓存。清理后若要无缓存执行，先释放租约再启动 Knip。
+
+启用原生缓存时，前台进程持有租约直至 Knip 退出且发布完成。前台将已发布的目录移至 `.limina/cache/knip-work/<leaseToken>`，未命中或需要刷新时使用空目录。`--cache-location` 只接收这个私有路径。前台复核任务读取视图和目录身份后，将完成的目录移回原位。失败时可能损失一次热缓存。前台进程异常退出后，[后续写入者](../../../packages/limina/src/__tests__/knip-cache-location.spec.ts)可能在旧子进程仍在写入时收回租约。每次取得租约都使用新路径。仅凭租约持有者已退出，无法判断其子进程是否停止，因此保留遗留目录。发布 Knip 缓存文件和提交 Daemon 完成回执各有独立的条件。
+
+租约协调并发检查。同一根目录下应错开[初始化](../../../packages/limina/src/commands/init/mutation-plan.ts)与正在运行的检查。初始化会递归删除整个 `.limina` 目录，包括生效中的租约和私有工作目录。
+
+包内文件与插件缓存复用遵循 Knip 自身语义，不再施加硬编码插件白名单限制。包进程并发同时受 `concurrency.packageEntries` 和四个进程的上限约束，按计划顺序合并。[Knip 子进程](../../../packages/limina/src/source-check/knip/cli.ts)关闭 Jiti 磁盘缓存，避免创建 `node_modules/.cache` 改变工作区导入所观察的安装目录。仍须完整校验该目录。用[独立覆盖回执](../../../packages/limina/src/source-check/knip/temporary.ts)核对选中的工作区、配置、检查项和问题数。独立模式的结论复用仍在执行前后比较物理输入戳，捕获期间重写又还原内容的情况，不把这些戳写入跨命令稳定键，并拒绝过期、不完整和已取消的回执。
 
 [Vue 依赖收集](../../../packages/limina/src/core/project-dependencies/provider.ts)与[已取得资格的 Vue 回执绑定](../../../packages/limina/src/core/analysis-cache/vue-execution-inputs.ts)各自为一次同步只读批次创建新的 `PathBindingReplay`。依赖收集还在该批次内复用首次叶节点绑定和物理身份。回执绑定仍重新观察叶节点；两条路径的内容读取和回执比较继续实时执行。作用域在任何 await、物化、受管写入或进程启动前结束。准入与发布保留独立的新鲜校验。[准入回归](../../../packages/limina/src/__tests__/execution-admission.spec.ts)在启用和禁用缓存时均拒绝后续内容变化，以及指向同一 canonical declaration 的祖先链接改指。此复用不是文件系统原子快照。
 
