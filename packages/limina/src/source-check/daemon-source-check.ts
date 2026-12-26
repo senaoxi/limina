@@ -45,11 +45,6 @@ import type { SourceFinding } from './findings';
 import { findWorkspaceRootPackage } from './import-authorization-resolution';
 import { projectDenySelection } from './import-evidence';
 import {
-  clearKnipPackageCacheDirectory,
-  prepareKnipPackageCacheDirectory,
-  resolveKnipPackageCacheDirectory,
-} from './knip/cache-location';
-import {
   executeKnipPackagePlans,
   prepareKnipPackagePlans,
   recordKnipWorkMetrics,
@@ -614,29 +609,16 @@ export async function isRunDaemonSourceCheck(
           session.completion.requiresKnipValidation = true;
         knip.checks.add(packagesData.reusedChecks);
         const outcomes = await executeKnipPackagePlans({
-          cacheLocationForPlan: async (plan) => {
+          assertCurrent: () => readView?.assertCurrent(),
+          cachePolicyForPlan: (plan) => {
+            if (!canCache || !plan.cacheEnabled) return 'clear';
             const pending = pendingByDirectory.get(
               normalizeAbsolutePath(plan.directory),
             );
-            const cacheDirectory = resolveKnipPackageCacheDirectory({
-              configPath: config.configPath,
-              namespace: preflight.artifactNamespace,
-              packageDirectory: plan.directory,
-            });
-            if (!canCache || !plan.cacheEnabled) {
-              await clearKnipPackageCacheDirectory({
-                cacheDirectory,
-                namespace: preflight.artifactNamespace,
-              });
-              return null;
-            }
-            return prepareKnipPackageCacheDirectory({
-              cacheDirectory,
-              clearCache: pending?.clearKnipCache ?? true,
-              namespace: preflight.artifactNamespace,
-            });
+            return pending?.clearKnipCache === false ? 'reuse' : 'refresh';
           },
           config,
+          namespace: preflight.artifactNamespace,
           pathIndex,
           plans,
           workspaceContext,
