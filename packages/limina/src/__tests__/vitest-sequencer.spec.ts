@@ -64,27 +64,30 @@ describe('WeightedShardSequencer partitioning', () => {
     },
   );
 
-  it('balances 4-shard cumulative weights across all unit specs', () => {
-    const specs = listUnitSpecs();
-    const shardWeights = Array.from({ length: 4 }, (_, index) => {
-      const bucket = partitionShardedSpecs({
-        getKey: (spec) => normalizeSpecKey(packageRoot, spec),
-        getWeight: (spec, key) => estimateSpecWeight(key, spec),
-        shardCount: 4,
-        shardIndex: index + 1,
-        specs,
+  it.each([2, 3, 4])(
+    'balances %i-shard cumulative weights across all unit specs',
+    (shardCount) => {
+      const specs = listUnitSpecs();
+      const shardWeights = Array.from({ length: shardCount }, (_, index) => {
+        const bucket = partitionShardedSpecs({
+          getKey: (spec) => normalizeSpecKey(packageRoot, spec),
+          getWeight: (spec, key) => estimateSpecWeight(key, spec),
+          shardCount,
+          shardIndex: index + 1,
+          specs,
+        });
+        return bucket.reduce((sum, spec) => {
+          const key = normalizeSpecKey(packageRoot, spec);
+          return sum + estimateSpecWeight(key, spec);
+        }, 0);
       });
-      return bucket.reduce((sum, spec) => {
-        const key = normalizeSpecKey(packageRoot, spec);
-        return sum + estimateSpecWeight(key, spec);
-      }, 0);
-    });
 
-    const maxWeight = Math.max(...shardWeights);
-    const minWeight = Math.min(...shardWeights);
-    expect(minWeight).toBeGreaterThan(0);
-    expect(maxWeight / minWeight).toBeLessThan(1.15);
-  });
+      const maxWeight = Math.max(...shardWeights);
+      const minWeight = Math.min(...shardWeights);
+      expect(minWeight).toBeGreaterThan(0);
+      expect(maxWeight / minWeight).toBeLessThan(1.15);
+    },
+  );
 
   it('keeps every configured weight entry pointing to a real unit spec', () => {
     const specKeys = new Set(
@@ -96,23 +99,14 @@ describe('WeightedShardSequencer partitioning', () => {
   });
 
   it('orders heavier files before lighter files deterministically', () => {
+    const weights = { light: 1, first: 5, second: 5, heavy: 9 };
     const ordered = sortWeightedSpecs(
-      [
-        'src/__tests__/a.spec.ts',
-        'src/__tests__/generated-graph-frameworks.spec.ts',
-        'src/__tests__/b.spec.ts',
-        'src/__tests__/vue-analysis-cache.spec.ts',
-      ],
+      ['light', 'second', 'heavy', 'first'] as const,
       {
         getKey: (spec) => spec,
-        getWeight: (_spec, key) => DEFAULT_SHARD_WEIGHTS[key] ?? 1,
+        getWeight: (spec) => weights[spec],
       },
     );
-    expect(ordered).toEqual([
-      'src/__tests__/generated-graph-frameworks.spec.ts',
-      'src/__tests__/vue-analysis-cache.spec.ts',
-      'src/__tests__/a.spec.ts',
-      'src/__tests__/b.spec.ts',
-    ]);
+    expect(ordered).toEqual(['heavy', 'first', 'second', 'light']);
   });
 });

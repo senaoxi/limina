@@ -3,27 +3,38 @@ import path from 'node:path';
 import { defineConfig, type ViteUserConfig } from 'vitest/config';
 import { BaseSequencer, type TestSpecification } from 'vitest/node';
 
-// Relative duration weights (measured seconds on the reference unit suite) used
-// to balance Vitest `--shard` partitions and start heavy files first within each
-// worker pool. Unlisted files fall back to a deterministic file-size estimate.
+// Median share of Node 22 JUnit suite time across Linux, Windows and Intel
+// macOS, scaled to a 1,500-second reference run. New files still participate
+// through the size estimate, and every runner computes the same partition.
 export const DEFAULT_SHARD_WEIGHTS: Readonly<Record<string, number>> = {
-  'src/__tests__/analysis-cache-lifecycle.spec.ts': 12,
-  'src/__tests__/cli.spec.ts': 31,
-  'src/__tests__/config-module-cache.spec.ts': 45,
-  'src/__tests__/execution-admission.spec.ts': 8,
-  'src/__tests__/external-library-checker-qualification.spec.ts': 24,
-  'src/__tests__/framework-analysis-cache.spec.ts': 8,
-  'src/__tests__/full-analysis-cache-declarations.spec.ts': 39,
-  'src/__tests__/full-analysis-cache-graph.spec.ts': 24,
-  'src/__tests__/full-analysis-cache-publication.spec.ts': 42,
-  'src/__tests__/full-analysis-cache.spec.ts': 13,
-  'src/__tests__/generated-graph-declarations.spec.ts': 90,
-  'src/__tests__/generated-graph-frameworks.spec.ts': 104,
-  'src/__tests__/generated-graph-scenarios.spec.ts': 20,
-  'src/__tests__/generated-graph.spec.ts': 23,
-  'src/__tests__/producer-handoff-reuse.spec.ts': 12,
-  'src/__tests__/vue-analysis-cache-invalidation.spec.ts': 67,
-  'src/__tests__/vue-analysis-cache.spec.ts': 75,
+  'src/__tests__/analysis-cache-lifecycle.spec.ts': 26,
+  'src/__tests__/astro-semantic-toolchain.spec.ts': 23,
+  'src/__tests__/cli.spec.ts': 56,
+  'src/__tests__/config-module-cache.spec.ts': 63,
+  'src/__tests__/daemon-governance-workflow.spec.ts': 21,
+  'src/__tests__/daemon-prewarm.spec.ts': 32,
+  'src/__tests__/execution-admission.spec.ts': 24,
+  'src/__tests__/external-library-checker-qualification.spec.ts': 35,
+  'src/__tests__/framework-analysis-cache.spec.ts': 12,
+  'src/__tests__/full-analysis-cache-declarations.spec.ts': 63,
+  'src/__tests__/full-analysis-cache-graph.spec.ts': 38,
+  'src/__tests__/full-analysis-cache-publication.spec.ts': 69,
+  'src/__tests__/full-analysis-cache.spec.ts': 20,
+  'src/__tests__/generated-graph-declarations.spec.ts': 105,
+  'src/__tests__/generated-graph-frameworks.spec.ts': 93,
+  'src/__tests__/generated-graph-scenarios.spec.ts': 22,
+  'src/__tests__/generated-graph.spec.ts': 27,
+  'src/__tests__/graph.spec.ts': 20,
+  'src/__tests__/implementation-reference-mapping.spec.ts': 28,
+  'src/__tests__/library-projection.spec.ts': 38,
+  'src/__tests__/producer-handoff-reuse.spec.ts': 64,
+  'src/__tests__/proof.spec.ts': 16,
+  'src/__tests__/resident-project-scheduling.spec.ts': 27,
+  'src/__tests__/source.spec.ts': 54,
+  'src/__tests__/typecheck.spec.ts': 51,
+  'src/__tests__/vue-analysis-cache-invalidation.spec.ts': 88,
+  'src/__tests__/vue-analysis-cache.spec.ts': 112,
+  'src/__tests__/workspace-export-resolution.spec.ts': 12,
 };
 
 function compareCodeUnits(left: string, right: string): number {

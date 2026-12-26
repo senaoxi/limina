@@ -42,6 +42,8 @@ jobs:
       rolling_node: ${{ steps.freeze.outputs.rolling_node }}
       native_matrix: ${{ steps.freeze.outputs.native_matrix }}
       native: ${{ steps.freeze.outputs.native }}
+      mac_arm_matrix: ${{ steps.freeze.outputs.mac_arm_matrix }}
+      mac_arm: ${{ steps.freeze.outputs.mac_arm }}
       unit_matrix: ${{ steps.freeze.outputs.unit_matrix }}
       validation_matrix: ${{ steps.freeze.outputs.validation_matrix }}
       smoke_matrix: ${{ steps.freeze.outputs.smoke_matrix }}
@@ -326,13 +328,13 @@ jobs:
     if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.native == 'true' || needs.plan.outputs.mode == '') }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.native_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest"},{"key":"darwin-24.15.0","platform":"darwin","node":"24.15.0","os":"macos-15"},{"key":"win32-24.15.0","platform":"win32","node":"24.15.0","os":"windows-latest"}]}') }}
-    env:
+      matrix: ${{ fromJSON(needs.plan.outputs.native_matrix || '{"include":[{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest"},{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest"},{"key":"win32-24.15.0","platform":"win32","node":"24.15.0","os":"windows-latest"}]}') }}
+    env: &native-env
       CI_JOB: native-build
       CI_TUPLE: ${{ matrix.key }}
       CI_SHARD: all
       ROLLING_NODE: ${{ needs.plan.outputs.rolling_node || '24.15.0' }}
-    steps:
+    steps: &native-steps
       - name: ci/checkout
         id: checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
@@ -401,6 +403,18 @@ jobs:
           include-hidden-files: true
           retention-days: 30
           if-no-files-found: ignore
+  native-build-mac-arm:
+    name: ${{ format('CI native-build / {0} / all', matrix.key) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    needs:
+      - plan
+    if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.mac_arm == 'true' || needs.plan.outputs.mode == '') }}
+    strategy: &mac-arm-strategy
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.mac_arm_matrix || '{"include":[{"key":"darwin-24.15.0","platform":"darwin","node":"24.15.0","os":"macos-15"}]}') }}
+    env: *native-env
+    steps: *native-steps
   limina-unit:
     name: ${{ format('CI limina-unit / {0} / {1}', matrix.key, matrix.shard) }}
     runs-on: ${{ matrix.os }}
@@ -488,7 +502,7 @@ jobs:
           if-no-files-found: ignore
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.unit_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest","shard":"1-2"},{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest","shard":"2-2"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest","shard":"1-2"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest","shard":"2-2"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest","shard":"1-2"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest","shard":"2-2"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"1-4"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"2-4"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"3-4"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"4-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"1-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"2-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"3-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"4-4"}]}') }}
+      matrix: ${{ fromJSON(needs.plan.outputs.unit_matrix || '{"include":[{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"1-3"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"2-3"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"3-3"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"1-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"2-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"3-4"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"4-4"},{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest","shard":"1-2"},{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest","shard":"2-2"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest","shard":"1-2"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest","shard":"2-2"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest","shard":"1-2"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest","shard":"2-2"}]}') }}
   validation:
     name: ${{ format('CI validation / {0} / {1}', matrix.key, matrix.shard) }}
     runs-on: ${{ matrix.os }}
@@ -565,7 +579,7 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' && steps.admit.outcome == 'success' && steps.restore.outcome == 'success' && steps.admit.outputs.run_tooling == 'true' }}
       - name: ci/limina_integration
         id: limina_integration
-        run: pnpm --filter limina run test:integration --reporter=default --reporter=junit --outputFile=../../.smoke/test-results/limina-integration.xml
+        run: pnpm --filter limina run test:integration --maxWorkers=3 --reporter=default --reporter=junit --outputFile=../../.smoke/test-results/limina-integration.xml
         shell: bash
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' && steps.admit.outcome == 'success' && steps.restore.outcome == 'success' && steps.admit.outputs.run_limina_integration == 'true' }}
       - name: ci/migrate_integration
@@ -602,7 +616,7 @@ jobs:
           if-no-files-found: ignore
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.validation_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest","shard":"all"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest","shard":"all"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest","shard":"all"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"checks"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"integration"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"checks"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"integration"}]}') }}
+      matrix: ${{ fromJSON(needs.plan.outputs.validation_matrix || '{"include":[{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"checks"},{"key":"darwin-22.22.3","platform":"darwin","node":"22.22.3","os":"macos-15-intel","shard":"integration"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"checks"},{"key":"win32-22.22.3","platform":"win32","node":"22.22.3","os":"windows-latest","shard":"integration"},{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest","shard":"all"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest","shard":"all"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest","shard":"all"}]}') }}
   platform-smoke:
     name: ${{ format('CI platform-smoke / {0} / {1}', matrix.key, 'all') }}
     runs-on: ${{ matrix.os }}
@@ -611,12 +625,12 @@ jobs:
       - plan
       - native-build
     if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.smoke == 'true' || needs.plan.outputs.mode == '') }}
-    env:
+    env: &smoke-env
       CI_JOB: platform-smoke
       CI_TUPLE: ${{ matrix.key }}
       CI_SHARD: all
       ROLLING_NODE: ${{ needs.plan.outputs.rolling_node || '24.15.0' }}
-    steps:
+    steps: &smoke-steps
       - name: ci/checkout
         id: checkout
         uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
@@ -688,7 +702,18 @@ jobs:
           if-no-files-found: ignore
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.smoke_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest"},{"key":"darwin-24.15.0","platform":"darwin","node":"24.15.0","os":"macos-15"},{"key":"win32-24.15.0","platform":"win32","node":"24.15.0","os":"windows-latest"}]}') }}
+      matrix: ${{ fromJSON(needs.plan.outputs.smoke_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest"},{"key":"win32-24.15.0","platform":"win32","node":"24.15.0","os":"windows-latest"}]}') }}
+  platform-smoke-mac-arm:
+    name: ${{ format('CI platform-smoke / {0} / {1}', matrix.key, 'all') }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    needs:
+      - plan
+      - native-build-mac-arm
+    if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.smoke == 'true' || needs.plan.outputs.mode == '') }}
+    strategy: *mac-arm-strategy
+    env: *smoke-env
+    steps: *smoke-steps
   windows-behavior:
     name: ${{ format('CI windows-behavior / {0} / {1}', matrix.key, 'all') }}
     runs-on: ${{ matrix.os }}
@@ -975,9 +1000,11 @@ jobs:
       - evals-offline
       - repository-gates
       - native-build
+      - native-build-mac-arm
       - limina-unit
       - validation
       - platform-smoke
+      - platform-smoke-mac-arm
       - windows-behavior
       - vue-compatibility
       - docs
