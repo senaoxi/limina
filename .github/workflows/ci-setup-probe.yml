@@ -1,4 +1,4 @@
-name: Measure macOS dependency setup
+name: Repeat Intel macOS dependency setup
 on:
   push:
     branches: [ci/limina-setup-probe-5e74acb3]
@@ -13,9 +13,9 @@ jobs:
       fail-fast: false
       max-parallel: 2
       matrix:
-        os: [macos-15-intel, macos-15]
-        pair: [1, 2, 3, 4, 5]
-        store: [hosted, fresh]
+        os: [macos-15-intel]
+        pair: [6, 7, 8, 9, 10]
+        store: [fresh, hosted]
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
