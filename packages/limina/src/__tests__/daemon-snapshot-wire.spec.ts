@@ -14,7 +14,10 @@ import {
   ArtifactNamespaceContainmentError,
   createLiminaArtifactNamespace,
 } from '../domain/artifacts/namespace';
-import { copyVirtualFiles } from '../domain/artifacts/virtual-files';
+import {
+  bindVirtualFileSources,
+  copyVirtualFiles,
+} from '../domain/artifacts/virtual-files';
 import { createEmptyFixtureArtifactPlan } from './helpers/artifact-plan';
 import { tsConfig, withFixture } from './helpers/generated-graph-fixture';
 
@@ -128,6 +131,31 @@ it('keeps generated content and ordered execution inputs local to one preparatio
       const nextBytes = serialize(projectSnapshot(next));
       expect(restoreSnapshot(deserialize(nextBytes))).toStrictEqual(
         deserialize(serialize(next)),
+      );
+
+      const lazy = {
+        read(): never {
+          throw new Error('Unexpected lazy manifest read.');
+        },
+      };
+      bindVirtualFileSources(generatedFiles, new Map([[first!, lazy]]));
+      const remote = {
+        ...next,
+        response: {
+          ...next.response,
+          graph: {
+            ...next.response.graph,
+            artifactPlan: {
+              ...graph.artifactPlan,
+              changes: [],
+              remote: true as const,
+            },
+          },
+        },
+      };
+      const remoteBytes = serialize(projectSnapshot(remote));
+      expect(restoreSnapshot(deserialize(remoteBytes))).toStrictEqual(
+        deserialize(serialize(remote)),
       );
     },
   );

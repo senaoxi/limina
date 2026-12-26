@@ -355,6 +355,17 @@ function currentTools(
   return selected?.tools.isCurrent() ? selected : undefined;
 }
 
+export function previousAstroToolInputs(
+  epoch: EpochInputs,
+  root: string,
+  tools: FrameworkTools,
+): EpochInputs | undefined {
+  const prior = toolInputs.get(epoch)?.get(JSON.stringify(['astro', root]));
+  return prior?.tools.identity === tools.identity && prior.tools.isCurrent()
+    ? prior.inputs
+    : undefined;
+}
+
 function collectToolInputs(input: FrameworkInput): QualifiedTools | undefined {
   if (input.cache === undefined) return undefined;
   const selected = currentTools(input.source, input.cache.epoch);

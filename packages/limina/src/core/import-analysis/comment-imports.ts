@@ -1,19 +1,22 @@
-import ts from 'typescript';
+import type ts from 'typescript';
 import {
-  buildLineStarts,
   type CollectedImportRecord,
   createImportRecord,
   type ImportRecordKind,
 } from './records';
 
-function collectReferenceDirectives(options: {
+interface CommentImportInput {
   filePath: string;
   lineOffset?: number;
-  lineStarts: readonly number[];
+  getLineStarts: () => readonly number[];
   sourceOffset?: number;
   sourceText: string;
   tsModule: typeof ts;
-}): CollectedImportRecord[] {
+}
+
+function collectReferenceDirectives(
+  options: CommentImportInput,
+): CollectedImportRecord[] {
   const parsed = options.tsModule.preProcessFile(
     options.sourceText,
     false,
@@ -42,7 +45,7 @@ function collectReferenceDirectives(options: {
           end: reference.end + 1,
           lineOffset,
           sourceOffset,
-          lineStarts: options.lineStarts,
+          lineStarts: options.getLineStarts(),
         }),
       );
     }
@@ -60,7 +63,7 @@ interface CommentImportOptions {
   filePath: string;
   kind: ImportRecordKind;
   lineOffset: number;
-  lineStarts: number[];
+  getLineStarts: () => readonly number[];
   records: CollectedImportRecord[];
   regex: RegExp;
   resolveSpecifier?: (match: RegExpMatchArray) => string | null;
@@ -182,7 +185,7 @@ function appendCommentMatch(options: {
       filePath: options.collection.filePath,
       kind: options.collection.kind,
       lineOffset: options.collection.lineOffset,
-      lineStarts: options.collection.lineStarts,
+      lineStarts: options.collection.getLineStarts(),
       pos: tokenStart,
       sourceOffset: options.collection.sourceOffset,
       specifier: options.specifier,
@@ -252,21 +255,13 @@ function addEnvironmentCommentImport(
   });
 }
 
-function processCommentToken(options: {
-  filePath: string;
-  firstNonTriviaStart: number;
-  lineOffset: number;
-  lineStarts: number[];
-  records: CollectedImportRecord[];
-  scanner: ts.Scanner;
-  sourceOffset: number;
-}): void {
+function processCommentToken(options: CommentScanContext): void {
   const commentStart = options.scanner.getTokenPos();
   const common = {
     commentStart,
     filePath: options.filePath,
     lineOffset: options.lineOffset,
-    lineStarts: options.lineStarts,
+    getLineStarts: options.getLineStarts,
     records: options.records,
     sourceOffset: options.sourceOffset,
     text: options.scanner.getTokenText(),
@@ -281,7 +276,7 @@ interface CommentScanContext {
   filePath: string;
   firstNonTriviaStart: number;
   lineOffset: number;
-  lineStarts: number[];
+  getLineStarts: () => readonly number[];
   records: CollectedImportRecord[];
   scanner: ts.Scanner;
   sourceOffset: number;
@@ -303,16 +298,11 @@ function getLineOffset(value: number | undefined): number {
   return value === undefined ? 0 : value;
 }
 
-export function collectCommentImports(options: {
-  filePath: string;
-  lineOffset?: number;
-  sourceOffset?: number;
-  sourceText: string;
-  tsModule?: typeof ts;
-}): CollectedImportRecord[] {
-  const tsModule = options.tsModule ?? ts;
+export function collectCommentImports(
+  options: CommentImportInput,
+): CollectedImportRecord[] {
+  const { tsModule } = options;
   const records: CollectedImportRecord[] = [];
-  const lineStarts = buildLineStarts(options.sourceText);
   const scanner = tsModule.createScanner(
     tsModule.ScriptTarget.Latest,
     false,
@@ -323,14 +313,12 @@ export function collectCommentImports(options: {
     filePath: options.filePath,
     firstNonTriviaStart: getFirstNonTriviaStart(options.sourceText, tsModule),
     lineOffset: getLineOffset(options.lineOffset),
-    lineStarts,
+    getLineStarts: options.getLineStarts,
     records,
     scanner,
     sourceOffset: getLineOffset(options.sourceOffset),
     tsModule,
   });
-  records.push(
-    ...collectReferenceDirectives({ ...options, lineStarts, tsModule }),
-  );
+  records.push(...collectReferenceDirectives(options));
   return records;
 }

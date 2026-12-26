@@ -81,7 +81,7 @@ interface KnipValidationOptions extends PrepareKnipPlansOptions {
 
 export function prepareKnipPackagePlans(
   options: PrepareKnipPlansOptions,
-  plans: KnipPlans = {},
+  plans?: KnipPlans,
 ): KnipPackagePlan[] {
   const before = options.findings.length;
   const knipWorkspaceConfigs = collectSourceKnipWorkspaceConfigs({

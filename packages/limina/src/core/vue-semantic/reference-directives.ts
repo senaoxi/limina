@@ -10,19 +10,13 @@ import {
   getResolutionOrigin,
   resolveTypeWithOrigin,
 } from '../typescript-semantic/resolution-origin';
+import { findVueCompilerDirective } from './compiler-source';
 import type { VueSemanticContext, VueSemanticContextManager } from './context';
 
 function directive(context: VueSemanticContext, record: ImportRecord) {
-  const source = context.getSemanticSourceFile(record.filePath);
+  const source = context.getDirectiveSource(record.filePath);
   if (source === undefined) return null;
-  const references = directiveReferences(source, record);
-  const reference = references.find((item) =>
-    [
-      item.fileName === record.specifier,
-      item.pos - 1 === record.locator.sourceStart,
-      item.end + 1 === record.locator.sourceEnd,
-    ].every(Boolean),
-  );
+  const reference = findVueCompilerDirective(source, record);
   return reference === undefined ? null : { reference, source };
 }
 
@@ -111,12 +105,6 @@ export function resolveVueReferenceDirective(options: {
       target,
     },
   };
-}
-
-function directiveReferences(source: ts.SourceFile, record: ImportRecord) {
-  return record.kind === 'triple-slash-path'
-    ? source.referencedFiles
-    : source.typeReferenceDirectives;
 }
 
 function resolvedTarget(

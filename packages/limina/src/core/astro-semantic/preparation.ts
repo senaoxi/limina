@@ -8,6 +8,7 @@ import type {
   FrameworkSemanticUnmappedGeneratedDependency,
   PreparedDependencyFact,
 } from '../framework-semantic/contracts';
+import { createGeneratedImportCollector } from '../framework-semantic/generated-dependencies';
 import {
   createPreparationFailure as createFailure,
   mergePreparedDirectSourceRecords,
@@ -21,7 +22,10 @@ import {
   type SupportContributionObserver,
 } from '../framework-semantic/support-contributions';
 import { strictBackprojectVolarDependency } from '../framework-semantic/volar-backprojection';
-import type { ImportRecord } from '../import-analysis/records';
+import {
+  createLineStartsGetter,
+  type ImportRecord,
+} from '../import-analysis/records';
 import {
   type ManagedOutputDeclarationLookup,
   managedOutputLookupIdentity,
@@ -100,10 +104,14 @@ function collectServiceCandidates(options: AstroFileInput) {
     );
   }
   const sourceText = getSnapshotText(services[0]!.sourceScript.snapshot);
+  const getLineStarts = createLineStartsGetter(sourceText);
   const directSourceRecords: ImportRecord[] = [];
   const unmapped: FrameworkSemanticUnmappedGeneratedDependency[] = [];
   const candidates: AstroSemanticCandidate[] = [];
   const runtimeFacts: PreparedDependencyFact[] = [];
+  const collectImports = createGeneratedImportCollector(
+    options.includeRuntimeOnly,
+  );
   for (const descriptor of services) {
     const sourceFile = context.program.getSourceFile(descriptor.fileName);
     if (sourceFile === undefined) {
@@ -115,10 +123,12 @@ function collectServiceCandidates(options: AstroFileInput) {
     }
     const service = { ...descriptor, sourceFile };
     const mapped = mapAstroServiceCandidates({
+      collectImports,
       context,
       filePath,
       service,
       sourceText,
+      getLineStarts,
       directSourceRecords,
       unmapped,
     });
@@ -130,6 +140,7 @@ function collectServiceCandidates(options: AstroFileInput) {
       service.sourceScript,
     );
     const runtime = collectGeneratedRuntimeFacts({
+      collectImports,
       framework: 'astro',
       compiler: context.toolchain.tsModule,
       compilerRequests: context.compilerRequests,
@@ -147,6 +158,7 @@ function collectServiceCandidates(options: AstroFileInput) {
           mapper,
           sourceFilePath: filePath,
           sourceText,
+          getLineStarts,
         }),
     });
     if (runtime.kind === 'unsupported') return runtime;

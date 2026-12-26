@@ -19,6 +19,7 @@ import { EpochInputReplay, EpochInputs } from '../analysis-cache/epoch-inputs';
 import { hasEquivalentOutputExecutionInputs } from '../analysis-cache/execution-inputs';
 import { retainGeneratedExecutionInputs } from '../analysis-cache/generated-execution-inputs';
 import { analysisHash } from '../analysis-cache/identity';
+import { retainModuleProjection } from '../analysis-cache/module-projection-records';
 import { DirectoryChildrenReplay } from '../analysis-cache/negative-probe';
 import {
   type DeclarationCandidateInput,
@@ -273,6 +274,22 @@ export async function validateDeclarationContexts(
                     replay: handoffReplay!,
                   });
             if (reusedProof !== undefined) {
+              const restored = reusedProof.restored;
+              const analysis = input.moduleProjectionCache?.analysis;
+              if (restored && analysis) {
+                if (restored.projection)
+                  retainModuleProjection(
+                    analysis.moduleProjections,
+                    analysis.previous,
+                    project.generatedConfig,
+                    restored.projection,
+                  );
+                if (restored.candidate)
+                  analysis.declarationCandidates.retain(
+                    project.generatedConfig,
+                    restored.candidate,
+                  );
+              }
               reusedProof.vueExecutionInputs?.publish();
               reusedProof.reads?.publish();
               reusedProof.moduleProjection?.reads.publish();

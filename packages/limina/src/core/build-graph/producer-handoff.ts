@@ -1,7 +1,15 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
+import { isDeepStrictEqual } from 'node:util';
 import type { DeclarationContextReceipt } from '../../domain/analysis/declaration-context';
-import type { EpochInputs } from '../analysis-cache/epoch-inputs';
+import { readAnalysisRecord } from '../analysis-cache/analysis-record-origin';
+import type {
+  DeclarationCandidateRecord,
+  ModuleProjectionRecord,
+} from '../analysis-cache/contracts';
+import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { analysisHash } from '../analysis-cache/identity';
+import { readModuleProjection } from '../analysis-cache/module-projection-records';
+import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import type { CacheDecisionReference } from '../analysis-cache/profile-decisions';
 import type {
   ProjectDependencyCaches,
@@ -23,6 +31,10 @@ export interface ProducerLockedProjectHandoff {
 }
 
 export interface ProducerDeclarationTargetProof {
+  readonly restored?: {
+    readonly projection?: ModuleProjectionRecord;
+    readonly candidate?: DeclarationCandidateRecord;
+  };
   readonly signature: string;
   readonly requiresMappingReceipt: boolean;
   readonly requiresPluginObservation: boolean;
@@ -120,6 +132,81 @@ export function readProducerDeclarationProofs(
   graph: PreparedTsconfigGraph,
 ): ReadonlyMap<string, ProducerDeclarationTargetProof> | undefined {
   return capturedDeclarationProofs.get(graph);
+}
+
+export function copyProducerHandoff(
+  handoff: ProducerHandoffContext | undefined,
+  producer: NativeAnalysisCache,
+  consumer: NativeAnalysisCache,
+): ProducerHandoffContext | undefined {
+  if (
+    !consumer.previous ||
+    producer.previous?.header.revision !== consumer.previous.header.revision
+  )
+    return undefined;
+
+  const copies = new Map<EpochInputs, EpochInputs>();
+  function copy(reads: EpochInputs): EpochInputs {
+    const existing = copies.get(reads);
+    if (existing) return existing;
+    const result = new EpochInputs(consumer.inputs);
+    result.append(reads);
+    result.compact();
+    copies.set(reads, result);
+    return result;
+  }
+  const lockedProjects = new Map<string, ProducerLockedProjectHandoff>();
+  const projects = handoff?.lockedProjects ?? [];
+  for (const [config, entry] of projects) {
+    if (!entry.vueIdentity) continue;
+    lockedProjects.set(config, {
+      ...entry,
+      reads: copy(entry.reads),
+      vueIdentity: undefined,
+      vueExecutionInputs:
+        entry.vueExecutionInputs && copy(entry.vueExecutionInputs),
+    });
+  }
+  const declarationProofs = new Map<string, ProducerDeclarationTargetProof>();
+  const candidates = producer.declarationCandidates.snapshotRecords();
+  const proofs = handoff?.declarationProofs ?? [];
+  for (const [id, proof] of proofs) {
+    const current = readModuleProjection(producer.moduleProjections, id);
+    const observed = candidates[id];
+    const projection =
+      current && readAnalysisRecord(consumer.previous.moduleProjections, id);
+    const candidate =
+      observed &&
+      consumer.declarationCandidates.readPrevious(id, observed.sourceConfig);
+    if (
+      !isDeepStrictEqual(current, projection) ||
+      !isDeepStrictEqual(observed, candidate)
+    )
+      return undefined;
+    declarationProofs.set(id, {
+      ...proof,
+      restored: current || observed ? { projection, candidate } : undefined,
+      reads: proof.reads && copy(proof.reads),
+      vueExecutionInputs:
+        proof.vueExecutionInputs && copy(proof.vueExecutionInputs),
+      moduleProjection: proof.moduleProjection && {
+        reads: copy(proof.moduleProjection.reads),
+        stagedFiles: proof.moduleProjection.stagedFiles,
+      },
+    });
+  }
+  if (
+    Object.keys(producer.moduleProjections).some(
+      (id) => !declarationProofs.has(id),
+    ) ||
+    Object.keys(candidates).some((id) => !declarationProofs.has(id))
+  )
+    return undefined;
+  return {
+    canReuseVueLocked: handoff?.canReuseVueLocked ?? false,
+    lockedProjects,
+    declarationProofs,
+  };
 }
 
 export function freezeHandoffCollection(

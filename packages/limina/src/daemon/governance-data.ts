@@ -8,7 +8,7 @@ import {
   normalizeAbsolutePath,
 } from '#utils/path';
 import { createHash } from 'node:crypto';
-import { lstatSync, readdirSync, statSync } from 'node:fs';
+import { type BigIntStats, lstatSync, readdirSync, statSync } from 'node:fs';
 import path from 'pathe';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
@@ -21,7 +21,6 @@ import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import { getPackageOwnerIdentity } from '../core/workspace/owner-identity';
 import type { WorkspaceRegionPathIndex } from '../core/workspace/validated-context';
 import {
-  computeWorkspaceDigest,
   hashGovernanceInput,
   packageScopeVersion,
 } from '../governance/digests';
@@ -45,11 +44,11 @@ import {
   collectPackageManifestEntryTargets,
   normalizeManifestTargetPath,
 } from '../source-check/knip/manifest-entries';
+import { getRootKnipConfigPath } from '../source-check/knip/root-config';
 import {
-  getRootKnipConfigPath,
-  readRootKnipConfigDigest,
-} from '../source-check/knip/root-config';
-import { collectKnipConfigClosure } from '../source-check/knip/routing';
+  collectKnipConfigClosure,
+  createKnipConfigReader,
+} from '../source-check/knip/routing';
 import {
   collectOwnerSourceModuleSets,
   type OwnerSourceModuleSet,
@@ -60,13 +59,14 @@ import { collectTsconfigGovernance } from '../source-check/tsconfig-governance-c
 import type { ComputedSnapshot } from './compute-service';
 import type { PrepareResponse } from './compute-snapshot';
 import type { FactMetrics } from './fact-manifest';
+import { snapshotWorkspaceDigest } from './governance-context';
 import type {
   SourceImportPolicyData,
   SourceProjectManifestEntry,
   SourceProjectsManifestData,
   SourceRoutesData,
 } from './protocol';
-import type { SnapshotFacts } from './snapshot-facts';
+import { type SnapshotFacts, takePrewarmedSource } from './snapshot-facts';
 
 const transientLiminaSegments = new Set([
   '.state',
@@ -202,6 +202,10 @@ function directoryEntriesDigest(directory: string): string {
   return hash.digest('hex');
 }
 
+export function fileStamp(stat: BigIntStats): string {
+  return `f:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+}
+
 export function statStamp(filePath: string, previous?: string): string {
   try {
     const stat = lstatSync(filePath, { bigint: true });
@@ -217,7 +221,7 @@ export function statStamp(filePath: string, previous?: string): string {
     }
     return stat.isFile() && previous?.startsWith('b:')
       ? `b:${stat.dev}:${stat.ino}`
-      : `f:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+      : fileStamp(stat);
   } catch {
     return 'missing';
   }
@@ -453,16 +457,18 @@ export async function buildSourceDirectory(options: {
   if (graph.purpose === 'producer-build')
     throw new Error('A producer plan cannot provide Source inputs.');
   const inputs = new EpochInputs(preflight.getAnalysisCache()?.cache.inputs);
-  const entries = await inputs.run(() =>
-    prepareSourceProjectEntries({
-      generatedGraph: graph,
-      graphRoute,
-      pathIndex: workspacePathIndex,
-      providers: preflight.providers,
-      rootDir: config.rootDir,
-      workspaceLookup,
-    }),
-  );
+  const entries =
+    takePrewarmedSource(snapshot, inputs) ??
+    (await inputs.run(() =>
+      prepareSourceProjectEntries({
+        generatedGraph: graph,
+        graphRoute,
+        pathIndex: workspacePathIndex,
+        providers: preflight.providers,
+        rootDir: config.rootDir,
+        workspaceLookup,
+      }),
+    ));
   const configPaths = sourceConfigPaths(graph);
   const scopeOptions = {
     config,
@@ -504,7 +510,7 @@ export async function buildSourceDirectory(options: {
     workspacePackages,
   };
   const workspaceVersion = await inputs.run(() =>
-    computeWorkspaceDigest(snapshot),
+    snapshotWorkspaceDigest(snapshot),
   );
   const { policy, imports, contexts } = computeSourceImportPolicyDigests({
     config,
@@ -662,7 +668,6 @@ export interface SourceKnipRegistry {
   readonly generatedKnipDiagnostics: GeneratedTsconfigGraphResult['generatedKnipDiagnostics'];
   readonly ownerModuleSets: readonly OwnerSourceModuleSet[];
   readonly pathIndex: WorkspaceRegionPathIndex;
-  readonly rootKnipDigest: string;
   readonly sourceConfigPaths: readonly string[];
   readonly workspaceContext: ComputedSnapshot['workspaceContext'];
   readonly workspaceDependencyDeclarations: readonly WorkspaceDependencyDeclaration[];
@@ -753,6 +758,7 @@ export async function buildSourceKnipPlanEntry(options: {
 
   const byDirectory = new Map<string, SourceKnipPackageEntry>();
   const allClosure = new Set<string>();
+  const readConfig = createKnipConfigReader(generatedFiles);
   for (const workspacePackage of workspacePackages) {
     const packageDirectory = normalizeAbsolutePath(workspacePackage.directory);
     const ownerIdentity = getPackageOwnerIdentity(
@@ -763,7 +769,7 @@ export async function buildSourceKnipPlanEntry(options: {
     const generatedKnipConfig = generatedByDirectory.get(packageDirectory);
     const packageGeneratedFiles = new Map<string, string>();
     const packageClosure = generatedKnipConfig
-      ? collectKnipConfigClosure(generatedKnipConfig.references, generatedFiles)
+      ? collectKnipConfigClosure(generatedKnipConfig.references, readConfig)
       : [];
     for (const file of packageClosure) {
       allClosure.add(file);
@@ -798,9 +804,7 @@ export async function buildSourceKnipPlanEntry(options: {
       projectStructures,
       generatedKnipConfig?.configPath,
       generatedKnipConfig?.references,
-      Array.from(packageGeneratedFiles).sort((left, right) =>
-        compareCodeUnits(left[0], right[0]),
-      ),
+      Array.from(packageGeneratedFiles),
     ]);
     const membersDigest = hashGovernanceInput(ownerModuleSet?.files ?? []);
     byDirectory.set(packageDirectory, {
@@ -814,7 +818,6 @@ export async function buildSourceKnipPlanEntry(options: {
   }
 
   const rootKnipPath = getRootKnipConfigPath(config);
-  const rootKnipDigest = readRootKnipConfigDigest(rootKnipPath);
   const sourceConfigPaths = sourceProjectEntries
     .map((entry) => entry.sourceConfigPath ?? entry.project.resolverConfigPath)
     .sort(compareCodeUnits);
@@ -857,7 +860,6 @@ export async function buildSourceKnipPlanEntry(options: {
       generatedKnipDiagnostics,
       ownerModuleSets,
       pathIndex: workspacePathIndex,
-      rootKnipDigest,
       sourceConfigPaths,
       workspaceContext,
       workspaceDependencyDeclarations,

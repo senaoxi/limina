@@ -5,6 +5,7 @@ import type { PackageManifest } from '../core/workspace/package-types';
 import {
   findNearestPackageManifest,
   type GovernanceRootBase,
+  type GovernanceSources,
   hasManifestEntry,
   isManifestObject,
   readGovernanceText,
@@ -40,10 +41,28 @@ export type ResolvedWorkspaceRoot = Extract<
   { kind: 'workspace' }
 >;
 
+const loadedSources = new WeakMap<
+  ResolvedGovernanceRoot,
+  ReadonlyMap<string, string>
+>();
+
+export function bindGovernanceSources(
+  root: ResolvedGovernanceRoot,
+  texts: ReadonlyMap<string, string>,
+): void {
+  loadedSources.set(root, texts);
+}
+
 export function resolveGovernanceRoot(
   configPath: string,
-  sources?: Map<string, string>,
+  current?: Map<string, string>,
+  root?: ResolvedGovernanceRoot,
 ): ResolvedGovernanceRoot {
+  const texts = root && loadedSources.get(root);
+  const sources = current && {
+    current,
+    ...(root && texts && { previous: { root, texts } }),
+  };
   return classifyGovernanceRoot(
     resolveGovernanceManifest(path.dirname(configPath), sources),
     sources,
@@ -52,7 +71,7 @@ export function resolveGovernanceRoot(
 
 export function classifyGovernanceRoot(
   root: GovernanceRootBase,
-  sources?: Map<string, string>,
+  sources?: GovernanceSources,
 ): ResolvedGovernanceRoot {
   const descriptor = findWorkspaceRootDescriptor(root.rootDir, root.manifest);
   return descriptor === null
@@ -210,7 +229,7 @@ export function resolveGovernancePackageManager(
 function resolveWorkspaceDescriptor(
   root: GovernanceRootBase,
   descriptor: WorkspaceRootDescriptor,
-  sources?: Map<string, string>,
+  sources?: GovernanceSources,
 ): ResolvedWorkspaceRoot {
   const packageManager =
     descriptor.kind === 'pnpm-workspace'
@@ -222,11 +241,14 @@ function resolveWorkspaceDescriptor(
 function inspectPnpmWorkspace(
   root: GovernanceRootBase,
   descriptor: WorkspaceRootDescriptor,
-  sources?: Map<string, string>,
+  sources?: GovernanceSources,
 ): SupportedPackageManager {
-  const document = parseDocument(readGovernanceText(descriptor.path, sources));
-  if (document.errors.length > 0) throw document.errors[0];
-  validatePnpmPackages(document.toJSON());
+  const text = readGovernanceText(descriptor.path, sources);
+  if (sources?.previous?.texts.get(descriptor.path) !== text) {
+    const document = parseDocument(text);
+    if (document.errors.length > 0) throw document.errors[0];
+    validatePnpmPackages(document.toJSON());
+  }
   return resolvePnpmManager(root);
 }
 

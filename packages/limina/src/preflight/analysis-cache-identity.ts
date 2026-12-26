@@ -84,7 +84,11 @@ export function observeGovernanceBinding(config: ResolvedLiminaConfig): {
   assertSelection(): void;
 } {
   const sources = new Map<string, string>();
-  const root = resolveGovernanceRoot(config.configPath, sources);
+  const root = resolveGovernanceRoot(
+    config.configPath,
+    sources,
+    config.governanceRoot,
+  );
   const version = analysisHash(root);
   assertRootVersion(config, version);
   const inputs = configInputs(config);

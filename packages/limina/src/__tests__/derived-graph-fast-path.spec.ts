@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import {
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -630,6 +631,21 @@ describe('derived-graph fast path and P0 prewarm', () => {
       );
       return response;
     };
+
+    const original = readFileSync(localFile, 'utf8');
+    writeFileSync(localFile, `${original}\n`);
+    recordChange(localFile);
+    await runGraphTask();
+    expect(service.status().derivedGraphFastPath.hits).toBe(1);
+    for (const text of [
+      `import type { marker } from '@fastpath/b';\n${original}`,
+      original,
+    ]) {
+      await assertFastPathMiss(() => {
+        writeFileSync(localFile, text);
+        recordChange(localFile);
+      });
+    }
 
     // 1. Exported type annotation change.
     await assertFastPathMiss(() => {

@@ -42,7 +42,7 @@ export function matchSourceConfigPattern(options: {
   rawPattern: string;
   universe: SourceConfigUniverse;
   warnOnUnmatched: boolean;
-}): { readonly matched: string[]; readonly valid: boolean } {
+}): { readonly matched: readonly string[]; readonly valid: boolean } {
   return matchSharedSourceConfigPattern({
     allowRawProjectPaths: options.allowRawProjectPaths,
     config: options.config,

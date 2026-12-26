@@ -259,6 +259,33 @@ describe('import analysis', () => {
     expect(createScanner).toHaveBeenCalled();
   });
 
+  it('maps directives, comments and syntax to the containing script across mixed line endings', () => {
+    const prefix = '<template>😀</template>\r\n<script>\n';
+    const sourceText =
+      '/// <reference path="./global.d.ts" />\r\n' +
+      '/** @type {import("./doc").T} */\r' +
+      'import type { T } from "./typed";\n' +
+      'require("./runtime");';
+    const records = collectTypeScriptSourceTextImports({
+      filePath: '/virtual/script.ts',
+      lineOffset: 2,
+      sourceOffset: prefix.length,
+      sourceText,
+    });
+    expect(
+      records.map((record) => [
+        record.kind,
+        record.line,
+        tokenSlice(prefix + sourceText, record),
+      ]),
+    ).toEqual([
+      ['triple-slash-path', 3, '"./global.d.ts"'],
+      ['jsdoc-import', 4, '"./doc"'],
+      ['import-type', 5, '"./typed"'],
+      ['commonjs', 6, '"./runtime"'],
+    ]);
+  });
+
   it('keeps full UTF-16 string-token locators and duplicate occurrences stable', () => {
     const sourceText = [
       "const label = '資源😀';",

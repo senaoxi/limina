@@ -10,6 +10,14 @@ export interface GovernanceRootBase {
   readonly manifest: Readonly<PackageManifest>;
 }
 
+export interface GovernanceSources {
+  readonly current: Map<string, string>;
+  readonly previous?: {
+    readonly root: GovernanceRootBase;
+    readonly texts: ReadonlyMap<string, string>;
+  };
+}
+
 /**
 Detect the lexical entry, including dangling links. An invalid entry is not absence.
 */
@@ -34,7 +42,7 @@ export function findNearestPackageManifest(
 }
 
 function freezeManifest<T>(value: T): T {
-  if (!isObjectValue(value)) return value;
+  if (!isObjectValue(value) || Object.isFrozen(value)) return value;
   for (const child of Object.values(value)) freezeManifest(child);
   Object.freeze(value);
   return value;
@@ -45,7 +53,7 @@ Root location and contents are one fact for this config-resolution generation.
 */
 export function resolveGovernanceManifest(
   startDirectory: string,
-  sources?: Map<string, string>,
+  sources?: GovernanceSources,
 ): GovernanceRootBase {
   const manifestPath = findNearestPackageManifest(startDirectory);
   if (manifestPath === null)
@@ -57,7 +65,7 @@ export function resolveGovernanceManifest(
 
 export function readGovernanceManifest(
   manifestPath: string,
-  sources?: Map<string, string>,
+  sources?: GovernanceSources,
 ): GovernanceRootBase {
   const manifest = freezeManifest(
     readWorkspaceRootManifest(manifestPath, sources),
@@ -81,7 +89,7 @@ export function isManifestObject(
 
 export function readWorkspaceRootManifest(
   filePath: string,
-  sources?: Map<string, string>,
+  sources?: GovernanceSources,
 ): PackageManifest {
   const value: unknown = readRootManifestValue(filePath, sources);
   if (!isManifestObject(value)) {
@@ -92,24 +100,28 @@ export function readWorkspaceRootManifest(
 
 export function readGovernanceText(
   filePath: string,
-  sources?: Map<string, string>,
+  sources?: GovernanceSources,
 ): string {
   const text = readFileSync(filePath, 'utf8');
-  sources?.set(filePath, text);
+  sources?.current.set(filePath, text);
   return text;
 }
 
 function readRootManifestValue(
   filePath: string,
-  sources?: Map<string, string>,
+  sources?: GovernanceSources,
 ): unknown {
   try {
     if (!statSync(filePath).isFile())
       throw new Error('Expected a regular file.');
-    const text = readGovernanceText(filePath, sources).replace(
-      /^\u{FEFF}/u,
-      '',
-    );
+    const raw = readGovernanceText(filePath, sources);
+    const loaded = sources?.previous;
+    if (
+      loaded?.root.manifestPath === filePath &&
+      loaded.texts.get(filePath) === raw
+    )
+      return loaded.root.manifest;
+    const text = raw.replace(/^\u{FEFF}/u, '');
     const resident = residentAnalysis();
     if (!resident) return JSON.parse(text);
     const key = `manifest:${filePath}`;

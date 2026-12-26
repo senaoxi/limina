@@ -395,6 +395,7 @@ export async function dispatch(options: {
         command.name === 'check'
           ? planPipelineSubscriptions(config, command.pipeline)
           : undefined;
+      if (capabilities) session.subscriptionPlan = capabilities;
       const requiresGraph =
         capabilities?.requiresSemanticFacts ??
         (command.name !== 'proof' &&

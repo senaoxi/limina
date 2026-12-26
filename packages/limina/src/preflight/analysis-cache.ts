@@ -401,7 +401,9 @@ export class AnalysisCacheController {
   Keep the current analysis epoch across a producer handoff when zero observed
   inputs drifted after producer builds and declaration mirror publication.
   */
-  async tryContinueProducerHandoff(): Promise<boolean> {
+  async tryContinueProducerHandoff(
+    mode: 'continue' | 'verify' = 'continue',
+  ): Promise<boolean> {
     this.assertConfigurationStable();
     if (!this.#analyzed) return false;
     const epoch = this.cache;
@@ -414,8 +416,10 @@ export class AnalysisCacheController {
     }
     this.#assertEpoch(epoch);
     this.assertConfigurationStable();
-    this.#managedOutputs.clear();
-    this.#analyzed = false;
+    if (mode === 'continue') {
+      this.#managedOutputs.clear();
+      this.#analyzed = false;
+    }
     return true;
   }
 
@@ -461,9 +465,12 @@ export class AnalysisCacheController {
 
   // Runtime requests from a restored compiler context may first appear
   // during fact collection. Stage the resident delta once both are ready.
-  async rememberBatch(): Promise<void> {
+  async rememberBatch(firstBatch?: symbol): Promise<void> {
     if (this.#publication === 'batch' && this.#analyzed)
-      await this.#store.remember(this.cache);
+      await this.#store.remember(
+        this.cache,
+        this.#force || this.#sourceQueries ? undefined : firstBatch,
+      );
   }
 
   // A Source-only revision is staged in the surrounding resident batch.
@@ -536,10 +543,12 @@ export class AnalysisCacheController {
       this.#publishedReader = this.#store.publishedReader(staged.payload.index);
   }
 
-  stageDetachedPublication(): StagedDetachedPublication | undefined {
+  stageDetachedPublication(
+    firstBatch?: symbol,
+  ): StagedDetachedPublication | undefined {
     this.assertConfigurationStable();
     return this.#analyzed
-      ? this.#store.stageDetachedPublication(this.cache)
+      ? this.#store.stageDetachedPublication(this.cache, firstBatch)
       : undefined;
   }
 
@@ -553,6 +562,16 @@ export class AnalysisCacheController {
 
   get storeIdentity(): string {
     return this.#store.identity;
+  }
+
+  get producerHandoffRevision(): string | undefined {
+    return this.#force ||
+      !this.cache.previous ||
+      this.cache.hasIncompleteNativeCollection ||
+      this.cache.inputs.needsCheckpoint ||
+      this.cache.inputs.toolchainChanged
+      ? undefined
+      : this.#store.publishedBaselineRevision;
   }
 
   get storePath(): string {

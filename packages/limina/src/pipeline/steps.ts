@@ -74,17 +74,6 @@ export function planPipelineSubscriptions(
   return planCapabilitySubscriptions(capabilities);
 }
 
-export function requiresPipelineSemanticFacts(
-  config: ResolvedLiminaConfig,
-  pipelineName: string | undefined,
-): boolean {
-  return (
-    pipelineName === undefined ||
-    (findPipelineSteps(config, pipelineName) !== undefined &&
-      planPipelineSubscriptions(config, pipelineName).requiresSemanticFacts)
-  );
-}
-
 export function isBuiltinTaskName(value: string): value is BuiltinTaskName {
   return builtInTaskNames.has(value);
 }

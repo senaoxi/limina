@@ -1,7 +1,14 @@
-import type ts from 'typescript';
+import ts from 'typescript';
 import type { NativeEvidenceContext } from '../../domain/analysis/native-context';
 import type { NativeCompilationObligation } from '../../domain/analysis/native-obligation';
-import { capturePathPremises } from './native-context-inventory';
+import { effectiveCompilerOptions } from './compiler-options';
+import {
+  capturePathPremises,
+  memoizeCompilerOptions,
+  type NativeInventoryPremises,
+  type NativePathPremises,
+  observeModulePremises,
+} from './native-context-inventory';
 import { unqualifiedNativeLoads } from './native-load-qualification';
 import { createNativePathObligation } from './native-path-obligations';
 import type { NativePathReceipt } from './native-path-selection';
@@ -13,6 +20,7 @@ import type {
   NativeProgramRequests,
 } from './native-program-requests';
 import type { NativeReferenceObservation } from './reference-redirect';
+
 interface Inventory {
   compiler: typeof ts;
   context: NativeEvidenceContext;
@@ -23,63 +31,72 @@ interface Inventory {
   modules: readonly NativeModuleObservation[];
   references: ReadonlyMap<string, NativeReferenceObservation>;
 }
-export function collectNativeObligations(
-  input: Inventory,
-): NativeCompilationObligation[] {
+
+export function collectNativeObligations(input: Inventory): {
+  obligations: NativeCompilationObligation[];
+  premises?: NativeInventoryPremises;
+} {
   const unqualified = unqualifiedNativeLoads(
     input.program,
     input.requests.entries,
     input.frontier.fileKey,
   );
-  const paths = [...input.paths].map(([requestId, receipt]) =>
-    pathObligation(input, { requestId, receipt }, unqualified),
-  );
-  const modules = input.modules.map((observation) =>
-    createNativeModuleObligation({
-      ...input,
-      observation,
-      sourceLoadGap: sourceLoadGap(unqualified, observation.source),
-    }),
-  );
-  return [...paths, ...modules];
-}
-function pathObligation(
-  input: Inventory,
-  occurrence: { requestId: string; receipt: NativePathReceipt },
-  unqualified: ReadonlySet<string>,
-): NativeCompilationObligation {
-  const source = pathSource(input, occurrence.requestId);
-  return createNativePathObligation({
-    ...input,
-    ...occurrence,
-    ...capturePathPremises(
-      occurrence.requestId,
-      source,
+  const obligations: NativeCompilationObligation[] = [];
+  const paths = new Map<string, NativePathPremises>();
+  for (const [requestId, receipt] of input.paths) {
+    const source = input.requests.get(requestId)?.request.sourceFile;
+    const path = capturePathPremises(
+      requestId,
+      source == null
+        ? undefined
+        : input.program.getSourceFile(source.lexicalPath),
       input.program,
       unqualified,
-    ),
-    options: input.program.getCompilerOptions(),
-  });
-}
-function pathSource(
-  input: Inventory,
-  requestId: string,
-): ts.SourceFile | undefined {
-  const entry = input.requests.entries.find(
-    (item) => item.request.id === requestId,
-  );
-  if (entry === undefined) return undefined;
-  const source = entry.request.sourceFile;
-  return source === null
-    ? undefined
-    : input.program.getSourceFile(source.lexicalPath);
-}
-function sourceLoadGap(
-  unqualified: ReadonlySet<string>,
-  source: ts.SourceFile | undefined,
-): string | undefined {
-  if (source === undefined) return 'path-source-unavailable';
-  return unqualified.has(source.fileName)
-    ? 'path-fallback-source-classification-unavailable'
-    : undefined;
+    );
+    paths.set(requestId, path);
+    obligations.push(
+      createNativePathObligation({
+        ...input,
+        receipt,
+        ...path,
+        options: input.program.getCompilerOptions(),
+      }),
+    );
+  }
+
+  // With preserveSymlinks, getCompilerOptionsForFile can probe realpath
+  // when selecting the redirect for a declaration under node_modules.
+  const modules: ReturnType<typeof observeModulePremises>[] | undefined =
+    input.compiler === ts &&
+    !input.program.getCompilerOptions().preserveSymlinks
+      ? []
+      : undefined;
+  const captureOptions = memoizeCompilerOptions(effectiveCompilerOptions);
+  for (const observation of input.modules) {
+    let premises;
+    if (modules !== undefined) {
+      premises = observeModulePremises(
+        observation,
+        input.program,
+        input.compiler,
+        captureOptions,
+      );
+      modules.push(premises);
+    }
+    obligations.push(
+      createNativeModuleObligation({
+        ...input,
+        observation,
+        premises,
+        sourceLoadGap: unqualified.has(observation.source.fileName)
+          ? 'path-fallback-source-classification-unavailable'
+          : undefined,
+      }),
+    );
+  }
+  return {
+    obligations,
+    premises:
+      input.compiler === ts ? { unqualified, paths, modules } : undefined,
+  };
 }

@@ -19,7 +19,10 @@ import {
 import { requiresReferenceStructure } from '../framework-semantic/prepared-type-evidence';
 import { collectGeneratedRuntimeFacts } from '../framework-semantic/runtime-dependencies';
 import { strictBackprojectVolarDependency } from '../framework-semantic/volar-backprojection';
-import type { ImportRecord } from '../import-analysis/records';
+import {
+  createLineStartsGetter,
+  type ImportRecord,
+} from '../import-analysis/records';
 import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
 import { getResolutionOrigin } from '../typescript-semantic/resolution-origin';
 import { vueCompilationObligation } from './compilation-obligation';
@@ -173,6 +176,7 @@ function prepareUnchecked(options: {
   }
   const { filePath, service, sourceFile } = materialized;
   const sourceText = getSnapshotText(service.sourceScript.snapshot);
+  const getLineStarts = createLineStartsGetter(sourceText);
   const directSourceRecords: ImportRecord[] = [];
   const unmapped: FrameworkSemanticUnmappedGeneratedDependency[] = [];
   const projected = collectVueMappedCandidates({
@@ -182,6 +186,7 @@ function prepareUnchecked(options: {
     service,
     sourceFile,
     sourceText,
+    getLineStarts,
     unmapped,
   });
   if (projected.kind === 'unsupported') return projected;
@@ -214,6 +219,7 @@ function prepareUnchecked(options: {
         mapper,
         sourceFilePath: filePath,
         sourceText,
+        getLineStarts,
       }),
   });
   if (runtime.kind === 'unsupported') return runtime;

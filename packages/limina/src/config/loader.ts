@@ -1,5 +1,8 @@
 import { configResolved } from '#utils/workflow-notifications';
-import { resolveGovernanceRoot } from '#utils/workspace-root';
+import {
+  bindGovernanceSources,
+  resolveGovernanceRoot,
+} from '#utils/workspace-root';
 import path from 'pathe';
 import {
   bindConfigInputs,
@@ -46,7 +49,8 @@ export async function loadConfig(
   observeRoot?: (rootDirectory: string) => void,
 ): Promise<ResolvedLiminaConfig> {
   const location = resolveExecutionConfigLocation(options);
-  const governanceRoot = resolveGovernanceRoot(location.configPath);
+  const sources = new Map<string, string>();
+  const governanceRoot = resolveGovernanceRoot(location.configPath, sources);
   observeRoot?.(governanceRoot.rootDir);
   const loader = resolveConfigLoader(options.configLoader);
   const loaderIdentity = configLoaderIdentity(loader);
@@ -86,6 +90,7 @@ export async function loadConfig(
     captureInvocationData(config),
     loaded.inputs,
   );
+  bindGovernanceSources(resolved.governanceRoot, sources);
   configResolved(location.configPath, governanceRoot.rootDir);
   return resolved;
 }

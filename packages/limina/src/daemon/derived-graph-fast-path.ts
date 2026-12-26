@@ -2,21 +2,19 @@ import type { PreparedTsconfigGraph } from '#core/build-graph/runner';
 import { analysisHash } from '#utils/analysis-hash';
 import { compareCodeUnits } from '#utils/collections';
 import { isInsideNodeModules, normalizeAbsolutePath } from '#utils/path';
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { isDeepStrictEqual } from 'node:util';
 import path from 'pathe';
 import ts from 'typescript';
 import { peekGovernedSourceConfig } from '../core/build-graph/governed-sources';
 import type { GovernedSourceUnit } from '../core/build-graph/types';
-import {
-  extractFileDependencyFacts,
-  type FileDependencyFacts,
-} from '../core/typescript-semantic/file-dependency-facts';
+import { extractFileDependencyFacts } from '../core/typescript-semantic/file-dependency-facts';
 import { hasVueCandidatePlugins } from '../core/vue-semantic/declaration-candidate';
 import type { ChangeJournal } from './change-journal';
 import {
   collectStaleFileStamps,
+  fileStamp,
   isTransientLiminaPath,
   statStamp,
 } from './governance-data';
@@ -83,6 +81,7 @@ export type DerivedGraphFastPathAdvanceResult =
 
 interface BaselineTextRecord {
   readonly bytes: number;
+  signature?: string;
   readonly stamp: string;
   readonly text: string;
 }
@@ -136,10 +135,9 @@ interface PendingProjectUpdate {
 
 interface ChangedFileInspection {
   readonly filePath: string;
-  readonly newStamp: string;
-  readonly newText: string;
-  readonly oldText: string;
+  readonly next: BaselineTextRecord;
   readonly ownerConfigPath: string;
+  readonly previous: Pick<BaselineTextRecord, 'text' | 'signature'>;
 }
 
 function isEligibleSourceFile(filePath: string): boolean {
@@ -257,7 +255,12 @@ function collectExcludedConfigFiles(
   return excluded;
 }
 
-function dependencyFactsSignature(facts: FileDependencyFacts): string {
+function dependencyFactsSignature(
+  filePath: string,
+  text: string,
+  version: 'before' | 'after',
+): string {
+  const facts = extractFileDependencyFacts(filePath, text, version);
   const requests = facts.requests
     .map((request) => [
       request.occurrence.domain,
@@ -389,10 +392,16 @@ function readStableText(
   filePath: string,
   expectedStamp: string,
   maxBytes: number,
-): { readonly bytes: number; readonly text: string } | undefined {
-  if (statStamp(filePath) !== expectedStamp) return undefined;
+): BaselineTextRecord | undefined {
   let text: string;
   try {
+    const stat = lstatSync(filePath, { bigint: true });
+    if (
+      !stat.isFile() ||
+      stat.size > maxBytes ||
+      fileStamp(stat) !== expectedStamp
+    )
+      return undefined;
     text = readFileSync(filePath, 'utf8');
   } catch {
     return undefined;
@@ -400,7 +409,7 @@ function readStableText(
   const bytes = Buffer.byteLength(text, 'utf8');
   return bytes > maxBytes || statStamp(filePath) !== expectedStamp
     ? undefined
-    : { bytes, text };
+    : { bytes, stamp: expectedStamp, text };
 }
 
 function isDiffPathAllowed(
@@ -706,21 +715,15 @@ export class DerivedGraphFastPath {
     for (const [filePath, newStamp] of staleFiles) {
       const ownerConfigPath = state.eligibleFileOwner.get(filePath);
       if (ownerConfigPath === undefined) return undefined;
-      const oldText = this.#resolveBaselineText(
+      const previous = this.#resolveBaselineText(
         state,
         ownerConfigPath,
         filePath,
       );
-      if (oldText === undefined) return undefined;
-      const read = readStableText(filePath, newStamp, MAX_SINGLE_FILE_BYTES);
-      if (read === undefined) return undefined;
-      inspections.push({
-        filePath,
-        newStamp,
-        newText: read.text,
-        oldText,
-        ownerConfigPath,
-      });
+      if (previous === undefined) return undefined;
+      const next = readStableText(filePath, newStamp, MAX_SINGLE_FILE_BYTES);
+      if (next === undefined) return undefined;
+      inspections.push({ filePath, next, ownerConfigPath, previous });
     }
     return inspections;
   }
@@ -729,15 +732,19 @@ export class DerivedGraphFastPath {
     state: CapturedFastPathState,
     ownerConfigPath: string,
     filePath: string,
-  ): string | undefined {
+  ): ChangedFileInspection['previous'] | undefined {
     const resident = this.#programs.get(ownerConfigPath);
     const residentSource = resident?.program.getSourceFile(filePath);
-    if (residentSource !== undefined) return residentSource.text;
-    const expectedStamp = state.stamps.get(filePath);
     const baseline = this.#baselineTexts.get(filePath);
-    return baseline !== undefined && baseline.stamp === expectedStamp
-      ? baseline.text
-      : undefined;
+    if (
+      baseline !== undefined &&
+      baseline.stamp === state.stamps.get(filePath) &&
+      (residentSource === undefined || baseline.text === residentSource.text)
+    )
+      return baseline;
+    return residentSource === undefined
+      ? undefined
+      : { text: residentSource.text };
   }
 
   #groupTextChangedFiles(
@@ -745,23 +752,16 @@ export class DerivedGraphFastPath {
   ): Map<string, ChangedFileInspection[]> | undefined {
     const byProject = new Map<string, ChangedFileInspection[]>();
     for (const inspection of inspections) {
-      if (inspection.newText === inspection.oldText) continue;
-      const previousFacts = extractFileDependencyFacts(
-        inspection.filePath,
-        inspection.oldText,
-        'before',
-      );
-      const nextFacts = extractFileDependencyFacts(
-        inspection.filePath,
-        inspection.newText,
-        'after',
-      );
-      if (
-        dependencyFactsSignature(previousFacts) !==
-        dependencyFactsSignature(nextFacts)
-      ) {
-        return undefined;
+      const { filePath, previous, next } = inspection;
+      if (next.text === previous.text) {
+        next.signature = previous.signature;
+        continue;
       }
+      const before =
+        previous.signature ??
+        dependencyFactsSignature(filePath, previous.text, 'before');
+      next.signature = dependencyFactsSignature(filePath, next.text, 'after');
+      if (before !== next.signature) return undefined;
       const list = byProject.get(inspection.ownerConfigPath);
       if (list === undefined) {
         byProject.set(inspection.ownerConfigPath, [inspection]);
@@ -813,7 +813,7 @@ export class DerivedGraphFastPath {
       );
       const oldOverrides = new Map<string, string>();
       for (const item of inspections) {
-        oldOverrides.set(item.filePath, item.oldText);
+        oldOverrides.set(item.filePath, item.previous.text);
       }
       controller.setOverrides(oldOverrides);
       const initialProgram = descriptor.tsModule.createProgram({
@@ -853,7 +853,7 @@ export class DerivedGraphFastPath {
       if (signal.aborted) return undefined;
       const newOverrides = new Map<string, string>();
       for (const item of inspections) {
-        newOverrides.set(item.filePath, item.newText);
+        newOverrides.set(item.filePath, item.next.text);
       }
       resident.controller.clearUnresolved(changedFilePaths);
       resident.controller.setOverrides(newOverrides);
@@ -910,13 +910,9 @@ export class DerivedGraphFastPath {
     }
   }
 
-  #storeBaselineText(
-    filePath: string,
-    stamp: string,
-    text: string,
-    bytes: number,
-  ): void {
+  #storeBaselineText(filePath: string, entry: BaselineTextRecord): void {
     this.#deleteBaselineText(filePath);
+    const { bytes } = entry;
     while (
       this.#baselineTextBytes + bytes > MAX_BASELINE_TEXT_BYTES &&
       this.#baselineTexts.size > 0
@@ -926,7 +922,7 @@ export class DerivedGraphFastPath {
       this.#deleteBaselineText(oldestKey);
     }
     if (this.#baselineTextBytes + bytes > MAX_BASELINE_TEXT_BYTES) return;
-    this.#baselineTexts.set(filePath, { bytes, stamp, text });
+    this.#baselineTexts.set(filePath, entry);
     this.#baselineTextBytes += bytes;
   }
 
@@ -971,7 +967,7 @@ export class DerivedGraphFastPath {
         MAX_SINGLE_FILE_BYTES,
       );
       if (read !== undefined) {
-        this.#storeBaselineText(filePath, expectedStamp, read.text, read.bytes);
+        this.#storeBaselineText(filePath, read);
       }
     }
   }
@@ -997,7 +993,7 @@ export class DerivedGraphFastPath {
       );
       if (read === undefined) continue;
       seededBytes += read.bytes;
-      this.#storeBaselineText(filePath, expectedStamp, read.text, read.bytes);
+      this.#storeBaselineText(filePath, read);
     }
     this.#idleWarmCursor = eligibleFiles.length;
   }
@@ -1083,12 +1079,7 @@ export class DerivedGraphFastPath {
             Math.min(MAX_SINGLE_FILE_BYTES, remainingBytes),
           );
           if (read !== undefined) {
-            this.#storeBaselineText(
-              filePath,
-              expectedStamp,
-              read.text,
-              read.bytes,
-            );
+            this.#storeBaselineText(filePath, read);
           }
         }
         scheduleNext();
@@ -1269,19 +1260,9 @@ export class DerivedGraphFastPath {
     }
 
     const nextStamps = new Map(state.stamps);
-    for (const inspection of inspections) {
-      nextStamps.set(inspection.filePath, inspection.newStamp);
-      const bytes = Buffer.byteLength(inspection.newText, 'utf8');
-      if (bytes <= MAX_SINGLE_FILE_BYTES) {
-        this.#storeBaselineText(
-          inspection.filePath,
-          inspection.newStamp,
-          inspection.newText,
-          bytes,
-        );
-      } else {
-        this.#deleteBaselineText(inspection.filePath);
-      }
+    for (const { filePath, next } of inspections) {
+      nextStamps.set(filePath, next.stamp);
+      this.#storeBaselineText(filePath, next);
     }
 
     this.#hits++;

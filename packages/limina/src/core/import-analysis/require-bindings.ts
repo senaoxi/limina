@@ -1,8 +1,8 @@
 import ts from 'typescript';
 import {
-  buildLineStarts,
   type CollectedImportRecord,
   createImportRecord,
+  createLineStartsGetter,
   type ImportRecordKind,
 } from './records';
 import { prepareRequireBindings } from './require-binding-aliases';
@@ -112,7 +112,7 @@ function getLiteralArgument(
 function collectCallRecord(options: {
   bindings: () => PreparedRequireBindings;
   collection: RequireImportCollectionOptions;
-  lineStarts: readonly number[];
+  getLineStarts: () => readonly number[];
   node: ts.CallExpression;
   sourceFile: ts.SourceFile;
   tsModule: typeof ts;
@@ -137,7 +137,7 @@ function collectCallRecord(options: {
 function createRequireImportRecord(
   options: {
     collection: RequireImportCollectionOptions;
-    lineStarts: readonly number[];
+    getLineStarts: () => readonly number[];
     sourceFile: ts.SourceFile;
   },
   argument: ts.StringLiteralLike,
@@ -148,7 +148,7 @@ function createRequireImportRecord(
     filePath: options.collection.filePath,
     kind,
     lineOffset: options.collection.lineOffset ?? 0,
-    lineStarts: options.lineStarts,
+    lineStarts: options.getLineStarts(),
     pos: argument.getStart(options.sourceFile),
     sourceOffset: options.collection.sourceOffset ?? 0,
     specifier: argument.text,
@@ -157,7 +157,7 @@ function createRequireImportRecord(
 
 export function createRequireCallCollector(
   collection: RequireImportCollectionOptions & { sourceFile: ts.SourceFile },
-  lineStarts: readonly number[],
+  getLineStarts: () => readonly number[],
   records: CollectedImportRecord[],
 ): (node: ts.CallExpression) => void {
   const { sourceFile, tsModule = ts } = collection;
@@ -168,7 +168,7 @@ export function createRequireCallCollector(
     const record = collectCallRecord({
       bindings,
       collection,
-      lineStarts,
+      getLineStarts,
       node,
       sourceFile,
       tsModule,
@@ -202,7 +202,7 @@ export function collectRequireImportsFromSourceFile(
   const records: CollectedImportRecord[] = [];
   const collectCall = createRequireCallCollector(
     options,
-    buildLineStarts(options.sourceText),
+    createLineStartsGetter(options.sourceText),
     records,
   );
   const visit = (node: ts.Node): void => {

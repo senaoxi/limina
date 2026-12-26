@@ -49,6 +49,7 @@ import {
   recordGraphPreparation,
 } from '../core/build-graph/graph-profile';
 import {
+  copyProducerHandoff,
   type ProducerHandoffContext,
   readCapturedLockedHandoffs,
   readProducerDeclarationProofs,
@@ -665,6 +666,7 @@ export class LiminaPreflightManager {
   async #captureProducerHandoff(
     receipt: ProducerBuildReceipt,
     producer: ProducerBuildPlan | undefined,
+    mode: 'continue' | 'verify' = 'continue',
   ): Promise<
     | {
         shouldContinueAnalysisCache: boolean;
@@ -688,8 +690,8 @@ export class LiminaPreflightManager {
     const declarationProofs = readProducerDeclarationProofs(receipt.plan);
     const shouldContinueAnalysisCache =
       this.#analysisCache !== undefined &&
-      (await this.#analysisCache.tryContinueProducerHandoff());
-    if (this.#analysisCache !== undefined)
+      (await this.#analysisCache.tryContinueProducerHandoff(mode));
+    if (mode === 'continue' && this.#analysisCache !== undefined)
       currentProfile()?.metric(
         shouldContinueAnalysisCache
           ? 'svelte.consumer.epoch-continued'
@@ -1134,10 +1136,12 @@ export class LiminaPreflightManager {
     );
   }
 
-  stageDetachedAnalysisCache(): StagedDetachedPublication | undefined {
+  stageDetachedAnalysisCache(
+    firstBatch?: symbol,
+  ): StagedDetachedPublication | undefined {
     this.assertExecutionConfigurationStable();
     return this.#evidence.run(() =>
-      this.#analysisCache?.stageDetachedPublication(),
+      this.#analysisCache?.stageDetachedPublication(firstBatch),
     );
   }
 
@@ -1492,19 +1496,58 @@ export class LiminaPreflightManager {
     this.#cache.producerBuildPlan ??= request;
     return request;
   }
+  canRetainProducer(plan: ProducerBuildPlan, revision: string): boolean {
+    const source = this.#analysisCache;
+    if (
+      !source ||
+      workflowMode() !== 'active' ||
+      source.producerHandoffRevision !== revision ||
+      plan.checkers.some(({ name }) => name === 'astro') ||
+      source.cache.vue.hasPersistentContexts
+    )
+      return false;
+    const proofs = readProducerDeclarationProofs(plan);
+    if (proofs?.values().some((proof) => proof.requiresPluginObservation))
+      return false;
+    const declarations = plan.sourceToDts.get('vue-tsc');
+    if (declarations?.values().some((id) => !proofs?.has(id))) return false;
+    const outputs = plan.configToOutputBuild.get('vue-tsc');
+    if (
+      outputs
+        ?.values()
+        .some(
+          (module) => module.kind === 'project' && !proofs?.has(module.path),
+        )
+    )
+      return false;
+    const locked = readCapturedLockedHandoffs(
+      this.providers.projectDependencies,
+    );
+    if (
+      locked
+        ?.entries()
+        .some(([file, entry]) => entry.vueIdentity && !declarations?.has(file))
+    )
+      return false;
+    for (const scope of source.cache.currentRecordScopes())
+      if (!source.cache.allContextsMatchPrevious(scope)) return false;
+    return true;
+  }
   // The foreground already materialized the mirrors. Never re-run that write
   // or install a materialization receipt on the read-only daemon.
   async prepareConsumerFromMirrors(
     receipt: ProducerBuildReceipt,
     finishPhase?: (phase: string) => void,
-  ): Promise<void> {
-    const token = this.run.snapshotToken;
-    const plan = await this.#cache.producerBuildPlan;
-    if (plan !== receipt.plan || this.#producerReceipt !== undefined)
+    producer: LiminaPreflightManager = this,
+    retainedRevision?: string,
+  ): Promise<boolean> {
+    const token = producer.run.snapshotToken;
+    const plan = await producer.#cache.producerBuildPlan;
+    if (plan !== receipt.plan || producer.#producerReceipt !== undefined)
       throw new Error(
         'Producer plan is not active in this analysis generation.',
       );
-    this.#assertProducerCurrent(receipt, token);
+    producer.#assertProducerCurrent(receipt, token);
     finishPhase?.('verify-inputs');
     for (const [file, binding] of createSvelteDeclarationBindings(
       receipt,
@@ -1516,7 +1559,48 @@ export class LiminaPreflightManager {
         );
     }
     finishPhase?.('verify-mirrors');
+    if (producer !== this) {
+      const source = producer.#analysisCache;
+      const target = this.#analysisCache;
+      if (
+        retainedRevision === undefined ||
+        !source ||
+        !target ||
+        source.storePath !== target.storePath ||
+        source.storeIdentity !== target.storeIdentity ||
+        source.producerHandoffRevision !== retainedRevision ||
+        target.producerHandoffRevision !== retainedRevision
+      )
+        return false;
+      const handoff = await producer.#captureProducerHandoff(
+        receipt,
+        plan,
+        'verify',
+      );
+      finishPhase?.('capture-handoff');
+      producer.#assertProducerCurrent(receipt, token);
+      this.assertExecutionConfigurationStable();
+      finishPhase?.('recheck-inputs');
+      if (!handoff?.shouldContinueAnalysisCache) return false;
+      const providerHandoff = copyProducerHandoff(
+        handoff.providerHandoff,
+        source.cache,
+        target.cache,
+      );
+      if (!providerHandoff) return false;
+      this.#producerReceipt = receipt;
+      this.#replaceProviderGeneration({
+        refreshReason: 'producer-handoff',
+        producerHandoff: {
+          ...handoff,
+          providerHandoff: handoff.providerHandoff && providerHandoff,
+        },
+      });
+      finishPhase?.('replace-providers');
+      return true;
+    }
     await this.#adoptProducer(receipt, plan, token, finishPhase);
+    return true;
   }
 
   async prepareConsumerPhase(receipt: ProducerBuildReceipt): Promise<void> {

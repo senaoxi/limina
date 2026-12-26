@@ -43,6 +43,7 @@ import {
   rehydrateValidatedWorkspace,
 } from '../daemon/compute-snapshot';
 import type {
+  PrepareRequest,
   ReadGovernanceDataRequest,
   RegionFileOwnersData,
   ReportGovernanceTask,
@@ -536,6 +537,54 @@ export default {
       expect(
         result.violations.filter((v) => v.kind === 'outside-region-reference'),
       ).toHaveLength(1);
+    });
+
+    it('rechecks nested package scopes and new entries between validation and graph preparation', async () => {
+      const entry = JSON.stringify({
+        compilerOptions: tsOptions(),
+        files: ['index.ts'],
+      });
+      const workspace = createWorkspace({
+        'package.json': JSON.stringify({ name: 'root', private: true }),
+        'limina.config.mjs': 'export default { cache: false };',
+        'index.ts': 'export const value = 1;',
+        'tsconfig.json': entry,
+        'nested/package.json': JSON.stringify({ name: 'nested' }),
+        'nested/index.ts': 'export const nested = 1;',
+        'nested/tsconfig.json': entry,
+        'new/index.ts': 'export const added = 1;',
+      });
+      const config = makeConfig(workspace.root, {
+        regions: { scope: { extendNestedPackageScopes: true } },
+      });
+      const { service } = startService(workspace.root);
+      const signal = new AbortController().signal;
+      const payload = transferConfig(config)!;
+      service.admitCommand(vi.fn());
+      await service.bindWorkspace(
+        { config: payload, configHash: 'h1', rootDir: workspace.root },
+        signal,
+      );
+      await service.validateWorkspace(signal);
+      workspace.write('nested/package.json', '{}');
+      workspace.write('new/tsconfig.json', entry);
+      const response = await service.prepare(
+        {
+          canPublish: false,
+          config: payload,
+          force: false,
+          profile: false,
+          purpose: 'complete',
+          subscriptionCapabilities: ['checker:build'],
+        },
+        signal,
+      );
+      expect(response.workspaceContext?.sourceConfigPaths).toEqual([
+        workspace.file('nested/tsconfig.json'),
+        workspace.file('new/tsconfig.json'),
+        workspace.file('tsconfig.json'),
+      ]);
+      service.releaseSnapshot(response.snapshotId);
     });
 
     it('enforces B-2 inside daemon before delivering any graph and blocks downstream tasks until repaired', async () => {
@@ -3845,12 +3894,158 @@ export default {
     });
 
     it.runIf(workflowMode() === 'active')(
-      'reuses cached producer and consumer snapshots across Svelte handoffs and invalidates on output edit',
+      'leaves Svelte import failures for the standalone Graph task to report',
       async () => {
         const { fixture } = await createSvelteProducerWorkspace();
+        cleanups.push(() =>
+          rmSync(fixture.root, { force: true, recursive: true }),
+        );
+        writeFileSync(
+          fixture.path('app/src/App.svelte'),
+          '<script lang="ts">import "@fixture/shared/missing.svelte";</script>\n',
+        );
+        const rootDirectory = normalizeAbsolutePath(fixture.root);
+        const config = observeConfig(fixture.path('limina.config.json'));
+        const { configHash, qualified } = computeDaemonConfigHash(
+          receiveConfig(config),
+        );
+        expect(qualified).toBe(true);
+        const signal = new AbortController().signal;
+        for (const capability of ['graph:check', 'graph:prepare'] as const) {
+          const { service } = startService(rootDirectory);
+          const analysis = {
+            force: false,
+            profile: false,
+            subscriptionCapabilities: [capability],
+          };
+          service.admitCommand(vi.fn(), true);
+          await service.bindWorkspace(
+            { config, configHash, rootDir: rootDirectory, analysis },
+            signal,
+          );
+          const request =
+            capability === 'graph:check'
+              ? service.requestGovernanceTask(graphRule('svelte'), signal)
+              : service.prepare(
+                  {
+                    ...analysis,
+                    canPublish: false,
+                    config,
+                    purpose: 'complete',
+                  },
+                  signal,
+                );
+          await expect(request).rejects.toMatchObject({
+            issues: expect.arrayContaining([
+              expect.objectContaining({
+                code: LIMINA_CHECK_ISSUE_CODES.graphPrepareFailed,
+                task: 'graph:prepare',
+              }),
+            ]),
+          });
+          service.endCommand(false);
+          expect(service.status().activeHandles).toBe(0);
+        }
+      },
+    );
+
+    it.runIf(workflowMode() === 'active')(
+      'loads Svelte configuration for the requested graph and keeps mixed checks producer-first',
+      async () => {
+        const { fixture } = await createSvelteProducerWorkspace();
+        cleanups.push(() =>
+          rmSync(fixture.root, { force: true, recursive: true }),
+        );
+        const marker = fixture.path('config-loaded');
+        writeFileSync(
+          fixture.path('app/svelte.config.mjs'),
+          `import { writeFileSync } from 'node:fs';
+           writeFileSync(new URL('../config-loaded', import.meta.url), 'loaded');
+           export default {};`,
+        );
+        const rootDirectory = normalizeAbsolutePath(fixture.root);
+        const config = observeConfig(fixture.path('limina.config.json'));
+        const { configHash, qualified } = computeDaemonConfigHash(
+          receiveConfig(config),
+        );
+        expect(qualified).toBe(true);
+        const { service } = startService(rootDirectory);
+        const signal = new AbortController().signal;
+        const prepare = async (
+          subscriptionCapabilities: PrepareRequest['subscriptionCapabilities'],
+          purpose: 'complete' | 'auto',
+        ) => {
+          const analysis = {
+            force: false,
+            profile: true,
+            subscriptionCapabilities,
+          };
+          const wasLoadedBeforeBind = existsSync(marker);
+          await service.bindWorkspace(
+            { config, configHash, rootDir: rootDirectory, analysis },
+            signal,
+          );
+          expect(existsSync(marker)).toBe(wasLoadedBeforeBind);
+          return service.prepare(
+            { ...analysis, canPublish: false, config, purpose },
+            signal,
+          );
+        };
+
+        for (const capability of ['graph:check', 'graph:prepare'] as const) {
+          const graph = await prepare([capability], 'complete');
+          expect(graph.hasSvelteCheckProjects).toBe(true);
+          expect(graph.graph?.purpose).toBe('complete');
+          expect(existsSync(marker)).toBe(true);
+          service.releaseSnapshot(graph.snapshotId);
+        }
+
+        const mixed = ['graph:check', 'checker:build'] as const;
+        const producer = await prepare(mixed, 'auto');
+        expect(producer.graph?.purpose).toBe('producer-build');
+        expect(
+          metricValue(producer.telemetry?.metrics, 'daemon.prepare.reused'),
+        ).toBe(1);
+        const second = await prepare(mixed, 'auto');
+        expect(second.graph?.purpose).toBe('producer-build');
+        expect(
+          metricValue(second.telemetry?.metrics, 'daemon.prepare.reused'),
+        ).toBe(0);
+        service.releaseSnapshot(producer.snapshotId);
+        service.releaseSnapshot(second.snapshotId);
+        expect(service.status().activeHandles).toBe(0);
+      },
+    );
+
+    it.runIf(workflowMode() === 'active').each([
+      { applyPlans: false, plugin: false },
+      { applyPlans: true, plugin: false },
+      { applyPlans: true, plugin: true },
+      { applyPlans: true, plugin: false, missingEnvironment: true },
+    ])(
+      'reuses cached producer and consumer snapshots across Svelte handoffs (materialize $applyPlans, Vue plugin $plugin, missing environment $missingEnvironment)',
+      async ({ applyPlans, plugin, missingEnvironment }) => {
+        const observation = plugin
+          ? createWorkspace({}).file('marker')
+          : undefined;
+        const { fixture } = await createSvelteProducerWorkspace(
+          observation &&
+            `module.exports = () => ({
+              version: 2.2, order: -100,
+              parseSFC() {
+                if (process.pid === ${process.pid})
+                  require('node:fs').writeFileSync(${JSON.stringify(observation)}, 'observed');
+              },
+            });`,
+        );
         cleanups.push(() => {
           rmSync(fixture.root, { force: true, recursive: true });
         });
+        if (missingEnvironment)
+          writeFileSync(
+            fixture.path('svelte.config.mjs'),
+            'export default {};',
+          );
         const payload = observeConfig(fixture.path('limina.config.json'));
         const config = receiveConfig(payload);
         const { service } = startService(normalizeAbsolutePath(fixture.root));
@@ -3900,10 +4095,16 @@ export default {
             },
             requestSignal,
           );
+        const materialize = async (snapshotId: string, client: AbortSignal) => {
+          await expect(
+            service.materializeArtifacts({ snapshotId }, client),
+          ).resolves.toMatchObject({ kind: 'materialized' });
+        };
         const runConsumer = async (
           producer: Awaited<ReturnType<typeof prepare>>,
           requestSignal: AbortSignal = signal,
         ) => {
+          if (applyPlans) await materialize(producer.snapshotId, requestSignal);
           const observer = new AnalysisObserver(
             'prepare-consumer',
             performance.now(),
@@ -3919,6 +4120,8 @@ export default {
             ),
           );
           observer.stop(true);
+          if (applyPlans && !('unavailable' in response))
+            await materialize(response.snapshotId, requestSignal);
           return { metrics: observer.snapshot().metrics, response };
         };
 
@@ -3936,29 +4139,32 @@ export default {
         expect(
           metricValue(firstConsumer.metrics, 'daemon.consumer.reused'),
         ).toBe(0);
-        if (firstConsumerResponse.cachePublication !== undefined) {
+        const publish = async (
+          consumer: Awaited<ReturnType<typeof prepare>>,
+        ) => {
+          if (consumer.cachePublication === undefined) return;
           const published = await publishDetachedAnalysisCache({
             assertCurrent: async () => {
               const [check] = await service.validateInputs({
                 mode: 'graph',
-                snapshotId: firstConsumerResponse.snapshotId,
+                snapshotId: consumer.snapshotId,
               });
               expect(check?.ok).toBe(true);
             },
             namespace: preflight.artifactNamespace,
-            publication: firstConsumerResponse.cachePublication,
+            publication: consumer.cachePublication,
           });
           if (published.published) {
             service.commitPublication({
               publishedIndexBytes: published.publishedIndexBytes!,
-              snapshotId: firstConsumerResponse.snapshotId,
+              snapshotId: consumer.snapshotId,
             });
           }
-        }
+        };
+        await publish(firstConsumerResponse);
         service.releaseSnapshot(firstConsumerResponse.snapshotId);
         firstClient.abort(new Error('Daemon client disconnected.'));
 
-        // Run 2: consumer hits cache after Run 1 disconnected, so producer stays retained.
         const secondClient = new AbortController();
         const secondProducer = await prepare(secondClient.signal);
         const secondConsumer = await runConsumer(
@@ -3966,16 +4172,38 @@ export default {
           secondClient.signal,
         );
         if ('unavailable' in secondConsumer.response) {
-          throw new Error('Expected reused consumer snapshot.');
+          throw new Error('Expected complete consumer snapshot.');
         }
         expect(
           metricValue(secondConsumer.metrics, 'daemon.consumer.reused'),
-        ).toBe(1);
-        expect(secondConsumer.response.cachePublication).toBeUndefined();
+        ).toBe(applyPlans ? 0 : 1);
+        if (applyPlans) {
+          expect(
+            metricValue(
+              secondProducer.telemetry?.metrics,
+              'daemon.prepare.reused',
+            ),
+          ).toBe(0);
+          const secondPlan = secondProducer.graph!.artifactPlan;
+          expect(secondPlan.baseRevision).toBe(
+            firstConsumerResponse.graph!.artifactPlan.desiredRevision,
+          );
+          expect(secondPlan.desiredRevision).not.toBe(
+            firstProducer.graph!.artifactPlan.desiredRevision,
+          );
+          expect(secondConsumer.response.graph!.artifactPlan.baseRevision).toBe(
+            secondPlan.desiredRevision,
+          );
+          expect(secondConsumer.response.cachePublication?.kind).toBe(
+            'unchanged',
+          );
+          await publish(secondConsumer.response);
+        } else expect(secondConsumer.response.cachePublication).toBeUndefined();
         service.releaseSnapshot(secondConsumer.response.snapshotId);
         secondClient.abort(new Error('Daemon client disconnected.'));
 
-        // Run 3: both producer and consumer hit cache even after Run 2 disconnected.
+        if (observation)
+          expect(readFileSync(observation, 'utf8')).toBe('observed');
         const thirdClient = new AbortController();
         const thirdProducer = await prepare(thirdClient.signal);
         expect(
@@ -3983,7 +4211,17 @@ export default {
             thirdProducer.telemetry?.metrics,
             'daemon.prepare.reused',
           ),
-        ).toBe(1);
+        ).toBe(plugin ? 0 : 1);
+        if (missingEnvironment) {
+          await expect(
+            missingCallerEnvironment.run(thirdClient, () =>
+              runConsumer(thirdProducer, thirdClient.signal),
+            ),
+          ).rejects.toThrow(/caller environment/);
+          expect(thirdClient.signal.aborted).toBe(true);
+          expect(service.status().activeHandles).toBe(0);
+          return;
+        }
         const thirdConsumer = await runConsumer(
           thirdProducer,
           thirdClient.signal,
@@ -3996,7 +4234,34 @@ export default {
         ).toBe(1);
         service.releaseSnapshot(thirdConsumer.response.snapshotId);
 
-        // Run 4: mutating an emitted declaration output invalidates consumer cache and fails verification.
+        if (applyPlans) {
+          const scoped = fixture.path('app/.limina/check/tsconfig.check.json');
+          const bytes = readFileSync(scoped);
+          const next = await prepare();
+          writeFileSync(scoped, Buffer.concat([bytes, Buffer.from('\n')]));
+          const repaired = await runConsumer(next);
+          if ('unavailable' in repaired.response)
+            throw new Error('Missing consumer after scoped artifact drift.');
+          expect(metricValue(repaired.metrics, 'daemon.consumer.reused')).toBe(
+            0,
+          );
+          expect(readFileSync(scoped)).toEqual(bytes);
+          service.releaseSnapshot(repaired.response.snapshotId);
+
+          const forged = await prepare();
+          await expect(
+            service.prepareConsumer(
+              {
+                generation: forged.generation,
+                receiptIdentity: 'forged',
+                snapshotId: forged.snapshotId,
+              },
+              signal,
+            ),
+          ).rejects.toThrow(/receipt does not match/);
+        }
+
+        // Mutating an emitted declaration invalidates the consumer receipt.
         const { outputFile } = receipt.declarations[0]!;
         const originalOutput = readFileSync(outputFile);
         const mutated = Buffer.from(originalOutput);

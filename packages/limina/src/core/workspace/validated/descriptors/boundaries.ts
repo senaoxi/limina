@@ -13,11 +13,18 @@ import type { IslandWalkContext } from './types';
 
 async function readPackageManifest(
   packageJsonPath: string,
+  replay: IslandWalkContext['replay'],
 ): Promise<PackageManifest | null> {
   try {
-    return JSON.parse(
-      (await readFile(packageJsonPath, 'utf8')).replace(/^\u{FEFF}/u, ''),
+    const text = await readFile(packageJsonPath, 'utf8');
+    const manifests = replay?.nestedManifests;
+    const previous = manifests?.get(packageJsonPath);
+    if (previous?.text === text) return previous.manifest;
+    const manifest = JSON.parse(
+      text.replace(/^\u{FEFF}/u, ''),
     ) as PackageManifest;
+    manifests?.set(packageJsonPath, { text, manifest });
+    return manifest;
   } catch (error) {
     if (error instanceof SyntaxError) return null;
     throw error;
@@ -114,7 +121,10 @@ async function isProcessNestedPackageScope(options: {
   directory: string;
   packageJsonPath: string;
 }): Promise<boolean> {
-  const manifest = await readPackageManifest(options.packageJsonPath);
+  const manifest = await readPackageManifest(
+    options.packageJsonPath,
+    options.context.replay,
+  );
   return (
     isAddManifestWorkspaceBoundary({ ...options, manifest }) ||
     isProcessOrdinaryPackageScope({ ...options, manifest })

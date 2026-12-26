@@ -13,7 +13,10 @@ import type {
   AnalyzedTsconfigGraph,
   PreparedTsconfigGraph,
 } from '../core/build-graph/types';
-import type { GovernanceCapabilityId } from '../core/facts/subscription';
+import type {
+  GovernanceCapabilityId,
+  SubscriptionPlan,
+} from '../core/facts/subscription';
 import type { ProjectDependencyCollection } from '../core/project-dependencies/contracts';
 import { restoreDependencyEvidence } from '../core/project-dependencies/evidence';
 import type { ValidatedWorkspaceContext } from '../core/workspace/validated-context';
@@ -97,6 +100,7 @@ export interface DaemonSessionContext {
     exportPaths?: readonly string[];
   };
   cachedGraph?: DerivedReferenceGraphData;
+  subscriptionPlan?: SubscriptionPlan;
   readonly capabilitiesForPrepare: (
     command: GovernanceCommand,
   ) => readonly GovernanceCapabilityId[];

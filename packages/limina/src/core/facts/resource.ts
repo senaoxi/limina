@@ -48,6 +48,7 @@ export class ResourceFactCollector {
   #collectImport(
     request: ResourceProjectFactRequest,
     dependency: ResourceProjectImport,
+    esmPaths: Map<string, string>,
   ): readonly ResourceImportFact[] | undefined {
     let facts: ResourceImportFact[] | undefined;
     const { project, typeEvidence } = request;
@@ -86,11 +87,10 @@ export class ResourceFactCollector {
       (facts ??= []).push(
         Object.freeze({
           checkerName,
-          physical: this.#resolver.resolve({
-            importRecord,
-            options: project.options,
-            resolutionMode,
-          }),
+          physical: this.#resolver.resolve(
+            { importRecord, options: project.options, resolutionMode },
+            esmPaths,
+          ),
         }),
       );
     }
@@ -104,6 +104,7 @@ export class ResourceFactCollector {
     >();
     if (request.checkerNames.length === 0) return facts;
     const { dependencies, observations } = request.collection;
+    const esmPaths = new Map<string, string>();
     for (const imports of [dependencies, observations]) {
       for (const dependency of imports) {
         if (
@@ -114,7 +115,7 @@ export class ResourceFactCollector {
         ) {
           continue;
         }
-        const resources = this.#collectImport(request, dependency);
+        const resources = this.#collectImport(request, dependency, esmPaths);
         if (resources !== undefined) facts.set(dependency, resources);
       }
     }

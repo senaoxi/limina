@@ -96,7 +96,7 @@ function traceRoute(
   ];
   return routes.find(([pattern]) => pattern.test(message))?.[1];
 }
-function requiresReceipt(
+export function requiresReceipt(
   compiler: typeof ts,
   resolved: Resolved | undefined,
 ): boolean {

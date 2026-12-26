@@ -38,6 +38,22 @@ export class NativeProgramRequests {
     return this.#entries.values().toArray();
   }
 
+  get(requestId: string): NativeRequestResult | undefined {
+    return this.#entries.get(requestId);
+  }
+
+  hasPath(file: string, position: number): boolean {
+    return this.#entries
+      .values()
+      .some(
+        ({ request }) =>
+          request.channel === 'path-directive' &&
+          request.entry.kind === 'source' &&
+          request.sourceFile?.lexicalPath === file &&
+          request.entry.position === position,
+      );
+  }
+
   record(input: NativeRequestInput): string {
     const id = nativeRequestId(this.context, input);
     const previous = this.#entries.get(id);

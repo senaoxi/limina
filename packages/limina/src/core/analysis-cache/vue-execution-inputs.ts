@@ -86,10 +86,10 @@ export function retainVueExecutionInputs(
 }
 
 export function appendVueExecutionInputs(
-  source: VueProjectSemanticIdentity,
+  source: VueProjectSemanticIdentity | EpochInputs,
   reused: VueProjectSemanticIdentity,
 ): void {
-  const observed = scopes.get(source);
+  const observed = source instanceof EpochInputs ? source : scopes.get(source);
   if (observed === undefined) return;
   const existing = scopes.get(reused);
   if (existing === undefined) scopes.set(reused, observed.forCurrentBatch());

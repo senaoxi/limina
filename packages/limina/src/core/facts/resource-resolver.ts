@@ -21,9 +21,13 @@ export type PhysicalResourceEvidence = Readonly<
   Extract<RuntimeEvidence, { kind: 'file' | 'missing' }>
 >;
 
+function isExplicitImport(mode: string): boolean {
+  return mode === '99' || mode === 'import';
+}
+
 function getOccurrenceMode(request: ResourceRequest): 'import' | 'require' {
   if (['1', 'require'].includes(request.resolutionMode)) return 'require';
-  return ['99', 'import'].includes(request.resolutionMode)
+  return isExplicitImport(request.resolutionMode)
     ? 'import'
     : getSyntaxMode(request.importRecord);
 }
@@ -76,6 +80,40 @@ function getResourceCacheKey(request: ResourceRequest): string {
   ]);
 }
 
+function resolveExactImport(
+  request: ResourceRequest,
+  esmPaths?: Map<string, string>,
+): string | null {
+  const { filePath, specifier } = request.importRecord;
+  const options = {
+    conditions: request.options.customConditions ?? [],
+    filePath,
+    mode: getOccurrenceMode(request),
+    preserveSymlinks: request.options.preserveSymlinks ?? false,
+    specifier,
+  };
+  if (
+    !esmPaths ||
+    !isExplicitImport(request.resolutionMode) ||
+    process.env.NODE_OPTIONS
+  )
+    return resolveResourceWithNode(options);
+  const key = JSON.stringify([
+    path.dirname(filePath),
+    specifier,
+    options.conditions,
+    options.preserveSymlinks,
+    process.execPath,
+    process.execArgv,
+    process.env.NODE_PATH,
+  ]);
+  const cached = esmPaths.get(key);
+  if (cached !== undefined) return cached;
+  const resolved = resolveResourceWithNode(options);
+  if (resolved !== null) esmPaths.set(key, resolved);
+  return resolved;
+}
+
 export class ResourceResolver {
   readonly #nodeCompatibility: ResourceNodeCompatibility;
 
@@ -115,8 +153,13 @@ export class ResourceResolver {
     return resolver;
   }
 
-  #resolvePackage(request: ResourceRequest): PhysicalResourceEvidence {
+  #resolveUncached(
+    request: ResourceRequest,
+    esmPaths?: Map<string, string>,
+  ): PhysicalResourceEvidence {
     const { filePath, specifier } = request.importRecord;
+    if (isLocalSpecifier(specifier))
+      return resolveLocalResource(request.importRecord);
     const result = this.#getResolver(request).sync(
       path.dirname(filePath),
       specifier,
@@ -129,26 +172,12 @@ export class ResourceResolver {
         packageJsonPath: result.packageJsonPath,
       })
     ) {
-      return this.#resolveExactImport(request);
+      return getPhysicalEvidence(
+        resolveExactImport(request, esmPaths),
+        'package-export',
+      );
     }
     return getPhysicalEvidence(result.path, 'oxc');
-  }
-
-  #resolveExactImport(request: ResourceRequest): PhysicalResourceEvidence {
-    const resolved = resolveResourceWithNode({
-      conditions: request.options.customConditions ?? [],
-      filePath: request.importRecord.filePath,
-      mode: getOccurrenceMode(request),
-      preserveSymlinks: request.options.preserveSymlinks ?? false,
-      specifier: request.importRecord.specifier,
-    });
-    return getPhysicalEvidence(resolved, 'package-export');
-  }
-
-  #resolveUncached(request: ResourceRequest): PhysicalResourceEvidence {
-    return isLocalSpecifier(request.importRecord.specifier)
-      ? resolveLocalResource(request.importRecord)
-      : this.#resolvePackage(request);
   }
 
   #observe(
@@ -191,11 +220,14 @@ export class ResourceResolver {
     });
   }
 
-  resolve(request: ResourceRequest): PhysicalResourceEvidence {
+  resolve(
+    request: ResourceRequest,
+    esmPaths?: Map<string, string>,
+  ): PhysicalResourceEvidence {
     const key = getResourceCacheKey(request);
     const cached = this.#results.get(key);
     if (cached !== undefined) return cached;
-    const result = Object.freeze(this.#resolveUncached(request));
+    const result = Object.freeze(this.#resolveUncached(request, esmPaths));
     if (workflowMode() === 'active') this.#observe(request, key, result);
     this.#results.set(key, result);
     return result;

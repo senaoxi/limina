@@ -131,6 +131,13 @@ export function buildLineStarts(sourceText: string): number[] {
   return starts;
 }
 
+export function createLineStartsGetter(
+  sourceText: string,
+): () => readonly number[] {
+  let starts: number[] | undefined;
+  return () => (starts ??= buildLineStarts(sourceText));
+}
+
 export function getLine(lineStarts: readonly number[], pos: number): number {
   let low = 0;
   let high = lineStarts.length - 1;
