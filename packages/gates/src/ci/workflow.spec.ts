@@ -72,6 +72,12 @@ it('routes every planned execution to a real Job/Step and preserves independent 
   const validation = value.jobs.validation!;
   assert.ok(validation.name.includes('matrix.shard'));
   assert.equal(validation.env?.CI_SHARD, '${{ matrix.shard }}');
+  const units = value.jobs['limina-unit']!;
+  assert.ok(units.if?.includes("needs.plan.outputs.migrate_unit == 'true'"));
+  assert.deepEqual(
+    units.steps.find((step) => step.id === 'migrate_unit'),
+    validation.steps.find((step) => step.id === 'migrate_unit'),
+  );
   for (const key of [
     'core_checker',
     'package_validation',

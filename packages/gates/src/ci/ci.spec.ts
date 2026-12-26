@@ -313,6 +313,21 @@ it('requires separate validation receipts for checks and integration on the same
   assert.equal(result.domains.integration.status, 'failure');
   assert.equal(result.domains.core.status, 'success');
 });
+it('requires Intel migration evidence even when the colocated Limina shard passed', () => {
+  const view = successfulView();
+  const intel = view.receipts.find(
+    (receipt) =>
+      receipt.job === 'limina-unit' &&
+      receipt.tuple === 'darwin-22.22.3' &&
+      receipt.shard === '3-3',
+  )!;
+  assert.equal(intel.steps.migrate_unit?.outcome, 'success');
+  delete intel.steps.migrate_unit;
+  const result = audit(view.plan, view, 1);
+  assert.equal(result.state, 'failure');
+  assert.equal(result.domains.migrate_unit.status, 'failure');
+  assert.equal(result.domains.limina_unit.status, 'success');
+});
 it('rejects a missing tuple, shard, step, receipt and masked continue-on-error independently', () => {
   const mutations = [
     (view: RunView) => {
@@ -532,7 +547,12 @@ it('seals complete physical coverage and rejects plan inventory tampering', () =
   ];
   const integration = ['limina_integration', 'migrate_integration'];
   for (const tuple of ['win32-22.22.3', 'darwin-22.22.3']) {
-    assert.deepEqual(selected(value, 'validation', tuple, 'checks'), checks);
+    assert.deepEqual(
+      selected(value, 'validation', tuple, 'checks'),
+      tuple === 'darwin-22.22.3'
+        ? ['core_checker', 'package_validation', 'tooling']
+        : checks,
+    );
     assert.deepEqual(
       selected(value, 'validation', tuple, 'integration'),
       integration,
@@ -542,6 +562,10 @@ it('seals complete physical coverage and rejects plan inventory tampering', () =
   assert.deepEqual(selected(value, 'validation', 'linux-22.22.3', 'all'), [
     ...checks,
     ...integration,
+  ]);
+  assert.deepEqual(selected(value, 'limina-unit', 'darwin-22.22.3', '3-3'), [
+    'limina_unit',
+    'migrate_unit',
   ]);
   assert.equal(tuples(value.rollingNode).length, 8);
   const units = Map.groupBy(unitMatrix(value.rollingNode), (row) => row.key);
@@ -1349,6 +1373,25 @@ it('freezes a docs-only plan but normalizes Action failures and unknown paths to
         })),
       );
     }
+    prepared.mustRun = ['migrate_unit'];
+    const migration = invoke('enabled');
+    assert.equal(migration.domains.limina_unit.mode, 'unaffected');
+    assert.deepEqual(
+      selected(migration, 'limina-unit', 'darwin-22.22.3', '3-3'),
+      ['migrate_unit'],
+    );
+    const migrationJobs = matrices(migration);
+    const intel = validationTuples(value.rollingNode).find(
+      (tuple) => tuple.platform === 'darwin',
+    )!;
+    assert.deepEqual(JSON.parse(migrationJobs.unit_matrix!).include, [
+      { ...intel, shard: '3-3' },
+    ]);
+    assert.ok(
+      JSON.parse(migrationJobs.validation_matrix!).include.every(
+        (row: Tuple) => row.platform !== 'darwin',
+      ),
+    );
     prepared.mustRun = ['smoke'];
     const smoke = matrices(invoke('enabled'));
     assert.equal(smoke.mac_arm, 'true');

@@ -200,7 +200,12 @@ export function requirements(rollingNode: string): Record<Domain, Execution[]> {
     limina_unit: unitMatrix(rollingNode).map((tuple) =>
       execution('limina-unit', tuple.key, 'limina_unit', tuple.shard),
     ),
-    migrate_unit: validation('migrate_unit'),
+    // Use an existing Intel runner instead of queueing a sixth Mac for migration.
+    migrate_unit: validation('migrate_unit').map((item) =>
+      item.tuple === 'darwin-' + fixedNode
+        ? execution('limina-unit', item.tuple, item.step, '3-3')
+        : item,
+    ),
     tooling: validation('tooling'),
     integration: [
       ...validation('limina_integration', 'integration'),
@@ -369,6 +374,10 @@ export function matrices(plan: Plan): Record<string, string> {
   const enabledValidation = validation.filter(
     ({ key, shard }) => selected(plan, 'validation', key, shard).length > 0,
   );
+  const units = unitMatrix(plan.rollingNode);
+  const enabledUnits = units.filter(
+    ({ key, shard }) => selected(plan, 'limina-unit', key, shard).length > 0,
+  );
   // Only the Arm smoke test consumes the Arm build. Waiting for that pool
   // before dispatching x64 tests can leave ready Intel runners idle.
   const builds = plan.nativeTuples.filter(isX64);
@@ -386,7 +395,7 @@ export function matrices(plan: Plan): Record<string, string> {
     native: String(builds.length > 0),
     mac_arm_matrix: encode(arm),
     mac_arm: String(plan.nativeTuples.some((tuple) => !isX64(tuple))),
-    unit_matrix: encode(unitMatrix(plan.rollingNode)),
+    unit_matrix: encode(withFallback(enabledUnits, units)),
     validation_matrix: encode(withFallback(enabledValidation, validation)),
     smoke_matrix: encode(smokeTuples(plan.rollingNode).filter(isX64)),
     windows_matrix: encode(

@@ -4,37 +4,43 @@ import { defineConfig, type ViteUserConfig } from 'vitest/config';
 import { BaseSequencer, type TestSpecification } from 'vitest/node';
 
 // Median share of Node 22 JUnit suite time across Linux, Windows and Intel
-// macOS, scaled to a 1,500-second reference run. New files still participate
-// through the size estimate, and every runner computes the same partition.
+// macOS at dc81a72b, scaled to 1,500 seconds. Keep weights of 8 or more.
+// Smaller and new files use the same size estimate on every runner.
 export const DEFAULT_SHARD_WEIGHTS: Readonly<Record<string, number>> = {
-  'src/__tests__/analysis-cache-lifecycle.spec.ts': 26,
-  'src/__tests__/astro-semantic-toolchain.spec.ts': 23,
+  'src/__tests__/analysis-cache-lifecycle.spec.ts': 19,
+  'src/__tests__/architecture-boundaries.spec.ts': 9,
+  'src/__tests__/astro-semantic-toolchain.spec.ts': 25,
   'src/__tests__/cli.spec.ts': 56,
-  'src/__tests__/config-module-cache.spec.ts': 63,
-  'src/__tests__/daemon-governance-workflow.spec.ts': 21,
-  'src/__tests__/daemon-prewarm.spec.ts': 32,
-  'src/__tests__/execution-admission.spec.ts': 24,
-  'src/__tests__/external-library-checker-qualification.spec.ts': 35,
-  'src/__tests__/framework-analysis-cache.spec.ts': 12,
-  'src/__tests__/full-analysis-cache-declarations.spec.ts': 63,
-  'src/__tests__/full-analysis-cache-graph.spec.ts': 38,
+  'src/__tests__/config-module-cache.spec.ts': 56,
+  'src/__tests__/daemon-governance-workflow.spec.ts': 47,
+  'src/__tests__/daemon-prewarm.spec.ts': 51,
+  'src/__tests__/execution-admission.spec.ts': 23,
+  'src/__tests__/external-library-checker-qualification.spec.ts': 34,
+  'src/__tests__/framework-analysis-cache.spec.ts': 10,
+  'src/__tests__/full-analysis-cache-declarations.spec.ts': 61,
+  'src/__tests__/full-analysis-cache-graph.spec.ts': 32,
   'src/__tests__/full-analysis-cache-publication.spec.ts': 69,
-  'src/__tests__/full-analysis-cache.spec.ts': 20,
-  'src/__tests__/generated-graph-declarations.spec.ts': 105,
-  'src/__tests__/generated-graph-frameworks.spec.ts': 93,
-  'src/__tests__/generated-graph-scenarios.spec.ts': 22,
-  'src/__tests__/generated-graph.spec.ts': 27,
-  'src/__tests__/graph.spec.ts': 20,
-  'src/__tests__/implementation-reference-mapping.spec.ts': 28,
-  'src/__tests__/library-projection.spec.ts': 38,
-  'src/__tests__/producer-handoff-reuse.spec.ts': 64,
-  'src/__tests__/proof.spec.ts': 16,
-  'src/__tests__/resident-project-scheduling.spec.ts': 27,
-  'src/__tests__/source.spec.ts': 54,
-  'src/__tests__/typecheck.spec.ts': 51,
-  'src/__tests__/vue-analysis-cache-invalidation.spec.ts': 88,
-  'src/__tests__/vue-analysis-cache.spec.ts': 112,
-  'src/__tests__/workspace-export-resolution.spec.ts': 12,
+  'src/__tests__/full-analysis-cache.spec.ts': 21,
+  'src/__tests__/generated-graph-declarations.spec.ts': 86,
+  'src/__tests__/generated-graph-frameworks.spec.ts': 80,
+  'src/__tests__/generated-graph-scenarios.spec.ts': 20,
+  'src/__tests__/generated-graph.spec.ts': 29,
+  'src/__tests__/graph.spec.ts': 14,
+  'src/__tests__/implementation-reference-mapping.spec.ts': 22,
+  'src/__tests__/knip-cache-dependencies.spec.ts': 10,
+  'src/__tests__/knip-root-config.spec.ts': 10,
+  'src/__tests__/library-projection.spec.ts': 34,
+  'src/__tests__/native-provider-evidence.spec.ts': 10,
+  'src/__tests__/native-reference-repair.spec.ts': 9,
+  'src/__tests__/package.spec.ts': 9,
+  'src/__tests__/pipeline.spec.ts': 8,
+  'src/__tests__/producer-handoff-reuse.spec.ts': 75,
+  'src/__tests__/resident-project-scheduling.spec.ts': 73,
+  'src/__tests__/source.spec.ts': 52,
+  'src/__tests__/typecheck.spec.ts': 45,
+  'src/__tests__/vue-analysis-cache-invalidation.spec.ts': 89,
+  'src/__tests__/vue-analysis-cache.spec.ts': 108,
+  'src/__tests__/workspace-export-resolution.spec.ts': 13,
 };
 
 function compareCodeUnits(left: string, right: string): number {
@@ -85,6 +91,7 @@ export function partitionShardedSpecs<T>(options: {
   readonly getWeight: (spec: T, key: string) => number;
   readonly shardCount: number;
   readonly shardIndex: number;
+  readonly lastShardWeight?: number;
   readonly specs: readonly T[];
 }): T[] {
   const { shardCount, shardIndex, specs } = options;
@@ -92,6 +99,7 @@ export function partitionShardedSpecs<T>(options: {
 
   const buckets: T[][] = Array.from({ length: shardCount }, () => []);
   const totals: number[] = Array.from({ length: shardCount }, () => 0);
+  totals[shardCount - 1] = options.lastShardWeight ?? 0;
 
   const ordered = specs
     .map((spec) => {
@@ -130,6 +138,14 @@ class WeightedShardSequencer extends BaseSequencer {
       getWeight: (spec, key) => estimateSpecWeight(key, spec.moduleId),
       shardCount: shard.count,
       shardIndex: shard.index,
+      // All three runners must reserve the same capacity for migration on 3/3.
+      // Its observed three minutes correspond to about 145 suite weight units.
+      lastShardWeight:
+        shard.count === 3 &&
+        process.env.CI_JOB === 'limina-unit' &&
+        process.env.CI_TUPLE?.startsWith('darwin-')
+          ? 145
+          : 0,
       specs: files,
     });
   }
@@ -152,7 +168,10 @@ const config: ViteUserConfig = defineConfig({
     hookTimeout: 0,
     globals: true,
     include: ['src/**/__tests__/**/*.spec.ts'],
-    globalSetup: ['src/__tests__/helpers/unit-compile-cache.ts'],
+    globalSetup: [
+      'src/__tests__/helpers/unit-compile-cache.ts',
+      'src/__tests__/helpers/unit-fork-diagnostics.ts',
+    ],
     setupFiles: ['src/__tests__/helpers/checker-host-cleanup.ts'],
     sequence: {
       sequencer: WeightedShardSequencer,

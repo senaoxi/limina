@@ -422,7 +422,7 @@ jobs:
     needs:
       - plan
       - native-build
-    if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.limina_unit == 'true' || needs.plan.outputs.mode == '') }}
+    if: ${{ !cancelled() && needs.plan.outputs.mode != 'obsolete' && (needs.plan.outputs.limina_unit == 'true' || needs.plan.outputs.migrate_unit == 'true' || needs.plan.outputs.mode == '') }}
     env:
       CI_JOB: limina-unit
       CI_TUPLE: ${{ matrix.key }}
@@ -473,6 +473,15 @@ jobs:
         env:
           VITEST_MAX_WORKERS: "2"
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' && steps.admit.outcome == 'success' && steps.restore.outcome == 'success' && steps.admit.outputs.run_limina_unit == 'true' }}
+      - &migrate-unit
+        name: ci/migrate_unit
+        id: migrate_unit
+        run: pnpm --filter limina-migrate run test:unit --silent=passed-only --reporter=default --reporter=junit --outputFile=../../.smoke/test-results/migrate-unit.xml
+        shell: bash
+        env:
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/limina-migrate-compile-cache
+          VITEST_MAX_WORKERS: "2"
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' && steps.admit.outcome == 'success' && steps.restore.outcome == 'success' && steps.admit.outputs.run_migrate_unit == 'true' }}
       - name: ci/collect_receipt
         id: collect_receipt
         run: node packages/gates/src/ci/cli.ts receipt
@@ -564,23 +573,20 @@ jobs:
         run: pnpm run lint:packages
         shell: bash
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' && steps.admit.outcome == 'success' && steps.restore.outcome == 'success' && steps.admit.outputs.run_package_validation == 'true' }}
-      - name: ci/migrate_unit
-        id: migrate_unit
-        run: pnpm --filter limina-migrate run test:unit --silent=passed-only --reporter=default --reporter=junit --outputFile=../../.smoke/test-results/migrate-unit.xml
-        shell: bash
-        env:
-          NODE_COMPILE_CACHE: ${{ runner.temp }}/limina-migrate-compile-cache
-          VITEST_MAX_WORKERS: "2"
-        if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' && steps.admit.outcome == 'success' && steps.restore.outcome == 'success' && steps.admit.outputs.run_migrate_unit == 'true' }}
+      - *migrate-unit
       - name: ci/tooling
         id: tooling
         run: pnpm run test:tooling
         shell: bash
+        env:
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/limina-tooling-compile-cache
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' && steps.admit.outcome == 'success' && steps.restore.outcome == 'success' && steps.admit.outputs.run_tooling == 'true' }}
       - name: ci/limina_integration
         id: limina_integration
         run: pnpm --filter limina run test:integration --maxWorkers=3 --reporter=default --reporter=junit --outputFile=../../.smoke/test-results/limina-integration.xml
         shell: bash
+        env:
+          NODE_COMPILE_CACHE: ${{ runner.temp }}/limina-integration-compile-cache
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' && steps.admit.outcome == 'success' && steps.restore.outcome == 'success' && steps.admit.outputs.run_limina_integration == 'true' }}
       - name: ci/migrate_integration
         id: migrate_integration
