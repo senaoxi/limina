@@ -516,7 +516,7 @@ jobs:
         run: pnpm --filter limina run test:unit --shard="${CI_SHARD/-//}" --reporter=default --reporter=junit --outputFile=../../.smoke/test-results/limina-unit.xml
         shell: bash
         env:
-          VITEST_MAX_WORKERS: ${{ matrix.os == 'macos-15-intel' && '3' || '2' }}
+          VITEST_MAX_WORKERS: ${{ matrix.os == 'macos-15-intel' && '4' || '2' }}
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' && steps.admit.outcome == 'success' && steps.restore.outcome == 'success' && steps.admit.outputs.run_limina_unit == 'true' }}
       - &migrate-unit
         name: ci/migrate_unit
@@ -782,7 +782,7 @@ jobs:
           if-no-files-found: ignore
     strategy:
       fail-fast: false
-      max-parallel: ${{ needs.plan.outputs.mode == 'full' && 2 || 4 }}
+      max-parallel: ${{ needs.plan.outputs.mode == 'full' && 1 || 4 }}
       matrix: ${{ fromJSON(needs.plan.outputs.smoke_matrix || '{"include":[{"key":"linux-22.22.3","platform":"linux","node":"22.22.3","os":"ubuntu-latest"},{"key":"linux-24.15.0","platform":"linux","node":"24.15.0","os":"ubuntu-latest"},{"key":"linux-26.0.0","platform":"linux","node":"26.0.0","os":"ubuntu-latest"},{"key":"win32-24.15.0","platform":"win32","node":"24.15.0","os":"windows-latest"}]}') }}
   windows-behavior:
     name: ${{ format('CI windows-behavior / {0} / {1}', matrix.key, 'all') }}

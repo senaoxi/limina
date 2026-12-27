@@ -70,7 +70,7 @@ it('routes every planned execution to a real Job/Step and preserves independent 
   )!;
   assert.equal(
     unit.env?.VITEST_MAX_WORKERS,
-    "${{ matrix.os == 'macos-15-intel' && '3' || '2' }}",
+    "${{ matrix.os == 'macos-15-intel' && '4' || '2' }}",
   );
   assert.equal(
     value.jobs['limina-unit']!.steps.find((step) => step.id === 'migrate_unit')
@@ -253,7 +253,7 @@ it('never removes CI from the trigger, keeps Status stable and fails matrix expa
   assert.equal(output.mac_intel_validation, 'true');
   for (const [name, limit, width] of [
     ['limina-unit', 6, 12],
-    ['platform-smoke', 2, 4],
+    ['platform-smoke', 1, 4],
     ['windows-behavior', 1, 2],
   ] as const) {
     assert.equal(
