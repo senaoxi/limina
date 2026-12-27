@@ -208,7 +208,8 @@ export function fileStamp(stat: BigIntStats): string {
 
 export function statStamp(filePath: string, previous?: string): string {
   try {
-    const stat = lstatSync(filePath, { bigint: true });
+    const stat = lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+    if (stat === undefined) return 'missing';
     if (stat.isDirectory()) {
       const prefix = `d:${stat.dev}:${stat.ino}|${stat.mtimeNs}:${stat.ctimeNs}|`;
       return previous?.startsWith(prefix)
