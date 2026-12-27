@@ -2895,16 +2895,17 @@ registerHooks({
           };
         }
 
+        const output = stripAnsi(result.output);
         expect(result.code).toBe(1);
-        expect(result.output).toContain('Limina graph check summary');
-        expect(result.output).toContain('Open issues: 1');
-        expect(result.output).not.toMatch(/Executed tasks:|Passed tasks:/u);
-        expect(result.output).toContain('✕ graph:check');
-        expect(result.output).not.toContain('check/last-run.json');
-        expect(result.output).toContain('--invocation');
-        expect(result.output).toContain('details:');
+        expect(output).toContain('Limina graph check summary');
+        expect(output).toContain('Open issues: 1');
+        expect(output).not.toMatch(/Executed tasks:|Passed tasks:/u);
+        expect(output).toContain('✕ graph:check');
+        expect(output).not.toContain('check/last-run.json');
+        expect(output).toContain('--invocation');
+        expect(output).toContain('details:');
         // With no installed package, the checker has no target to reference.
-        expect(result.output).toContain('Unresolved workspace import');
+        expect(output).toContain('Unresolved workspace import');
       },
     );
   });

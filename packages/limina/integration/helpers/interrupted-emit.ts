@@ -47,7 +47,23 @@ export async function withInterruptedEmit(
   await writeFile(fixture.path('repo/pause-on-emit.cjs'), pauseOnEmit);
   await appendFile(
     fixture.configPath,
-    `\nif (process.env.TEST_PAUSE_EMIT) {
+    `\nimport childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
+
+if (process.env.TEST_PAUSE_EMIT) {
+  // Windows normally kills non-detached children with the CLI. Keep only
+  // the paused compiler alive so this fixture exercises orphan recovery.
+  if (process.platform === 'win32') {
+    const spawn = childProcess.spawn;
+    childProcess.spawn = (command, args, options) => {
+      if (command === process.execPath &&
+          options?.env?.NODE_OPTIONS === '--require=./pause-on-emit.cjs') {
+        return spawn(command, args, { ...options, detached: true });
+      }
+      return spawn(command, args, options);
+    };
+    syncBuiltinESMExports();
+  }
   process.env.TEST_CLI_PID = String(process.pid);
   process.env.NODE_OPTIONS = '--require=./pause-on-emit.cjs';
 }\n`,

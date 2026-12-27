@@ -26,10 +26,6 @@ function hasCode(error: unknown, code: string): boolean {
   return error instanceof Error && 'code' in error && error.code === code;
 }
 
-export async function isHolderExists(holderPath: string): Promise<boolean> {
-  return (await readPresentOwner(holderPath)) !== null;
-}
-
 interface HolderRecord {
   fileName: string;
   owner: CrossProcessLeaseOwner;
@@ -152,14 +148,34 @@ function isDefiniteHolderCollision(error: unknown): boolean {
   return hasCode(error, 'EEXIST') || hasCode(error, 'ENOTEMPTY');
 }
 
-async function isHolderCollision(
-  error: unknown,
+async function isHolderSlotPresent(holderPath: string): Promise<boolean> {
+  try {
+    // An empty directory can still block rename during release on Windows.
+    await readOwner(holderPath);
+    return true;
+  } catch (error) {
+    if (hasCode(error, 'ENOENT')) return false;
+    throw error;
+  }
+}
+
+async function isPublishCandidate(
+  candidatePath: string,
   holderPath: string,
 ): Promise<boolean> {
-  return (
-    isDefiniteHolderCollision(error) ||
-    (isRetryableHolderPublicationError(error) && isHolderExists(holderPath))
-  );
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(candidatePath, holderPath);
+      return true;
+    } catch (error) {
+      if (isDefiniteHolderCollision(error)) return false;
+      if (!isRetryableHolderPublicationError(error)) throw error;
+      if (await isHolderSlotPresent(holderPath)) return false;
+      // A Windows contender can release before inspection. Probe once with
+      // the same intact candidate so a persistent permission error escapes.
+      if (attempt > 0) throw error;
+    }
+  }
 }
 
 export async function isPublishHolder(options: {
@@ -172,18 +188,17 @@ export async function isPublishHolder(options: {
     `.candidate-${options.owner.token}`,
   );
   await mkdir(candidatePath, { recursive: false });
+  let isPublished = false;
   try {
     await writeFile(
       path.join(candidatePath, ownerFileName(options.owner)),
       `${JSON.stringify(options.owner, null, 2)}\n`,
       { flag: 'wx' },
     );
-    await rename(candidatePath, options.holderPath);
-    return true;
-  } catch (error) {
-    await rm(candidatePath, { force: true, recursive: true });
-    if (await isHolderCollision(error, options.holderPath)) return false;
-    throw error;
+    isPublished = await isPublishCandidate(candidatePath, options.holderPath);
+    return isPublished;
+  } finally {
+    if (!isPublished) await rm(candidatePath, { force: true, recursive: true });
   }
 }
 
