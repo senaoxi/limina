@@ -3,6 +3,10 @@ import {
   acquireCrossProcessWriteLease,
   CrossProcessLeaseTimeoutError,
 } from '#utils/mutation/cross-process-lease';
+import {
+  InvalidRuntimeDirectory,
+  privateRuntimeDirectory,
+} from '#utils/runtime-directory';
 import { createHash, randomBytes } from 'node:crypto';
 import {
   closeSync,
@@ -10,7 +14,6 @@ import {
   fstatSync,
   linkSync,
   lstatSync,
-  mkdirSync,
   openSync,
   readSync,
   realpathSync,
@@ -19,7 +22,6 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
-import { homedir } from 'node:os';
 import path from 'node:path';
 import { resolveInternalProcessEntry } from '../execution/internal-process-entry';
 import { type ExitReason, type IncompatibleTrigger, recordExit } from './exit';
@@ -241,21 +243,12 @@ export interface Endpoint {
 }
 export function endpoint(workspace: string, shouldCreate = true): Endpoint {
   const root = realpathSync(workspace);
-  const uid =
-    typeof process.getuid === 'function' ? process.getuid() : undefined;
-  const directory = isWindows
-    ? path.join(homedir(), '.limina-runtime')
-    : `/tmp/limina-${String(uid)}`;
+  let directory: string;
   try {
-    if (shouldCreate) mkdirSync(directory, { recursive: true, mode: 0o700 });
-    const stat = lstatSync(directory, { throwIfNoEntry: false });
-    if (
-      stat &&
-      (!stat.isDirectory() ||
-        (!isWindows && (stat.uid !== uid || (stat.mode & 0o077) !== 0)))
-    )
-      throw new EndpointFailure('read-owner', 'private-directory');
+    directory = privateRuntimeDirectory(shouldCreate);
   } catch (error) {
+    if (error instanceof InvalidRuntimeDirectory)
+      throw new EndpointFailure('read-owner', 'private-directory');
     throw endpointFailure('read-owner', error);
   }
   const key = digest([root, protocol]).slice(0, 24);

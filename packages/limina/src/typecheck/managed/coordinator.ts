@@ -3,6 +3,7 @@ import {
   preflightMutationBoundary,
   recheckMutationBoundary,
 } from '#utils/mutation-boundary';
+import type { ManagedCheckerWriterScope } from '#utils/mutation/checker-writers';
 import { toRelativePath } from '#utils/path';
 import type { TypecheckTarget } from '../targets';
 import { invalidateStaleBuildInfo } from './build-info';
@@ -89,6 +90,7 @@ export class ManagedCheckerMutationCoordinator {
   >();
 
   readonly #options: ManagedMutationCoordinatorOptions;
+  readonly #refreshBuildInfo = new Set<string>();
 
   private constructor(
     options: ManagedMutationCoordinatorOptions,
@@ -135,6 +137,19 @@ export class ManagedCheckerMutationCoordinator {
     return this.#initialProofs.get(target.id)?.projectedOutputPaths ?? [];
   }
 
+  writerScopes(target: TypecheckTarget): readonly ManagedCheckerWriterScope[] {
+    const proof = this.#initialProofs.get(target.id);
+    if (!proof)
+      throw new ManagedCheckerEmitBoundaryError(
+        `No managed checker mutation proof for ${target.configPath}.`,
+      );
+    return proof.buildStateProofs.map((leaf) => leaf.writerScope);
+  }
+
+  requireBuildInfoRefresh(scopes: readonly ManagedCheckerWriterScope[]): void {
+    for (const scope of scopes) this.#refreshBuildInfo.add(scope.producer);
+  }
+
   async beforeLayerRun(
     targets: readonly TypecheckTarget[],
     authorize?: () => Promise<void>,
@@ -155,13 +170,19 @@ export class ManagedCheckerMutationCoordinator {
       layerProofs.length === 1 ? this.#initialBoundaryFingerprint : undefined,
     );
     await authorize?.();
-    const buildInfo = await invalidateStaleBuildInfo(layerProofs);
+    const buildInfo = await invalidateStaleBuildInfo(
+      layerProofs,
+      this.#refreshBuildInfo,
+    );
     await this.#captureLayerSnapshots(
       layerProofs,
       buildInfo === 'unchanged' && layerProofs.length === 1
         ? layerSnapshot.fingerprint
         : undefined,
     );
+    for (const proof of layerProofs)
+      for (const leaf of proof.buildStateProofs)
+        this.#refreshBuildInfo.delete(leaf.writerScope.producer);
   }
 
   async beforeTargetRun(target: TypecheckTarget): Promise<void> {

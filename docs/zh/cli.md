@@ -354,6 +354,8 @@ pnpm exec limina build packages/app/tsconfig.raw.json --raw --preset vue-tsc
 
 托管的 `build --watch` 和 `checker build --watch` 将普通编辑交给检查器增量处理。Limina 还会监听工作区内的项目成员、源码配置和导入关系变化。生成配置中的文件列表或项目引用发生变化时，Limina 会用更新后的配置重启检查器。例如，新增文件只要匹配 `include`，即使还没有文件导入它，也能报出类型错误。工作区产物目录中已导入的声明文件内容变化时，即使文件列表和项目引用不变，Limina 也会重启检查器。重复写入相同内容不会触发重启。看到 `Managed watch paused` 时，请修复提示中的输入并保存，Limina 会再次尝试。修改 `limina.config.*` 或已安装的依赖后，请重新运行命令。
 
+同一台机器上，同一用户的托管构建会协调对共享输出目录和构建信息文件的写入。后启动的构建可能会等待前一次构建。如果 Limina 提示 `A Checker writer is still using` 并列出路径，请停止之前的监听，或等编译器退出后重试原命令。即使前一个 CLI 被强制终止，或设置了 `LIMINA_CHECKER_HOST=off`，这项保护仍然生效。首次重试时，即使所有产物都存在，受影响的项目也可能重新构建。`--raw` 和独立启动的编译器需要自行协调。
+
 托管构建在非 `watch` 模式成功后，还会补充 TypeScript 输出：把输出 `rootDir` 内的本地声明输入（`.d.ts`、`.d.cts`、`.d.mts`）按相对路径复制到 `outDir`。位于 `rootDir` 外或依赖包中的声明不会被复制；需要时把声明移入 `rootDir`、扩大 `liminaOptions.outputs.rootDir`，或添加显式复制步骤。
 
 `--raw` 用于直接运行 `tsc`、`tsgo` 或 `vue-tsc` 构建用户维护的 `tsconfig`。原始模式必须传 `--preset`，不会准备生成图，不读取 `liminaOptions.outputs`，不使用 Limina 推断引用，并拒绝 `.limina` 下的生成配置。

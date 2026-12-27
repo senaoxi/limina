@@ -5,7 +5,6 @@ import {
   preflightMutationBoundary,
   recheckMutationBoundary,
 } from '#utils/mutation-boundary';
-import { normalizeAbsolutePath } from '#utils/path';
 import { existsSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import {
@@ -17,64 +16,50 @@ function hasMissingOutput(outputPaths: readonly string[]): boolean {
   return outputPaths.some((outputPath) => !existsSync(outputPath));
 }
 
-function findBuildInfoBoundaryTarget(options: {
-  buildInfoPath: string;
-  proof: ProvenManagedCheckerMutationContext;
-}): MutationBoundaryTarget {
-  const boundaryTarget = options.proof.mutationTargets.find((target) => {
+export function findBuildInfoBoundaryTarget(
+  buildInfoPath: string,
+  targets: readonly MutationBoundaryTarget[],
+): MutationBoundaryTarget {
+  const boundaryTarget = targets.findLast((target) => {
     return (
       target.kind === 'file' &&
-      normalizeAbsolutePath(target.path) === options.buildInfoPath
+      target.authority.scope === 'file' &&
+      target.path === buildInfoPath
     );
   });
   if (boundaryTarget !== undefined) return boundaryTarget;
   throw new ManagedCheckerEmitBoundaryError(
-    `Managed checker build info has no authenticated mutation target: ${options.buildInfoPath}.`,
+    `Managed checker build info has no authenticated mutation target: ${buildInfoPath}.`,
   );
-}
-
-function isStaleBuildInfo(options: {
-  buildInfoPath: string;
-  outputPaths: readonly string[];
-}): boolean {
-  return (
-    existsSync(options.buildInfoPath) && hasMissingOutput(options.outputPaths)
-  );
-}
-
-function getStaleBuildInfoPath(
-  buildState: ProvenManagedCheckerMutationContext['buildStateProofs'][number],
-): string | undefined {
-  const buildInfoPath = buildState.tsBuildInfoPath;
-  if (buildInfoPath === undefined) return undefined;
-  return isStaleBuildInfo({
-    buildInfoPath,
-    outputPaths: buildState.outputPaths,
-  })
-    ? buildInfoPath
-    : undefined;
 }
 
 function addStaleBuildInfoTargets(
   proof: ProvenManagedCheckerMutationContext,
   targetsByPath: Map<string, MutationBoundaryTarget>,
+  refreshProducers: ReadonlySet<string>,
 ): void {
   for (const buildState of proof.buildStateProofs) {
-    const buildInfoPath = getStaleBuildInfoPath(buildState);
-    if (buildInfoPath === undefined) continue;
+    const buildInfoPath = buildState.tsBuildInfoPath;
+    if (buildInfoPath === undefined || !existsSync(buildInfoPath)) continue;
+    if (
+      !refreshProducers.has(buildState.writerScope.producer) &&
+      !hasMissingOutput(buildState.outputPaths)
+    )
+      continue;
     targetsByPath.set(
       buildInfoPath,
-      findBuildInfoBoundaryTarget({ buildInfoPath, proof }),
+      findBuildInfoBoundaryTarget(buildInfoPath, proof.mutationTargets),
     );
   }
 }
 
 function collectStaleBuildInfoTargets(
   proofs: readonly ProvenManagedCheckerMutationContext[],
+  refreshProducers: ReadonlySet<string>,
 ): MutationBoundaryTarget[] {
   const targetsByPath = new Map<string, MutationBoundaryTarget>();
   for (const proof of proofs) {
-    addStaleBuildInfoTargets(proof, targetsByPath);
+    addStaleBuildInfoTargets(proof, targetsByPath, refreshProducers);
   }
   return targetsByPath
     .values()
@@ -125,8 +110,9 @@ async function removeStaleTargets(
 
 export async function invalidateStaleBuildInfo(
   proofs: readonly ProvenManagedCheckerMutationContext[],
+  refreshProducers: ReadonlySet<string>,
 ): Promise<'unchanged' | 'invalidated'> {
-  const staleTargets = collectStaleBuildInfoTargets(proofs);
+  const staleTargets = collectStaleBuildInfoTargets(proofs, refreshProducers);
   if (staleTargets.length === 0) return 'unchanged';
   await preflightMutationBoundary(staleTargets);
   await removeStaleTargets(

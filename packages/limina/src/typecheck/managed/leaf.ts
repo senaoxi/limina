@@ -10,6 +10,7 @@ import {
 import { createParsedCheckerProjectConfig } from '../../checker/project-base';
 import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-context';
 import type { LiminaArtifactNamespace } from '../../domain/artifacts/namespace';
+import { findBuildInfoBoundaryTarget } from './build-info';
 import { parseConfigWithDependencyProof } from './config';
 import { hashValue } from './identity';
 import {
@@ -151,15 +152,30 @@ function createEffectiveOptionsFingerprint(
 
 function createBuildStateProof(options: {
   classification: ManagedLeafClassification;
+  mutationTargets: MutationBoundaryTarget[];
   outputPaths: string[];
+  outputRoot: string;
   tsBuildInfoFile: string | undefined;
 }): ManagedLeafMutationProof['buildStateProof'] {
-  if (options.tsBuildInfoFile === undefined) {
-    return { outputPaths: options.outputPaths };
-  }
+  const buildInfo =
+    options.tsBuildInfoFile === undefined
+      ? undefined
+      : findBuildInfoBoundaryTarget(
+          options.tsBuildInfoFile,
+          options.mutationTargets,
+        ).authority.canonicalMutationRoot;
   return {
     outputPaths: options.outputPaths,
     tsBuildInfoPath: options.tsBuildInfoFile,
+    writerScope: {
+      buildInfo,
+      outputRoot: options.outputRoot,
+      producer: hashValue([
+        buildInfo,
+        options.classification.checkerName,
+        options.classification.sourceConfigPath,
+      ]),
+    },
   };
 }
 
@@ -167,16 +183,13 @@ function createLeafResult(options: {
   classification: ManagedLeafClassification;
   mutationTargets: MutationBoundaryTarget[];
   outputPaths: string[];
+  outputRoot: string;
   preparation: LeafPreparation;
   projection: ManagedOutputProjection;
   tsBuildInfoFile: string | undefined;
 }): ManagedLeafMutationProof {
   return {
-    buildStateProof: createBuildStateProof({
-      classification: options.classification,
-      outputPaths: options.outputPaths,
-      tsBuildInfoFile: options.tsBuildInfoFile,
-    }),
+    buildStateProof: createBuildStateProof(options),
     configDependencies: [...options.preparation.configDependencies],
     effectiveOptionsFingerprint: createEffectiveOptionsFingerprint(
       options.preparation,
@@ -253,6 +266,7 @@ export async function proveLeafMutation(options: {
     classification: options.classification,
     mutationTargets,
     outputPaths,
+    outputRoot: outputAuthority.canonicalMutationRoot,
     preparation,
     projection,
     tsBuildInfoFile,

@@ -1,3 +1,4 @@
+import { assertNoCheckerReaders } from '#utils/mutation/checker-writers';
 import { workflowMode } from '#utils/workflow-mode';
 import { currentProfile } from '../../application/analysis/observability';
 import {
@@ -230,6 +231,7 @@ async function materializeUnderWriteLease(options: {
       if (isNoOp) {
         return { namespace: selected.namespace, plan: selected.plan };
       }
+      assertNoCheckerReaders(selected.namespace.canonicalRootDir);
       await writeMaterializationMarker({
         marker,
         namespace: selected.namespace,

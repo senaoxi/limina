@@ -4,6 +4,7 @@ import type {
 } from '#config/runner';
 import type { PreparedTsconfigGraph } from '#core/build-graph/runner';
 import type { MutationBoundaryTarget } from '#utils/mutation-boundary';
+import type { ManagedCheckerWriterScope } from '#utils/mutation/checker-writers';
 import type ts from 'typescript';
 import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-context';
 import type { LiminaArtifactNamespace } from '../../domain/artifacts/namespace';
@@ -43,6 +44,7 @@ export interface ManagedLeafClassification {
 export interface ManagedBuildStateProof {
   readonly outputPaths: readonly string[];
   readonly tsBuildInfoPath?: string;
+  readonly writerScope: ManagedCheckerWriterScope;
 }
 
 export interface ProvenManagedCheckerMutationContext {

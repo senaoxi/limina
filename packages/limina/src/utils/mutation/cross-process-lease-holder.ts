@@ -104,9 +104,12 @@ function isLocalProcessSignalResult(error: unknown): boolean {
 }
 
 function isLocalProcessAlive(owner: CrossProcessLeaseOwner): boolean | null {
-  if (owner.hostname !== hostname()) return null;
+  return owner.hostname === hostname() ? isLocalPidAlive(owner.pid) : null;
+}
+
+export function isLocalPidAlive(pid: number): boolean {
   try {
-    process.kill(owner.pid, 0);
+    process.kill(pid, 0);
     return true;
   } catch (error) {
     return isLocalProcessSignalResult(error);

@@ -1,3 +1,4 @@
+import type { CheckerOutputWriter } from '#utils/mutation/checker-writers';
 import {
   currentProfile,
   observeAsyncWork,
@@ -20,6 +21,7 @@ export async function executeAuthorizedBuild(
   options: Parameters<typeof executeCheckerBuildTargets>[0] & {
     onAdmissionInterval?: (interval: MeasuredPhaseInterval) => void;
     preparation?: ProducerPreparation;
+    writer: CheckerOutputWriter;
     progress?: TaskProgressReporter;
   },
   admission: ExecutionAdmission,
@@ -62,6 +64,16 @@ export async function executeAuthorizedBuild(
           return new Set(initial.projectedOutputPaths(target));
         },
         async (recordWrites, releaseAtLaunch) => {
+          const refresh = await options.writer.reserve(
+            initial.writerScopes(target),
+            [
+              options.preflight.artifactNamespace.canonicalRootDir,
+              ...(admission.graph.auxiliaryArtifacts ?? []).map(
+                ({ namespace }) => namespace.canonicalRootDir,
+              ),
+            ],
+          );
+          initial.requireBuildInfoRefresh(refresh);
           const launched = await admission.withManagedBuild(
             target,
             initial,
@@ -72,10 +84,18 @@ export async function executeAuthorizedBuild(
               if (options.watch === true) releaseAtLaunch();
               const admissionTiming = finishAdmission;
               finishAdmission = undefined;
+              const runner = resolveTypecheckRunner(
+                options.runnerOptions,
+                host,
+              );
               return runCheckerTargetProcess({
                 finishAdmission: admissionTiming,
                 progress: options.progress,
-                runner: resolveTypecheckRunner(options.runnerOptions, host),
+                runner: (current, runOptions) =>
+                  runner(current, {
+                    ...runOptions,
+                    beforeDispatch: options.writer.beforeDispatch,
+                  }),
                 target,
               });
             },

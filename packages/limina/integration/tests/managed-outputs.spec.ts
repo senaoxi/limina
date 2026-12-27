@@ -1,6 +1,8 @@
 import {
   appendFile,
+  copyFile,
   lstat,
+  mkdir,
   readdir,
   readFile,
   rm,
@@ -10,15 +12,20 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { toPortablePath } from '../../src/__tests__/helpers/path';
+import {
+  toPortablePath,
+  toPortableRelativePath,
+} from '../../src/__tests__/helpers/path';
 import {
   expectLiminaSuccess,
+  formatLiminaResult,
   isExists,
   readJson,
   resolveGeneratedPath,
   runFixtureLimina,
 } from '../helpers/assertions';
 import { type PreparedFixture, prepareFixture } from '../helpers/fixture';
+import { withInterruptedEmit } from '../helpers/interrupted-emit';
 import { withTscWatch } from '../helpers/tsc-watch';
 
 interface DeclarationMap {
@@ -96,6 +103,132 @@ afterEach(async () => {
 });
 
 describe('managed outputs public CLI integration', () => {
+  it.each(['watch', 'direct'] as const)(
+    'refuses a competing build after the %s CLI is killed and recovers from late emit',
+    async (mode) => {
+      const fixture = fixtureState.current!;
+      const build = ['build', 'packages/library/tsconfig.json'];
+      const source = fixture.path('repo/packages/library/src/index.ts');
+      const js = fixture.path('repo/packages/library/dist/index.js');
+      const declaration = fixture.path('repo/packages/library/dist/index.d.ts');
+      const buildInfo = fixture.path(
+        'repo/.limina/tsbuildinfo/build/packages/library/tsconfig.json.tsbuildinfo',
+      );
+
+      await withInterruptedEmit(fixture, build, mode, async () => {
+        await writeFile(
+          source,
+          "export const managedValue = 'updated' as const;\n",
+        );
+        const competing = await runFixtureLimina(fixture, build);
+        const failure = formatLiminaResult(competing);
+        expect.soft(competing.code, failure).toBe(1);
+        expect.soft(failure).toContain('A Checker writer is still using');
+        for (const output of [js, declaration, buildInfo]) {
+          expect.soft(await isExists(output), output).toBe(false);
+        }
+      });
+
+      expect(await isExists(buildInfo)).toBe(true);
+      expectLiminaSuccess(await runFixtureLimina(fixture, build));
+      expect({
+        js: await readFile(js, 'utf8'),
+        declaration: await readFile(declaration, 'utf8'),
+      }).toEqual({
+        js: expect.stringMatching(/managedValue = ['"]updated['"]/u),
+        declaration: expect.stringContaining(
+          'export declare const managedValue: "updated";',
+        ),
+      });
+    },
+  );
+
+  it('allows disjoint writes but keeps an interrupted watch bound to its original config', async () => {
+    const fixture = fixtureState.current!;
+    const build = ['build', 'packages/library/tsconfig.json'];
+    const config = fixture.path('repo/packages/library/tsconfig.json');
+    const generated = fixture.path(
+      'repo/.limina/tsconfig/checkers/tsc/outputs/projects/packages/library/tsconfig.output.json',
+    );
+    await mkdir(fixture.path('repo/second/src'), { recursive: true });
+    await copyFile(config, fixture.path('repo/second/tsconfig.json'));
+    await writeFile(
+      fixture.path('repo/second/src/index.ts'),
+      'export const other = 42;\n',
+    );
+    await writeFile(
+      fixture.configPath,
+      `export default { regions: { checkers: { tsc: {
+        include: ['packages/library/tsconfig.json', 'second/tsconfig.json'],
+      } } } };`,
+    );
+    const other = fixture.path('repo/second/dist/index.js');
+    await withInterruptedEmit(fixture, build, 'watch', async () => {
+      const before = await readFile(generated, 'utf8');
+      expectLiminaSuccess(
+        await runFixtureLimina(fixture, ['build', 'second/tsconfig.json']),
+      );
+      expect(await readFile(other, 'utf8')).toContain('other = 42');
+      await writeFile(
+        config,
+        (await readFile(config, 'utf8')).replace('"./dist"', '"./redirected"'),
+      );
+      const redirect = await runFixtureLimina(fixture, build);
+      expect.soft(redirect.code, formatLiminaResult(redirect)).toBe(1);
+      expect.soft(await readFile(generated, 'utf8')).toBe(before);
+    });
+    expect(await readFile(other, 'utf8')).toContain('other = 42');
+    expectLiminaSuccess(await runFixtureLimina(fixture, build));
+    expect(
+      await readFile(
+        fixture.path('repo/packages/library/redirected/index.js'),
+        'utf8',
+      ),
+    ).toContain('initial');
+  });
+
+  it('protects an external output across workspaces and rebuilds after ownership changes', async () => {
+    const first = fixtureState.current!;
+    const second = await prepareFixture('managed-outputs');
+    try {
+      const build = ['build', 'packages/library/tsconfig.json'];
+      const config = second.path('repo/packages/library/tsconfig.json');
+      const shared = first.path('repo/packages/library/dist');
+      const js = path.join(shared, 'index.js');
+      const destination = toPortableRelativePath(path.dirname(config), shared);
+      await writeFile(
+        config,
+        (await readFile(config, 'utf8')).replace('"./dist"', () =>
+          JSON.stringify(destination),
+        ),
+      );
+      await writeFile(
+        second.path('repo/packages/library/src/index.ts'),
+        "export const managedValue = 'other' as const;\n",
+      );
+      expectLiminaSuccess(await runFixtureLimina(second, build));
+      expect(await readFile(js, 'utf8')).toContain('other');
+
+      await withInterruptedEmit(first, build, 'watch', async () => {
+        const competing = await runFixtureLimina(second, build);
+        const failure = formatLiminaResult(competing);
+        expect.soft(competing.code, failure).toBe(1);
+        expect.soft(failure).toContain('A Checker writer is still using');
+      });
+
+      expect(await readFile(js, 'utf8')).toContain('initial');
+      expectLiminaSuccess(await runFixtureLimina(second, build));
+      expect(await readFile(js, 'utf8')).toContain('other');
+      const afterRecovery = await lstat(js, { bigint: true });
+      expectLiminaSuccess(await runFixtureLimina(second, build));
+      expect((await lstat(js, { bigint: true })).mtimeNs).toBe(
+        afterRecovery.mtimeNs,
+      );
+    } finally {
+      await second.cleanup();
+    }
+  });
+
   it('recovers an implementation edit between tsc reading the file and starting its watchers', async () => {
     const fixture = fixtureState.current!;
     const source = fixture.path('repo/packages/library/src/index.ts');

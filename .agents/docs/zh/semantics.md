@@ -272,7 +272,7 @@ Managed-output lookup 可解释明确管理的输出，但不能将声明消费�
 
 [外部输入回归](../../../packages/limina/src/__tests__/external-library-checker-qualification.spec.ts)执行选定 Checker，不加载 `@typescript/native-preview/unstable/sync`。启动前不再进行跨版本外部输入准入或 Native preview API 证明。观察器元数据缺失或不同不能改写图，也不能单独拒绝 tsgo。真实诊断和退出状态仍由 Checker 负责；精确 Checker identity、声明依赖约束、配置投影及通用执行准入继续生效。这尤其不授予 tsgo 新的声明上下文委派能力。
 
-非受管声明与外部输入的 `.tsbuildinfo` 增量复用交还给 Checker 自身（`tsc -b` / `tsgo -b`）决定；Limina 仅在预计受管输出缺失时使 `.tsbuildinfo` 失效（详见[受管 Checker 的执行准入](./lifecycle.md#受管-checker-的执行准入)）。
+非受管声明与外部输入的 `.tsbuildinfo` 增量复用交还给 Checker 自身（`tsc -b` / `tsgo -b`）决定。预计受管输出缺失或无法确认存在匹配的成功交付记录时，Limina 也会使已认证的构建信息失效（详见[受管 Checker 的执行准入](./lifecycle.md#受管-checker-的执行准入)）。
 
 未来接入 v7 的前提是稳定的原生 Compiler API 能提供所需证据。届时使用独立 Semantic Adapter 和 Limina evidence DTO，不将 v7 强转为 `typeof ts`，也不要求共享内部 API。Adapter 选择必须绑定用户指定 Checker、实际安装工具链的依赖解析上下文和 Compiler API 身份，不能假设 workspace 根编译器就是实际工具链。独立编译单元届时可以使用不同 adapter；跨版本声明依赖必须另有兼容性合同，并保持 Checker identity、provider 和 reference 约束。本次不实现 v7 adapter 或多版本声明合同。
 

@@ -71,11 +71,11 @@ export async function runBuildWithWatch<
     signal: AbortSignal,
     isWatchRecovery: boolean,
   ): TypecheckRunner {
-    return async (target) => {
-      if (signal.aborted) return runner(target, { signal });
+    return async (target, runOptions) => {
+      if (signal.aborted) return runner(target, { ...runOptions, signal });
       if (!hasTscWatchHandoff(target)) {
         if (isWatchRecovery) requiresRecovery = false;
-        return runner(target, { signal });
+        return runner(target, { ...runOptions, signal });
       }
       const hasStartupDrift = inputs.captureStartup();
       function onWatchReady(): void {
@@ -90,7 +90,7 @@ export async function runBuildWithWatch<
         changed.resolve();
       }
       try {
-        return await runner(target, { signal, onWatchReady });
+        return await runner(target, { ...runOptions, signal, onWatchReady });
       } finally {
         if (signal.aborted) onWatchReady();
       }

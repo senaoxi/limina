@@ -4,9 +4,11 @@ import {
   terminateChildProcessTree,
   waitForChildProcessTreeTermination,
 } from './process-tree';
+import { spawnWriterGate } from './writer-gate';
 
 export interface CheckerHostSpawnSpec {
   args: string[];
+  beforeDispatch?: (pid: number) => void;
   command: string;
   cwd: string;
   env: Record<string, string | undefined>;
@@ -21,7 +23,16 @@ export interface CheckerHostSpawnMeasurement {
   status: number;
 }
 
-export type CheckerHostRequest = CheckerHostSpawnSpec & { type: 'spawn' };
+export type CheckerHostRequest = Omit<
+  CheckerHostSpawnSpec,
+  'beforeDispatch'
+> & {
+  type: 'spawn';
+};
+
+export type DirectCheckerSpawnSpec = Omit<CheckerHostSpawnSpec, 'stdio'> & {
+  stdio: CheckerHostSpawnSpec['stdio'] | 'pipe';
+};
 
 export type CheckerHostResponse =
   | { type: 'ready' }
@@ -59,7 +70,7 @@ Observe a borrowed group member without taking ownership of cleanup.
 The main process and the supervisor's lifecycle handlers manage group cleanup.
 */
 export function spawnInheritedChecker(
-  spec: CheckerHostSpawnSpec,
+  spec: CheckerHostRequest,
 ): Promise<Extract<CheckerHostResponse, { type: 'result' }>> {
   const startedAt = performance.now();
   return new Promise((resolve) => {
@@ -132,9 +143,7 @@ function notifyChild(
 Main-owned direct execution, measured through owned process-tree cleanup.
 */
 export function spawnAndMeasure(
-  spec: Omit<CheckerHostSpawnSpec, 'stdio'> & {
-    stdio: CheckerHostSpawnSpec['stdio'] | 'pipe';
-  },
+  spec: DirectCheckerSpawnSpec,
   options: {
     onChild?: (child: ChildProcess) => void;
     onWatchReady?: () => void;
@@ -163,26 +172,30 @@ export function spawnAndMeasure(
     };
 
     const { onWatchReady } = options;
-    const child = spawn(spec.command, spec.args, {
-      cwd: spec.cwd,
-      env: spec.env,
-      detached: process.platform !== 'win32',
-      shell: spec.shell,
-      stdio: onWatchReady
-        ? [spec.stdio, spec.stdio, spec.stdio, 'ipc']
-        : spec.stdio,
-    });
+    const { beforeDispatch } = spec;
+    const gate =
+      beforeDispatch && spawnWriterGate(spec, onWatchReady !== undefined);
+    const child =
+      gate?.child ??
+      spawn(spec.command, spec.args, {
+        cwd: spec.cwd,
+        env: spec.env,
+        detached: process.platform !== 'win32',
+        shell: spec.shell,
+        stdio: onWatchReady
+          ? [spec.stdio, spec.stdio, spec.stdio, 'ipc']
+          : spec.stdio,
+      });
 
     const releaseOwnership = ownChildProcessTree(child);
+    const fail = (error: Error): void => {
+      cancelledMeasurement ??= { status: 1, durationMs: 0, error };
+      terminateChildProcessTree(child);
+    };
     if (onWatchReady) {
       let isReady = false;
       const failStartup = (): void => {
-        cancelledMeasurement ??= {
-          status: 1,
-          durationMs: 0,
-          error: new Error('TypeScript watch startup handshake failed.'),
-        };
-        terminateChildProcessTree(child);
+        fail(new Error('TypeScript watch startup handshake failed.'));
       };
       child.once('message', (message) => {
         if (message !== 'tsc-watch-ready') {
@@ -234,5 +247,16 @@ export function spawnAndMeasure(
         );
       })();
     });
+
+    if (gate && child.pid !== undefined) {
+      try {
+        if (!signal?.aborted) beforeDispatch?.(child.pid);
+        if (signal?.aborted) child.kill('SIGKILL');
+        else gate.grant(fail);
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error(String(error)));
+        child.kill('SIGKILL');
+      }
+    }
   });
 }

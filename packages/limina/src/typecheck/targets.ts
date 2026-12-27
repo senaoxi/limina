@@ -228,6 +228,7 @@ export function createDefaultRunner(
       target,
       {
         args: target.args,
+        beforeDispatch: runOptions?.beforeDispatch,
         command: target.command,
         cwd: executionRootDirectory,
         env: createCheckerProcessEnvironment(target),

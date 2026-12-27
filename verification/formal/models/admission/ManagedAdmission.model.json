@@ -17,6 +17,20 @@
     "packages/limina/src/typecheck/managed/identity.ts": "getCheckerImplementationFingerprint",
     "packages/limina/src/typecheck/process-host.ts": "onWatchReady",
     "packages/limina/src/typecheck/host-protocol.ts": "onWatchReady",
+    "packages/limina/src/typecheck/managed/coordinator.ts": "writerScopes(",
+    "packages/limina/src/typecheck/managed/leaf.ts": "writerScope:",
+    "packages/limina/src/typecheck/managed/build-info.ts": "invalidateStaleBuildInfo(",
+    "packages/limina/src/typecheck/targets.ts": "beforeDispatch:",
+    "packages/limina/src/typecheck/process-host-core.ts": "phase = 'dispatch-started'",
+    "packages/limina/src/typecheck/writer-gate.ts": "spawnWriterGate(",
+    "packages/limina/src/utils/mutation/checker-writers.ts": "withCheckerWriter",
+    "packages/limina/src/utils/mutation/checker-writer-store.ts": "registerWriterProcess",
+    "packages/limina/src/utils/mutation/cross-process-lease-holder.ts": "isLocalPidAlive(",
+    "packages/limina/src/utils/runtime-directory.ts": "privateRuntimeDirectory(",
+    "packages/limina/src/core/build-graph/materializer.ts": "assertNoCheckerReaders(",
+    "packages/limina/src/__tests__/checker-writer-gate.spec.ts": "refuses %s execution",
+    "packages/limina/src/__tests__/managed-mutation.spec.ts": "refreshes intact build info",
+    "packages/limina/integration/helpers/interrupted-emit.ts": "withInterruptedEmit(",
     "packages/limina/integration/tests/managed-outputs.spec.ts": "updates watched output membership",
     "packages/limina/integration/tests/source-package-incremental.spec.ts": "adds and drops a watched declaration reference",
     "packages/limina/src/daemon/selected-execution-inputs.ts": "SelectedExecutionInputs",
@@ -199,11 +213,11 @@
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
   "counterexamples": "Mutants model stale admission or wrong effects. Cover profiles intentionally negate observable legal states. Skipping the final compilation recheck lets a launch use a permit issued before its scope lost evidence. Reusing the issue-time read skips a source edit. Promoting a failed replay accepts unqualified observations. Promoting a replay overtaken by invalidation can displace the newer read-only baseline.",
-  "empiricalVerification": "Exercise both mutation and launch in the immediate build path. Removing the launch input recheck must allow compilation after the generated output library changes. Run evidence/managed-cache/replay.mjs for stale artifact repair, live permit refusal after evidence loss, and a fresh pass crossing an intervening invalidation. Run execution-admission.spec.ts for read-only baseline preservation during a pending replay, failed and successful promotion, and same-mtime edits during mutation and launch. Use workspace-validation.spec.ts to check that a new package boundary invalidates the affected target and full publication while an unrelated target remains eligible. Run execution-input-handoff.spec.ts and checker/admission-denied-reference. Run both Svelte handoff cases in typecheck.spec.ts. Removing the ownership input publication must allow the current-generation stale membership case to reach the runner. Run active-completeness.spec.ts for selected output receipt loss and an independent declaration target. Run managed-outputs.spec.ts and source-package-incremental.spec.ts for membership and reference changes while watching, including the consumer failure and recovery when only an imported output declaration changes. Exercise a source edit during the first tsc build before its watchers are active. Each replacement launch, including a forced recovery, needs current admission. Event delivery and restart progress are outside this model.",
+  "empiricalVerification": "Exercise both mutation and launch in the immediate build path. Removing the launch input recheck must allow compilation after the generated output library changes. Run evidence/managed-cache/replay.mjs for stale artifact repair, live permit refusal after evidence loss, and a fresh pass crossing an intervening invalidation. Run execution-admission.spec.ts for read-only baseline preservation during a pending replay, failed and successful promotion, and same-mtime edits during mutation and launch. Use workspace-validation.spec.ts to check that a new package boundary invalidates the affected target and full publication while an unrelated target remains eligible. Run execution-input-handoff.spec.ts and checker/admission-denied-reference. Run both Svelte handoff cases in typecheck.spec.ts. Removing the ownership input publication must allow the current-generation stale membership case to reach the runner. Run active-completeness.spec.ts for selected output receipt loss and an independent declaration target. Run managed-outputs.spec.ts and source-package-incremental.spec.ts for membership and reference changes while watching, including the consumer failure and recovery when only an imported output declaration changes. Exercise a source edit during the first tsc build before its watchers are active. Each replacement launch, including a forced recovery, needs current admission. Event delivery and restart progress are outside this model. Exercise interrupted Watch and direct emit in managed-outputs.spec.ts, including competing workspaces and a retry after late build info. Check registration failure and fallback in checker-writer-gate.spec.ts. Process lifetime and physical output exclusion are implementation checks outside the model.",
   "driftReview": {
-    "baseline": "20438213f915f92daef22176dc3c75d4fc77263d",
-    "committedSourceHash": "1ca95bdeab12581362dbfb9183d67a7456ee3341c2fa8d6a01e9502074102869",
-    "sourceHash": "a91ff696f9c2f26f9ab11a5915e217673174b4748556c92ea9d9325298d8bc33",
+    "baseline": "dc81a72bb13adc3ef7edac5aabe915599dee1050",
+    "committedSourceHash": "628820bfc40cbef6e1c1172afbd9157a6a719fdeb01cb01b71d5f4bd198f305e",
+    "sourceHash": "ba4f5e796062dae26bcf11a28017bc7e700ee77e43e8867c682cfa7aca6500a5",
     "modelHash": "d3e637245fced3bdacd346d534066684dce5f86a173381021b5f1396b228e11f"
   }
 }

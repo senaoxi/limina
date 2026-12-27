@@ -561,7 +561,7 @@ Holder 发布的 rename 返回 `EEXIST` 或 `ENOTEMPTY` 时已经证明发生争
 
 [托管监听](../../../packages/limina/src/typecheck/managed-watch.ts)在首次发现项目之前开始监听工作区。普通实现编辑由现有 Checker 增量处理。[监听输入](../../../packages/limina/src/typecheck/managed/watch-inputs.ts)记录依赖图在工作区产物目录内观测到的声明文件。声明内容变化时，即使生成计划相同也要重启 Checker，内置 tsc 此时使用 `--force`。写入无关产物或重复写入内容相同的声明不会触发重启。项目成员、源码配置或导入请求可能变化时，用新的预检重新计算生成计划。若需要替换，先终止并等待旧 Checker 退出，再物化配置并重新通过启动准入。对内置 [tsc 命令](../../../packages/limina/src/typecheck/managed/tsc-watch.ts)，在启动时和同步入口安装监听器后比对源文件。若期间发生编辑，重新通过准入并给替换进程加上 `--force`，避免沿用过期的构建记录。首轮诊断摘要不能单独证明监听器已就绪。运行期间重新规划失败时，暂停旧检查，下一次相关编辑可触发重试。原始构建由 Checker 直接监听。参见[输出成员测试](../../../packages/limina/integration/tests/managed-outputs.spec.ts)和[跨包引用测试](../../../packages/limina/integration/tests/source-package-incremental.spec.ts)。
 
-受管 Checker 执行仅在对应 leaf 的预计受管输出在磁盘上缺失时删除已认证的 `.tsbuildinfo`（[build-info 失效](../../../packages/limina/src/typecheck/managed/build-info.ts)）。非受管声明、未解析请求以及外部 `node_modules` 输入的 `.tsbuildinfo` 增量复用交由 Checker 自身（`tsc -b` / `tsgo -b`）决定。`preserveSymlinks: false` 下经由 `node_modules` 软链到达的受管 workspace 源码包会生成正式的 Project References，使内部声明构建和用户输出构建的增量重编通过引用图原生传递。[独立进程回归](../../../packages/limina/integration/tests/source-package-incremental.spec.ts)
+受管 Checker 会在预计输出缺失，或对应叶项目没有匹配当前输出目录的成功交付记录时，删除已认证的 `.tsbuildinfo`。编译器可能在源码修改后才完成旧版本的写入，让过期产物的构建信息比源码更新。此时即使文件齐全，下一次构建也要能重新生成它们（[build-info 失效](../../../packages/limina/src/typecheck/managed/build-info.ts)）。非受管声明、未解析请求以及外部 `node_modules` 输入的 `.tsbuildinfo` 增量复用交由 Checker 自身（`tsc -b` / `tsgo -b`）决定。`preserveSymlinks: false` 下经由 `node_modules` 软链到达的受管 workspace 源码包会生成正式的 Project References，使内部声明构建和用户输出构建的增量重编通过引用图原生传递。[独立进程回归](../../../packages/limina/integration/tests/source-package-incremental.spec.ts)
 
 Native 事实变更可能使治理失效，同时 Checker 仍判定项目为最新。可用 `tsc -b` 或 `tsgo -b` 构建一个 composite 叶项目，引入类型错误，将源文件的修改时间恢复为原值，再给同一命令加上 `--verbose`。如果最新输入早于增量构建记录，Checker 可能跳过该项目。可使用同一 Checker 的 `-b --force` 对照，也可更新改动文件的修改时间后重试。Limina 的分析缓存与 Checker 的构建调度各自判断输入是否仍然有效。
 
@@ -586,6 +586,10 @@ Native 事实变更可能使治理失效，同时 Checker 仍判定项目为最�
 [输出校验](../../../packages/limina/src/typecheck/managed/coordinator.ts)在读取内容前后核对已打开的文件与目录条目。协调器只处理一个目标时，构建层的新扫描可与初始边界指纹比较。如果没有清理构建信息，授权后的新扫描可与该构建层指纹比较。任一轮指纹不匹配时，都要求两次新扫描结果一致。同一协调器处理多个目标或在清理后校验时，仍使用两次新扫描。按位置读取小文件时，如果返回的字节不足，就从头完整读取。Runner 在启动前仍独立复查。
 
 一次性受管构建在证明前提之前取得 canonical artifact namespace 的写租约，持有至 mutation snapshot 校验、编译执行和声明交付结束。共享该 namespace 的第二次构建等待租约，最长十分钟。同一次构建内的独立 target 仍可并行。Watch 遵循启动时的授权约定。物理 mutation snapshot 继续拒绝租约之外的文件系统写入造成的漂移。递归扫描遇到首个错误即停止派发新条目，等已启动的条目关闭句柄后再返回该错误。[构建执行](../../../packages/limina/src/typecheck/checker/build-execution.ts) · [受管 mutation 回归](../../../packages/limina/src/__tests__/managed-mutation.spec.ts)
+
+每个受管编译器（包括 Watch）在修改文件前，按已认证的项目引用闭包[预约物理输出目录和构建信息文件](../../../packages/limina/src/utils/mutation/checker-writers.ts)。范围包括只需复制声明的项目和 Vue 的受限输出目录。即使两个工作区使用不同的产物命名空间，相同或嵌套的路径也会冲突。已有跨进程租约只在更新[当前用户的私有登记表](../../../packages/limina/src/utils/mutation/checker-writer-store.ts)时串行化操作。发生冲突的目标会被拒绝准入，写入范围互不相交的目标仍可继续。Watch 启动时释放调用内部的预约，不会解除这层保护。
+
+预约会撤销范围重叠的交付记录。只有一次性构建成功、声明交付完整且写入进程已经退出，才会重新登记。每条记录将物理输出目录与源配置、Checker 和构建信息文件的身份关联。登记表最多保留最近交付的 1,024 个叶项目。记录缺失或被淘汰会导致重建。记录本身不授予修改权限。[删除构建信息](../../../packages/limina/src/typecheck/managed/build-info.ts)仍须持有当次修改许可和精确文件权限，并重新检查物理边界。[中断构建与共享输出测试](../../../packages/limina/integration/tests/managed-outputs.spec.ts)覆盖冲突拒绝、恢复和后续复用。
 
 [远程执行范围](../../../packages/limina/src/core/analysis-cache/execution-inputs.ts)固定所选配置、实际执行的配置和输入路径。客户端已保留请求路径，服务端只回传校验范围额外包含的路径，客户端将两者合并用于写入冲突判断。只有成功且未申请写入豁免的校验可以在同一范围、同一只读重放中复用。本地新增观察按自身版本检查。图未刷新时，先严格校验当前范围。成功就同时证明了原始基线。若输入发生漂移，仍须校验受管写入以外的输入及输出回执，才能交接。读取或通信失败时直接报告错误。图刷新后，原始基线按受管写入范围校验，当前范围仍须严格校验。
 
@@ -638,6 +642,10 @@ Compiler options 保持原样。合法既有 outputs 优先于 native 值；有�
 POSIX Checker 执行由主进程先拥有 detached supervisor 进程组，再发送一次命令。单个非 watch 受管目标使用默认 runner 时，可以在核验输入期间启动打包的 supervisor。只有最后一次启动许可通过后才发送命令。拒绝准入时清理空闲进程组，不发送命令，也不直接回退。使用源码加载器、Node 预加载或非空 `NODE_OPTIONS` 时，仍等到请求执行才启动。实际命令继承该组；源码执行使用包内 Node/tsx 入口，不再经过中间 CLI wrapper。一旦尝试 dispatch，host 失败意味着命令结果未知，必须清理后失败，不能重放命令。只有 dispatch 前失败才可在组清理及再次取消检查后直接回退。主进程在正常完成、host 丢失和取消时都等待所属组清理；普通 process exit 同步终止仍归其所有的组。直接执行及安全的 dispatch 前回退也按相同生命周期登记自己的组；已清理的 supervisor 在开始回退前释放所有权。
 
 有所属组期间，默认 native SIGINT/SIGTERM 处理先终止这些组，再重新发送原信号以保留 signal termination。其他信号监听器仍拥有自己的取消或继续策略，包括动态 prepend 的 once listener；synthetic `process.emit` 的次序不属于 native 中断合同。即使组长已经退出，所有权仍保留到清理结束。主进程遭 SIGKILL、其他未处理的终止信号，以及主动脱离所属组的后代，不在此保证内。Windows 使用直接回退；本地 POSIX 测试不证明 taskkill 行为。[Host 回归](../../../packages/limina/src/__tests__/checker-host.spec.ts)和[进程组回归](../../../packages/limina/src/__tests__/process-tree.spec.ts)覆盖不重放、stdin 继承、主线程阻塞计时、host 丢失、普通退出及响应／忽略信号的后代。
+
+CLI 被强杀后无法执行清理。[监督进程](../../../packages/limina/src/typecheck/process-host-core.ts)的进程组必须在派发命令前登记。[直接执行](../../../packages/limina/src/typecheck/writer-gate.ts)（包括 Watch 和派发前的回退）要等登记完成后单独放行。放行前通道断开，编译器就不会启动。接管方先检查 CLI，再用信号 0 探测已登记的进程组。进程组被暂停或仍有成员存活时继续保留预约。恢复过程不会根据磁盘上的 PID 终止进程。[物化器](../../../packages/limina/src/core/build-graph/materializer.ts)取得生成产物写租约后，也会拒绝替换存活编译器的主配置或辅助配置，避免旧进程延迟读取配置后改写其他输出目录。
+
+这套协议覆盖同一台机器上共享私有运行目录并遵循协议的受管构建。Windows 跟踪 Node 编译器或外部命令启动器的 PID。Windows 启动器退出后仍存活的后代、脱离 POSIX 进程组的后代、独立运行的工具和 `--raw` 构建需要另行协调。[派发测试](../../../packages/limina/src/__tests__/checker-writer-gate.spec.ts)覆盖执行前拒绝、取消、参数转发和 Watch 就绪通知。
 
 进程组终止使用单调时钟计量 500ms 宽限期，并在实际强制终止尝试后等待最多 1,500ms。逾期 poll 在判断超时之前执行强制升级，避免事件循环阻塞导致尚未执行的 force timer 被取消。事件循环阻塞时，实际清理耗时可能超过两秒；该协议在获得调度后有界，不是硬实时期限。
 

@@ -1,4 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { realpathSync } from 'node:fs';
 import { mkdir, readFile, rename, rm, symlink, utimes } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -11,8 +12,16 @@ import {
   type TypecheckTarget,
 } from '../typecheck/targets';
 import { normalizeAbsolutePath } from '../utils/path';
-import { createTemporaryDirectory, writeText } from './helpers/fixture-files';
+import {
+  createTemporaryDirectory,
+  withTemporaryDirectory,
+  writeText,
+} from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
+import {
+  createFixturePathResolver,
+  toPortableRelativePath,
+} from './helpers/path';
 
 async function createFixture(extendedConfig = './tsconfig.base.json'): Promise<{
   cleanup: () => Promise<void>;
@@ -466,6 +475,86 @@ describe('managed checker mutation proof', () => {
       await expect(coordinator.beforeTargetRun(target)).rejects.toThrow(
         'drifted after preflight',
       );
+    } finally {
+      manager.dispose();
+      await fixture.cleanup();
+    }
+  });
+
+  it('reserves the physical output root for a declaration-only copy', async () => {
+    await withTemporaryDirectory('limina-writer-output-', async (root) => {
+      const file = createFixturePathResolver(realpathSync.native(root));
+      await mkdir(file('real/parent'), { recursive: true });
+      await symlink(file('real'), file('alias'), 'junction');
+      const fixture = await createFixture();
+      try {
+        const app = createFixturePathResolver(fixture.rootDir);
+        await rm(app('packages/app/src/index.ts'));
+        await writeText(
+          app('packages/app/src/index.d.ts'),
+          'export type T = 1;',
+        );
+        const outputDirectory = toPortableRelativePath(
+          app('packages/app'),
+          file('alias/parent/dist'),
+        );
+        await writeText(
+          fixture.sourceConfigPath,
+          JSON.stringify({
+            extends: './tsconfig.base.json',
+            include: ['src/**/*.ts'],
+            liminaOptions: {
+              outputs: { outDir: outputDirectory, rootDir: './src' },
+            },
+          }),
+        );
+        const { coordinator, manager, target } =
+          await prepareManagedTarget(fixture);
+        try {
+          const buildInfo = app(
+            '.limina/tsbuildinfo/build/packages/app/tsconfig.json.tsbuildinfo',
+          );
+          expect(coordinator.projectedOutputPaths(target)).toEqual([buildInfo]);
+          expect(coordinator.writerScopes(target)).toEqual([
+            {
+              buildInfo,
+              outputRoot: file('real/parent/dist'),
+              producer: expect.any(String),
+            },
+          ]);
+        } finally {
+          manager.dispose();
+        }
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+  });
+
+  it('refreshes intact build info once after recovery is authorized', async () => {
+    const fixture = await createFixture();
+    const { coordinator, manager, target } =
+      await prepareManagedTarget(fixture);
+    try {
+      const outputs = coordinator.projectedOutputPaths(target);
+      const buildInfo = outputs.find((output) =>
+        output.endsWith('.tsbuildinfo'),
+      )!;
+      for (const output of outputs) await writeText(output, 'previous');
+      coordinator.requireBuildInfoRefresh(coordinator.writerScopes(target));
+      const denied = new Error('mutation refused');
+      await expect(
+        coordinator.beforeLayerRun([target], () => Promise.reject(denied)),
+      ).rejects.toBe(denied);
+      await expect(readFile(buildInfo, 'utf8')).resolves.toBe('previous');
+      await coordinator.beforeLayerRun([target]);
+      await expect(readFile(buildInfo)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+      await coordinator.beforeTargetRun(target);
+      await writeText(buildInfo, 'current');
+      await coordinator.beforeLayerRun([target]);
+      await expect(readFile(buildInfo, 'utf8')).resolves.toBe('current');
     } finally {
       manager.dispose();
       await fixture.cleanup();
