@@ -48,7 +48,10 @@ function createSnapshotSummaryLines(options: {
     'Top rules:',
     ...formatRankedCounts(options.overview.rules, 5),
     'Primary blockers:',
-    ...formatHumanPrimaryBlockerLines(options.primaryBlockers, false),
+    ...formatHumanPrimaryBlockerLines(options.primaryBlockers, {
+      includeReason: true,
+      verbose: false,
+    }),
     'Next commands:',
     ...formatNextCommandEntries(options.nextCommands),
   ];

@@ -20,6 +20,7 @@ import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import { receiveConfig } from '../config/transfer';
+import { CoreFactSession } from '../core/facts/session';
 import { DaemonComputeService } from '../daemon/compute-service';
 import type { DaemonProfileMetricEntry } from '../daemon/compute-snapshot';
 import { endpoint } from '../daemon/endpoint';
@@ -290,6 +291,39 @@ async function readStandaloneGraph(
 }
 
 describe('derived-graph fast path and P0 prewarm', () => {
+  it('loads runtime dependencies only for projects with unresolved graph inputs', async () => {
+    const { file, recordChange, service, signal } =
+      await createFastPathFixture();
+    const runtime = vi.spyOn(
+      CoreFactSession.prototype,
+      'prepareRuntimeProjectDependencies',
+    );
+    const requiresProjectCheck = async (id: string) => {
+      const reply = await readStandaloneGraph(service, signal, id);
+      if (reply.kind !== 'execute' || !reply.payload)
+        throw new Error('Expected a fresh graph projection.');
+      return (reply.payload as DerivedReferenceGraphData).requiresProjectCheck;
+    };
+
+    expect(await requiresProjectCheck('covered')).toBe(false);
+    expect(runtime).not.toHaveBeenCalled();
+    const source = file('packages', 'a', 'src', 'index.ts');
+    const original = readFileSync(source, 'utf8');
+    writeFileSync(source, `${original}export * from '@fastpath/b/missing';\n`);
+    recordChange(source);
+    expect(await requiresProjectCheck('missing')).toBe(true);
+    expect(
+      new Set(
+        runtime.mock.calls.map(([request]) => request.context.configPath),
+      ),
+    ).toEqual(new Set([file('packages', 'a', 'tsconfig.json')]));
+    runtime.mockClear();
+    writeFileSync(source, original);
+    recordChange(source);
+    expect(await requiresProjectCheck('repaired')).toBe(false);
+    expect(runtime).not.toHaveBeenCalled();
+  });
+
   it('skips graph/proof SnapshotFacts and publishes the derived graph only after source facts commit', async () => {
     process.env.LIMINA_DAEMON_PREWARM = 'true';
     process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '20';

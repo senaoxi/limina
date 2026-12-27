@@ -108,6 +108,7 @@ import {
   sourcePageSize,
   validateSubscription,
 } from '../governance/subscriptions';
+import { requiresGraphProjectCheck } from '../graph-check/runtime-dependency-governance';
 import { LiminaPreflightManager } from '../preflight';
 import type { StagedDetachedPublication } from '../preflight/analysis-cache-store';
 import { AnalysisToolDriftError } from '../preflight/analysis-cache-tools';
@@ -519,6 +520,7 @@ function collectSnapshotStamps(
   snapshot: ComputedSnapshot,
   root: string,
   extraPaths?: Iterable<string>,
+  previous?: ReadonlyMap<string, string>,
 ): Map<string, string> {
   const { config, graph, workspaceContext, workspacePackages } = snapshot;
   const ownedArtifacts = collectOwnedArtifactPaths(snapshot);
@@ -575,7 +577,10 @@ function collectSnapshotStamps(
   if (extraPaths !== undefined) {
     for (const file of extraPaths) addFile(file);
   }
-  return captureStamps(addObservedParentDirectories(files, root, true));
+  return captureStamps(
+    addObservedParentDirectories(files, root, true),
+    previous,
+  );
 }
 
 function readPhysicalRevision(
@@ -677,6 +682,7 @@ type ProofBaseline = Pick<
 >;
 
 interface CachedGovernanceData {
+  readonly watchGeneration?: symbol;
   readonly sourceCheckpoint?: SourceCheckpoint;
   readonly proofMembership?: ProofMembership;
   readonly proofDirectories?: DirectoryReplay['previous'];
@@ -751,6 +757,7 @@ function mergeProfileTelemetry(
 }
 
 interface CachedHardBoundary {
+  readonly watchGeneration: symbol;
   readonly changeVersion: number;
   readonly configHash: string;
   readonly configPath: string;
@@ -864,6 +871,7 @@ function projectRouteDiagnostics(
 
 function buildDerivedReferenceGraphData(options: {
   readonly config: ResolvedLiminaConfig;
+  readonly facts: LiminaPreflightManager['providers']['facts'];
   readonly graph: PreparedTsconfigGraph;
   readonly graphRoute: PrepareResponse['graphRoute'];
   readonly workspaceLookup: WorkspaceLookupIndex;
@@ -873,8 +881,15 @@ function buildDerivedReferenceGraphData(options: {
   const dtsToSource = new Map<string, string>();
   const dtsSourceNodes = new Map<string, string>();
   const nodeCheckers = new Map<string, string>();
+  let requiresProjectCheck = false;
   for (const [checkerName, units] of graph.governedSources) {
     for (const unit of units.values()) {
+      requiresProjectCheck ||= requiresGraphProjectCheck(
+        unit,
+        graph.dependencyAnalysis,
+        options.facts,
+        workspaceLookup,
+      );
       const sourcePath = normalizeAbsolutePath(unit.configPath);
       nodeCheckers.set(sourcePath, checkerName);
       if (!('dtsConfigPath' in unit.buildProjection)) continue;
@@ -1026,7 +1041,8 @@ function buildDerivedReferenceGraphData(options: {
   }
   const routeDiagnostics = projectRouteDiagnostics(graphRoute);
   const dataVersion = analysisHash([
-    'derived-reference-graph-v3',
+    'derived-reference-graph-v4',
+    requiresProjectCheck,
     declarationProjects,
     rootDirectory,
     nodes,
@@ -1045,6 +1061,7 @@ function buildDerivedReferenceGraphData(options: {
     ...(nodePackageMap.size > 0 && { nodePackages }),
     nodes,
     ...(packageMap.size > 0 && { packages }),
+    requiresProjectCheck,
     rootDir: rootDirectory,
     ...(routeDiagnostics.length > 0 && { routeDiagnostics }),
     ...(solutionNodes.length > 0 && { solutionNodes }),
@@ -1206,6 +1223,7 @@ export class DaemonComputeService {
     }
     const published = {
       ...entry,
+      watchGeneration: this.#session.watchGeneration,
       inputs,
       commitId: inputs.get('derived-reference-graph')?.commitId,
     };
@@ -1221,6 +1239,15 @@ export class DaemonComputeService {
         payload: entry.payload,
       },
     ]);
+  }
+
+  #publishOwners(entry: CachedGovernanceData): CachedGovernanceData {
+    const published = {
+      ...entry,
+      watchGeneration: this.#session.watchGeneration,
+    };
+    this.#latestData.set('region-file-owners', published);
+    return published;
   }
 
   #captureDerivedGraphFastPath(
@@ -1289,7 +1316,7 @@ export class DaemonComputeService {
     });
     if (result.kind === 'hit') {
       this.#publishDerivedGraph(result.derivedEntry);
-      this.#latestData.set('region-file-owners', result.ownersEntry);
+      this.#publishOwners(result.ownersEntry);
     }
     return result;
   }
@@ -1298,6 +1325,7 @@ export class DaemonComputeService {
     snapshot: ComputedSnapshot,
     configBuffer: Buffer,
     signal: AbortSignal,
+    previousStamps?: ReadonlyMap<string, string>,
   ): Promise<{ stamps?: Map<string, string>; publish?(): void }> {
     const configHash = this.#boundConfigHash;
     if (
@@ -1325,6 +1353,7 @@ export class DaemonComputeService {
         snapshot,
         this.#root,
         producerBaseline?.inputs.keys(),
+        previousStamps,
       ),
       storeRevision: readPhysicalRevision(snapshot.storePath),
     };
@@ -1359,6 +1388,7 @@ export class DaemonComputeService {
       Promise.resolve(
         buildDerivedReferenceGraphData({
           config: snapshot.config,
+          facts: snapshot.preflight.providers.facts,
           graph: snapshot.graph,
           graphRoute: snapshot.graphRoute,
           workspaceLookup,
@@ -1395,7 +1425,7 @@ export class DaemonComputeService {
       publish: () => {
         this.#setPreparedSnapshotCache(entry);
         this.#publishDerivedGraph(derivedEntry);
-        this.#latestData.set('region-file-owners', ownersEntry);
+        this.#publishOwners(ownersEntry);
         // This optional accelerator has no authority over the committed graph.
         try {
           this.#captureDerivedGraphFastPath(
@@ -1654,6 +1684,9 @@ export class DaemonComputeService {
             snapshot,
             binding.configBuffer,
             signal,
+            attempt.changes.contentOnly
+              ? this.#preparedSnapshotCache.get(snapshot.graph.purpose)?.stamps
+              : undefined,
           );
           const controller = snapshot.preflight.getAnalysisCache();
           // A build, or a hit on detached Source facts, has no reason to
@@ -2582,7 +2615,18 @@ export class DaemonComputeService {
   ): Promise<void> {
     if (!this.#session.hasCurrentRegions)
       await this.#session.observeRegions(context, index);
-    const selection = bindWorkspaceSelection(context);
+    const selection = bindWorkspaceSelection(context, this.#selection);
+    if (selection.packages.length > context.rawPackages.length) {
+      const present = new Set(
+        context.rawPackages.map((member) => member.directory),
+      );
+      this.#session.observePaths(
+        selection.packages
+          .filter((member) => !present.has(member.directory))
+          .map((member) => path.join(member.directory, 'package.json')),
+      );
+      await this.#session.flushWatches();
+    }
     if (this.#draftBoundary) this.#draftBoundary.selection = selection;
     else this.#selection = selection;
   }
@@ -2611,6 +2655,7 @@ export class DaemonComputeService {
       cached !== undefined &&
       cached.configHash === configHash &&
       cached.configPath === config.configPath &&
+      cached.watchGeneration === this.#session.watchGeneration &&
       (this.#session.covers(cached.changeVersion) ||
         (this.#areChangesCoveredByStamps(cached.changeVersion, cached.stamps) &&
           areStampsCurrent(cached.stamps)))
@@ -2701,6 +2746,7 @@ export class DaemonComputeService {
       const validation = validateUserTsconfigGraph(config, userGraph);
       if (canCache) {
         const accepted = {
+          watchGeneration: this.#session.watchGeneration,
           changeVersion: this.#session.changes.version,
           configHash,
           configPath: config.configPath,
@@ -2754,6 +2800,9 @@ export class DaemonComputeService {
   ): existing is CachedGovernanceData {
     return (
       existing !== undefined &&
+      // Changing commands can retire exact probes without advancing the
+      // journal. Rebuild their projection once to restore its subscriptions.
+      existing.watchGeneration === this.#session.watchGeneration &&
       this.#canUseStampFastPath() &&
       this.#areChangesCoveredByStamps(
         existing.changeVersion,
@@ -3208,6 +3257,7 @@ export class DaemonComputeService {
           Promise.resolve(
             buildDerivedReferenceGraphData({
               config,
+              facts: activeSnapshot.preflight.providers.facts,
               graph: activeSnapshot.graph,
               graphRoute,
               workspaceLookup,
@@ -3238,13 +3288,14 @@ export class DaemonComputeService {
           config.rootDir,
           activeSnapshot.graph,
         );
-        const ownersEntry = makeEntry({
-          changeVersion: derivedEntry.changeVersion,
-          dataVersion: owners.dataVersion,
-          payload: owners,
-          stamps: derivedEntry.stamps,
-        });
-        this.#latestData.set('region-file-owners', ownersEntry);
+        const ownersEntry = this.#publishOwners(
+          makeEntry({
+            changeVersion: derivedEntry.changeVersion,
+            dataVersion: owners.dataVersion,
+            payload: owners,
+            stamps: derivedEntry.stamps,
+          }),
+        );
         this.#captureDerivedGraphFastPath(
           activeSnapshot,
           this.#boundConfigHash,
@@ -3486,6 +3537,7 @@ export class DaemonComputeService {
     await this.#session.observeLookups(
       [observed],
       nativeCompilerPathPolicy().key,
+      'source',
     );
     for (const file of addObservedParentDirectories(observed, this.#root)) {
       if (!entry.stamps.has(file)) entry.stamps.set(file, statStamp(file));
@@ -4173,6 +4225,11 @@ export class DaemonComputeService {
       const rootDirectory = normalizeAbsolutePath(
         this.#boundConfig.governanceRoot.rootDir,
       );
+      // A package without a Knip target has no previous success that can
+      // vouch for the client's entry and ignoreFiles settings.
+      const unselectedPackageDirectories = new Set(registry.byDirectory.keys());
+      for (const target of targets)
+        unselectedPackageDirectories.delete(target.directory);
       const payload: SourceKnipPackagesData = {
         generatedKnipDiagnostics: registry.generatedKnipDiagnostics,
         hasCacheDependencies: selection.dependencyStamps.size > 0,
@@ -4182,6 +4239,7 @@ export class DaemonComputeService {
         rootHasSourceModules:
           registry.byDirectory.get(rootDirectory)?.ownerModuleSet !== undefined,
         totalTargets: selection.totalTargets,
+        unselectedPackageDirectories,
         workspaceContext: registry.workspaceContext,
         workspaceDependencyDeclarations:
           registry.workspaceDependencyDeclarations,

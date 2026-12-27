@@ -1,6 +1,7 @@
 import { countDefinedBy } from '#utils/collections';
 import { plural } from '#utils/reporting';
 import { formatCheckSummaryBlock } from '../../reporting';
+import { LIMINA_CHECK_ISSUE_CODES } from '../codes';
 import { formatIssueBlock } from './block';
 import { formatIssueGroup } from './group-details';
 import {
@@ -176,6 +177,28 @@ function formatGroupBlocks(options: {
   );
 }
 
+// Keep the invocation and grouping keys intact. Graph failures carry the
+// diagnostic both as the reason and in the original tool report.
+function standaloneGroup(group: IssueGroup): IssueGroup {
+  const [issue] = group.issues;
+  if (group.issues.length !== 1 || !issue?.detailLines?.length) return group;
+  if (group.code === LIMINA_CHECK_ISSUE_CODES.graphCheckFailed) {
+    const message = issue.detailLines.join('\n');
+    if (group.reason === `${group.title}: ${message}.`) {
+      return {
+        ...group,
+        reason: message.trimEnd(),
+        issues: [{ ...issue, detailLines: undefined }],
+      };
+    }
+  }
+  if (group.code !== LIMINA_CHECK_ISSUE_CODES.graphPrepareFailed) return group;
+  const detailLines = issue.detailLines.filter(
+    (line) => line.trimStart() !== `reason: ${group.reason}`,
+  );
+  return { ...group, issues: [{ ...issue, detailLines }] };
+}
+
 export function formatCheckIssueDetails(
   options: Omit<CheckIssueHumanReportOptions, 'title'>,
 ): string {
@@ -183,7 +206,7 @@ export function formatCheckIssueDetails(
     color: options.color,
     command: options.command,
     detailLimit: getDetailLimit(options.detailLimit),
-    groups: groupIssues(options.issues),
+    groups: groupIssues(options.issues).map(standaloneGroup),
     verbose: isGetVerbose(options.verbose),
   };
   return [createDetailHint(details), ...formatGroupBlocks(details)]

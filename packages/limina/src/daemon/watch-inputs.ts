@@ -34,6 +34,7 @@ export class WatchInputs {
   #lookupKey?: (file: string) => string;
   readonly #anchorNames = new Map<string, Set<string>>();
   readonly #pending = new Set<string>();
+  readonly generation: symbol = Symbol();
   readonly trees: WatchBindings = { regions: new Map(), anchors: new Map() };
   readonly required: Set<string> = new Set<string>();
   readonly observed: Set<string> = new Set<string>();
@@ -289,6 +290,7 @@ export class WatchInputs {
   observeLookups(
     paths: Iterable<ReadonlySet<string>>,
     key: (file: string) => string,
+    shouldFollowMemberLinks = false,
   ): void {
     this.#lookupKey = key;
     this.#memberKeys ??= new Set<string>();
@@ -303,24 +305,31 @@ export class WatchInputs {
       for (const raw of set) {
         if (!path.isAbsolute(raw) || isIgnoredWatchPath(raw)) continue;
         const file = key(raw);
-        if (this.#lookupPaths.has(file) || members.has(file)) continue;
-        if (!members.has(key(normalizedParentDirectory(file)))) {
-          // Probe spellings use the compiler's case policy. A missing
-          // candidate needs only the first absent name on an existing parent.
-          let physical: string;
-          try {
-            physical = canonicalProjectedPathSync(raw);
-          } catch (error) {
-            if (isMissing(error)) continue;
-            throw error;
-          }
-          if (
-            this.scope?.excludesLookup(physical) ||
-            this.ignores(physical, file)
-          )
+        const isKnown = this.#lookupPaths.has(file);
+        if (members.has(file) || (isKnown && !shouldFollowMemberLinks))
+          continue;
+        if (members.has(key(normalizedParentDirectory(file)))) {
+          // A project probe may already own the lexical name. A later
+          // resource read also needs the destination when that name is a link.
+          this.#lookupPaths.add(file);
+          if (!shouldFollowMemberLinks || !optionalLstat(raw)?.isSymbolicLink())
             continue;
-          this.#anchor(raw, raw, key);
+        } else if (isKnown) continue;
+        // Probe spellings use the compiler's case policy. A missing
+        // candidate needs only the first absent name on an existing parent.
+        let physical: string;
+        try {
+          physical = canonicalProjectedPathSync(raw);
+        } catch (error) {
+          if (isMissing(error)) continue;
+          throw error;
         }
+        if (
+          this.scope?.excludesLookup(physical) ||
+          this.ignores(physical, file)
+        )
+          continue;
+        this.#anchor(raw, raw, key);
         this.#lookupPaths.add(file);
       }
     }

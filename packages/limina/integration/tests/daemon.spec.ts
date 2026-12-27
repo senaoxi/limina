@@ -1073,6 +1073,84 @@ function verdictWorkspace(names = ['pkg-a', 'pkg-b']) {
   return { root, file };
 }
 
+it('keeps failed background graph preparation queryable after an extends edit', async () => {
+  const { root, file, run } = fixture();
+  await run('graph', 'check');
+  const config = file('tsconfig.json');
+  const current = JSON.parse(readFileSync(config, 'utf8'));
+  writeFileSync(
+    config,
+    JSON.stringify({
+      ...current,
+      extends: './missing-base.json',
+    }),
+  );
+  const result = await runLimina({
+    cwd: root,
+    args: ['graph', 'check'],
+    env: environment,
+    fixtureName: 'daemon-extends',
+  });
+  const output = result.stderr + result.stdout;
+  expect(result.code, output).toBe(1);
+  expect(output.match(/TS5083/gu)).toHaveLength(1);
+  expect(output).toContain('config: tsconfig.json');
+  const id = /Standalone issue invocation: ([0-9a-f-]+)/u.exec(output)?.[1];
+  expect(id, output).toBeDefined();
+  const report = JSON.parse(
+    await run('check', '--issues', '--invocation', id!, '--format', 'json'),
+  );
+  expect(report.issues).toEqual([
+    expect.objectContaining({
+      code: 'LIMINA_GRAPH_PREPARE_FAILED',
+      reason: expect.stringContaining('missing-base.json'),
+    }),
+  ]);
+  expect(report.issues[0].detailLines).toContainEqual(
+    expect.stringContaining('TS5083'),
+  );
+  writeFileSync(file('missing-base.json'), '{}');
+  await run('graph', 'check');
+});
+
+it('retires and restores a selected package without discovering other workspace members', async () => {
+  const { root, file } = verdictWorkspace();
+  writeFileSync(
+    file('limina.config.mjs'),
+    `export default { regions: { scope: { exclude: [
+      { kind: 'workspace-package', include: ['.'], reason: 'Packages only.' }
+    ] } } };`,
+  );
+  const status = async () =>
+    JSON.parse(await execute(root, ['daemon', 'status', '--json']));
+  const manifest = file('packages', 'pkg-b', 'package.json');
+  const contents = readFileSync(manifest);
+  await execute(root, ['proof', 'check']);
+  const before = await status();
+  rmSync(manifest);
+  await execute(root, ['proof', 'check']);
+  mkdirSync(file('packages', 'new'));
+  writeFileSync(file('packages', 'new', 'package.json'), '{"name":"new"}');
+  writeFileSync(file('packages', 'new', 'extra.ts'), 'export const n = 1;');
+  const uncovered = file('packages', 'pkg-b', 'uncovered.ts');
+  writeFileSync(uncovered, 'export const b = 2;');
+  await execute(root, ['proof', 'check']);
+  writeFileSync(manifest, contents);
+  const result = await runLimina({
+    cwd: root,
+    args: ['proof', 'check'],
+    env: environment,
+    fixtureName: 'daemon-selected-package',
+  });
+  const output = result.stdout + result.stderr;
+  expect(result.code, output).toBe(1);
+  expect(output).toContain('LIMINA_PROOF_UNCOVERED_SOURCE_FILE');
+  expect(output).toContain('uncovered.ts');
+  rmSync(uncovered);
+  await execute(root, ['proof', 'check']);
+  expect((await status()).pid).toBe(before.pid);
+});
+
 it.each([false, true])(
   'keeps package selection fixed until force or a declared lockfile changes (declared %s)',
   async (declared) => {
@@ -1527,6 +1605,87 @@ it('keeps cross-package resolutions hot immediately after the first Knip run', a
   const profile = await read('unchanged');
   expect(profileMetric(profile, 'source-config.live-parse.calls')).toBe(0);
   expect(profileMetric(profile, 'native.module-resolution.calls')).toBe(0);
+});
+
+it('stops Knip planning before fetching members when workspace selection is invalid', async () => {
+  const workspace = verdictWorkspace();
+  writeFileSync(
+    workspace.file('limina.config.mjs'),
+    `export default {source:{knip:{workspaces:{
+      '@verdict/pkg-a':{
+        entry:[{files:['packages/pkg-b/src/index.ts'],reason:'Other package'}],
+        ignoreFiles:[{file:'packages/pkg-a/src/missing.ts',reason:'Missing file'}]
+      },
+      missing:{}
+    }}}};`,
+  );
+  const run = governanceRun(workspace, true);
+  const invalid = await run('invalid', 'source', {
+    code: 'LIMINA_SOURCE_KNIP_CONFIG_INVALID',
+    locations: [{ label: 'field', scope: 'source.knip.workspaces["missing"]' }],
+  });
+  expect(invalid('knip.members-transferred')).toBe(0);
+  expect(invalid('knip.processes')).toBe(0);
+});
+
+it('validates Knip file policy after a package loses its last source project or is ignored', async () => {
+  const workspace = verdictWorkspace();
+  const { file } = workspace;
+  const run = governanceRun(workspace, true);
+  const config = file('packages', 'pkg-a', 'tsconfig.json');
+  const project = readFileSync(config);
+  writeFileSync(
+    file('limina.config.mjs'),
+    `export default {source:{knip:{workspaces:{'@verdict/pkg-a':{
+      ignoreFiles:[{file:'packages/pkg-a/src/reader.ts',reason:'Loaded externally'}]
+    }}}}};`,
+  );
+  for (const name of ['pkg-a', 'pkg-b'])
+    writeFileSync(
+      file('packages', name, 'src', 'index.ts'),
+      "export * from './reader.js';",
+    );
+  expect((await run('initial', 'source'))('knip.processes')).toBe(2);
+  expect((await run('warm', 'source'))('knip.members-transferred')).toBe(0);
+  rmSync(config);
+  const invalid = 'LIMINA_SOURCE_KNIP_CONFIG_INVALID';
+  expect((await run('retired', 'source', invalid))('knip.processes')).toBe(0);
+  writeFileSync(config, project);
+  writeFileSync(
+    file('knip.json'),
+    JSON.stringify({ ignoreWorkspaces: ['packages/pkg-a'] }),
+  );
+  expect((await run('ignored', 'source'))('knip.processes')).toBe(1);
+  writeFileSync(
+    file('packages', 'pkg-a', 'src', 'index.ts'),
+    "export * from './local.js';",
+  );
+  rmSync(file('packages', 'pkg-a', 'src', 'reader.ts'));
+  await run('removed', 'source', invalid);
+});
+
+it('refreshes only the affected Knip cache when source size and mtime match', async () => {
+  const workspace = verdictWorkspace();
+  const { file } = workspace;
+  const run = governanceRun(workspace, true);
+  writeFileSync(
+    file('limina.config.mjs'),
+    'export default {source:{knip:true}};',
+  );
+  for (const name of ['pkg-a', 'pkg-b'])
+    writeFileSync(
+      file('packages', name, 'src', 'index.ts'),
+      "export * from './reader.js';",
+    );
+  const index = file('packages', 'pkg-a', 'src', 'index.ts');
+  const stamp = new Date('2025-01-01T00:00:00Z');
+  utimesSync(index, stamp, stamp);
+  expect((await run('initial', 'source'))('knip.processes')).toBe(2);
+  writeFileSync(index, "//port * from './reader.js';");
+  utimesSync(index, stamp, stamp);
+  const edited = await run('edited', 'source', 'LIMINA_SOURCE_UNUSED_MODULE');
+  expect(edited('knip.processes')).toBe(1);
+  expect(edited('knip.reused')).toBe(1);
 });
 
 it.each([false, true])(
@@ -3349,6 +3508,117 @@ it.each(['true', 'false'])(
   },
 );
 
+it.each([
+  ['@verdict/pkg-b/missing', 'LIMINA_GRAPH_WORKSPACE_IMPORT_UNRESOLVED'],
+  ['@verdict/pkg-b/js', 'missing-type-entry'],
+  ['@verdict/pkg-b/outside', 'LIMINA_GRAPH_WORKSPACE_IMPORT_OUTSIDE_GRAPH'],
+])(
+  'checks workspace imports without a derived edge for %s',
+  async (specifier, diagnostic) => {
+    const { root, file } = verdictWorkspace();
+    const consumer = file('packages', 'pkg-a', 'package.json');
+    const manifest = JSON.parse(readFileSync(consumer, 'utf8'));
+    writeFileSync(
+      consumer,
+      JSON.stringify({
+        ...manifest,
+        dependencies: { '@verdict/pkg-b': '*' },
+      }),
+    );
+    mkdirSync(file('node_modules', '@verdict'));
+    symlinkSync(
+      file('packages', 'pkg-b'),
+      file('node_modules', '@verdict', 'pkg-b'),
+      'junction',
+    );
+    writeFileSync(
+      file('packages', 'pkg-b', 'package.json'),
+      JSON.stringify({
+        name: '@verdict/pkg-b',
+        private: true,
+        type: 'module',
+        exports: { './js': './index.js', './outside': './outside.ts' },
+      }),
+    );
+    for (const name of ['index.js', 'outside.ts']) {
+      writeFileSync(file('packages', 'pkg-b', name), 'export const value = 1;');
+    }
+    const source = file('packages', 'pkg-a', 'src', 'index.ts');
+    const original = readFileSync(source, 'utf8');
+    await execute(root, ['graph', 'check']);
+    writeFileSync(source, `export { value } from '${specifier}';`);
+    const check = (isDaemonEnabled: boolean) =>
+      runLimina({
+        cwd: root,
+        args: ['graph', 'check', '--verbose'],
+        env: { ...environment, LIMINA_DAEMON: String(isDaemonEnabled) },
+        fixtureName: 'daemon',
+      });
+    for (const isDaemonEnabled of [true, true, false]) {
+      const result = await check(isDaemonEnabled);
+      expect(result.code, result.stdout + result.stderr).toBe(1);
+      expect(result.stderr).toContain(diagnostic);
+      expect(result.stderr).toContain(specifier);
+    }
+    writeFileSync(source, original);
+    await execute(root, ['graph', 'check']);
+  },
+);
+
+it('rejects a source config with no inputs even when the reference edges stay unchanged', async () => {
+  const { root, file } = verdictWorkspace();
+  const sourceConfig = file('packages', 'pkg-a', 'tsconfig.json');
+  const original = readFileSync(sourceConfig, 'utf8');
+  await execute(root, ['graph', 'check']);
+  writeFileSync(
+    sourceConfig,
+    JSON.stringify({ ...JSON.parse(original), include: ['missing/**/*.ts'] }),
+  );
+  const result = await runLimina({
+    cwd: root,
+    args: ['graph', 'check', '--verbose'],
+    env: environment,
+    fixtureName: 'daemon',
+  });
+  expect(result.code, result.stdout + result.stderr).toBe(1);
+  expect(result.stderr).toContain('TS18003');
+  writeFileSync(sourceConfig, original);
+  await execute(root, ['graph', 'check']);
+});
+
+it('replays unmatched graph rule warnings once on a project reference cache hit', async () => {
+  const { root, file } = fixture();
+  writeFileSync(
+    file('limina.config.mjs'),
+    `export default { graph: { rules: [{
+      from: 'absent/**/tsconfig.json',
+      deny: { refs: [{ path: 'other/**/tsconfig.json', reason: 'denied' }] }
+    }] } };`,
+  );
+  const profile = file('.limina', 'profiles', 'warm');
+  for (const profileArguments of [[], ['--profile-output', profile]]) {
+    const result = await runLimina({
+      cwd: root,
+      args: ['graph', 'check', ...profileArguments],
+      env: environment,
+      fixtureName: 'daemon',
+    });
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    expect(
+      result.stderr.match(
+        /Graph rule pattern .+ matched 0 active source configs\./g,
+      ),
+    ).toEqual([
+      'Graph rule pattern "absent/**/tsconfig.json" at graph.rules[0].from matched 0 active source configs.',
+      'Graph rule pattern "other/**/tsconfig.json" at graph.rules[0].deny.refs[0].path matched 0 active source configs.',
+    ]);
+  }
+  const skipped = await readAnalysisProfile(profile);
+  expect(
+    profileMetric(skipped, 'governance.graph.project-references.hit'),
+  ).toBe(1);
+});
+
 it('routes standalone checker build through the shared daemon, ignores soft graph.rules denials, and rejects declaration cycles', async () => {
   const { root, file } = verdictWorkspace();
   const status = async () =>
@@ -3397,6 +3667,9 @@ it('routes standalone checker build through the shared daemon, ignores soft grap
   expect(graphResult.code).toBe(1);
   expect(graphResult.stdout + graphResult.stderr).toContain(
     'LIMINA_GRAPH_ACCESS_DENIED',
+  );
+  expect(graphResult.stderr).toMatch(
+    /import: packages[\\/]pkg-a[\\/]src[\\/]index\.ts:1/,
   );
   expect(existsSync(file('.limina', 'manifest.json'))).toBe(false);
   const afterGraph = await status();

@@ -14,6 +14,7 @@ import {
   createCheckItemAccumulator,
 } from '../execution/stats';
 import { haveSameVersions } from '../governance/subscriptions';
+import { GraphLogger, reportCommandResult } from '../logger';
 import {
   type GraphRuleDelivery,
   requestGovernanceRule,
@@ -67,7 +68,11 @@ export async function runDerivedGraphCheck(
 
     liveTracker?.start('source graph routes');
     const routes = await request('graph:routes');
-    if (!routes) return undefined;
+    if (
+      !routes ||
+      (routes.kind === 'execute' && routes.payload.requiresProjectCheck)
+    )
+      return undefined;
     // Once a miss supplies the graph, independent requests can share it.
     // A cached route alone does not seed the session's payload cache.
     liveTracker?.start('project references');
@@ -96,10 +101,11 @@ export async function runDerivedGraphCheck(
         return undefined;
       projects = count;
     }
-    if (projects === undefined) return undefined;
+    if (projects === undefined || graph?.requiresProjectCheck) return undefined;
     const readView = capture?.(preflight);
     readView?.assertCurrent();
     const findings: GraphFinding[] = [];
+    const warnings: string[] = [];
     const checks = createCheckCounter();
     const checkItems = createCheckItemAccumulator(
       () => findings.length,
@@ -136,7 +142,14 @@ export async function runDerivedGraphCheck(
         receipts.push(() =>
           delivery.report({
             status: isPassed ? 'ok' : 'error',
-            summary: isPassed ? { checks: count, projects } : undefined,
+            summary: isPassed
+              ? {
+                  checks: count,
+                  projects,
+                  ...(delivery === references &&
+                    warnings.length > 0 && { warnings }),
+                }
+              : undefined,
           }),
         );
       }
@@ -180,6 +193,9 @@ export async function runDerivedGraphCheck(
         projectPaths: [...data.nodes],
         solutionConfigPaths: new Set(data.solutionNodes),
         sourceConfigPaths: data.nodes,
+        warn: (message) => {
+          warnings.push(message);
+        },
       });
       if (rules.rules.length > 0) {
         for (const edge of data.edges) {
@@ -278,6 +294,23 @@ export async function runDerivedGraphCheck(
       }
     });
 
+    // Denied project references can also have import-specific findings. The
+    // project pass owns those locations, including repeated imports of one edge.
+    if (
+      findings.some(
+        (finding) =>
+          finding.code === LIMINA_CHECK_ISSUE_CODES.graphAccessDenied,
+      )
+    ) {
+      await Promise.all(receipts.map((report) => report()));
+      return undefined;
+    }
+    const reportedWarnings =
+      references.kind === 'skip'
+        ? (references.summary.warnings ?? [])
+        : warnings;
+    for (const warning of reportedWarnings)
+      reportCommandResult(() => GraphLogger.warn(warning));
     const reused = graph === undefined ? projects : 0;
     recordGraphCheckProjects(projects, reused, projects - reused);
     reportGovernanceWork(options, {

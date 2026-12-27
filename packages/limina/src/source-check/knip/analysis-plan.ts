@@ -105,6 +105,7 @@ interface PlanOptions {
   previousPlans?: KnipPlans;
   plans?: KnipPlans;
   selectedPackageDirectories?: ReadonlySet<string>;
+  moduleConfigDirectories?: ReadonlySet<string>;
   config: ResolvedLiminaConfig;
   declarations: WorkspaceDependencyDeclaration[];
   findings: SourceFinding[];
@@ -189,16 +190,13 @@ function prepareConfig(options: PlanOptions) {
     knipWorkspaceConfigs,
     workspacePackages,
   });
+  const directories = options.moduleConfigDirectories;
   const unusedWorkspaceConfigs =
-    options.selectedPackageDirectories === undefined
+    directories === undefined
       ? knipWorkspaceConfigs
       : new Map(
-          [...knipWorkspaceConfigs].filter(
-            ([ownerIdentity, record]) =>
-              options.selectedPackageDirectories!.has(record.owner.directory) ||
-              ownerModuleSets.some(
-                (set) => set.ownerIdentity === ownerIdentity,
-              ),
+          [...knipWorkspaceConfigs].filter(([, record]) =>
+            directories.has(record.owner.directory),
           ),
         );
   const unused = collectUnusedModuleConfig({

@@ -5,6 +5,7 @@ import type { GraphFinding } from './findings';
 import { addRuleEntryValueConfigFinding } from './rule-findings';
 import {
   matchSourceConfigPattern,
+  type NormalizationState,
   type SourceConfigUniverse,
 } from './rule-normalization-shared';
 import type {
@@ -26,7 +27,7 @@ export interface AddNormalizedRuleReferenceOptions {
   ruleId: string;
   ruleKind: 'allow' | 'deny';
   universe: SourceConfigUniverse;
-  warnOnUnmatched: boolean;
+  onUnmatched?: NormalizationState['onUnmatched'];
 }
 
 interface ParsedRuleReferenceEntry {
@@ -105,7 +106,7 @@ export function addNormalizedRuleReference(
     findings: options.findings,
     rawPattern: parsed.pathValue,
     universe: options.universe,
-    warnOnUnmatched: options.warnOnUnmatched,
+    onUnmatched: options.onUnmatched,
   });
   if (!resolution.valid) return;
   options.patterns?.push(trimmedPattern);

@@ -43,6 +43,13 @@ import { collectSourceKnipWorkspaceConfigs } from './workspace-config';
 
 type SuccessTable = Record<string, SourceKnipVerdictEntry>;
 
+interface KnipPlanConfig {
+  readonly knipWorkspaceConfigs: ReturnType<
+    typeof collectSourceKnipWorkspaceConfigs
+  >;
+  readonly rootKnipConfig: ReturnType<typeof loadRootKnipConfig>;
+}
+
 export interface PrepareKnipPlansOptions {
   readonly checks: CheckCounter;
   readonly config: ResolvedLiminaConfig;
@@ -51,7 +58,11 @@ export interface PrepareKnipPlansOptions {
   readonly generatedGraph: KnipGeneratedGraphSlice;
   readonly ownerModuleSets: OwnerSourceModuleSet[];
   readonly previousPlans?: KnipPlans;
-  readonly selectedPackageDirectories?: ReadonlySet<string>;
+  readonly selection?: {
+    readonly planConfig: KnipPlanConfig | undefined;
+    readonly pending: ReadonlySet<string>;
+    readonly fetched: ReadonlySet<string>;
+  };
   readonly workspaceContext: ValidatedWorkspaceContext;
   readonly workspaceDependencyDeclarations: WorkspaceDependencyDeclaration[];
   readonly workspacePackages: WorkspacePackage[];
@@ -79,16 +90,15 @@ interface KnipValidationOptions extends PrepareKnipPlansOptions {
   pathIndex: WorkspaceRegionPathIndex;
 }
 
-export function prepareKnipPackagePlans(
-  options: PrepareKnipPlansOptions,
-  plans?: KnipPlans,
-): KnipPackagePlan[] {
+export function validateKnipPlanConfig(
+  options: Pick<
+    PrepareKnipPlansOptions,
+    'checks' | 'config' | 'findings' | 'workspaceContext'
+  >,
+  diagnostics: KnipGeneratedGraphSlice['generatedKnipDiagnostics'],
+): KnipPlanConfig | undefined {
   const before = options.findings.length;
-  const knipWorkspaceConfigs = collectSourceKnipWorkspaceConfigs({
-    config: options.config,
-    findings: options.findings,
-    workspaceContext: options.workspaceContext,
-  });
+  const knipWorkspaceConfigs = collectSourceKnipWorkspaceConfigs(options);
   const rootKnipConfig = loadRootKnipConfig({
     config: options.config,
     findings: options.findings,
@@ -96,21 +106,37 @@ export function prepareKnipPackagePlans(
   addGeneratedKnipDiagnostics({
     checks: options.checks,
     config: options.config,
-    diagnostics: options.generatedGraph.generatedKnipDiagnostics,
+    diagnostics,
     findings: options.findings,
   });
-  if (options.findings.length > before) return [];
+  return options.findings.length > before
+    ? undefined
+    : { knipWorkspaceConfigs, rootKnipConfig };
+}
+
+export function prepareKnipPackagePlans(
+  options: PrepareKnipPlansOptions,
+  plans?: KnipPlans,
+): KnipPackagePlan[] {
+  const planConfig = options.selection
+    ? options.selection.planConfig
+    : validateKnipPlanConfig(
+        options,
+        options.generatedGraph.generatedKnipDiagnostics,
+      );
+  if (!planConfig) return [];
+  const before = options.findings.length;
   const plan = createKnipAnalysisPlan({
     plans,
     previousPlans: options.enabled ? options.previousPlans : undefined,
-    selectedPackageDirectories: options.selectedPackageDirectories,
+    selectedPackageDirectories: options.selection?.pending,
+    moduleConfigDirectories: options.selection?.fetched,
     config: options.config,
     declarations: options.workspaceDependencyDeclarations,
     findings: options.findings,
     generatedGraph: options.generatedGraph,
-    knipWorkspaceConfigs,
+    ...planConfig,
     ownerModuleSets: options.ownerModuleSets,
-    rootKnipConfig,
     workspaceContext: options.workspaceContext,
     workspacePackages: options.workspacePackages,
   });

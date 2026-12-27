@@ -54,15 +54,19 @@ function formatPackageLines(
 
 function formatBlockerLines(options: {
   blocker: HumanPrimaryBlocker;
+  includeReason: boolean;
   index: number;
   verbose: boolean;
 }): string[] {
+  const summary = options.includeReason
+    ? options.blocker.summary
+    : options.blocker.representative.summary;
   return [
     `${options.index + 1}. ${options.blocker.title}  ${
       options.blocker.count
     } ${pluralIssue(options.blocker.count)}`,
     `   Rule: ${options.blocker.code}`,
-    `   ${options.blocker.summary}`,
+    ...(summary === undefined ? [] : [`   ${summary}`]),
     ...(options.verbose ? formatVerboseBlockerLines(options.blocker) : []),
     ...formatPackageLines(options.blocker, options.verbose),
   ];
@@ -70,11 +74,11 @@ function formatBlockerLines(options: {
 
 export function formatHumanPrimaryBlockerLines(
   blockers: readonly HumanPrimaryBlocker[],
-  isVerbose: boolean,
+  options: { includeReason: boolean; verbose: boolean },
 ): string[] {
   return blockers.length === 0
     ? ['  (none)']
     : blockers.flatMap((blocker, index) =>
-        formatBlockerLines({ blocker, index, verbose: isVerbose }),
+        formatBlockerLines({ blocker, index, ...options }),
       );
 }

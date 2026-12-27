@@ -63,7 +63,7 @@ function formatAnalysisSegment(daemon: LiminaCheckRunDaemonSummary): string {
       return `incremental ${duration}${scopeSuffix}`;
     }
     case 'prewarm': {
-      const inner = [duration, ...scope].join(', ');
+      const inner = [`bg ${duration}`, ...scope].join(', ');
       return `prewarm hit (${inner})`;
     }
     default: {

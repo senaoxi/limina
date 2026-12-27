@@ -1,5 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { WorkspacePackage } from '#core/workspace/actions';
+import { GraphLogger } from '../logger';
 import type { GraphFinding } from './findings';
 import { getRulesList } from './rule-findings';
 import {
@@ -100,6 +101,7 @@ interface GraphRuleOptions {
   denyReferencesOnly?: boolean;
   findings: GraphFinding[];
   selectedSourceConfigPaths?: ReadonlySet<string>;
+  warn?: (message: string) => void;
   warnOnUnmatched?: boolean;
 }
 
@@ -132,7 +134,15 @@ export function normalizeGraphRulesInScope(
     rules: [],
     selectedSourceConfigPaths: options.selectedSourceConfigPaths,
     universe,
-    warnOnUnmatched: options.warnOnUnmatched !== false,
+    onUnmatched:
+      options.warnOnUnmatched === false
+        ? undefined
+        : ({ field, pattern }) => {
+            const warn = options.warn ?? GraphLogger.warn;
+            warn(
+              `Graph rule pattern "${pattern}" at ${field} matched 0 active source configs.`,
+            );
+          },
   };
   const list = getRulesList(options.config, options.findings);
   for (const [index, rawRule] of list.entries()) {

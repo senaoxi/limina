@@ -4,6 +4,7 @@ import {
   type LiminaWritableCheckIssueCode,
 } from '../check-reporting/codes';
 import { createFrameworkInferenceIssue } from '../check-reporting/framework-inference';
+import { formatCheckIssueDetails } from '../check-reporting/human/report';
 import type {
   CheckerTargetCheckItemSnapshot,
   ExecutionPhaseItemSnapshot,
@@ -183,6 +184,40 @@ function expectText(
 }
 
 describe('check run summary reporting', () => {
+  it('preserves distinct locations for the same diagnostic in standalone Graph output', () => {
+    const detailLines = [
+      "tsconfig.json(1,39): error TS1005: ',' expected.",
+      "tsconfig.json(1,55): error TS1005: ',' expected.",
+      '',
+    ];
+    const issue = createIssue({
+      code: CODES.graphCheckFailed,
+      task: 'graph:check',
+      title: 'Graph check failed',
+      reason: `Graph check failed: ${detailLines.join('\n')}.`,
+      detailLines,
+    });
+    const options = {
+      color: false,
+      issues: [issue],
+      run: createRun({ result: 'failed', tasks: [] }),
+      verbose: true,
+    };
+    const details = formatCheckIssueDetails(options);
+    const summary = formatCheckRunSummaryHumanWithColor({
+      ...options,
+      standalone: { domain: 'graph' },
+    });
+    expect(details.match(/TS1005/gu)).toHaveLength(2);
+    expect(details).toContain('tsconfig.json(1,39)');
+    expect(details).toContain('tsconfig.json(1,55)');
+    expect(summary).not.toContain('TS1005');
+    expect(summary).toContain(CODES.graphCheckFailed);
+    const combined = formatCheckRunSummaryHumanWithColor(options);
+    expect(combined.match(/TS1005/gu)).toHaveLength(2);
+    expect(issue.detailLines).toEqual(detailLines);
+  });
+
   it('reports every inferred checker ambiguity separately from real blockers', () => {
     const warnings = Array.from({ length: 7 }, (_, index) =>
       createFrameworkInferenceIssue({
@@ -1422,20 +1457,20 @@ describe('check run summary reporting', () => {
       daemonBacked: true,
       run: createTimedRun({
         daemon: {
-          analysisDurationMs: 25,
+          analysisDurationMs: 4400,
           analysisMode: 'prewarm',
           bindDurationMs: 0.4,
           changedFiles: 1,
           connectDurationMs: 0.3,
-          ipcBytes: 65_536,
-          ipcCalls: 7,
+          ipcBytes: 8_703_181,
+          ipcCalls: 90,
           ipcCodecDurationMs: 1,
-          ipcDurationMs: 3,
+          ipcDurationMs: 156,
           queueDurationMs: 0.2,
           rebuiltProjects: 1,
-          reusedProjects: 17,
+          reusedProjects: 14,
           spawned: false,
-          totalProjects: 18,
+          totalProjects: 15,
           workDurationMs: 5,
         },
         result: 'passed',
@@ -1450,7 +1485,7 @@ describe('check run summary reporting', () => {
     }).plain;
     expectText(prewarmed, {
       contains: [
-        'Daemon: prewarm hit (25ms, 1/18 projects, 1 file) · IPC 3ms (7 calls, 64 KB)',
+        'Daemon: prewarm hit (bg 4.4s, 1/15 projects, 1 file) · IPC 156ms (90 calls, 8.3 MB)',
       ],
     });
   });

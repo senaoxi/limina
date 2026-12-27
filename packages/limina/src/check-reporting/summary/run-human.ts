@@ -140,6 +140,7 @@ function formatVerbosePackageCounts(options: {
 }
 
 function formatIssueSections(options: {
+  includeReason: boolean;
   nextCommands: ReturnType<typeof createCheckRunNextCommands>;
   overview: ReturnType<typeof createHumanIssueOverview>;
   primaryBlockers: readonly HumanPrimaryBlocker[];
@@ -161,7 +162,10 @@ function formatIssueSections(options: {
       options.verbose ? options.overview.rules.length : 5,
     ),
     'Primary blockers:',
-    ...formatHumanPrimaryBlockerLines(options.primaryBlockers, options.verbose),
+    ...formatHumanPrimaryBlockerLines(options.primaryBlockers, {
+      includeReason: options.includeReason,
+      verbose: options.verbose,
+    }),
     ...(options.nextCommands.length > 0
       ? ['Next commands:', ...formatNextCommandEntries(options.nextCommands)]
       : []),
@@ -212,6 +216,7 @@ function createRunSummaryLines(options: {
       ? []
       : [`Matched issues: ${options.overview.issueCount}`]),
     ...formatIssueSections({
+      includeReason: options.request.standalone?.domain !== 'graph',
       nextCommands: options.nextCommands,
       overview: options.overview,
       primaryBlockers: options.primaryBlockers,

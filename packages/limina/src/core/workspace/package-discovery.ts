@@ -1,4 +1,6 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
+import { readAnalysisInput } from '#utils/analysis-input';
+import { hasManifestEntry } from '#utils/governance-manifest';
 import { normalizeAbsolutePath } from '#utils/path';
 import { existsSync } from 'node:fs';
 import path from 'pathe';
@@ -106,6 +108,7 @@ function mergeWorkspacePackages(
 }
 
 export interface WorkspaceSelection {
+  readonly rootDir: string;
   readonly packages: readonly WorkspacePackage[];
   readonly active: ReadonlySet<string>;
 }
@@ -115,13 +118,25 @@ export interface WorkspaceSelection {
 export function readSelectedWorkspacePackages(
   selection: WorkspaceSelection,
 ): WorkspacePackage[] {
-  return mergeWorkspacePackages(
-    selection.packages.map((package_) =>
-      selection.active.has(package_.directory)
-        ? createWorkspacePackage(path.join(package_.directory, 'package.json'))
-        : package_,
-    ),
-  );
+  const current: WorkspacePackage[] = [];
+  for (const member of selection.packages) {
+    if (!selection.active.has(member.directory)) {
+      current.push(member);
+      continue;
+    }
+    const file = path.join(member.directory, 'package.json');
+    try {
+      current.push(createWorkspacePackage(file));
+    } catch (error) {
+      if (
+        member.directory === selection.rootDir ||
+        (error as NodeJS.ErrnoException).code !== 'ENOENT' ||
+        readAnalysisInput(file, () => hasManifestEntry(file), 'file')
+      )
+        throw error;
+    }
+  }
+  return mergeWorkspacePackages(current);
 }
 
 export async function collectRawWorkspacePackages(

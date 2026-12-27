@@ -278,6 +278,10 @@ export class WorkspaceSession {
     this.#root = normalizeAbsolutePath(root);
   }
 
+  get watchGeneration(): symbol {
+    return this.#writing.generation;
+  }
+
   get hasCurrentRegions(): boolean {
     return (
       this.#installedVersion === this.changes.version &&
@@ -318,9 +322,14 @@ export class WorkspaceSession {
   async observeLookups(
     paths: Iterable<ReadonlySet<string>>,
     key: (file: string) => string,
+    role: 'project' | 'source' = 'project',
   ): Promise<void> {
     if (this.#closed) return;
-    this.#install(() => this.#writing.observeLookups(paths, key));
+    // Source can resolve a resource solely by its lexical name. Follow its
+    // links without statting every speculative compiler lookup in a batch.
+    this.#install(() =>
+      this.#writing.observeLookups(paths, key, role === 'source'),
+    );
     await this.flushWatches();
   }
 

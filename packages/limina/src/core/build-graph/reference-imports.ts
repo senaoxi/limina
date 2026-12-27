@@ -21,6 +21,7 @@ import {
 } from './declaration-context-decisions';
 import { addDeclarationContextReferences } from './declaration-context-references';
 import {
+  recordCoveredTypeScriptInputs,
   retainNativeAnalysis,
   retainNativeEntry,
 } from './native-analysis-evidence';
@@ -119,6 +120,30 @@ export function referenceDeclarationScope(
   });
 }
 
+function hasOnlyCoveredTypeScriptInputs(
+  collection: ReferenceGraphFacts,
+): boolean {
+  const archived = collection.archivedEvidence?.collection;
+  const native = collection.nativeEvidence;
+  const isComplete = archived
+    ? archived.execution === 'completed' &&
+      archived.traversal === 'complete-within-boundary'
+    : native?.run === 'completed' &&
+      native.completeness.every((row) => row.state !== 'gap');
+  return (
+    isComplete &&
+    collection.failures.length === 0 &&
+    collection.observations.length === 0 &&
+    collection.unresolvedNativeRecords.length === 0 &&
+    collection.dependencies.every(
+      (dependency) =>
+        dependency.targetKind === 'declaration' ||
+        (dependency.nativeFact?.nativeEvidence?.coverage?.state === 'unique' &&
+          /\.(?:[cm]?ts|tsx)$/iu.test(dependency.resolvedFilePath)),
+    )
+  );
+}
+
 function addProjectDependencyFailures(options: {
   context: ReferenceImportContext;
   project: SourceProject;
@@ -135,6 +160,18 @@ function addProjectDependencyFailures(options: {
     }),
     importAnalysis: options.context.importAnalysis,
   });
+  if (
+    options.context.analysis &&
+    options.source?.semanticAuthority.family === 'typescript' &&
+    options.source.executionConfig === undefined &&
+    hasOnlyCoveredTypeScriptInputs(collection)
+  ) {
+    recordCoveredTypeScriptInputs(
+      options.context.analysis,
+      options.source.configPath,
+      options.source.primaryCheckerName,
+    );
+  }
   recordReferenceSourceWork(
     options.context.projectDependencyCaches,
     options.project.configPath,

@@ -452,6 +452,60 @@ it('refreshes changed directory identities and preserves healthy listings while 
   expect(session.changes.since(version).files).toEqual([source]);
 });
 
+it('requalifies inherited Proof inputs after an export replaces the watch plan', async () => {
+  const { config, file, root, session, source } = await fixture();
+  const base = file('project', 'base.json');
+  const other = file('project', 'src', 'other.ts');
+  writeFileSync(other, 'export {};');
+  writeFileSync(base, '{"include":["src/*.ts"]}');
+  writeFileSync(
+    file('project', 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: { types: [], lib: ['es5'] },
+      extends: './base.json',
+    }),
+  );
+  writeFileSync(config.configPath, 'export default {};');
+  session.resetForConfigChange();
+  const service = new DaemonComputeService({ root, session });
+  onTestFinished(() => service.close());
+  const signal = new AbortController().signal;
+  const serialized = transferConfig(config)!;
+  await service.bindWorkspace(
+    { config: serialized, configHash: 'fixture', rootDir: root },
+    signal,
+  );
+  const check = (id: string) =>
+    service.requestGovernanceTask(coverageRule(id), signal);
+  expect(await check('initial')).toMatchObject({
+    payload: { files: 2, gaps: [] },
+  });
+  writeFileSync(source, 'export const n = 1;');
+  emit(source);
+  await service.prepare(
+    {
+      config: serialized,
+      force: false,
+      profile: false,
+      purpose: 'auto',
+      canPublish: false,
+      needGraphExport: { view: 'all' },
+      subscriptionCapabilities: ['dependency-graph'],
+    },
+    signal,
+  );
+  expect(await check('resumed')).toMatchObject({
+    payload: { files: 2, gaps: [] },
+  });
+  const before = session.changes.version;
+  writeFileSync(base, '{"include":["src/index.ts"]}');
+  emit(base);
+  expect(session.changes.since(before).files).toContain(base);
+  expect(await check('changed')).toMatchObject({
+    payload: { files: 2, gaps: [{ file: other }] },
+  });
+});
+
 it('refreshes Proof membership after a missed edit during a region stream outage', async () => {
   const { config, file, project, root, session, sourceDirectory } =
     await fixture();
@@ -632,6 +686,28 @@ it('keeps exact lookups and optional aliases out of membership, and discards dra
   const version = session.changes.version;
   emit(path.join(root, 'candidate.ts'), 'update', handle);
   expect(session.changes.since(version).files).toEqual([candidate]);
+});
+
+it('routes changes to a linked member probe through the target without adding source membership', async () => {
+  const { file, session, sourceDirectory } = await fixture();
+  const alias = file('project', 'src', 'theme.css');
+  const directory = file('assets');
+  const target = file('assets', 'physical.css');
+  mkdirSync(directory);
+  writeFileSync(target, 'body {}');
+  symlinkSync(target, alias, 'file');
+  await session.observeLookups([new Set([alias])], (path) => path);
+  await session.observeLookups([new Set([alias])], (path) => path, 'source');
+  const version = session.changes.version;
+  rmSync(target);
+  emit(target, 'delete');
+  expect(session.changes.since(version).files).toEqual([alias]);
+  expect(session.membershipDirectories()).not.toContain(directory);
+  expect(session.membershipDirectories()).toContain(sourceDirectory);
+  const absent = session.changes.version;
+  writeFileSync(target, 'body {}');
+  emit(target, 'create');
+  expect(session.changes.since(absent).files).toEqual([alias]);
 });
 
 it('matches a missing probe by compiler casing without folding its physical subscription', async () => {

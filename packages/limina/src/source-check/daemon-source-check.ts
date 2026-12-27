@@ -48,6 +48,7 @@ import {
   executeKnipPackagePlans,
   prepareKnipPackagePlans,
   recordKnipWorkMetrics,
+  validateKnipPlanConfig,
 } from './knip/source-validation';
 import type { OwnerSourceModuleSet } from './knip/unused';
 import {
@@ -555,19 +556,32 @@ export async function isRunDaemonSourceCheck(
           item,
         ]),
       );
-      const selectedPackageDirectories = new Set(pendingByDirectory.keys());
+      const planConfig = validateKnipPlanConfig(
+        {
+          checks: knip.checks,
+          config,
+          findings: knip.findings,
+          workspaceContext,
+        },
+        packagesData.generatedKnipDiagnostics,
+      );
       const rootDirectory = normalizeAbsolutePath(
         config.governanceRoot.rootDir,
       );
-      const fetchDirectories = packagesData.pendingPackages.map((item) =>
-        normalizeAbsolutePath(item.packageDirectory),
+      const fetchDirectories = new Set(
+        planConfig ? pendingByDirectory.keys() : [],
       );
-      if (
-        packagesData.rootHasSourceModules &&
-        selectedPackageDirectories.size > 0 &&
-        !selectedPackageDirectories.has(rootDirectory)
-      ) {
-        fetchDirectories.push(rootDirectory);
+      if (packagesData.rootHasSourceModules && fetchDirectories.size > 0)
+        fetchDirectories.add(rootDirectory);
+      // Empty and ignored owners still need file-policy validation. Fetch
+      // their membership without scheduling another Knip process.
+      const workspaceConfigs = planConfig?.knipWorkspaceConfigs.values() ?? [];
+      for (const record of workspaceConfigs) {
+        if (
+          (record.entry !== undefined || record.ignoreFiles !== undefined) &&
+          packagesData.unselectedPackageDirectories.has(record.owner.directory)
+        )
+          fetchDirectories.add(record.owner.directory);
       }
       const ownerModuleSets: OwnerSourceModuleSet[] = [];
       const generatedFiles = new Map<string, string>();
@@ -611,7 +625,11 @@ export async function isRunDaemonSourceCheck(
           generatedKnipDiagnostics: packagesData.generatedKnipDiagnostics,
         },
         ownerModuleSets,
-        selectedPackageDirectories,
+        selection: {
+          planConfig,
+          pending: new Set(pendingByDirectory.keys()),
+          fetched: fetchDirectories,
+        },
         workspaceContext,
         workspaceDependencyDeclarations: [
           ...packagesData.workspaceDependencyDeclarations,

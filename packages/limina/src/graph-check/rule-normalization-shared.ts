@@ -3,9 +3,9 @@ import { formatUnknownValue, isPlainRecord } from '#utils/values';
 import {
   matchSourceConfigPattern as matchSharedSourceConfigPattern,
   normalizeFromPatterns,
+  type SourceConfigPatternUnmatched,
   type SourceConfigUniverse,
 } from '../governance/source-config-rules';
-import { GraphLogger } from '../logger';
 import type { GraphFinding } from './findings';
 import { addRuleEntryConfigFinding } from './rule-findings';
 import type { NormalizedGraphRule } from './rule-types';
@@ -22,16 +22,7 @@ export interface NormalizationState {
   readonly rules: NormalizedGraphRule[];
   readonly selectedSourceConfigPaths: ReadonlySet<string> | undefined;
   readonly universe: SourceConfigUniverse;
-  readonly warnOnUnmatched: boolean;
-}
-
-export function warnUnmatchedGraphRulePattern(info: {
-  field: string;
-  pattern: string;
-}): void {
-  GraphLogger.warn(
-    `Graph rule pattern "${info.pattern}" at ${info.field} matched 0 active source configs.`,
-  );
+  readonly onUnmatched?: (info: SourceConfigPatternUnmatched) => void;
 }
 
 export function matchSourceConfigPattern(options: {
@@ -41,7 +32,7 @@ export function matchSourceConfigPattern(options: {
   findings: GraphFinding[];
   rawPattern: string;
   universe: SourceConfigUniverse;
-  warnOnUnmatched: boolean;
+  onUnmatched?: NormalizationState['onUnmatched'];
 }): { readonly matched: readonly string[]; readonly valid: boolean } {
   return matchSharedSourceConfigPattern({
     allowRawProjectPaths: options.allowRawProjectPaths,
@@ -59,10 +50,10 @@ export function matchSourceConfigPattern(options: {
         reason,
       });
     },
-    onUnmatched: warnUnmatchedGraphRulePattern,
+    onUnmatched: options.onUnmatched,
     rawPattern: options.rawPattern,
     universe: options.universe,
-    warnOnUnmatched: options.warnOnUnmatched,
+    warnOnUnmatched: options.onUnmatched !== undefined,
   });
 }
 
@@ -103,11 +94,11 @@ export function normalizeGraphRuleFromField(options: {
         state,
       });
     },
-    onUnmatched: warnUnmatchedGraphRulePattern,
+    onUnmatched: state.onUnmatched,
     rawFrom,
     ruleField,
     universe: state.universe,
-    warnOnUnmatched: state.warnOnUnmatched,
+    warnOnUnmatched: state.onUnmatched !== undefined,
   });
 }
 

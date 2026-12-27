@@ -183,6 +183,8 @@ pnpm exec limina check --package @scope/pkg
 
 默认检查准备好后可以并行执行，所以不能把每行耗时相加当成总时间。使用工作区 Daemon 时，摘要头部还会展示一行 `Daemon:` 总览，汇总本次是否冷启动、解析模式与耗时（`init`、`incremental`、`prewarm hit` 或 `warm hit` 及涉及的项目/文件数）、显著排队等待以及去重后的 IPC 通讯耗时（调用次数与字节量）。传入 `--verbose` 可进一步展开准备、复用已有结果、检查器命令、Daemon 的 `lifecycle:`/`transport:` 明细，以及每个治理任务下的 `· daemon:` 计算、IPC/编解码、调用次数、传输量与规则缓存命中数（成对检查器任务合并显示在 `checker check` 下）。这些运行级 `run.daemon` 与任务级 `daemon` 指标会持久化保存在 `.limina/check/last-run.json` 中，并可通过 `limina check --issues --format json` 读取。耗时不到一毫秒时，完全命中缓存的治理项显示 `cached`，其他情况显示 `<1ms`。`outside reported phases` 是没有归入已列阶段的时间。
 
+例如 `prewarm hit (bg 4.4s, 1/15 projects, 1 file)` 中的 `bg` 表示后台预热。Daemon 在已完成的批次中用了 4.4 秒，记录到一个文件变化，更新了一个项目并复用了 14 个。该批次仍可能核对跨项目共享的输入。传入 `--verbose`，查看本次命令的绑定耗时 `bind`。IPC 统计也包含查询规则缓存和传输共享数据的请求。
+
 执行 `check`、`graph check`、`source check` 或 `proof check` 时，添加 `--verbose` 即可在任务树中查看复用情况，无须开启 `--profile`。Graph 按项目、Source 按检查导入的文件统计复用和重查数量。Proof 显示 `Coverage reused` 或 `Coverage checked`。使用 Daemon 时，Graph 和 Source 还会显示本次采集事实的项目数，采用了后台事实时也会显示对应项目数。这些明细不会改变检查总数。
 
 注意命令中两个词的顺序。`limina graph check` 直接检查项目图，`limina check graph` 查找你定义的 `pipelines.graph`。命名流水线只执行声明的步骤和必要准备，按配置顺序运行。它拒绝额外的位置参数、未知选项和 `--` 透传。要给外部命令传参，在[流水线配置](./config/pipelines.md)中写 `args`。

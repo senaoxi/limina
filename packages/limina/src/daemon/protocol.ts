@@ -81,6 +81,7 @@ export interface DerivedReferenceGraphData {
   readonly nodePackages?: Readonly<Record<string, string>>;
   readonly nodes: readonly string[];
   readonly packages?: Readonly<Record<string, DerivedReferenceGraphPackage>>;
+  readonly requiresProjectCheck: boolean;
   readonly rootDir: string;
   readonly routeDiagnostics?: readonly DerivedReferenceGraphRouteDiagnostic[];
   readonly solutionNodes?: readonly string[];
@@ -157,6 +158,7 @@ export interface SourceKnipPackagesData {
   readonly reusedPackages: number;
   readonly rootHasSourceModules: boolean;
   readonly totalTargets: number;
+  readonly unselectedPackageDirectories: ReadonlySet<string>;
   readonly workspaceContext: ValidatedWorkspaceContext;
   readonly workspaceDependencyDeclarations: readonly WorkspaceDependencyDeclaration[];
   readonly workspacePackages: readonly WorkspacePackage[];

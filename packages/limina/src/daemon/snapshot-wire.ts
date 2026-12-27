@@ -102,20 +102,29 @@ export function projectSnapshot(
   if (
     (message.kind !== 'prepared' && message.kind !== 'consumer-prepared') ||
     !('graph' in message.response) ||
-    !message.response.graph ||
-    message.response.graph.generatedFiles.size < 256
+    !message.response.graph
   )
     return message;
-  const { executionInputData, generatedFiles, ...graph } =
-    message.response.graph;
+  const snapshot = message.response.graph;
+  let references = 0;
+  if (snapshot.generatedFiles.size < 256) {
+    const { byGeneratedConfig, vueBySourceConfig } =
+      snapshot.executionInputData;
+    for (const entry of byGeneratedConfig.values())
+      references += entry.paths.length + entry.vuePaths.length;
+    for (const entry of vueBySourceConfig.values())
+      references += entry.inputPaths.length;
+    if (references < 1024) return message;
+  }
+  const { executionInputData, generatedFiles, ...graph } = snapshot;
+  const fields = indexFields({
+    executionInputData,
+    generatedFiles,
+    artifactPlan: graph.artifactPlan,
+  });
+  if (references > 0 && fields.paths.length * 2 > references) return message;
   const response = { ...message.response, graph };
-  const indexed = serialize(
-    indexFields({
-      executionInputData,
-      generatedFiles,
-      artifactPlan: graph.artifactPlan,
-    }),
-  );
+  const indexed = serialize(fields);
   return {
     kind: message.kind,
     id: message.id,

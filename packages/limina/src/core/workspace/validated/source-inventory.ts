@@ -29,11 +29,13 @@ export function boundDirectoryListings(
 // serialized or inferred workspace selection from a previous invocation.
 export function bindWorkspaceSelection(
   context: ValidatedWorkspaceContext,
+  previous?: WorkspaceSelection,
 ): WorkspaceSelection {
   const inventory =
     context.descriptorStamps && inventories.get(context.descriptorStamps);
   if (!inventory) throw new Error('Missing validated workspace inventory.');
-  const selection = {
+  const selection = previous ?? {
+    rootDir: context.governanceRoot.rootDir,
     packages: context.rawPackages,
     active: new Set(context.packages.map((package_) => package_.directory)),
   };

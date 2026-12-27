@@ -126,11 +126,13 @@ export function hasRuleSummary(
   if (!summary || !isCount(summary.checks)) return false;
   const counts = summary.counts;
   switch (rule) {
+    case 'graph:project-references':
     case 'source:import-policy': {
       return (
-        summary.warnings === undefined ||
-        (Array.isArray(summary.warnings) &&
-          summary.warnings.every((message) => typeof message === 'string'))
+        (rule === 'source:import-policy' || isCount(summary.projects)) &&
+        (summary.warnings === undefined ||
+          (Array.isArray(summary.warnings) &&
+            summary.warnings.every((message) => typeof message === 'string')))
       );
     }
     case 'source:import-authority': {

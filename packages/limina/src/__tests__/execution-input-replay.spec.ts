@@ -400,7 +400,16 @@ it('separates negative file and directory resolution probes at one path', async 
   ]);
 
   await scope.assertStable();
+  const stats = syncSpy(vi.spyOn(fs, 'statSync'));
+  const lstats = syncSpy(vi.spyOn(fs, 'lstatSync'));
+  cache.inputs.assertStable();
+  expect(
+    countCallsForPath(stats.mock.calls, candidate) +
+      countCallsForPath(lstats.mock.calls, candidate),
+  ).toBe(1);
+
   mkdirSync(candidate);
+  expect(() => cache.inputs.assertStable()).toThrow(AnalysisInputDriftError);
   await expectDrift(scope, AnalysisInputDriftError);
 });
 

@@ -79,6 +79,22 @@ function isIgnoredKnipPath(filePath: string): boolean {
   );
 }
 
+// Knip compares only size and mtime rounded to milliseconds. A rewrite or
+// replacement visible in our stamps can leave its cached imports unchanged.
+function canMatchKnipCache(
+  before: string | undefined,
+  after: string | undefined,
+): boolean {
+  if (!before || !after || !/^[fl]:/u.test(before) || !/^[fl]:/u.test(after))
+    return false;
+  // Both file and link stamps end with the target's size, mtime and ctime.
+  const [size, time] = before.split(':').slice(-3);
+  const [nextSize, nextTime] = after.split(':').slice(-3);
+  if (size !== nextSize) return false;
+  const difference = BigInt(time!) - BigInt(nextTime!);
+  return difference > -1_000_000n && difference < 1_000_000n;
+}
+
 function collectChangedStampedFiles(
   previous: ReadonlyMap<string, string>,
   current: ReadonlyMap<string, string>,
@@ -133,6 +149,7 @@ export class KnipGovernanceTracker {
   }
 
   #applyFileChanges(options: {
+    readonly currentStamps?: ReadonlyMap<string, string>;
     readonly directories: readonly string[];
     readonly files: readonly string[];
     readonly pathIndex: WorkspaceRegionPathIndex;
@@ -160,7 +177,14 @@ export class KnipGovernanceTracker {
         normalizeAbsolutePath(path.join(packageDirectory, 'package.json'));
       const isTrackedConfig = this.#configOwners.has(file);
       this.invalidatePackage(packageDirectory, {
-        clearCache: isPackageManifest || isTrackedConfig,
+        clearCache:
+          isPackageManifest ||
+          isTrackedConfig ||
+          (options.currentStamps !== undefined &&
+            canMatchKnipCache(
+              this.#lastSyncedStamps?.get(file),
+              options.currentStamps.get(file),
+            )),
       });
     }
     for (const rawDirectory of directories) {
@@ -326,6 +350,7 @@ export class KnipGovernanceTracker {
           changedStampedFiles.length > 0
         ) {
           const didStampReset = this.#applyFileChanges({
+            currentStamps,
             directories: [],
             files: changedStampedFiles,
             pathIndex,

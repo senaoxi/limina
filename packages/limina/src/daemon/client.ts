@@ -403,7 +403,9 @@ export async function dispatch(options: {
       const bindStartedAt = performance.now();
       const bound = await client.bindWorkspace({
         deferPreparationFailure:
-          command.name === 'check' || command.name === 'source',
+          command.name === 'check' ||
+          command.name === 'source' ||
+          (command.name === 'graph' && command.action !== 'export'),
         analysis:
           requiresGraph || session.force
             ? {

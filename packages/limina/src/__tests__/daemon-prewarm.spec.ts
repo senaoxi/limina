@@ -759,6 +759,61 @@ it.each(['disabled', 'force', 'cache:false'])(
   },
 );
 
+it('rechecks lazy Source probes after Graph replaces their watch plan', async () => {
+  const fixture = await createServiceFixture();
+  const { configBuffer, configHash, root, service, session, file } = fixture;
+  const asset = file('src', 'theme.css');
+  writeFileSync(asset, 'body {}');
+  writeFileSync(
+    file('src', 'index.ts'),
+    "import './theme.css'; export const n = 1;",
+  );
+  writeFileSync(file('src', 'env.d.ts'), "declare module '*.css';");
+  const signal = new AbortController().signal;
+  const resource = async (checkId: string) => {
+    await service.bindWorkspace(
+      {
+        config: configBuffer,
+        configHash,
+        rootDir: root,
+        analysis: {
+          force: false,
+          profile: false,
+          subscriptionCapabilities: ['source:check'],
+        },
+      },
+      signal,
+    );
+    const { payload: manifest } = await service.readGovernanceData(
+      { checkId, kind: 'source-projects-manifest', cache: true },
+      signal,
+    );
+    if (!('projects' in manifest)) throw new Error('Missing Source directory.');
+    const { payload } = await service.readGovernanceData(
+      {
+        kind: 'source-project-facts',
+        checkId,
+        graphVersion: manifest.graphVersion,
+        includeImports: true,
+        targets: [file('tsconfig.json')],
+      },
+      signal,
+    );
+    if (!('rows' in payload)) throw new Error('Missing Source facts.');
+    return payload.rows[0]?.imports[0]?.resources?.[0]?.physical.kind;
+  };
+  expect(await resource('initial')).toBe('file');
+  await bindGraph(fixture);
+  rmSync(asset);
+  session.recordChange(asset, 'deleted');
+  expect(await resource('missing')).toBe('missing');
+  const before = session.changes.version;
+  writeFileSync(asset, 'body {}');
+  session.recordChange(asset, 'created');
+  expect(session.changes.since(before).files).toContain(asset);
+  expect(await resource('restored')).toBe('file');
+});
+
 it('observes membership directories and resets prewarm on configHash change', async () => {
   process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '60000';
   const fixture = await createServiceFixture({ dependencies: true });

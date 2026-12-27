@@ -1,8 +1,12 @@
 import { compareCodeUnits } from '#utils/collections';
-import { resolvePhysicalPath } from '#utils/physical-file-identity';
+import {
+  readReplayStat,
+  resolvePhysicalPath,
+} from '#utils/physical-file-identity';
 import { typeScriptBomText } from '#utils/typescript-bom';
 import { createHash } from 'node:crypto';
 import {
+  type BigIntStats,
   type Dirent,
   readdirSync,
   readFileSync,
@@ -48,7 +52,7 @@ function readStructural(filePath: string, kind: InputKind): unknown {
   if (kind === 'directory-identity')
     return [pathBinding(filePath), physicalEntry(filePath)];
   if (kind === 'binding') return pathBinding(filePath);
-  const stat = inputStat(filePath);
+  const stat = readReplayStat(filePath);
   return stat === undefined
     ? missingStructural(kind)
     : structuralReaders[kind]!(filePath, stat);
@@ -61,7 +65,7 @@ function missingStructural(kind: InputKind): unknown {
 }
 
 const structuralReaders: Partial<
-  Record<InputKind, (file: string, stat: Stats) => unknown>
+  Record<InputKind, (file: string, stat: BigIntStats) => unknown>
 > = {
   file: (_file, stat) => stat.isFile(),
   directory: (_file, stat) => stat.isDirectory(),

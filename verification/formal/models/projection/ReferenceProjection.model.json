@@ -34,7 +34,7 @@
     "Validate": "packages/limina/src/core/build-graph/reference-validation.ts::validateReferences",
     "Finish": "packages/limina/src/core/build-graph/reference-validation.ts::state: diagnostics.length"
   },
-  "assumptions": "Each path binds one distinct managed config. Physical paths/compiler options not modeled. A check projection may reference a different checker; inbound check edges from declaration roots are not legal. The input is the staged full graph. A separately obtained ownership result does not grant admission. Config identity collisions and denied versus unavailable diagnostics have implementation tests. Required projections are supplied by ownership and governed sources. The new upstream obligation for governed external-library imports changes these inputs. The model starts after inference and excludes evidence-seal verification and the persisted topology manifest.",
+  "assumptions": "Each path binds one distinct managed config. Physical paths/compiler options not modeled. A check projection may reference a different checker; inbound check edges from declaration roots are not legal. The input is the staged full graph. A separately obtained ownership result does not grant admission. Config identity collisions and denied versus unavailable diagnostics have implementation tests. Required projections are supplied by ownership and governed sources. The new upstream obligation for governed external-library imports changes these inputs. The model starts after inference and excludes evidence-seal verification and the persisted topology manifest. A complete serialized edge set does not establish that a derived Graph check covers empty projects, unresolved imports or diagnostics at individual import sites. CacheReopen tracks the client eligibility boundary.",
   "safety": {
     "Sound": "Malformed shapes cannot pass.",
     "CompleteControls": "Shared DAG and outbound check exceptions must pass."
@@ -75,9 +75,9 @@
   "counterexamples": "A self-consistent omission is still missing if required by source; scheduling can conceal the loss only in a mutant.",
   "empiricalVerification": "Run reference-validation.spec.ts and the cache bridge; inspect actual serialized files. Run external-library-checker-qualification.spec.ts for physical governed targets reached through node_modules or an escaping path and their generated references and cycle diagnostics. Use producer-handoff-reuse.spec.ts to check that removing an import drops the outgoing edge and matches forced generation.",
   "driftReview": {
-    "baseline": "dc81a72bb13adc3ef7edac5aabe915599dee1050",
-    "committedSourceHash": "5004366b248fd8deef9cbcf5459be3cf339e8da0872900a74fb3f0e90e93c89c",
-    "sourceHash": "e394f5b15b93cc886f147ffceda68bd1eeb0232c7141b55893a2f8838d074ea0",
+    "baseline": "cf7138e69503e44ada356893c43d36e78584501c",
+    "committedSourceHash": "e394f5b15b93cc886f147ffceda68bd1eeb0232c7141b55893a2f8838d074ea0",
+    "sourceHash": "4ab86091a07228401cf7956100ecf1ca98d8781541d0b83bf99af37b89ba4d3d",
     "modelHash": "fb529d0545c965a5ed9c82ae9df4ec8695e076430625fe99fab18e3f5e7c6283"
   }
 }

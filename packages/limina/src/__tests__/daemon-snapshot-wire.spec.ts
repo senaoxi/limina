@@ -80,6 +80,33 @@ it('keeps generated content and ordered execution inputs local to one preparatio
       const shared = Array.from({ length: 32 }, (_, index) =>
         fixture.path('packages/a', `file-${index}.ts`),
       );
+      const inputs = new Map(graph.executionInputData.byGeneratedConfig);
+      for (let index = 0; index < 16; index++) {
+        const config = fixture.path('.limina', `project-${index}.json`);
+        inputs.set(config, {
+          paths: [...shared, config],
+          stagedFiles: [config],
+          vuePaths: shared.toReversed(),
+        });
+      }
+      const repeated = {
+        ...small,
+        response: {
+          ...small.response,
+          graph: {
+            ...graph,
+            executionInputData: {
+              ...graph.executionInputData,
+              byGeneratedConfig: inputs,
+            },
+          },
+        },
+      };
+      const encoded = serialize(projectSnapshot(repeated));
+      expect(encoded.length).toBeLessThan(serialize(repeated).length);
+      expect(restoreSnapshot(deserialize(encoded))).toStrictEqual(
+        deserialize(serialize(repeated)),
+      );
       for (let index = 0; index < 256; index++) {
         const path = fixture.path('.limina', `generated-${index}.json`);
         generatedFiles.set(path, '{}');

@@ -59,7 +59,7 @@ function normalizeReferenceEntries(options: {
       ruleId: options.ruleId,
       ruleKind: options.ruleKind,
       universe: options.state.universe,
-      warnOnUnmatched: options.state.warnOnUnmatched,
+      onUnmatched: options.state.onUnmatched,
     });
   }
 }
