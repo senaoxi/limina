@@ -51,6 +51,7 @@ export interface FlowLiveFooter {
 }
 
 export interface FlowRenderTreeNode {
+  isCacheHit?: boolean;
   children: FlowRenderTreeNode[];
   collapseChildrenOnPass?: boolean;
   depth: number;

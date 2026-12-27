@@ -1,14 +1,17 @@
 # 读懂一次检查报告
 
-第一次运行 `pnpm exec limina check`，你可能同时看到 `passed` 和 `4 / 5`。还差一项，能算通过吗？先从[快速开始](./getting-started.md)里的普通 TypeScript 项目看起。下面摘出了摘要里的三行，省略了边框和耗时。
+运行 `pnpm exec limina check` 后，先看摘要里的 `Checks`。以[快速开始](./getting-started.md)中的 TypeScript 项目为例，省略耗时和子步骤后，可以看到下面四行。
 
 ```text
-Executed tasks: 4 / 5 (1 disabled)
-Open issues: 0
+✓ graph:check
+✓ source:check
+✓ proof:check
 ✓ checker check
 ```
 
-普通 TypeScript 的类型检查在 `checker:build` 里完成。第五项计划任务（`checker:typecheck`）专门检查 Astro 和 Svelte。在默认检查摘要与交互式 Flow 树中，成对的 `checker:build` 与 `checker:typecheck` 合并显示为一条 `checker check`（当项目没有 Astro 或 Svelte 目标时，`checker:typecheck` 为停用状态，四项实际执行，整次检查可以通过）。如果你确实想检查 Svelte，看到 `4 / 5 (1 disabled)` 或直接运行 `pnpm exec limina checker typecheck` 发现停用，就该去核对[检查器配置](./config/checkers.md#components)。
+只有检查发现问题时，摘要才会显示 `Open issues`。例如，`Open issues: 2` 表示本次检查发现了两个问题。任务名前的 ✕ 表示该项检查失败。
+
+`checker check` 一行合并显示 `checker:build` 和 `checker:typecheck` 的结果。普通 TypeScript 项目由 `checker:build` 检查类型。没有 Astro 或 Svelte 目标时，`checker:typecheck` 会停用。如果你原本期望执行框架检查，可以单独运行 `pnpm exec limina checker typecheck` 并核对[检查器配置](./config/checkers.md#components)。
 
 ## 哪一行告诉我该改什么？ {#先理解默认检查}
 

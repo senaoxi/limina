@@ -126,7 +126,7 @@ export function evaluateAncestors(
   state: ProofRunState,
   inputs: readonly AncestorInput[],
   cached: ProofVerdictCacheData['ancestors'] = {},
-): Record<string, string> {
+): { entries: Record<string, string>; isCacheHit: boolean } {
   const next: Record<string, string> = {};
   let checked = 0;
   for (const input of inputs) {
@@ -151,5 +151,5 @@ export function evaluateAncestors(
     'calls',
     checked,
   );
-  return next;
+  return { entries: next, isCacheHit: inputs.length > 0 && checked === 0 };
 }

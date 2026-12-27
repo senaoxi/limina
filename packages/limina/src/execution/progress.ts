@@ -30,9 +30,15 @@ export interface TaskProgressReporter {
   ) => TaskProgressItem;
 }
 
+export interface CheckItemTiming {
+  // True only when every participating subject reused its verdict.
+  isCacheHit?: boolean;
+  durationMs?: number;
+}
+
 export interface LivePhaseTracker {
   failActive(): void;
-  finish(name: string, isPassed: boolean, durationMs?: number): void;
+  finish(name: string, isPassed: boolean, timing?: CheckItemTiming): void;
   reset(): void;
   skip(name: string, message?: string): void;
   start(name: string): void;
@@ -59,7 +65,7 @@ export function createInteractiveLivePhaseTracker(
       }
       active.clear();
     },
-    finish(name, isPassed, durationMs) {
+    finish(name, isPassed, { durationMs, isCacheHit } = {}) {
       const startedAt = active.get(name);
       active.delete(name);
       const elapsedTimeMs =
@@ -68,7 +74,7 @@ export function createInteractiveLivePhaseTracker(
       const item = items.get(name);
       if (item === undefined) return;
       if (isPassed) {
-        item.pass(undefined, { elapsedTimeMs });
+        item.pass(undefined, { elapsedTimeMs, isCacheHit });
       } else {
         item.fail(undefined, { elapsedTimeMs });
       }

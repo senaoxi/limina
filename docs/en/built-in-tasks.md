@@ -1,14 +1,17 @@
 # Read a check report
 
-After running `pnpm exec limina check`, you may see both `passed` and `4 / 5`. Did you miss a check? Here are three lines from the plain TypeScript project in [Getting started](./getting-started.md), with the border and timings omitted.
+Run `pnpm exec limina check` and look under `Checks` in the summary. The [Getting started](./getting-started.md) TypeScript project shows these four rows, with timings and substeps omitted here.
 
 ```text
-Executed tasks: 4 / 5 (1 disabled)
-Open issues: 0
+✓ graph:check
+✓ source:check
+✓ proof:check
 ✓ checker check
 ```
 
-For ordinary TypeScript, `checker:build` checks the types. The fifth scheduled task (`checker:typecheck`) handles Astro and Svelte. In the default check summary and interactive Flow tree, paired `checker:build` and `checker:typecheck` tasks appear together under `checker check` (when no Astro or Svelte targets apply, `checker:typecheck` is `disabled` and four tasks execute while the check passes). If you expected a Svelte check, the `4 / 5 (1 disabled)` count or running `pnpm exec limina checker typecheck` directly is a reason to [check your setup](./config/checkers.md#components).
+The summary shows `Open issues` only when the check finds at least one issue. For example, `Open issues: 2` means the check found two issues. Look for a ✕ next to a failed task.
+
+The `checker check` row combines `checker:build` and `checker:typecheck`. For ordinary TypeScript, `checker:build` checks the types. Without Astro or Svelte targets, `checker:typecheck` is disabled. If you expected a framework check, run `pnpm exec limina checker typecheck` and [review your setup](./config/checkers.md#components).
 
 ## Which line tells me what to fix? {#understand-the-default-check-first}
 

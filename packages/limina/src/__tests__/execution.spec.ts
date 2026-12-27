@@ -1832,7 +1832,15 @@ describe('execution task lifecycle guard', () => {
     expect(live).toBeDefined();
 
     live!.start('prepare source check inputs');
-    live!.finish('prepare source check inputs', true, 12);
+    live!.finish('prepare source check inputs', true, { durationMs: 12 });
+    live!.start('source graph routes');
+    live!.finish('source graph routes', true, {
+      isCacheHit: true,
+      durationMs: 0.5,
+    });
+    expect(interactiveChunks.join('')).toContain(
+      'source graph routes (cached)',
+    );
     live!.start('knip source usage');
     expect(interactiveChunks.join('')).toContain('knip source usage');
 
@@ -1869,5 +1877,19 @@ describe('execution task lifecycle guard', () => {
       ),
     ).toBeUndefined();
     expect(nonTtyChunks).toEqual([]);
+    const buffered = createCheckItemAccumulator(
+      () => 0,
+      () => 0,
+      { progress: createTaskProgressReporter(nonTtyNode) },
+    );
+    buffered.record('source graph routes', { durationMs: 0.1 });
+    buffered.record('tsconfig governance', { isCacheHit: true, durationMs: 0 });
+    buffered.record('source project ownership', {
+      isCacheHit: true,
+      durationMs: 1,
+    });
+    expect(nonTtyChunks.join('')).toContain('source graph routes (<1ms)');
+    expect(nonTtyChunks.join('')).toContain('tsconfig governance (cached)');
+    expect(nonTtyChunks.join('')).toContain('source project ownership (1ms)');
   });
 });

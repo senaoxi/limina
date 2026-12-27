@@ -1,6 +1,7 @@
 import type { FlowRenderTreeNode, FlowTreeNodeStatus } from './render-model';
 
 export interface FlowTreeNodeInternal {
+  isCacheHit?: boolean;
   children: FlowTreeNodeInternal[];
   collapseChildrenOnPass?: boolean;
   completedAt?: number;
@@ -84,6 +85,7 @@ export function cloneFlowTreeNode(
   node: FlowTreeNodeInternal,
 ): FlowRenderTreeNode {
   return {
+    ...(node.isCacheHit && { isCacheHit: true }),
     children: node.children.map(cloneFlowTreeNode),
     ...(node.collapseChildrenOnPass !== undefined && {
       collapseChildrenOnPass: node.collapseChildrenOnPass,

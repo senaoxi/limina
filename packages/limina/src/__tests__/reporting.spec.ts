@@ -70,7 +70,7 @@ describe('check reporting', () => {
       borderColor: 'green',
       color: true,
       lines: [
-        'Command: limina check',
+        'Config: limina.config.mjs',
         'Verbose: limina check --issues --verbose',
         'Fix steps: rebuild the package output',
         'By rule: limina check --issues --rule LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED',
@@ -81,8 +81,8 @@ describe('check reporting', () => {
     const plainReport = stripAnsi(report);
 
     expect(plainReport).toContain('Limina check summary');
-    expect(plainReport).toContain('Command: limina check');
-    expect(report).toContain('\u{1B}[36mCommand:\u{1B}[0m limina check');
+    expect(plainReport).toContain('Config: limina.config.mjs');
+    expect(report).toContain('\u{1B}[36mConfig:\u{1B}[0m limina.config.mjs');
     expect(report).toContain(
       '\u{1B}[35mVerbose:\u{1B}[0m limina check --issues --verbose',
     );

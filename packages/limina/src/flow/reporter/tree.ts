@@ -77,6 +77,7 @@ function updateStartedNode(options: {
   options.node.status = 'running';
   options.node.startedAt = performance.now();
   options.node.completedAt = undefined;
+  options.node.isCacheHit = undefined;
   options.node.elapsedTimeMs = undefined;
 }
 
@@ -142,6 +143,8 @@ function updateFinishedNode(
   applyTreeDepth({ depth: input.options?.depth, node: input.node });
   input.node.status = input.status;
   input.node.completedAt = completedAt;
+  input.node.isCacheHit =
+    input.status === 'passed' && input.options?.isCacheHit;
   input.node.elapsedTimeMs = getFinishedElapsedTime(input, completedAt);
 }
 
@@ -160,6 +163,7 @@ function finishTreeNode(
       input.node.message,
       input.node.elapsedTimeMs,
       input.node.children.length > 0 ? 'total' : undefined,
+      input.node.isCacheHit,
     ),
     status: toTreeFlowStatus(input.status),
   });

@@ -49,6 +49,7 @@ export interface LiminaFlowReporterOptions {
 }
 
 export interface LiminaFlowMessageOptions {
+  isCacheHit?: boolean;
   collapseChildrenOnPass?: boolean;
   collapseOnSuccess?: boolean;
   depth?: number;

@@ -33,7 +33,15 @@ it('keeps governance reuse details in verbose Flow and out of check totals', asy
         items: task.checkItems?.map((item) => item.name),
       }));
       expect(totals).toBeDefined();
-      return { output: result.stdout, totals };
+      const coverage = snapshot?.run?.tasks
+        .find((task) => task.issueTask === 'proof:check')
+        ?.checkItems?.find((item) => item.name === 'source coverage');
+      expect(coverage?.durationMs).toBeTypeOf('number');
+      return {
+        coverageMs: coverage!.durationMs!,
+        output: result.stdout,
+        totals,
+      };
     };
     const cold = await check('--verbose');
     expect(cold.output).toContain('0 projects reused · 1 project checked');
@@ -41,6 +49,7 @@ it('keeps governance reuse details in verbose Flow and out of check totals', asy
       '0 import files reused · 1 import file checked',
     );
     expect(cold.output).toContain('Coverage checked');
+    expect(cold.output).not.toMatch(/source coverage.*cached/u);
     const plain = await check();
     expect(plain.output).not.toMatch(/reused|Collected facts/u);
     const hot = await check('--verbose');
@@ -49,6 +58,14 @@ it('keeps governance reuse details in verbose Flow and out of check totals', asy
       '1 import file reused · 0 import files checked',
     );
     expect(hot.output).toContain('Coverage reused');
+    for (const result of [plain, hot]) {
+      expect(/source coverage\s+\d+ files?\s+cached/u.test(result.output)).toBe(
+        result.coverageMs < 1,
+      );
+    }
+    expect(hot.output.includes('source coverage (cached)')).toBe(
+      hot.coverageMs < 1,
+    );
     expect(hot.totals).toEqual(plain.totals);
     expect(hot.totals).toEqual(cold.totals);
   } finally {

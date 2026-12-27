@@ -1,3 +1,4 @@
+import { formatSubsecondDuration } from '#utils/reporting';
 import type { FlowLiveFooter, FlowStatus, FlowTreeNodeStatus } from './types';
 
 const ANSI_RESET = '\u{1B}[0m';
@@ -51,10 +52,12 @@ function colorInteractiveSymbol(status: FlowStatus, symbol: string): string {
   return color === undefined ? symbol : `${color}${symbol}${ANSI_RESET}`;
 }
 
-export function formatElapsedTime(milliseconds: number): string {
-  if (milliseconds < 1) return '<1ms';
+export function formatElapsedTime(
+  milliseconds: number,
+  isCacheHit = false,
+): string {
   return milliseconds < 1000
-    ? `${Math.round(milliseconds)}ms`
+    ? formatSubsecondDuration(milliseconds, isCacheHit)
     : `${(milliseconds / 1000).toFixed(2)}s`;
 }
 
@@ -62,6 +65,7 @@ export function formatMessageWithElapsed(
   message: string,
   elapsedTimeMs: number | null | undefined,
   elapsedTimeLabel?: 'total',
+  isCacheHit = false,
 ): string {
   if (
     typeof elapsedTimeMs !== 'number' ||
@@ -72,7 +76,7 @@ export function formatMessageWithElapsed(
   }
 
   const label = elapsedTimeLabel === undefined ? '' : ` ${elapsedTimeLabel}`;
-  return `${message} (${formatElapsedTime(elapsedTimeMs)}${label})`;
+  return `${message} (${formatElapsedTime(elapsedTimeMs, isCacheHit)}${label})`;
 }
 
 export function indentMessage(message: string, depth: number): string {

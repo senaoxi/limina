@@ -75,6 +75,8 @@ function sourcePhase(config: ResolvedLiminaConfig) {
     config,
     checks: createCheckCounter(),
     findings: [] as SourceFinding[],
+    // An execute delivery can still reuse the local verdict for its subject.
+    isCacheHit: false,
     reused: true,
     durationMs: 0,
   };
@@ -210,7 +212,9 @@ export async function isRunDaemonSourceCheck(
     // Interactive TTY streams phases live and resets children on fallback.
     let started = performance.now();
     const preparationMs = started - preparing;
-    liveTracker?.finish('prepare source check inputs', true, preparationMs);
+    liveTracker?.finish('prepare source check inputs', true, {
+      durationMs: preparationMs,
+    });
     const finishPhase = (
       phase: SourcePhase,
       name: (typeof SOURCE_CHECK_ITEM_NAMES)[number],
@@ -222,7 +226,7 @@ export async function isRunDaemonSourceCheck(
       liveTracker?.finish(
         name,
         phase.findings.length === 0 && extraIssues === 0,
-        phase.durationMs,
+        phase,
       );
     };
     liveTracker?.start('source graph routes');
@@ -252,9 +256,11 @@ export async function isRunDaemonSourceCheck(
       }
     });
     await flush();
+    routes.isCacheHit = route.kind === 'skip';
     finishPhase(routes, 'source graph routes');
 
     liveTracker?.start('tsconfig governance');
+    tsconfig.isCacheHit = manifest.configPaths.length > 0;
     for (const page of pages(manifest.configPaths)) {
       const scopes = await Promise.all(
         page.map((target) =>
@@ -272,7 +278,10 @@ export async function isRunDaemonSourceCheck(
         const checks = evaluate(tsconfig, scope, (data) => {
           if (cached?.digest === scope.dataVersion)
             tsconfig.checks.add(cached.checks);
-          else addTsconfigScopeFindings({ ...tsconfig, scope: data });
+          else {
+            tsconfig.isCacheHit = false;
+            addTsconfigScopeFindings({ ...tsconfig, scope: data });
+          }
         });
         if (before === tsconfig.findings.length)
           scopeResults[page[index]!] = {
@@ -286,6 +295,7 @@ export async function isRunDaemonSourceCheck(
     finishPhase(tsconfig, 'tsconfig governance');
 
     liveTracker?.start('source project ownership');
+    ownership.isCacheHit = projects.length > 0;
     for (const page of pages(projects)) {
       const owners = await Promise.all(
         page.map(({ target }) =>
@@ -303,7 +313,10 @@ export async function isRunDaemonSourceCheck(
         const count = evaluate(ownership, delivery, (data) => {
           if (cached?.digest === delivery.dataVersion)
             ownership.checks.add(cached.checks);
-          else addProjectOwnerProblems({ ...ownership, owners: data });
+          else {
+            ownership.isCacheHit = false;
+            addProjectOwnerProblems({ ...ownership, owners: data });
+          }
         });
         if (before === ownership.findings.length)
           next.ownership[page[index]!.configPath] = {
@@ -522,6 +535,7 @@ export async function isRunDaemonSourceCheck(
       await flush();
     }
 
+    imports.isCacheHit = policy.kind === 'skip' && hitCount === projects.length;
     finishPhase(imports, 'source import authority');
     if (isKnipEnabled) {
       liveTracker?.start('knip source usage');
@@ -646,6 +660,10 @@ export async function isRunDaemonSourceCheck(
           total: packagesData.totalTargets,
         });
         knip.reused = outcomes.length === 0;
+        knip.isCacheHit =
+          knip.reused &&
+          packagesData.reusedPackages > 0 &&
+          packagesData.reusedPackages === packagesData.totalTargets;
         if (canCache && (completed.length > 0 || cacheRefreshed.length > 0)) {
           const isAccepted = await isKnipPackagesReported({
             ...binding,
@@ -692,7 +710,11 @@ export async function isRunDaemonSourceCheck(
       findings.push(...phase.findings);
       if (phase === knip) issues.push(...sourceIssues);
       checks.add(phase.checks.value);
-      checkItems.record(name, { durationMs: phase.durationMs, unit });
+      checkItems.record(name, {
+        isCacheHit: phase.isCacheHit,
+        durationMs: phase.durationMs,
+        unit,
+      });
     }
     record(routes, 'source graph routes', 'projects');
     record(tsconfig, 'tsconfig governance', 'checks');

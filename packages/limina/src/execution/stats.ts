@@ -6,7 +6,9 @@ import type {
   LiminaCheckRunPhaseStatus,
   ValidationCheckItemSnapshot,
 } from '../check-reporting/snapshot';
+import { CHECK_ITEM_CACHE_HIT } from '../check-reporting/snapshot/types';
 import {
+  type CheckItemTiming,
   startTaskProgressTiming,
   type TaskProgressItem,
   type TaskProgressReporter,
@@ -21,9 +23,7 @@ export interface CreateCheckItemStatsOptions {
   unit?: LiminaCheckItemUnit;
 }
 
-export interface RecordCheckItemOptions {
-  // Actual elapsed time for an item buffered until its read view is current.
-  durationMs?: number;
+export interface RecordCheckItemOptions extends CheckItemTiming {
   unit?: LiminaCheckItemUnit;
 }
 
@@ -244,8 +244,9 @@ function finishProgressItem(
   activeItem: ActiveCheckItem,
   outcome: 'pass' | 'fail',
   elapsedTimeMs: number | undefined,
+  isCacheHit?: boolean,
 ): void {
-  activeItem.progressItem?.[outcome](undefined, { elapsedTimeMs });
+  activeItem.progressItem?.[outcome](undefined, { elapsedTimeMs, isCacheHit });
 }
 
 function finishItem(state: CheckItemAccumulatorState): void {
@@ -314,12 +315,15 @@ function recordItem(
     unit: options?.unit,
   });
 
+  if (options?.isCacheHit && item.status === 'passed')
+    item[CHECK_ITEM_CACHE_HIT] = true;
   state.items.push(item);
   finishItem(state);
   finishProgressItem(
     activeItem,
     item.status === 'passed' ? 'pass' : 'fail',
     item.durationMs,
+    item[CHECK_ITEM_CACHE_HIT],
   );
 }
 

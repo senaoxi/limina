@@ -5,6 +5,7 @@ import {
   AnalysisObserver,
   runWithProfile,
 } from '../application/analysis/observability';
+import { CHECK_ITEM_CACHE_HIT } from '../check-reporting/snapshot/types';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import type { LiminaCheckRunTaskStats } from '../execution/run-recorder';
@@ -74,8 +75,18 @@ async function runProof(
 function withoutTiming(stats: LiminaCheckRunTaskStats | undefined) {
   return {
     ...stats,
-    items: stats?.items?.map(({ durationMs: _durationMs, ...item }) => item),
+    items: stats?.items?.map(({ durationMs: _durationMs, ...item }) => {
+      if (item.itemKind !== 'check') return item;
+      const { [CHECK_ITEM_CACHE_HIT]: _isCacheHit, ...counts } = item;
+      return counts;
+    }),
   };
+}
+
+function cachedItems(stats: LiminaCheckRunTaskStats | undefined) {
+  return stats?.items
+    ?.filter((item) => item.itemKind === 'check' && item[CHECK_ITEM_CACHE_HIT])
+    .map((item) => item.name);
 }
 
 it('restores clean proof phase counts and rechecks uncovered files', async () => {
@@ -84,16 +95,19 @@ it('restores clean proof phase counts and rechecks uncovered files', async () =>
     const cold = await runProof(root);
     expect(cold).toMatchObject({ hit: 0, passed: true });
     expect(cold.stats?.items).toHaveLength(3);
+    expect(cachedItems(cold.stats)).toEqual([]);
     expect(cold.metrics.get('governance.proof.membership.compared')).toBe(1);
     expect(cold.metrics.get('governance.proof.inventory.reused')).toBe(1);
     const warm = await runProof(root);
     expect(warm).toMatchObject({ hit: 1, passed: true });
+    expect(cachedItems(warm.stats)).toEqual(['source coverage']);
     expect(warm.metrics.get('governance.proof.membership.compared')).toBe(0);
     expect(warm.metrics.get('governance.proof.membership.configs')).toBe(0);
     expect(withoutTiming(warm.stats)).toEqual(withoutTiming(cold.stats));
     await writeFiles(root, { 'outside.ts': 'export const outside = 2;\n' });
     const changed = await runProof(root);
     expect(changed).toMatchObject({ hit: 0, passed: false });
+    expect(cachedItems(changed.stats)).toEqual([]);
     expect(changed.findings).toContainEqual(
       expect.objectContaining({
         filePath: expect.stringContaining('outside.ts'),

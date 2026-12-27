@@ -99,15 +99,23 @@ function runTsconfigGovernancePhase(state: SourceCheckState): void {
       'calls',
       1,
     );
-  state.checkItems.record('tsconfig governance', { unit: 'checks' });
+  state.checkItems.record('tsconfig governance', {
+    isCacheHit:
+      checked === 0 &&
+      Object.keys(state.incremental.nextCache.tsconfigGovernance).length > 0,
+    unit: 'checks',
+  });
 }
 
 function runSourceProjectOwnershipPhase(state: SourceCheckState): void {
   state.checkItems.start('source project ownership');
   const { evidence, previousCache, nextCache } = state.incremental;
+  let isCacheHit: boolean;
   if (evidence.mode === 'reuse') {
+    isCacheHit = evidence.projects > 0;
     state.checks.add(evidence.ownershipChecks);
   } else {
+    isCacheHit = evidence.ownership.size > 0;
     for (const [path, { digest, owners }] of evidence.ownership) {
       const cached = previousCache?.ownership[path];
       if (cached?.digest === digest) {
@@ -115,6 +123,7 @@ function runSourceProjectOwnershipPhase(state: SourceCheckState): void {
         nextCache.ownership[path] = cached;
         continue;
       }
+      isCacheHit = false;
       const before = state.checks.value;
       const start = state.findings.length;
       addProjectOwnerProblems({ ...state, owners });
@@ -126,7 +135,10 @@ function runSourceProjectOwnershipPhase(state: SourceCheckState): void {
         };
     }
   }
-  state.checkItems.record('source project ownership', { unit: 'checks' });
+  state.checkItems.record('source project ownership', {
+    isCacheHit,
+    unit: 'checks',
+  });
 }
 
 type SourceImportAuthorityPhaseInput = Readonly<
@@ -275,6 +287,7 @@ async function runSourceImportAuthorityPhase(
   state: SourceImportAuthorityPhaseInput,
 ): Promise<void> {
   state.checkItems.start('source import authority');
+  const beforePolicy = state.checks.value;
   const policy = compileSourcePolicy({
     checks: state.checks,
     config: state.config,
@@ -290,6 +303,7 @@ async function runSourceImportAuthorityPhase(
     sourceConfigPaths: state.generatedGraph.ownershipPlan.typeConfigs.keys(),
   });
 
+  const hasPolicyChecks = state.checks.value !== beforePolicy;
   const { previousCache, nextCache, scope, evidence } = state.incremental;
   if (evidence.mode === 'reuse') {
     state.checks.add(evidence.importChecks);
@@ -301,7 +315,10 @@ async function runSourceImportAuthorityPhase(
       0,
       0,
     );
-    state.checkItems.record('source import authority', { unit: 'imports' });
+    state.checkItems.record('source import authority', {
+      isCacheHit: !hasPolicyChecks && evidence.projects > 0,
+      unit: 'imports',
+    });
     return;
   }
   const base = {
@@ -383,7 +400,13 @@ async function runSourceImportAuthorityPhase(
     dirtyFiles,
     transferred,
   );
-  state.checkItems.record('source import authority', { unit: 'imports' });
+  state.checkItems.record('source import authority', {
+    isCacheHit:
+      !hasPolicyChecks &&
+      hitCount > 0 &&
+      hitCount === state.sourceProjectEntries.length,
+    unit: 'imports',
+  });
 }
 
 export function recordSourceWork(

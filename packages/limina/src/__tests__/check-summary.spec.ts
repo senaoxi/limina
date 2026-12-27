@@ -20,6 +20,7 @@ import {
   formatCheckRunSummaryHuman as formatCheckRunSummaryHumanWithColor,
   selectTopBlockers,
 } from '../check-reporting/summary';
+import { createCheckItemAccumulator } from '../execution/stats';
 import { ANSI_ESCAPE, stripAnsi } from './helpers/terminal';
 
 const CODES = LIMINA_CHECK_ISSUE_CODES;
@@ -270,6 +271,7 @@ describe('check run summary reporting', () => {
     const [beforeWarnings, warningSection] = plain.split('Warnings:', 2);
 
     expect(beforeWarnings).toContain('✓ proof:check');
+    expect(beforeWarnings).toContain('Open issues: 1');
     expect(beforeWarnings).not.toContain('1 issue');
     expect(beforeWarnings).not.toContain(
       'Single typecheck environment can use default tsconfig.json directly',
@@ -472,11 +474,8 @@ describe('check run summary reporting', () => {
     expectText(plain, {
       contains: [
         'Limina check summary',
-        'Command: limina check',
         'Config: limina.config.mjs',
         'Duration: 3.0s (wall)',
-        'Executed tasks: 3 / 3',
-        'Passed tasks: 2 / 3',
         'Open issues: 1',
         'Snapshot: .limina/check/last-run.json',
         'Checks:',
@@ -499,6 +498,9 @@ describe('check run summary reporting', () => {
       ],
       excludes: [
         'Result: FAILED',
+        'Command:',
+        'Executed tasks:',
+        'Passed tasks:',
         'Adaptation:',
         'Not reached after: source:check',
         'Blocked at: source:check',
@@ -510,7 +512,7 @@ describe('check run summary reporting', () => {
     });
     expectText(colored, {
       contains: [
-        `${ansi(36, 'Command:')} limina check`,
+        `${ansi(36, 'Config:')} limina.config.mjs`,
         ansi(36, 'Checks:'),
         ansi(32, '✓ graph:check'),
         ansi(32, '✓ project references'),
@@ -542,6 +544,8 @@ describe('check run summary reporting', () => {
             label,
             state: 'failed',
           }),
+          taskSummary('source', 'source:check', { state: 'planned' }),
+          taskSummary('typecheck', 'checker:typecheck', { state: 'disabled' }),
         ],
       }),
     });
@@ -549,6 +553,7 @@ describe('check run summary reporting', () => {
     expectText(plain, {
       contains: [
         `Blocked at: ${label}`,
+        `Not reached after: ${label} (1 task)`,
         label,
         'limina check --issues --task command --verbose',
       ],
@@ -701,9 +706,6 @@ describe('check run summary reporting', () => {
       contains: [
         'Limina check summary',
         'Duration: 12.1s (wall)',
-        'Executed tasks: 2 / 2',
-        'Passed tasks: 2 / 2',
-        'Open issues: 0',
         'Checks:',
         '37 checks',
         '✓ graph:check',
@@ -711,6 +713,10 @@ describe('check run summary reporting', () => {
       ],
       excludes: [
         'Result: PASSED',
+        'Command:',
+        'Executed tasks:',
+        'Passed tasks:',
+        'Open issues:',
         'Adaptation:',
         'issues 0',
         'Snapshot:',
@@ -814,6 +820,37 @@ describe('check run summary reporting', () => {
       ],
       excludes: ['... 1 more tasks', 'RAW_DETAIL_5'],
     });
+  });
+
+  it('labels only sub-millisecond cache hits and aligns their terminal columns', () => {
+    const items = createCheckItemAccumulator(
+      () => 0,
+      () => 0,
+    );
+    items.record('source graph routes', { durationMs: 0 });
+    items.record('project references', { isCacheHit: true, durationMs: 0.99 });
+    items.record('reference completeness', { isCacheHit: true, durationMs: 1 });
+    const run = createTimedRun({
+      result: 'passed',
+      tasks: [
+        taskSummary('graph', 'graph:check', {
+          checkItems: items.getItems(),
+          durationMs: 12,
+        }),
+      ],
+    });
+    for (const isVerbose of [false, true]) {
+      const { plain } = renderSummary({ run, verbose: isVerbose });
+      expect(plain).toMatch(/source graph routes\s+0 checks\s+<1ms/u);
+      expect(plain).toMatch(/project references\s+0 checks\s+cached/u);
+      expect(plain).toMatch(/reference completeness\s+0 checks\s+1ms/u);
+      const ends = plain.matchAll(/^.*0 checks\s+(?:cached|<1ms|1ms)/gmu);
+      expect(new Set(ends.map(([line]) => line.length)).size).toBe(1);
+    }
+    const snapshot = JSON.stringify(run);
+    expect(JSON.parse(snapshot).tasks[0].checkItems[1]).toEqual(
+      checkItem('project references', 0, { durationMs: 0.99 }),
+    );
   });
 
   it('reconciles preparation, phases, finalize timing, domain units, and filters redundant items in compact vs verbose views', () => {
@@ -960,7 +997,7 @@ describe('check run summary reporting', () => {
     expect(verbose.match(/source graph routes/gu)).toHaveLength(2);
   });
 
-  it('reports disabled tasks without inflating executed counts, renders blocked targets with ⊘, and isolates command issues', () => {
+  it('groups disabled checker tasks, marks blocked targets with ⊘, and isolates command issues', () => {
     const commandFailure = createIssue({
       code: 'LIMINA_COMMAND_FAILED',
       reason: 'eslint failed',
@@ -1034,8 +1071,7 @@ describe('check run summary reporting', () => {
 
     expectText(plain, {
       contains: [
-        'Executed tasks: 3 / 4 (1 disabled)',
-        'Passed tasks: 1 / 3',
+        'Open issues: 1',
         '⊘ svelte-check: examples/svelte/tsconfig.json',
       ],
       excludes: ['◇ checker:typecheck (no framework targets)'],

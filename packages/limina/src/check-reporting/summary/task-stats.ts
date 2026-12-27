@@ -5,6 +5,7 @@ import type {
   LiminaCheckItemUnit,
   LiminaCheckRunSummary,
 } from '../snapshot';
+import { CHECK_ITEM_CACHE_HIT } from '../snapshot/types';
 import { formatTaskDaemonLine } from './daemon-format';
 import { formatDuration } from './run-metadata';
 import {
@@ -145,7 +146,10 @@ function formatItemDuration(
   isVerbose: boolean,
 ): string | undefined {
   if (item.durationMs === undefined) return undefined;
-  const formatted = formatDuration(item.durationMs);
+  const formatted = formatDuration(
+    item.durationMs,
+    item.itemKind === 'check' && item[CHECK_ITEM_CACHE_HIT],
+  );
   if (
     !isVerbose ||
     item.itemKind !== 'checker-target' ||

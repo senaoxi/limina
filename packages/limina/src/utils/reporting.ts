@@ -14,6 +14,14 @@ interface LineWrapPrefix {
   nextPrefix: string;
 }
 
+export function formatSubsecondDuration(
+  durationMs: number,
+  isCacheHit = false,
+): string {
+  if (durationMs < 1) return isCacheHit ? 'cached' : '<1ms';
+  return `${Math.round(durationMs)}ms`;
+}
+
 export function plural(
   count: number,
   singular: string,

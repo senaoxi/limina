@@ -140,8 +140,11 @@ export async function runDerivedGraphCheck(
           }),
         );
       }
-      checkItems.record(name, { unit });
-      liveTracker?.finish(name, findings.length === issuesBefore);
+      const isCacheHit = delivery.kind === 'skip';
+      checkItems.record(name, { isCacheHit, unit });
+      liveTracker?.finish(name, findings.length === issuesBefore, {
+        isCacheHit,
+      });
     }
 
     phase(routes, 'source graph routes', 'projects', (data) => {

@@ -1954,9 +1954,9 @@ describe('limina CLI', () => {
         expect(flow).toContain(`[start] limina ${domain} check`);
         expect(flow).toContain(`[pass] ${item}`);
         expect(flow).toContain(`[done] limina ${domain} passed`);
-        expect(summary).toContain(`Command: limina ${domain} check`);
-        expect(summary).toContain('Passed tasks: 1 / 1');
-        expect(summary).toContain('Open issues: 0');
+        expect(summary).not.toMatch(
+          /Command:|Executed tasks:|Passed tasks:|Open issues:/u,
+        );
         expect(summary).toContain(`✓ ${domain}:check`);
         expect(summary).toContain(`✓ ${item}`);
       }
@@ -2125,8 +2125,7 @@ describe('limina CLI', () => {
 
         for (const expectedText of [
           'Limina check summary',
-          'Executed tasks: 4 / 5 (1 disabled)',
-          'Passed tasks: 2 / 4',
+          'Open issues: 2',
           '✓ checker check',
           '✕ source:check',
           '✕ knip source usage',
@@ -2207,10 +2206,10 @@ describe('limina CLI', () => {
         expect(JSON.parse(missingConfigQuery)).toMatchObject({ issueCount: 2 });
 
         const plainResult = stripAnsi(result);
+        expect(plainResult).not.toContain('Command:');
         for (const expectedText of [
           'Limina check issue summary',
           'Matched: 2 / 2 issues',
-          'Command: limina check',
           'Issue overview:',
           'source:check (1)',
           'proof:check (1)',
@@ -2898,7 +2897,8 @@ registerHooks({
 
         expect(result.code).toBe(1);
         expect(result.output).toContain('Limina graph check summary');
-        expect(result.output).toContain('Passed tasks: 0 / 1');
+        expect(result.output).toContain('Open issues: 1');
+        expect(result.output).not.toMatch(/Executed tasks:|Passed tasks:/u);
         expect(result.output).toContain('✕ graph:check');
         expect(result.output).not.toContain('check/last-run.json');
         expect(result.output).toContain('--invocation');

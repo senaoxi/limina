@@ -92,7 +92,13 @@ export interface CheckItemStatistics {
   unit?: LiminaCheckItemUnit;
 }
 
+// Keep display evidence through run-recorder copies without changing snapshot JSON.
+export const CHECK_ITEM_CACHE_HIT: unique symbol = Symbol(
+  'limina.checkItemCacheHit',
+);
+
 export interface ValidationCheckItemSnapshot extends CheckItemStatistics {
+  [CHECK_ITEM_CACHE_HIT]?: true;
   itemKind: 'check';
 }
 

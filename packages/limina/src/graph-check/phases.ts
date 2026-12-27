@@ -83,7 +83,10 @@ export function runProjectReferencePhase(
   state.checkItems.start('project references');
   if ('reused' in state) {
     state.checks.add(state.reused.references);
-    state.checkItems.record('project references', { unit: 'checks' });
+    state.checkItems.record('project references', {
+      isCacheHit: true,
+      unit: 'checks',
+    });
     return;
   }
   for (const project of state.projects) {
@@ -122,6 +125,9 @@ export function runProjectReferencePhase(
     }
   }
 
+  const isCacheHit =
+    state.incremental?.cycles !== undefined &&
+    state.incremental.hits.size === state.projects.length;
   if (state.incremental?.cycles) {
     state.checks.add(state.incremental.cycles.checks);
   } else if (isSkipDerived) {
@@ -149,14 +155,17 @@ export function runProjectReferencePhase(
         findings: [],
       };
   }
-  state.checkItems.record('project references', { unit: 'checks' });
+  state.checkItems.record('project references', { isCacheHit, unit: 'checks' });
 }
 
 export function runReferenceCompletenessPhase(state: GraphCheckState): void {
   state.checkItems.start('reference completeness');
   if ('reused' in state) {
     state.checks.add(state.reused.completeness);
-    state.checkItems.record('reference completeness', { unit: 'references' });
+    state.checkItems.record('reference completeness', {
+      isCacheHit: true,
+      unit: 'references',
+    });
     return;
   }
   const { result, findingsByProjectPath } = state.referenceExpectations;
@@ -207,5 +216,10 @@ export function runReferenceCompletenessPhase(state: GraphCheckState): void {
         findings: [...existing.findings, ...state.findings.slice(startFinding)],
       };
   }
-  state.checkItems.record('reference completeness', { unit: 'references' });
+  state.checkItems.record('reference completeness', {
+    isCacheHit:
+      state.projects.length > 0 &&
+      state.incremental?.hits.size === state.projects.length,
+    unit: 'references',
+  });
 }

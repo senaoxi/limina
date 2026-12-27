@@ -176,7 +176,7 @@ async function isProofValid(state: ProofRunState): Promise<boolean> {
       policy === cached.coverage.policy;
   }
   checks.add(count);
-  checkItems.record('source coverage', { unit: 'files' });
+  checkItems.record('source coverage', { isCacheHit: isReused, unit: 'files' });
   reportGovernanceWork(options, { unit: 'coverage', reused: isReused });
   currentProfile()?.metric(
     'governance.proof.coverage.reused',
@@ -189,13 +189,18 @@ async function isProofValid(state: ProofRunState): Promise<boolean> {
   let entryChecks = 0;
   if (ancestors) {
     checkItems.start('entry ancestry');
+    let isCacheHit = true;
     if (ancestors.kind === 'skip') entryChecks = ancestors.summary.checks;
     else {
-      entries = evaluateAncestors(state, ancestors.payload, cached?.ancestors);
+      ({ entries, isCacheHit } = evaluateAncestors(
+        state,
+        ancestors.payload,
+        cached?.ancestors,
+      ));
       entryChecks = ancestors.payload.length;
     }
     checks.add(entryChecks);
-    checkItems.record('entry ancestry', { unit: 'configs' });
+    checkItems.record('entry ancestry', { isCacheHit, unit: 'configs' });
   } else checkItems.skip('entry ancestry', 'Disabled', { unit: 'configs' });
   await readView?.commitInputs();
   readView?.assertCurrent();

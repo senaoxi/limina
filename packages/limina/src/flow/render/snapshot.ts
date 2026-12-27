@@ -64,6 +64,7 @@ function renderTreeNodeLine(
       node.message,
       getTreeNodeElapsedTime(node),
       node.children.length > 0 ? 'total' : undefined,
+      node.isCacheHit,
     ),
     node.depth,
     spinnerFrameIndex,

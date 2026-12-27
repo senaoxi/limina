@@ -56,6 +56,7 @@ export async function runKnipSourcePhase(
     return;
   }
   state.checkItems.start('knip source usage');
+  let isCacheHit = false;
   try {
     const view = state.readView;
     const ownerModuleSets = collectOwnerSourceModuleSets({
@@ -97,11 +98,13 @@ export async function runKnipSourcePhase(
       pathIndex: state.workspacePathIndex,
     });
     if (outcome.accepted) {
+      isCacheHit =
+        outcome.executed === 0 && Object.keys(outcome.cache).length > 0;
       state.incremental.nextCache.knip = outcome.cache;
       state.incremental.nextCache.knipPlans = outcome.plans;
     }
   } catch (error) {
     state.checkItems.failActive(error);
   }
-  state.checkItems.record('knip source usage', { unit: 'checks' });
+  state.checkItems.record('knip source usage', { isCacheHit, unit: 'checks' });
 }
