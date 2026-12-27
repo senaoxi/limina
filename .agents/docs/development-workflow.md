@@ -82,6 +82,8 @@ Real [declaration provider and directive mapping builds](../../packages/limina/s
 
 [Resident scheduling tests](../../packages/limina/src/__tests__/resident-project-scheduling.spec.ts) use the ES5 library only for primitive TypeScript projects in the two-package workspace. Preserve that selection through config edits so an unrelated library change cannot invalidate a warm result. Vue projects keep their default libraries.
 
+The [source package](../../packages/limina/fixtures/source-package-incremental/repo/packages/) and [managed output](../../packages/limina/fixtures/managed-outputs/repo/packages/library/tsconfig.json) fixtures also use the ES5 library for primitive types. Keep their emit targets, project references, declarations and watch assertions intact. Restore the necessary libraries if a case starts using browser APIs or newer built-ins.
+
 The [controlled Daemon](../../packages/limina/integration/helpers/controlled-daemon.mjs) lets its server determine when the child can exit. Keep its control pipe open while [the test](../../packages/limina/integration/tests/daemon-check.spec.ts) requests shutdown. Wait for the child and its output streams to close and check the exit status. A prematurely closed pipe can leave the stop command reporting a dead owner without the child’s original error.
 
 The [Astro LRU replay test](../../packages/limina/src/__tests__/astro-semantic-toolchain.spec.ts) prepares five projects in one manager to evict the first from its four-entry cache. Only the first loads `lib.es5.d.ts` to verify cross-toolchain Program read replay. The other four numeric exports use `noLib`. Keep the runtime dependency, rejection of an unloaded file and replay without another context materialization.
