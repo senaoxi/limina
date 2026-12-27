@@ -275,7 +275,25 @@ it('uses one known verdict for the check exit code and saved issues until delive
     env: { ...process.env, ...environment },
     stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
   });
-  const exit = once(child, 'exit');
+  let stderr = '';
+  child.stderr!.on('data', (chunk: Buffer) => {
+    stderr += chunk.toString();
+  });
+  const exit = once(child, 'close');
+  const stop = async () => {
+    // Keep the control pipe open until the server has released its owner record.
+    try {
+      await run('daemon', 'stop');
+    } catch (error) {
+      if (child.exitCode === null && !child.signalCode) child.kill();
+      const [code, signal] = await exit;
+      throw new Error(
+        `Controlled daemon stop failed (code=${code}, signal=${signal})\n${stderr}`,
+        { cause: error },
+      );
+    }
+    expect(await exit, stderr).toEqual([0, null]);
+  };
   const lines = createInterface({ input: child.stdout! })[
     Symbol.asyncIterator
   ]();
@@ -328,13 +346,7 @@ it('uses one known verdict for the check exit code and saved issues until delive
     await check(1, '--force');
     expect((await status()).pid).toBe(child.pid);
   } finally {
-    child.stdin!.end();
-    try {
-      await run('daemon', 'stop');
-    } finally {
-      if (child.exitCode === null && !child.signalCode) child.kill();
-      await exit;
-    }
+    await stop();
   }
 });
 
