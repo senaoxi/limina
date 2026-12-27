@@ -64,6 +64,49 @@ function unwrapReport(value: string): string {
   return value.replaceAll(/\s*│\s*/gu, ' ').replaceAll(/\s+/gu, ' ');
 }
 
+function readStandaloneQuery(stdout: string, rootDirectory: string) {
+  const invocationId = /Standalone issue invocation: ([0-9a-f-]+)/u.exec(
+    stdout,
+  )?.[1];
+  const queryLines = stdout
+    .split('\n')
+    .filter(
+      (line) => line.startsWith('PowerShell: ') || line.startsWith('Query: '),
+    );
+
+  expect(stdout).not.toContain('cmd.exe (/V:OFF):');
+  expect(invocationId).toMatch(
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+  );
+  expect(queryLines).toHaveLength(1);
+  const queryLine = queryLines[0];
+  if (process.platform === 'win32') {
+    // PowerShell literals escape a quote by doubling it. The final
+    // literal carries the CLI entry and argv as Base64 JSON.
+    const transport =
+      /^PowerShell: Set-Location -LiteralPath '((?:[^']|'')*)' -ErrorAction Stop; & '((?:[^']|'')*)' '-e' '(?:[^']|'')*' '([A-Za-z0-9+/=]+)'\s*$/u.exec(
+        queryLine,
+      );
+    expect(transport).not.toBeNull();
+    expect(transport![1].replaceAll("''", "'")).toBe(
+      toPortablePath(rootDirectory),
+    );
+    expect(transport![2].replaceAll("''", "'")).toBe(
+      toPortablePath(process.execPath),
+    );
+    const queryArguments = JSON.parse(
+      Buffer.from(transport![3], 'base64').toString('utf8'),
+    ) as string[];
+    return { queryArguments, invocationId: invocationId! };
+  }
+  expect(queryLine).toMatch(/^Query: /u);
+  const [executable, ...queryArguments] = parsePosix(
+    queryLine.slice('Query: '.length),
+  );
+  expect(executable).toBe(toPortablePath(process.execPath));
+  return { queryArguments, invocationId: invocationId! };
+}
+
 async function captureIssueInventory(options: {
   cwd?: string;
   flags: CheckFlags;
@@ -852,22 +895,11 @@ describe('limina CLI', () => {
               stdout = String((error as { stdout?: unknown }).stdout ?? '');
             }
 
-            const invocationId =
-              /Standalone issue invocation: ([0-9a-f-]+)/u.exec(stdout)?.[1];
-            const queryLines = stdout
-              .split('\n')
-              .filter(
-                (line) =>
-                  line.startsWith('PowerShell: ') || line.startsWith('Query: '),
-              );
-
-            expect(stdout).not.toContain('cmd.exe (/V:OFF):');
-            expect(invocationId).toMatch(
-              /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u,
+            const { queryArguments, invocationId } = readStandaloneQuery(
+              stdout,
+              rootDir,
             );
-            expect(queryLines).toHaveLength(1);
-            const queryLine = queryLines[0];
-            const expectedArguments = [
+            expect(queryArguments).toEqual([
               toPortablePath(cliPath),
               '--config',
               toPortablePath(options.expectedConfigPath),
@@ -879,39 +911,13 @@ describe('limina CLI', () => {
               '--issues',
               '--invocation',
               invocationId,
-            ];
-            if (process.platform === 'win32') {
-              // PowerShell literals escape a quote by doubling it. The final
-              // literal carries the CLI entry and argv as Base64 JSON.
-              const transport =
-                /^PowerShell: Set-Location -LiteralPath '((?:[^']|'')*)' -ErrorAction Stop; & '((?:[^']|'')*)' '-e' '(?:[^']|'')*' '([A-Za-z0-9+/=]+)'\s*$/u.exec(
-                  queryLine,
-                );
-              expect(transport).not.toBeNull();
-              expect(transport![1].replaceAll("''", "'")).toBe(
-                toPortablePath(rootDir),
-              );
-              expect(transport![2].replaceAll("''", "'")).toBe(
-                toPortablePath(process.execPath),
-              );
-              expect(
-                JSON.parse(
-                  Buffer.from(transport![3], 'base64').toString('utf8'),
-                ),
-              ).toEqual(expectedArguments);
-            } else {
-              expect(queryLine).toMatch(/^Query: /u);
-              expect(parsePosix(queryLine.slice('Query: '.length))).toEqual([
-                toPortablePath(process.execPath),
-                ...expectedArguments,
-              ]);
-            }
+            ]);
             expect(await readFile(lastRunPath, 'utf8')).toBe(seedSnapshot);
 
             return {
               expectedConfigPath: options.expectedConfigPath,
               expectedTask,
-              invocationId: invocationId!,
+              invocationId,
             };
           };
 
@@ -2902,7 +2908,16 @@ registerHooks({
         expect(output).not.toMatch(/Executed tasks:|Passed tasks:/u);
         expect(output).toContain('✕ graph:check');
         expect(output).not.toContain('check/last-run.json');
-        expect(output).toContain('--invocation');
+        const { queryArguments, invocationId } = readStandaloneQuery(
+          output,
+          rootDirectory,
+        );
+        expect(queryArguments.slice(-4)).toEqual([
+          'check',
+          '--issues',
+          '--invocation',
+          invocationId,
+        ]);
         expect(output).toContain('details:');
         // With no installed package, the checker has no target to reference.
         expect(output).toContain('Unresolved workspace import');
