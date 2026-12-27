@@ -2,6 +2,7 @@ import {
   admitPlan,
   domains,
   jobName,
+  nativeJob,
   plannedExecutions,
   stepName,
 } from './contract.ts';
@@ -131,6 +132,12 @@ export function evaluateExecution(
     );
     invariant(manifests.length === 1, 'Missing consumed artifact provenance');
     const manifest = manifests[0]!;
+    if (item.job === nativeJob)
+      invariant(
+        manifest.producerJob === nativeJob &&
+          manifest.producerAttempt === origin.attempt,
+        'Native smoke must consume its own upload',
+      );
     invariant(
       manifest.targetSha === plan.targetSha &&
         manifest.planHash === plan.planHash &&

@@ -57,3 +57,5 @@ control.on('line', (action) => {
 });
 
 await import(pathToFileURL(process.argv[5]).href);
+// Let the server finish its shutdown without closing the control pipe first.
+process.stdin.unref();

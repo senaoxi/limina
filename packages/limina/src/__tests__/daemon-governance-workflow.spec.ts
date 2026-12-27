@@ -23,6 +23,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import { mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -52,7 +53,7 @@ import type {
 import { WorkspaceSession } from '../daemon/session';
 import * as watcherBackend from '../daemon/watcher-backend';
 import type { LiminaCheckRunTaskStats } from '../execution/run-recorder';
-import { isRunGraphCheckImpl } from '../graph-check/runner';
+import { graphExportPaths, isRunGraphCheckImpl } from '../graph-check/runner';
 import { GraphLogger } from '../logger';
 import { createWorkspaceValidationTask } from '../pipeline/execution-tasks';
 import { runDefaultCheckWithResult } from '../pipeline/runner';
@@ -1943,8 +1944,13 @@ export default {
       await service.validateWorkspace(signal);
       expect(service.beginFinish()).toBe(true);
       const directory = workspace.file('reports');
+      const created = await mkdir(workspace.file('reports/dag'), {
+        recursive: true,
+      });
       const output = workspace.write('reports/dag/export.json', '{}');
-      service.endCommand(true, [output, directory]);
+      const exported = graphExportPaths(output, created);
+      expect(exported).toEqual([output, directory]);
+      service.endCommand(true, exported);
       // A completed structural refresh installs the new source directory.
       record(directory, 'directory');
       await service.validateWorkspace(signal);
@@ -1958,6 +1964,27 @@ export default {
       expect(notify).not.toHaveBeenCalled();
       record(workspace.write(edited, '/* user edit */'));
       expect(notify.mock.calls).toEqual([[[edited]]]);
+      expect(service.beginFinish()).toBe(false);
+      service.endCommand(false);
+    });
+
+    it('aborts on changed metadata for the last graph export directory', async () => {
+      const { service, session, signal, workspace } = await graphPair();
+      const record = manualChanges(session);
+      const notify = vi.fn();
+      service.admitCommand(notify);
+      await service.validateWorkspace(signal);
+      expect(service.beginFinish()).toBe(true);
+      const directory = workspace.file('reports');
+      const output = workspace.write('reports/dag/export.json', '{}');
+      service.endCommand(true, [output, directory]);
+      record(directory, 'directory');
+      await service.validateWorkspace(signal);
+
+      service.admitCommand(notify);
+      utimesSync(directory, 1, 1);
+      record(directory, 'unknown');
+      expect(notify.mock.calls).toEqual([[['reports']]]);
       expect(service.beginFinish()).toBe(false);
       service.endCommand(false);
     });

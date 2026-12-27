@@ -1,4 +1,5 @@
 import { type ChildProcess, execFile, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import {
   access,
   mkdir,
@@ -164,25 +165,30 @@ interface ChildResult {
   stdout: string;
 }
 
-function spawnTsxEval(script: string, environment: Record<string, string>) {
+async function startWriter(
+  script: string,
+  environment: Record<string, string>,
+) {
   const child = spawn(process.execPath, [...TSX_EVAL_ARGUMENTS, script], {
     cwd: process.cwd(),
     env: { ...process.env, ...environment },
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
   const result = collectChildResult(child);
-  const ready = new Promise<unknown>((resolve) =>
-    child.once('message', resolve),
-  );
-  return {
-    ready: Promise.race([ready, result]),
-    result,
-    release: () => child.send('release'),
-    stop() {
-      child.kill('SIGKILL');
-      return result;
-    },
-  };
+  try {
+    const first = await Promise.race([once(child, 'message'), result]);
+    if ('code' in first) {
+      throw new Error(
+        `Writer exited before readiness (code=${first.code}, signal=${first.signal})\n${first.stderr}\n${first.stdout}`,
+      );
+    }
+    expect(first[0]).toBe('ready');
+    return { child, result };
+  } catch (error) {
+    child.kill('SIGKILL');
+    await result;
+    throw error;
+  }
 }
 
 function runTsxEval(script: string, environment: Record<string, string>) {
@@ -557,20 +563,17 @@ describe('generated artifact materialization recovery', () => {
         console.log(error.name);
       }
     `;
-    const writer = spawnTsxEval(writerScript, {
+    const writer = await startWriter(writerScript, {
       LEASE_ROOT: fixture.namespace.canonicalRootDir,
     });
-
     try {
-      await expect(writer.ready).resolves.toBe('ready');
       const reader = await runTsxEval(readerScript, {
         LEASE_ROOT: fixture.namespace.canonicalRootDir,
       });
       expect(reader.stdout).toContain('CrossProcessLeaseTimeoutError');
-      writer.release();
-      expectChildSuccess(await writer.result);
     } finally {
-      await writer.stop();
+      writer.child.send('release');
+      expectChildSuccess(await writer.result);
     }
   });
 
@@ -591,20 +594,17 @@ describe('generated artifact materialization recovery', () => {
       { 'b-only.json': 'writer-b\n' },
       { signalReady: true },
     );
-    const writer = spawnTsxEval(writerScript, {
+    const writer = await startWriter(writerScript, {
       GENERATION: '1',
       ROOT_DIR: fixture.rootDir,
     });
-    let contender: ReturnType<typeof spawnTsxEval> | undefined;
-
+    let contender: Awaited<ReturnType<typeof startWriter>> | undefined;
     try {
-      await expect(writer.ready).resolves.toBe('ready');
-      contender = spawnTsxEval(contenderScript, {
+      contender = await startWriter(contenderScript, {
         GENERATION: '2',
         ROOT_DIR: fixture.rootDir,
       });
-      await expect(contender.ready).resolves.toBe('ready');
-      writer.release();
+      writer.child.send('release');
 
       expectChildSuccess(await writer.result);
       const second = await contender.result;
@@ -618,7 +618,9 @@ describe('generated artifact materialization recovery', () => {
         'b-only.json',
       );
     } finally {
-      await Promise.all([writer.stop(), contender?.stop()]);
+      writer.child.kill('SIGKILL');
+      contender?.child.kill('SIGKILL');
+      await Promise.all([writer.result, contender?.result]);
     }
   });
 
@@ -639,14 +641,14 @@ describe('generated artifact materialization recovery', () => {
       });
     `);
     const recoveryScript = createReplanChildScript({ 'fresh.json': 'fresh\n' });
-    const crashed = spawnTsxEval(crashScript, {
+    const crashed = await startWriter(crashScript, {
       GENERATION: '3',
       ROOT_DIR: fixture.rootDir,
     });
 
     try {
-      await expect(crashed.ready).resolves.toBe('ready');
-      await expect(crashed.stop()).resolves.not.toMatchObject({ code: 0 });
+      expect(crashed.child.kill('SIGKILL')).toBe(true);
+      await expect(crashed.result).resolves.not.toMatchObject({ code: 0 });
       await expect(
         access(fixture.artifactPath('crash-only.json')),
       ).resolves.toBeUndefined();
@@ -664,7 +666,8 @@ describe('generated artifact materialization recovery', () => {
       await expectMissingPath(fixture.markerPath);
       await expect(fixture.readLease()).resolves.toBe(true);
     } finally {
-      await crashed.stop();
+      crashed.child.kill('SIGKILL');
+      await crashed.result;
     }
   });
 });

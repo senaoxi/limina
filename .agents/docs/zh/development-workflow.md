@@ -80,6 +80,12 @@ JSDoc 每种损坏变体均使用四个新进程，依次冷启动发布、首�
 
 [声明提供方和指令映射](../../../packages/limina/src/__tests__/generated-graph-declarations.spec.ts)的真实构建使用 `skipDefaultLibCheck` 跳过默认库诊断，继续检查项目声明和 Vue 输入。保留源配置与生成配置构建、硬链接所指向的不同路径和实际提供方断言。[模块解析与类型入口](../../../packages/limina/src/__tests__/generated-graph-frameworks.spec.ts)及声明输出用例中，只使用基本类型的项目可以使用 ES5 标准库。测试库替换、目标版本对应的库或检查选项时，保留原有库选择和诊断。
 
+[常驻调度测试](../../../packages/limina/src/__tests__/resident-project-scheduling.spec.ts)仅对双包工作区中只用基本类型的 TypeScript 项目使用 ES5 标准库。修改项目配置时保留这一选择，避免无关的库变更导致暖跑结果失效。Vue 项目保留默认库。
+
+[源码包](../../../packages/limina/fixtures/source-package-incremental/repo/packages/)和[托管输出](../../../packages/limina/fixtures/managed-outputs/repo/packages/library/tsconfig.json)样例也只需 ES5 标准库中的基本类型。保留各自的编译目标、项目引用、声明输出和监听断言。如果用例开始依赖浏览器 API 或更新的内置类型，补回相应标准库。
+
+[受控 Daemon](../../../packages/limina/integration/helpers/controlled-daemon.mjs)由服务本身决定子进程何时可以退出。[测试](../../../packages/limina/integration/tests/daemon-check.spec.ts)请求停服期间保持控制管道打开。等子进程和输出流全部关闭后检查退出状态。如果提前关闭管道，停服命令可能只报归属进程已退出，丢失子进程最初的错误。
+
 [Astro LRU 回放测试](../../../packages/limina/src/__tests__/astro-semantic-toolchain.spec.ts)须在同一管理器中准备五个项目，让首个项目从容量为四的缓存中淘汰。首个项目加载 `lib.es5.d.ts`，以验证跨工具链的 Program 读取回放。其余四个数值导出项目设置 `noLib`。保留运行时依赖、未加载文件拒绝和回放不再物化上下文的断言。
 
 [Generated-graph 场景测试](../../../packages/limina/src/__tests__/generated-graph-scenarios.spec.ts)中的 Astro owner 路由用例将显式 Astro scope 与自动配置推断分成使用新 fixture 的独立用例，每例只准备一次 graph，并为纯文本和布尔导出项目省略默认标准库。每例保留真实的 Astro、Svelte 和 Vue 工具链、全部五条精确的 framework-schedule 与 declaration-provider 关系，以及 Astro 最终 owner；自动推断用例还保留来自配置的 authority 和零推断歧义断言。

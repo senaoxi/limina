@@ -50,8 +50,17 @@ function projectConfig(
   });
 }
 
+function numericProjectConfig(
+  options?: Record<string, unknown>,
+  include?: string[],
+) {
+  // Only the native scheduling fixtures use local inputs and primitive types.
+  // Framework projects retain their full default libraries.
+  return projectConfig({ lib: ['ES5'], ...options }, include);
+}
+
 function createWorkspace(checker: 'tsc' | 'vue-tsc') {
-  const config = projectConfig();
+  const config = checker === 'tsc' ? numericProjectConfig() : projectConfig();
   return createSemanticRepairFixture({
     'package.json': '{"name":"scheduling","private":true}',
     'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
@@ -560,7 +569,7 @@ describe.runIf(workflowMode() === 'active')(
         const entry = fixture.path(library);
         await writeFile(fixture.path(source), withImport);
         for (const leaf of [a, b])
-          await writeFile(fixture.path(leaf), projectConfig());
+          await writeFile(fixture.path(leaf), numericProjectConfig());
         await writeFile(entry, solutionConfig(['./tsconfig.a.json']));
         const run = createSession(fixture);
         const empty = { files: [], overflow: false, contentOnly: false };
@@ -641,7 +650,7 @@ describe.runIf(workflowMode() === 'active')(
         const target = fixture.path('packages/app/src/optional.ts');
         await writeFile(
           fixture.path(app),
-          projectConfig({ noUncheckedSideEffectImports: false }),
+          numericProjectConfig({ noUncheckedSideEffectImports: false }),
         );
         await writeFile(
           fixture.path(source),
@@ -703,7 +712,7 @@ describe.runIf(workflowMode() === 'active')(
         await writeFile(fixture.path(source), withImport);
         await writeFile(
           fixture.path(app),
-          projectConfig({
+          numericProjectConfig({
             paths: {
               '@example/lib': ['../lib/src/first.ts', '../lib/src/index.ts'],
             },
@@ -721,7 +730,7 @@ describe.runIf(workflowMode() === 'active')(
           else if (edit === 'options')
             await writeFile(
               fixture.path(library),
-              projectConfig({ noUnusedLocals: true }),
+              numericProjectConfig({ noUnusedLocals: true }),
             );
           else await unlink(added);
           const result = await run('publish');
@@ -756,7 +765,7 @@ describe.runIf(workflowMode() === 'active')(
         expect((await run('warm')).prepared).toEqual([]);
         await writeFile(
           fixture.path(library),
-          projectConfig({ noUnusedLocals: true }, ['src/index.ts']),
+          numericProjectConfig({ noUnusedLocals: true }, ['src/index.ts']),
         );
         for (const mode of ['warm', 'force'] as const)
           await expect(run(mode)).rejects.toThrow(

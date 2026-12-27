@@ -93,9 +93,12 @@ describe('Limina CI product validation entry points', () => {
     const { jobs } = await workflow();
     expect(jobs['repository-gates'].needs).toEqual(['plan']);
     expect(jobs['native-build'].needs).toEqual(['plan']);
+    expect(jobs['native-build-mac-intel'].needs).toEqual(['plan']);
     for (const name of [
       'limina-unit',
+      'limina-unit-mac-intel',
       'validation',
+      'validation-mac-intel',
       'platform-smoke',
       'windows-behavior',
       'vue-compatibility',

@@ -89,6 +89,22 @@ describe('WeightedShardSequencer partitioning', () => {
     },
   );
 
+  it('reserves capacity for migration without duplicating or dropping unit tests', () => {
+    const specs = Array.from({ length: 10 }, (_, index) => String(index));
+    const shards = [1, 2, 3].map((shardIndex) =>
+      partitionShardedSpecs({
+        getKey: (spec) => spec,
+        getWeight: () => 1,
+        shardCount: 3,
+        lastShardWeight: 2,
+        shardIndex,
+        specs,
+      }),
+    );
+    expect(shards.map((shard) => shard.length)).toEqual([4, 4, 2]);
+    expect(shards.flat().sort(compareCodeUnits)).toEqual(specs);
+  });
+
   it('keeps every configured weight entry pointing to a real unit spec', () => {
     const specKeys = new Set(
       listUnitSpecs().map((spec) => normalizeSpecKey(packageRoot, spec)),

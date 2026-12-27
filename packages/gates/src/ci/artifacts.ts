@@ -10,7 +10,14 @@ import {
   rmSync,
 } from 'node:fs';
 import path from 'node:path';
-import { artifactName, files, jobName, nativeJob } from './contract.ts';
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  artifactName,
+  files,
+  jobName,
+  nativeJob,
+  selected,
+} from './contract.ts';
 import { executionOrigin } from './evidence.ts';
 import { assertHead, lockHash } from './git.ts';
 import type { GitHub } from './github.ts';
@@ -19,6 +26,7 @@ import {
   hashObject,
   invariant,
   outputs,
+  positiveInteger,
   readJson,
   writeJson,
 } from './io.ts';
@@ -145,6 +153,63 @@ export interface ArtifactSource {
   producerAttempt: number;
   producerJob: string;
   tuple: string;
+}
+// A running producer cannot have a completed Jobs API record yet. Bind its
+// upload action's ID to the exact manifest name passed to that action.
+export function ownUpload(
+  plan: Plan,
+  job: string,
+  tuple: string,
+  attempt: number,
+  id: string,
+  name: string,
+): ArtifactSource {
+  const prefix = artifactName('native', attempt, tuple) + '-';
+  const manifestDigest = name.slice(prefix.length);
+  invariant(
+    job === nativeJob &&
+      selected(plan, job, tuple, 'all').includes('smoke') &&
+      attempt >= plan.originAttempt &&
+      name.startsWith(prefix) &&
+      /^[a-f0-9]{64}$/.test(manifestDigest),
+    'Unexpected native smoke upload',
+  );
+  return {
+    id: positiveInteger(id, 'uploaded artifact ID'),
+    manifestDigest,
+    kind: 'native',
+    producerAttempt: attempt,
+    producerJob: job,
+    tuple,
+  };
+}
+// A validation runner can finish setup before the producer. Wait only for
+// the exact job. Artifact selection below performs a fresh provenance check.
+export async function waitForNativeBuild(
+  tuple: string,
+  readJobs: () => Promise<ApiJob[]>,
+  pause: (ms: number) => Promise<void> = delay,
+): Promise<void> {
+  const name = jobName(nativeJob, tuple);
+  for (let poll = 1; ; poll++) {
+    const jobs = (await readJobs()).filter((job) => job.name === name);
+    invariant(jobs.length <= 1, 'Ambiguous native producer');
+    const job = jobs[0];
+    if (job?.status === 'completed') {
+      invariant(
+        job.conclusion === 'success',
+        'Own native producer did not succeed',
+      );
+      return;
+    }
+    if (!job && poll >= 4) throw new Error('Missing native producer');
+    invariant(
+      poll < 60,
+      'Native producer did not finish within the polling budget',
+    );
+    if (poll === 1) process.stdout.write('Waiting for ' + name + '\n');
+    await pause(Math.min(60_000, 5000 * poll));
+  }
 }
 export async function selectArtifact(
   api: GitHub,

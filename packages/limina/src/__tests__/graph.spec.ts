@@ -19,7 +19,7 @@ import { createCheckCounter } from '../execution/stats';
 import { addTypecheckParityProblems } from '../graph-check/dts-typecheck-parity';
 import type { GraphFinding } from '../graph-check/findings';
 import * as graphPhases from '../graph-check/phases';
-import { isRunGraphCheckImpl } from '../graph-check/runner';
+import { graphExportPaths, isRunGraphCheckImpl } from '../graph-check/runner';
 import * as runtimeGovernance from '../graph-check/runtime-dependency-governance';
 import { GraphLogger } from '../logger';
 import { LiminaPreflightManager, resolvePreflight } from '../preflight';
@@ -670,6 +670,21 @@ function createNativeConditionFiles(
 }
 
 describe('runGraphExport workspace validation', () => {
+  it('matches only the first directory created by a Windows graph export', () => {
+    for (const root of ['C:/work', '//server/share/work']) {
+      const directory = `${root}/reports`;
+      const nested = `${directory}/graphs`;
+      const output = `${nested}/export.json`;
+      expect(graphExportPaths(output)).toEqual([output]);
+      for (const first of [directory, nested]) {
+        const created = path.win32.toNamespacedPath(first);
+        expect(graphExportPaths(output, created)).toEqual([output, first]);
+      }
+      const sibling = path.win32.toNamespacedPath(`${directory}-copy`);
+      expect(graphExportPaths(output, sibling)).toEqual([output]);
+    }
+  });
+
   it('fails validation before creating an export for a same-root overlap', async () => {
     await withFixture(
       {

@@ -2,7 +2,7 @@ import type { PreparedTsconfigGraph } from '#core/build-graph/runner';
 import { analysisHash } from '#utils/analysis-hash';
 import { compareCodeUnits } from '#utils/collections';
 import { isInsideNodeModules, normalizeAbsolutePath } from '#utils/path';
-import { lstatSync, readFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { isDeepStrictEqual } from 'node:util';
 import path from 'pathe';
@@ -395,14 +395,26 @@ function readStableText(
 ): BaselineTextRecord | undefined {
   let text: string;
   try {
-    const stat = lstatSync(filePath, { bigint: true });
-    if (
-      !stat.isFile() ||
-      stat.size > maxBytes ||
-      fileStamp(stat) !== expectedStamp
-    )
-      return undefined;
-    text = readFileSync(filePath, 'utf8');
+    const descriptor = openSync(
+      filePath,
+      constants.O_RDONLY |
+        (constants.O_NOFOLLOW ?? 0) |
+        (constants.O_NONBLOCK ?? 0),
+    );
+    try {
+      const stat = fstatSync(descriptor, { bigint: true });
+      if (
+        !stat.isFile() ||
+        stat.size > maxBytes ||
+        fileStamp(stat) !== expectedStamp
+      )
+        return undefined;
+      const buffer = Buffer.alloc(Number(stat.size));
+      if (readSync(descriptor, buffer) !== buffer.length) return undefined;
+      text = buffer.toString('utf8');
+    } finally {
+      closeSync(descriptor);
+    }
   } catch {
     return undefined;
   }

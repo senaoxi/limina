@@ -3,10 +3,12 @@ import path from 'node:path';
 import type { ArtifactSource } from './artifacts.ts';
 import {
   createArtifact,
+  ownUpload,
   restoreArtifact,
   selectArtifact,
+  waitForNativeBuild,
 } from './artifacts.ts';
-import { admitPlan, files, fullPlan, selected } from './contract.ts';
+import { admitPlan, files, fixedNode, fullPlan, selected } from './contract.ts';
 import { assertHead, contractHash } from './git.ts';
 import { GitHub } from './github.ts';
 import {
@@ -112,8 +114,27 @@ async function main(): Promise<void> {
 
       break;
     }
+    case 'artifact-select-upload': {
+      const source = ownUpload(
+        plan,
+        job,
+        tuple,
+        attempt,
+        requiredEnvironment('CI_UPLOADED_ID'),
+        requiredEnvironment('CI_UPLOADED_NAME'),
+      );
+      writeJson('.reports/ci/artifact-source.json', source);
+      outputs({ artifact_id: String(source.id) });
+
+      break;
+    }
     case 'artifact-select': {
       invariant(arguments_[0] === 'native', 'Unknown artifact kind');
+      // Each GitHub client memoizes its Jobs API responses.
+      if (job === 'validation' && tuple === 'darwin-' + fixedNode)
+        await waitForNativeBuild(tuple, () =>
+          new GitHub(plan.repository).jobs(plan.runId, attempt),
+        );
       await selectArtifact(
         new GitHub(plan.repository),
         plan,

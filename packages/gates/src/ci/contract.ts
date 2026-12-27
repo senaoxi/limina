@@ -85,7 +85,10 @@ export const artifactName = (
 ): string => `ci-${kind}-a${attempt}-${tuple}-${shard}`;
 
 const macArmRunner = 'macos-15';
-const isX64 = (tuple: Tuple) => tuple.os !== macArmRunner;
+const macIntelRunner = 'macos-15-intel';
+const isMacIntel = (tuple: Tuple) => tuple.os === macIntelRunner;
+const isMacArm = (tuple: Tuple) => tuple.os === macArmRunner;
+const isNonMac = (tuple: Tuple) => tuple.platform !== 'darwin';
 export function tuples(rollingNode: string): Tuple[] {
   invariant(
     /^24\.\d+\.\d+$/.test(rollingNode),
@@ -103,7 +106,7 @@ export function tuples(rollingNode: string): Tuple[] {
   });
   const values = [
     // List the longest validation lanes first when expanding the matrices.
-    { ...make('darwin', fixedNode), os: 'macos-15-intel' },
+    { ...make('darwin', fixedNode), os: macIntelRunner },
     make('win32', fixedNode),
     make('linux', fixedNode),
     make('linux', '24.15.0'),
@@ -200,16 +203,37 @@ export function requirements(rollingNode: string): Record<Domain, Execution[]> {
     limina_unit: unitMatrix(rollingNode).map((tuple) =>
       execution('limina-unit', tuple.key, 'limina_unit', tuple.shard),
     ),
-    migrate_unit: validation('migrate_unit'),
+    // Use an existing Intel runner instead of queueing a sixth Mac for migration.
+    migrate_unit: validation('migrate_unit').map((item) =>
+      item.tuple === 'darwin-' + fixedNode
+        ? execution('limina-unit', item.tuple, item.step, '3-3')
+        : item,
+    ),
     tooling: validation('tooling'),
     integration: [
       ...validation('limina_integration', 'integration'),
       ...validation('migrate_integration', 'integration'),
     ],
     smoke: [
-      ...smokeTuples(rollingNode).map((tuple) =>
-        execution('platform-smoke', tuple.key, 'smoke'),
-      ),
+      ...smokeTuples(rollingNode).map((tuple) => {
+        if (!isMacArm(tuple))
+          return execution('platform-smoke', tuple.key, 'smoke');
+        // Only this producer has a single consumer. Keep both on one runner
+        // and require the uploaded artifact to complete the same round trip.
+        const item = execution(nativeJob, tuple.key, 'smoke');
+        return {
+          ...item,
+          prerequisites: [
+            ...item.prerequisites,
+            'bootstrap',
+            'native_build',
+            'manifest',
+            'upload_artifact',
+            'select_artifact',
+            'download_native',
+          ],
+        };
+      }),
       execution('windows-behavior', 'win32-' + fixedNode, 'packed_smoke'),
     ],
     windows: [fixedNode, '24.15.0'].flatMap((node) =>
@@ -369,26 +393,41 @@ export function matrices(plan: Plan): Record<string, string> {
   const enabledValidation = validation.filter(
     ({ key, shard }) => selected(plan, 'validation', key, shard).length > 0,
   );
-  // Only the Arm smoke test consumes the Arm build. Waiting for that pool
-  // before dispatching x64 tests can leave ready Intel runners idle.
-  const builds = plan.nativeTuples.filter(isX64);
-  const arm = tuples(plan.rollingNode).filter((tuple) => !isX64(tuple));
-  const windows = tuples(plan.rollingNode).filter(
-    (tuple) => tuple.platform === 'win32',
+  const units = unitMatrix(plan.rollingNode);
+  const enabledUnits = units.filter(
+    ({ key, shard }) => selected(plan, 'limina-unit', key, shard).length > 0,
   );
+  // A matrix dependency waits for its slowest producer. Keep both Mac
+  // pools independent so their queues cannot block Linux or Windows.
+  const available = tuples(plan.rollingNode);
+  const builds = plan.nativeTuples.filter(isNonMac);
+  const windows = available.filter((tuple) => tuple.platform === 'win32');
+  const checks = enabledValidation.filter(isNonMac);
+  const intelChecks = enabledValidation.filter(isMacIntel);
   return {
     mode: plan.mode,
     plan_hash: plan.planHash,
     rolling_node: plan.rollingNode,
-    native_matrix: encode(
-      withFallback(builds, tuples(plan.rollingNode).filter(isX64)),
-    ),
+    native_matrix: encode(withFallback(builds, available.filter(isNonMac))),
     native: String(builds.length > 0),
-    mac_arm_matrix: encode(arm),
-    mac_arm: String(plan.nativeTuples.some((tuple) => !isX64(tuple))),
-    unit_matrix: encode(unitMatrix(plan.rollingNode)),
-    validation_matrix: encode(withFallback(enabledValidation, validation)),
-    smoke_matrix: encode(smokeTuples(plan.rollingNode).filter(isX64)),
+    mac_arm_matrix: encode(available.filter(isMacArm)),
+    mac_arm: String(plan.nativeTuples.some(isMacArm)),
+    mac_intel_matrix: encode(available.filter(isMacIntel)),
+    mac_intel: String(plan.nativeTuples.some(isMacIntel)),
+    unit_matrix: encode(
+      withFallback(enabledUnits.filter(isNonMac), units.filter(isNonMac)),
+    ),
+    mac_intel_unit_matrix: encode(
+      withFallback(enabledUnits.filter(isMacIntel), units.filter(isMacIntel)),
+    ),
+    validation_matrix: encode(
+      withFallback(checks, validation.filter(isNonMac)),
+    ),
+    mac_intel_validation_matrix: encode(
+      withFallback(intelChecks, validation.filter(isMacIntel)),
+    ),
+    mac_intel_validation: String(intelChecks.length > 0),
+    smoke_matrix: encode(smokeTuples(plan.rollingNode).filter(isNonMac)),
     windows_matrix: encode(
       withFallback(
         windows.filter(
@@ -398,7 +437,7 @@ export function matrices(plan: Plan): Record<string, string> {
         windows,
       ),
     ),
-    validation: String(enabledValidation.length > 0),
+    validation: String(checks.length > 0),
     ...Object.fromEntries(
       domains.map((domain) => [domain, String(isEnabled(domain))]),
     ),
