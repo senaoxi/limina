@@ -98,6 +98,8 @@ it('replays the emitted invocation query after config removal without loading co
       configPath,
       'source',
       'check',
+      '--file',
+      'src/index.ts',
     ]);
     expect(standalone.status).toBe(1);
     expect((await readSourceIssueSnapshot(f.path('local')))?.issues).toEqual([
@@ -106,6 +108,10 @@ it('replays the emitted invocation query after config removal without loading co
     const output = stripVTControlCharacters(
       standalone.stdout + standalone.stderr,
     );
+    expect(output).toContain('Open issues: 1');
+    expect(output).toContain('Matched issues: 0');
+    expect(output).toContain('No issues matched the selected filters.');
+    expect(output).not.toContain('src/dead.ts');
     const label = process.platform === 'win32' ? 'PowerShell: ' : 'Query: ';
     const query = output
       .split('\n')

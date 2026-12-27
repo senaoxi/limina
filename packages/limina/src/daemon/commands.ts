@@ -1,7 +1,11 @@
 import { effectiveConfigVersion } from '#config/analysis-version';
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { loadCliConfig } from '../cli/command-runtime';
-import { closeCliFlow, createCliFlow } from '../cli/flow';
+import {
+  closeCliFlow,
+  createCliFlow,
+  isStandaloneCheckDomain,
+} from '../cli/flow';
 import type {
   GovernanceCommand,
   PreinitializedCliFlow,
@@ -45,26 +49,39 @@ function canPrepareBuildPipelineInDaemon(
 function createPreinitializedCheckFlow(
   command: GovernanceCommand,
 ): PreinitializedCliFlow | undefined {
-  if (
-    command.name !== 'check' ||
-    command.pipeline !== undefined ||
-    command.flags.verbose === true ||
-    !isSupportsInteractiveTerminal(process.env, process.stdout)
+  if (!isSupportsInteractiveTerminal(process.env, process.stdout)) {
+    return undefined;
+  }
+  let labels: readonly string[];
+  let title: string;
+  if (command.name === 'check') {
+    if (command.pipeline !== undefined || command.flags.verbose === true)
+      return undefined;
+    labels = DEFAULT_CHECK_UI_DOMAINS;
+    title = 'limina check';
+  } else if (
+    command.action === 'check' &&
+    isStandaloneCheckDomain(command.name)
   ) {
+    labels = [`${command.name} check`];
+    title = `limina ${command.name} check`;
+  } else {
     return undefined;
   }
   const flow = createCliFlow({ check: true });
   if (!flow.interactive) return undefined;
-  flow.intro('limina check');
+  flow.intro(title);
   const preplannedNodes = new Map<string, LiminaFlowTreeNode>();
-  for (const label of DEFAULT_CHECK_UI_DOMAINS) {
+  for (const label of labels) {
     preplannedNodes.set(
       label,
-      flow.tree(label, { collapseChildrenOnPass: true }),
+      flow.tree(label, {
+        collapseChildrenOnPass: command.flags.verbose !== true,
+      }),
     );
   }
   flow.setLiveFooter({
-    command: 'limina check',
+    command: title,
     detail: 'workspace daemon',
     phase: 'syncing',
   });
@@ -120,11 +137,11 @@ export async function runDaemonCommand(
     process.off('SIGINT', cancel);
     process.off('SIGTERM', cancel);
     if (preinitializedFlow !== undefined && !preinitializedFlow.adopted) {
+      const status =
+        isAborted || controller.signal.aborted ? 'aborted' : 'failed';
       await closeCliFlow(
         preinitializedFlow.flow,
-        isAborted || controller.signal.aborted
-          ? 'limina check aborted'
-          : 'limina check failed',
+        `limina ${command.name} ${status}`,
       );
     }
   }

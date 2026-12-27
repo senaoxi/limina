@@ -659,6 +659,8 @@ Checker `durationMs` 从主进程 request 计到等待清理完成，包括 supe
 
 inline 终端写入跟踪转发 chunk 时保留原 Writable 接收者，结束后恢复同一个原始方法。stdout 和 stderr 共用一个流时只包装一次。Buffer/string 编码、callback 和回压仍由流本身负责。[真实 Writable 测试](../../../packages/limina/src/__tests__/terminal-frame.spec.ts)覆盖两种 write 重载及完整 inline reporter。正常的子进程 renderer 与仅状态 reporter 是不同路径；该修复保护子进程 renderer 不可用时的 inline fallback。
 
+[单独运行](../../../packages/limina/src/cli/standalone.ts) Graph、Source 或 Proof 检查时，CLI 用 `check` 的任务树和[摘要](../../../packages/limina/src/check-reporting/summary/run-human.ts)展示一个任务。运行统计只保留在内存中，写成最近一次检查记录会覆盖默认检查或命名流水线的结果。失败时，在摘要框外打印可复制的独立查询命令，避免排版换行改变参数。[CLI 测试](../../../packages/limina/src/__tests__/cli.spec.ts)覆盖任务行和查询回放。
+
 Finding producer 保留 typed semantic facts，issue projector 按域组成稳定 identity、去重与排序；同一位置的不同 semantic finding 不能因展示字段相同而吞掉。[check-reporting](../../../packages/limina/src/check-reporting) 定义 canonical issue inventory；terminal presentation 不决定事实 identity。
 
 [check-attempt-io](../../../packages/limina/src/check-reporting/snapshot/check-attempt-io.ts) 发布 sequence、attempt identity 与 started metadata，完成时提交 `last-run.json` 与认证它的 latest-completed metadata/digest。较旧 completion 不能压过较新 sequence。当前 [snapshot types](../../../packages/limina/src/check-reporting/snapshot/types.ts) 是 check v12、source v2；standalone [invocation snapshot](../../../packages/limina/src/check-reporting/invocation-snapshot.ts) 是另一个 v1 schema，使用独立 invocation ID。三个版本不能混写。读取器和写入器的拒绝消息从 `CHECK_ISSUE_SNAPSHOT_VERSION` 获取支持的 check 版本；旧版和未来版 check wire model 仍被拒绝。[快照测试](../../../packages/limina/src/__tests__/source-snapshot.spec.ts)与[完成 attempt 测试](../../../packages/limina/src/__tests__/check-attempt.spec.ts)覆盖无效写入、版本拒绝，以及 metadata 一致但快照使用旧版本的情况。

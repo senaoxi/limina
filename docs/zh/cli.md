@@ -78,7 +78,7 @@ Daemon 监听 `regions.scope` 激活包内的源码目录，包括空目录。�
 
 设置 `LIMINA_DAEMON_PREWARM=false` 可关闭后台计时。Daemon 仍会记录变更，首次绑定有效配置和前台分析请求仍会立即触发解析。`LIMINA_DAEMON_PREWARM_DEBOUNCE_MS` 用于设置静默时间，可取包括 `0` 在内的非负有限数值，单位为毫秒。500 毫秒的上限仍然生效。Limina 配置只在客户端求值。Checker、Knip 和文件发布都由前台执行。
 
-每次调用都按当前终端选择显示方式。在交互式终端中，`limina check` 会实时显示任务树。重定向标准输出、在 CI 中运行或设置 `TERM=dumb` 时，进度会以纯文本显示。两种输出方式可以共用同一个 Daemon。
+每次调用都按当前终端选择显示方式。在交互式终端中，`limina check`、`limina graph check`、`limina source check` 和 `limina proof check` 都会实时显示任务树。重定向标准输出、在 CI 中运行或设置 `TERM=dumb` 时，进度会以纯文本显示。两种输出方式可以共用同一个 Daemon。
 
 `daemon restart` 将空闲服务的有效配置交给新进程。请先等正在运行的命令结束。配置或运行环境变化后，可执行 `limina check` 等常规命令重新加载。服务未运行时，`status`、`stop` 和 `restart` 都会保持停止状态并提示如何启动。客户端禁用自动启动时，提示会说明原因。下一条符合条件的本地命令可以自动启动新进程。
 
@@ -270,6 +270,8 @@ pnpm exec limina proof check --profile
 执行 `check [pipeline]` 时，可用 `LIMINA_PROFILE=1` 写入性能报告并省略终端摘要。
 
 ## 检查源码和项目引用
+
+单独执行检查时，任务树只显示当前任务的步骤。例如，`limina graph check` 结束时会显示 `Limina graph check summary`，列出耗时、问题数和各项图检查的结果。加上 `--verbose` 可以让已完成的步骤保持展开。这些命令会保留最近一次 `limina check` 的记录。检查失败时，使用终端打印的带 `--invocation` 的命令查询本次问题。
 
 ### `limina graph <action>`
 

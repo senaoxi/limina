@@ -1914,7 +1914,7 @@ describe('limina CLI', () => {
     },
   );
 
-  it('runs source check from the public command', async () => {
+  it('shows progress and a single-task summary for each standalone governance check', async () => {
     await withTemporaryDirectory('limina-cli-', async (rootDirectory) => {
       await writeFiles(rootDirectory, {
         'pnpm-workspace.yaml': 'packages:\n  - app\n',
@@ -1939,13 +1939,52 @@ describe('limina CLI', () => {
         }),
       });
 
-      const result = await runCli({
-        args: ['source', 'check'],
-        cwd: rootDirectory,
-      });
+      for (const [domain, item] of [
+        ['source', 'tsconfig governance'],
+        ['graph', 'reference completeness'],
+        ['proof', 'source coverage'],
+      ] as const) {
+        const { stdout } = await runCli({
+          args: [domain, 'check'],
+          cwd: rootDirectory,
+        });
+        const parts = stripAnsi(stdout).split(`Limina ${domain} check summary`);
+        expect(parts).toHaveLength(2);
+        const [flow, summary] = parts;
+        expect(flow).toContain(`[start] limina ${domain} check`);
+        expect(flow).toContain(`[pass] ${item}`);
+        expect(flow).toContain(`[done] limina ${domain} passed`);
+        expect(summary).toContain(`Command: limina ${domain} check`);
+        expect(summary).toContain('Passed tasks: 1 / 1');
+        expect(summary).toContain('Open issues: 0');
+        expect(summary).toContain(`✓ ${domain}:check`);
+        expect(summary).toContain(`✓ ${item}`);
+      }
+      expect(
+        existsSync(path.join(rootDirectory, '.limina/check/last-run.json')),
+      ).toBe(false);
+    });
+  });
 
-      expect(result.stdout).toContain('limina source check');
-      expect(result.stdout).toContain('limina source passed');
+  it('keeps the proof failure visible if the invocation record cannot be written', async () => {
+    await withTemporaryDirectory('limina-cli-proof-', async (rootDirectory) => {
+      await writeFiles(rootDirectory, {
+        'package.json': stringifyConfig({ name: 'example', private: true }),
+        'limina.config.mjs': moduleConfig({}),
+        'tsconfig.json': stringifyConfig({ include: ['src/**/*.ts'] }),
+        'src/index.ts': 'export const value = 1;',
+        'scripts/tool.ts': 'export const tool = true;',
+        '.limina/check/invocations': 'not a directory',
+      });
+      const output = await runCliExpectFailure({
+        rootDir: rootDirectory,
+        args: ['proof', 'check'],
+      });
+      expect(output).toContain('Limina proof check summary');
+      expect(output).toContain('LIMINA_PROOF_UNCOVERED_SOURCE_FILE');
+      expect(output).toContain('scripts/tool.ts');
+      expect(output).toContain('Generated-artifact parent is not a directory');
+      expect(output).not.toContain('--invocation');
     });
   });
 
@@ -2858,7 +2897,11 @@ registerHooks({
         }
 
         expect(result.code).toBe(1);
-        expect(result.output).toContain('Graph check summary');
+        expect(result.output).toContain('Limina graph check summary');
+        expect(result.output).toContain('Passed tasks: 0 / 1');
+        expect(result.output).toContain('✕ graph:check');
+        expect(result.output).not.toContain('check/last-run.json');
+        expect(result.output).toContain('--invocation');
         expect(result.output).toContain('details:');
         // With no installed package, the checker has no target to reference.
         expect(result.output).toContain('Unresolved workspace import');
@@ -2934,6 +2977,7 @@ registerHooks({
 
         expect(result.stdout).toContain('limina graph prepare');
         expect(result.stdout).toContain('limina graph passed');
+        expect(result.stdout).not.toContain('Limina graph check summary');
         expect(
           await readFile(
             path.join(

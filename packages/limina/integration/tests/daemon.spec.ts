@@ -618,8 +618,14 @@ it('renders Flow for the requesting terminal even when a pipe shares the daemon'
   expect(first).toMatchObject({ running: true, requests: 1 });
   expect(graph).toContain('┌  limina graph check');
   expect(graph).toContain('└  limina graph passed');
+  expect(graph).toMatch(/graph check \([^)]+ total\)/u);
+  expect(graph).toContain('Limina graph check summary');
+  expect(graph).toContain('Daemon:');
+  expect(graph).toContain('✓ source graph routes');
   const plain = await run(false, 'graph', 'check');
   expect(plain).toContain('[start] limina graph check');
+  expect(plain).toContain('[pass] source graph routes');
+  expect(plain).toContain('Limina graph check summary');
   expect(plain).not.toContain('┌');
   const check = await run(true, 'check');
   expect(check).toContain('┌  limina check');

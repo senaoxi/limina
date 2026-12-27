@@ -176,6 +176,21 @@ function formatGroupBlocks(options: {
   );
 }
 
+export function formatCheckIssueDetails(
+  options: Omit<CheckIssueHumanReportOptions, 'title'>,
+): string {
+  const details = {
+    color: options.color,
+    command: options.command,
+    detailLimit: getDetailLimit(options.detailLimit),
+    groups: groupIssues(options.issues),
+    verbose: isGetVerbose(options.verbose),
+  };
+  return [createDetailHint(details), ...formatGroupBlocks(details)]
+    .join('\n')
+    .trim();
+}
+
 function formatNonEmptyReport(
   options: CheckIssueHumanReportOptions,
   issues: CheckIssueHumanReportOptions['issues'],

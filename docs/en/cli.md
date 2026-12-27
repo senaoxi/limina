@@ -78,7 +78,7 @@ The daemon watches source directories, including empty ones, inside active `regi
 
 Set `LIMINA_DAEMON_PREWARM=false` to disable the background timer. The daemon still records edits and runs analysis on the first eligible binding and on foreground requests. `LIMINA_DAEMON_PREWARM_DEBOUNCE_MS` sets the quiet interval in milliseconds. A finite nonnegative value is valid, including `0`. The 500 ms limit still applies. Only the client evaluates the Limina configuration. The foreground runs Checkers and Knip and publishes files.
 
-Each CLI invocation uses its own terminal settings. In an interactive terminal, `limina check` shows a live task tree. If you redirect stdout, run in CI or set `TERM=dumb`, progress appears as plain text even when the same daemon handles both requests.
+Each CLI invocation uses its own terminal settings. In an interactive terminal, `limina check`, `limina graph check`, `limina source check`, and `limina proof check` show a live task tree. If you redirect stdout, run in CI or set `TERM=dumb`, progress appears as plain text even when the same daemon handles both requests.
 
 `daemon restart` hands an idle service’s valid configuration to a new process. Finish active commands first. If the configuration or runtime changed, run a normal command such as `limina check` to reload it. When the daemon is stopped, `status`, `stop` and `restart` leave it stopped and explain how to start it. If the client has disabled automatic startup, the guidance includes the reason. The next eligible local command can start a new process.
 
@@ -270,6 +270,8 @@ The installed package includes the machine-readable schema at `limina/schemas/an
 Set `LIMINA_PROFILE=1` to write a performance report for `check [pipeline]` without printing the summary.
 
 ## Check source and references
+
+Each standalone check shows the steps for one task. For example, `limina graph check` ends with `Limina graph check summary`, which lists the elapsed time, issue count, and results for each graph check. Use `--verbose` to keep completed steps expanded. These commands leave the latest `limina check` record intact. If a check fails, use the printed `--invocation` command to inspect that failure.
 
 ### limina graph \<action\>
 

@@ -1,4 +1,5 @@
 import { requestSignal } from '#utils/request-signal';
+import type { StandaloneCheckDomain } from '../check-reporting/summary';
 import {
   createLiminaCheckFlowReporter,
   createLiminaFlowReporter,
@@ -10,6 +11,12 @@ import { currentInvocation } from './invocation';
 export interface CliFlowBoundary {
   close(): Promise<void>;
   outro(message: string): void;
+}
+
+export function isStandaloneCheckDomain(
+  domain: string,
+): domain is StandaloneCheckDomain {
+  return ['graph', 'source', 'proof'].includes(domain);
 }
 
 function throwFlowErrors(primary: unknown, cleanup: unknown): void {

@@ -184,7 +184,7 @@ function createInvocationId(rootDirectory: string): string {
   throw new Error('Unable to allocate a standalone issue invocation ID.');
 }
 
-function selectFailureIssues(options: {
+export function selectStandaloneFailureIssues(options: {
   createFallbackIssue: () => LiminaCheckIssue;
   error?: unknown;
   issues: readonly LiminaCheckIssue[];
@@ -211,7 +211,7 @@ export async function writeStandaloneFailureInvocation(options: {
     command: options.command,
     completedAt: new Date().toISOString(),
     invocationId,
-    issues: selectFailureIssues(options),
+    issues: selectStandaloneFailureIssues(options),
     kind: 'standalone-invocation',
     result: 'failed',
     version: STANDALONE_ISSUE_INVOCATION_VERSION,
