@@ -798,6 +798,10 @@ describe('check run summary reporting', () => {
           ],
           durationMs: index + 1,
           label: `task ${String(index).padStart(2, '0')}`,
+          startedAt: '2026-07-17T00:00:00.000Z',
+          completedAt: new Date(
+            Date.UTC(2026, 6, 17, 0, 0, 0, index + 1),
+          ).toISOString(),
           state: index === 0 ? 'failed' : 'passed',
         }),
       ),
@@ -808,8 +812,10 @@ describe('check run summary reporting', () => {
     expectText(regular, {
       contains: ['... 1 more tasks'],
       excludes: [issueCodes[5]],
+      matches: [/Checks: +13ms │/u],
     });
     expectText(verbose, {
+      matches: [/Checks: +13ms │/u],
       contains: [
         'task 12',
         'check item 12',
@@ -819,6 +825,54 @@ describe('check run summary reporting', () => {
         'Representative: packages/p5/src/index.ts',
       ],
       excludes: ['... 1 more tasks', 'RAW_DETAIL_5'],
+    });
+  });
+
+  it('measures each section across parallel and separated runners before grouping tasks', () => {
+    const run = createTimedRun({
+      cachePublishDurationMs: 80,
+      result: 'failed',
+      tasks: [
+        taskSummary('prepare', 'core:analyze', {
+          kind: 'preparation',
+          startedAt: '2026-06-20T00:00:00.000Z',
+          completedAt: '2026-06-20T00:00:00.100Z',
+          durationMs: 100,
+        }),
+        taskSummary('build', 'checker:build', {
+          startedAt: '2026-06-20T00:00:00.250Z',
+          completedAt: '2026-06-20T00:00:00.850Z',
+          durationMs: 600,
+        }),
+        taskSummary('typecheck', 'checker:typecheck', {
+          startedAt: '2026-06-20T00:00:00.200Z',
+          completedAt: '2026-06-20T00:00:00.700Z',
+          durationMs: 500,
+        }),
+        taskSummary('command', 'command', {
+          kind: 'command',
+          label: 'lint',
+          startedAt: '2026-06-20T00:00:01.000Z',
+          completedAt: '2026-06-20T00:00:01.100Z',
+          durationMs: 100,
+          state: 'failed',
+        }),
+        taskSummary('disabled', 'checker:typecheck', {
+          startedAt: '2026-06-20T00:00:02.000Z',
+          completedAt: '2026-06-20T00:00:02.001Z',
+          durationMs: 1,
+          state: 'disabled',
+        }),
+      ],
+    });
+    const { plain } = renderSummary({ run, verbose: true });
+    expectText(plain, {
+      matches: [
+        /Preparation: +100ms │/u,
+        /Checks: +900ms │/u,
+        /✕ lint +100ms │/u,
+        /Finalize: +80ms │/u,
+      ],
     });
   });
 
@@ -835,7 +889,9 @@ describe('check run summary reporting', () => {
       tasks: [
         taskSummary('graph', 'graph:check', {
           checkItems: items.getItems(),
-          durationMs: 12,
+          startedAt: '2026-06-20T00:00:00.000Z',
+          completedAt: '2026-06-20T00:00:00.001Z',
+          durationMs: 0.9,
         }),
       ],
     });
@@ -844,13 +900,35 @@ describe('check run summary reporting', () => {
       expect(plain).toMatch(/source graph routes\s+0 checks\s+<1ms/u);
       expect(plain).toMatch(/project references\s+0 checks\s+cached/u);
       expect(plain).toMatch(/reference completeness\s+0 checks\s+1ms/u);
-      const ends = plain.matchAll(/^.*0 checks\s+(?:cached|<1ms|1ms)/gmu);
-      expect(new Set(ends.map(([line]) => line.length)).size).toBe(1);
+      expect(plain).toMatch(/Checks: +<1ms │/u);
+      expect(plain).toMatch(/✓ graph:check +<1ms │/u);
+      expect(plain.match(/0 checks +(?:cached|<1ms|1ms) │/gu)).toHaveLength(3);
     }
     const snapshot = JSON.stringify(run);
     expect(JSON.parse(snapshot).tasks[0].checkItems[1]).toEqual(
       checkItem('project references', 0, { durationMs: 0.99 }),
     );
+  });
+
+  it('preserves long labels without pushing times out of the last column', () => {
+    const label = `lint ${'x'.repeat(70)}`;
+    const run = createTimedRun({
+      result: 'passed',
+      tasks: [
+        taskSummary('lint', 'command', {
+          kind: 'command',
+          label,
+          checkItems: [checkItem('command execution', 1, { unit: 'commands' })],
+          durationMs: 50,
+          startedAt: '2026-06-20T00:00:00.000Z',
+          completedAt: '2026-06-20T00:00:00.050Z',
+        }),
+      ],
+    });
+    const { plain } = renderSummary({ run });
+    expect(plain).toContain(label);
+    expect(plain).toMatch(/Checks: +50ms │/u);
+    expect(plain).toMatch(/1 command +50ms │/u);
   });
 
   it('reconciles preparation, phases, finalize timing, domain units, and filters redundant items in compact vs verbose views', () => {
@@ -1213,6 +1291,7 @@ describe('check run summary reporting', () => {
       renderSummary({ daemonBacked: true, run: failedPrepRun }).plain,
       {
         contains: ['Preparation:', '✕ core:analyze'],
+        matches: [/Checks: +│/u],
       },
     );
   });

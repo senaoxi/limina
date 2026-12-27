@@ -173,11 +173,15 @@ function appendTaskItems(
   }
 }
 
+interface TaskGroupStats {
+  durationMs: number | undefined;
+  tasks: CheckRunTaskExecutionStats[];
+}
+
 function aggregateTasks(
   tasks: readonly LiminaCheckRunTaskSummary[],
   issues: readonly LiminaCheckIssue[],
-): CheckRunTaskExecutionStats[] {
-  if (tasks.length === 0) return [];
+): TaskGroupStats {
   const issueCounts = countIssuesByTask(issues);
   const pairedCheckerGenerations = findPairedCheckerGenerations(tasks);
   const stats = new Map<string, CheckRunTaskExecutionStats>();
@@ -238,14 +242,40 @@ function aggregateTasks(
       ? (unit ?? 'checks')
       : undefined;
   }
-  return stats.values().toArray();
+  return {
+    durationMs: measureTaskSpan(tasks),
+    tasks: stats.values().toArray(),
+  };
+}
+
+function measureTaskSpan(
+  tasks: readonly LiminaCheckRunTaskSummary[],
+): number | undefined {
+  let start = Infinity;
+  let end = -Infinity;
+  let runners = 0;
+  let durationMs: number | undefined;
+  for (const task of tasks) {
+    if (
+      task.state === 'disabled' ||
+      task.startedAt === undefined ||
+      task.completedAt === undefined
+    )
+      continue;
+    start = Math.min(start, Date.parse(task.startedAt));
+    end = Math.max(end, Date.parse(task.completedAt));
+    durationMs = task.durationMs;
+    runners += 1;
+  }
+  if (runners === 1 && durationMs !== undefined) return durationMs;
+  return end >= start ? end - start : undefined;
 }
 
 export function createPreparationTaskStats(
-  run: LiminaCheckRunSummary | undefined,
+  run: LiminaCheckRunSummary,
   issues: readonly LiminaCheckIssue[],
-): CheckRunTaskExecutionStats[] {
-  const tasks = (run?.tasks ?? []).filter(
+): TaskGroupStats {
+  const tasks = run.tasks.filter(
     (task) =>
       task.kind === 'preparation' &&
       (task.state === 'passed' || task.state === 'failed'),
@@ -254,10 +284,10 @@ export function createPreparationTaskStats(
 }
 
 export function createTaskExecutionStats(
-  run: LiminaCheckRunSummary | undefined,
+  run: LiminaCheckRunSummary,
   issues: readonly LiminaCheckIssue[],
-): CheckRunTaskExecutionStats[] {
-  const tasks = (run?.tasks ?? []).filter(
+): TaskGroupStats {
+  const tasks = run.tasks.filter(
     (task) =>
       task.kind !== 'preparation' &&
       ['passed', 'failed', 'disabled'].includes(task.state),

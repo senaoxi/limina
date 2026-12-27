@@ -38,6 +38,10 @@ Svelte 生产者的编译器视图可能比原提供者存活更久。应对[既
 
 [任务执行](../../../packages/limina/src/execution/task-execution.ts)在被等待的 runner 边界捕获单调时钟起止时间，最终任务时间戳从 `performance.timeOrigin` 投射同一边界，保持与 elapsed 一致，不跟随后续墙钟调整。Runner 计时排除 dispatch observer 和延迟 settlement。Runner wall time 包含内部建图、准入和进程工作。名为 `graph:materialize` 的任务可能复用 `checker:build` 内已经准备的图，因此它的耗时不等于完整图启动延迟。[Run recorder](../../../packages/limina/src/execution/run-recorder.ts)以单调时钟测量首次生命周期 dispatch 到分析缓存发布完成的区间；最终 issue 快照和 CLI 启动／收尾不在该 run 区间内。并发任务耗时及父子区间不能相加作为 Pipeline wall time。
 
+[实时检查摘要](../../../packages/limina/src/check-reporting/summary/run-human.ts)用独立的单调时钟计量 `Duration`。[命令分发](../../../packages/limina/src/cli.ts)在参数校验完成后开始计时。CLI 等待命令完成结果发布、资源清理和可能的 Daemon 会话关闭后再渲染摘要。前台等待冷启动或增量分析的时间只计一次。再加上 Daemon 的统计值会重复计算重叠区间。快照的 `run.durationMs` 和性能报告的 `runUs` 保留运行记录器的计时范围。
+
+[分组计时](../../../packages/limina/src/check-reporting/summary/task-aggregation.ts)在合并或隐藏任务之前，取组内首个 runner 开始到最后一个 runner 完成的区间。通过和失败的检查都计入，包括命名流水线的命令步骤。禁用和未启动的任务不计入。只有一个 runner 时保留实测的亚毫秒精度。[独立检查](../../../packages/limina/src/cli/standalone.ts)在发布前结束 runner 计时，发布后再判定结果。`Finalize` 显示时报告分析缓存的发布耗时。
+
 对调度任务，[任务计时](../../../packages/limina/src/execution/trace.ts)分别记录调度器启动至派发、依赖与执行代次全部就绪至派发的时间。前者包括等待前置任务的时间。派发至 runner 入口的区间覆盖进入任务体之前的工作。检查结果中的 runner 耗时也使用任务体入口和完成时间戳。阻塞任务可以结束而没有进入 runner。[计时回归](../../../packages/limina/src/__tests__/execution-timing.spec.ts)覆盖依赖顺序、代次变化、观测器延迟及未启动的任务。
 
 Flow 的 `default check` 和命名流水线行计量从执行已准备的计划到结果发布完成的区间，启用持久化分析缓存时包含 `publish analysis cache` 行。任务行使用 runner 墙钟。[进度子项](../../../packages/limina/src/execution/progress.ts)计量其描述的操作，包括其中等待输入或准入的时间，并把阶段条目记录给检查摘要。`outside reported phases` 显示直接子阶段的区间并集以外的显著 runner 耗时。[物化进度](../../../packages/limina/src/execution/graph-materialization-progress.ts)从实际凭据槽区分发起物化、等待正在执行的物化和复用已完成的凭据。复用行只显示状态。禁用的框架任务显示原因，目标发现保留自己的耗时。跳过和阻塞行显示状态与原因。耗时不足一毫秒时，Flow 和检查摘要仅在整项治理检查复用缓存结果时显示 `cached`。部分命中、实际执行的检查和其他计时仍显示 `<1ms`。每行按各自的实测耗时判断。Daemon 处于热状态或任务级命中数都不能证明某一项命中。[运行记录器](../../../packages/limina/src/execution/run-recorder.ts)仅在内存中传递显示标记，快照保留数值耗时和原始状态。

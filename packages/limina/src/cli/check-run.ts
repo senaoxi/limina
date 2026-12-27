@@ -14,7 +14,10 @@ import {
   abortCheckAttempt,
   publishCheckAttempt,
 } from '../check-reporting/snapshot/check-attempt-io';
-import { formatCheckRunSummaryHuman } from '../check-reporting/summary';
+import {
+  type CheckRunSummaryHumanOptions,
+  formatCheckRunSummaryHuman,
+} from '../check-reporting/summary';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import type { RunExecutionResult } from '../execution/executor';
 import { createCheckRunRecorder } from '../execution/run-recorder';
@@ -34,7 +37,11 @@ import {
 } from '../profiling/runtime-expectations';
 import { loadCliConfig } from './command-runtime';
 import { createCliFlow, runCheckWithCliFlowCleanup } from './flow';
-import { currentInvocation, finishCommand } from './invocation';
+import {
+  currentInvocation,
+  finishCommand,
+  reportAfterCommand,
+} from './invocation';
 import { createGlobalQueryContext } from './issue-inventory';
 import { createSourceIssueReportOptions, parseRepeatedStrings } from './parse';
 import { observeCliPhase } from './profiling';
@@ -64,15 +71,14 @@ interface CheckExecutionContext {
 }
 
 function writeCheckSummary(options: {
+  commandDurationMs?: number;
   configPath: string;
   daemonBacked: boolean;
   flags: CheckFlags;
   rootDir: string;
-  state: CheckRunState;
+  run: CheckRunSummaryHumanOptions['run'];
+  issues: CheckRunSummaryHumanOptions['issues'];
 }): void {
-  const run = options.state.recorder?.getRunSummary();
-  const execution = options.state.executionResult;
-  if (run === undefined || execution === undefined) return;
   const isVerbose = options.flags.verbose === true;
   const configPath =
     options.flags.config === undefined
@@ -81,8 +87,9 @@ function writeCheckSummary(options: {
   process.stdout.write(
     `\n${formatCheckRunSummaryHuman({
       color: shouldUseColor(),
+      commandDurationMs: options.commandDurationMs,
       daemonBacked: options.daemonBacked,
-      issues: execution.issues,
+      issues: options.issues,
       queryContext: {
         effectiveFormat: 'human',
         filters: {},
@@ -92,7 +99,7 @@ function writeCheckSummary(options: {
         verbose: isVerbose,
       },
       rootDir: options.rootDir,
-      run,
+      run: options.run,
       verbose: options.flags.verbose,
     })}\n`,
   );
@@ -343,18 +350,24 @@ export async function runConfiguredCheck(options: {
     if (warnings.length > 0) process.stderr.write(`\n${warnings}\n`);
     throw error;
   }
-  finishCommand(
-    state.passed,
-    state.executionResult?.issues ?? [],
-    state.recorder?.getRunSummary(),
-  );
-  observeWork(currentProfile(), 'cli.summary', () =>
-    writeCheckSummary({
-      configPath: context.config.configPath,
-      daemonBacked: context.daemonBacked,
-      flags: options.flags,
-      rootDir: context.config.rootDir,
-      state,
-    }),
+  const run = state.recorder?.getRunSummary();
+  const issues = state.executionResult?.issues ?? [];
+  finishCommand(state.passed, issues, run);
+  if (run === undefined || state.executionResult === undefined) return;
+  const { configPath, rootDir } = config;
+  const { daemonBacked } = context;
+  const { flags } = options;
+  reportAfterCommand((commandDurationMs) =>
+    observeWork(currentProfile(), 'cli.summary', () =>
+      writeCheckSummary({
+        commandDurationMs,
+        configPath,
+        daemonBacked,
+        flags,
+        rootDir,
+        issues,
+        run,
+      }),
+    ),
   );
 }

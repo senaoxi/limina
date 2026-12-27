@@ -61,7 +61,11 @@ import {
   isStandaloneCheckDomain,
   runCheckWithCliFlowCleanup,
 } from './flow';
-import { currentInvocation, finishCommand } from './invocation';
+import {
+  currentInvocation,
+  finishCommand,
+  reportAfterCommand,
+} from './invocation';
 import type { GlobalFlags, StandaloneIssueSession } from './types';
 
 interface StandaloneOptions {
@@ -138,16 +142,31 @@ function startStandaloneCheck(
   let stats: LiminaCheckRunTaskStats | undefined;
   node.start();
   const startedAt = performance.now();
-  recorder.start(task, new Date().toISOString());
+  recorder.start(
+    task,
+    new Date(performance.timeOrigin + startedAt).toISOString(),
+  );
+  let completedAt = startedAt;
   return {
-    id: task.id,
+    async run(isTaskPassed: () => Promise<boolean>) {
+      try {
+        return await withExecutionTaskContext(task.id, isTaskPassed);
+      } finally {
+        completedAt = performance.now();
+      }
+    },
     onStats(value: LiminaCheckRunTaskStats) {
       stats = value;
     },
     finish(isPassed: boolean) {
-      const durationMs = performance.now() - startedAt;
-      const completedAt = new Date().toISOString();
-      const result = { completedAt, durationMs, stats };
+      const durationMs = completedAt - startedAt;
+      const result = {
+        completedAt: new Date(
+          performance.timeOrigin + completedAt,
+        ).toISOString(),
+        durationMs,
+        stats,
+      };
       if (isPassed) {
         recorder.pass(task, result);
         node.pass(undefined, { elapsedTimeMs: durationMs });
@@ -157,7 +176,7 @@ function startStandaloneCheck(
       }
       const telemetry = currentDaemonSession()?.telemetryCollector?.snapshot();
       if (telemetry) recorder.recordDaemonTelemetry(telemetry);
-      recorder.finish({ state: isPassed ? 'passed' : 'failed' }, completedAt);
+      recorder.finish({ state: isPassed ? 'passed' : 'failed' });
       return recorder.getRunSummary();
     },
   };
@@ -211,16 +230,21 @@ function writeStandaloneCheckSummary(
       verbose,
     });
   if (details) process.stderr.write(`\n${details}\n`);
-  const summary = formatCheckRunSummaryHuman({
-    color: hasColor,
-    daemonBacked: run.daemon !== undefined,
-    issues,
-    rootDir: session.config.rootDir,
-    run,
-    standalone: { domain, matchedIssues: report?.matchedIssues },
-    verbose,
+  const { rootDir } = session.config;
+  const matchedIssues = report?.matchedIssues;
+  reportAfterCommand((commandDurationMs) => {
+    const summary = formatCheckRunSummaryHuman({
+      color: hasColor,
+      commandDurationMs,
+      daemonBacked: run.daemon !== undefined,
+      issues,
+      rootDir,
+      run,
+      standalone: { domain, matchedIssues },
+      verbose,
+    });
+    process.stdout.write(`\n${summary}\n`);
   });
-  process.stdout.write(`\n${summary}\n`);
 }
 
 async function reportStandaloneResult(
@@ -268,9 +292,10 @@ async function reportStandaloneResult(
     session,
     invocation.invocationId,
   );
-  process.stdout.write(
-    `\nStandalone issue invocation: ${invocation.invocationId}\n${queryLines.join('\n')}\n`,
-  );
+  const query = `\nStandalone issue invocation: ${invocation.invocationId}\n${queryLines.join('\n')}\n`;
+  reportAfterCommand(() => {
+    process.stdout.write(query);
+  });
 }
 
 async function isExecuteStandaloneCommand(
@@ -365,9 +390,7 @@ async function isExecuteStandaloneCommand(
             verbose: flags.verbose,
           },
         });
-      const didPass = await (recording
-        ? withExecutionTaskContext(recording.id, runTask)
-        : runTask());
+      const didPass = await (recording ? recording.run(runTask) : runTask());
       requestSignal()?.throwIfAborted();
       if (check && flow.interactive)
         flow.setLiveFooter({ command, phase: 'finalizing' });
@@ -471,7 +494,10 @@ export async function runStandaloneCommand(
         collectFrameworkInferenceIssues(state.session.preflight),
         shouldUseColor(),
       );
-      if (warnings.length > 0) process.stderr.write(`\n${warnings}\n`);
+      if (warnings.length > 0)
+        reportAfterCommand(() => {
+          process.stderr.write(`\n${warnings}\n`);
+        });
       state.session.preflight.dispose();
     }
   }

@@ -5,6 +5,7 @@ import {
   parseCheckIssueFilterHelpKind,
 } from './cli/argv';
 import { createLiminaCli } from './cli/factory';
+import { withCommandTiming } from './cli/invocation';
 import { enableCliCompileCache } from './cli/load-actions';
 import { isForwardMigrationIfRequested } from './cli/migration-forward';
 import {
@@ -100,7 +101,7 @@ async function executeMatchedProductCli(
     return;
   assertMatchedCommand(cli);
   if (profileOptionsError !== undefined) throw profileOptionsError;
-  await cli.runMatchedCommand();
+  await withCommandTiming(() => cli.runMatchedCommand());
 }
 
 export async function runCli(argv: string[] = process.argv): Promise<void> {

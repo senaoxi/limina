@@ -1,4 +1,9 @@
-import { colorText } from '#utils/reporting';
+import {
+  colorText,
+  getReportBlockContentWidth,
+  REPORT_BLOCK_MIN_WIDTH,
+} from '#utils/reporting';
+import stringWidth from 'string-width';
 import type {
   ExecutionPhaseItemSnapshot,
   LiminaCheckIssue,
@@ -43,6 +48,7 @@ function formatCheckCount(count: number): string {
 }
 
 const TASK_DISPLAY_LIMIT = 12;
+const CONTENT_WIDTH = getReportBlockContentWidth(REPORT_BLOCK_MIN_WIDTH);
 const MIN_COMPACT_PHASE_DURATION_MS = 100;
 const MIN_CMD_DURATION_DIFF_MS = 50;
 const ANSI_DIM = '\u{1B}[2m';
@@ -64,7 +70,7 @@ interface SummaryRow {
 
 interface SummarySection {
   emptyLine?: string;
-  heading: string;
+  heading: SummaryRow;
   overflowLine?: string;
   rows: SummaryRow[];
 }
@@ -280,51 +286,59 @@ function buildTaskRows(
 }
 
 function computeColumnWidths(sections: readonly SummarySection[]) {
-  let labelWidth = 22;
-  let metricWidth = 0;
   let issuesWidth = 0;
   let durationWidth = 0;
   for (const section of sections) {
-    for (const row of section.rows) {
+    for (const row of [section.heading, ...section.rows]) {
       if (row.isFullWidth === true) continue;
-      labelWidth = Math.max(labelWidth, row.label.length);
-      metricWidth = Math.max(metricWidth, row.metric?.length ?? 0);
       issuesWidth = Math.max(issuesWidth, row.issues?.length ?? 0);
       durationWidth = Math.max(durationWidth, row.duration?.length ?? 0);
     }
   }
-  return { durationWidth, issuesWidth, labelWidth, metricWidth };
+  return { durationWidth, issuesWidth };
 }
 
 function formatSummaryRow(
   row: SummaryRow,
   widths: ReturnType<typeof computeColumnWidths>,
-): string {
-  if (row.isFullWidth === true) return row.label;
-  const parts = [row.label.padEnd(widths.labelWidth)];
-  if (widths.metricWidth > 0) {
-    parts.push((row.metric ?? '').padStart(widths.metricWidth));
-  }
+): string[] {
+  if (row.isFullWidth === true) return [row.label];
+  const parts = [row.metric ?? ''];
   if (widths.issuesWidth > 0) {
     parts.push((row.issues ?? '').padStart(widths.issuesWidth));
   }
-  if (widths.durationWidth > 0 && row.duration !== undefined) {
-    parts.push(row.duration.padStart(widths.durationWidth));
+  if (widths.durationWidth > 0) {
+    parts.push((row.duration ?? '').padStart(widths.durationWidth));
   }
-  return parts.join('  ').trimEnd();
+  const columns = parts.join('  ').trimStart();
+  if (!columns) return [row.label];
+  const available = CONTENT_WIDTH - stringWidth(row.label);
+  return available < columns.length + 2
+    ? [row.label, columns.padStart(CONTENT_WIDTH).trimEnd()]
+    : [row.label + columns.padStart(available).trimEnd()];
+}
+
+function sectionHeading(
+  label: string,
+  durationMs: number | undefined,
+): SummaryRow {
+  return {
+    label,
+    duration: durationMs === undefined ? undefined : formatDuration(durationMs),
+  };
 }
 
 function renderSections(sections: readonly SummarySection[]): string[] {
   const widths = computeColumnWidths(sections);
   const lines: string[] = [];
   for (const section of sections) {
-    lines.push(section.heading);
+    lines.push(...formatSummaryRow(section.heading, widths));
     if (section.rows.length === 0 && section.emptyLine !== undefined) {
       lines.push(section.emptyLine);
       continue;
     }
     for (const row of section.rows) {
-      lines.push(formatSummaryRow(row, widths));
+      lines.push(...formatSummaryRow(row, widths));
     }
     if (section.overflowLine !== undefined) {
       lines.push(section.overflowLine);
@@ -367,16 +381,14 @@ export function formatTaskStatsLines(options: {
   if (options.run === undefined || options.run.tasks.length === 0) {
     return ['Checks:', '  (not recorded)'];
   }
-  const preparationTasks = createPreparationTaskStats(
-    options.run,
-    options.issues,
-  );
-  const checkTasks = createTaskExecutionStats(options.run, options.issues);
+  const preparation = createPreparationTaskStats(options.run, options.issues);
+  const checks = createTaskExecutionStats(options.run, options.issues);
+  const checkTasks = checks.tasks;
   const visibleCheckTasks = options.verbose
     ? checkTasks
     : checkTasks.slice(0, TASK_DISPLAY_LIMIT);
   const hasPassedGraphRoutes = hasPassedGraphRoutesCheck(checkTasks);
-  const hasFailedPreparation = preparationTasks.some(
+  const hasFailedPreparation = preparation.tasks.some(
     (task) => task.state === 'failed',
   );
   const isHideDaemonPreparation =
@@ -384,12 +396,12 @@ export function formatTaskStatsLines(options: {
 
   const sections: SummarySection[] = [];
   if (
-    preparationTasks.length > 0 &&
+    preparation.tasks.length > 0 &&
     (!isHideDaemonPreparation || hasFailedPreparation)
   ) {
     sections.push({
-      heading: 'Preparation:',
-      rows: preparationTasks.flatMap((task) =>
+      heading: sectionHeading('Preparation:', preparation.durationMs),
+      rows: preparation.tasks.flatMap((task) =>
         buildTaskRows(task, options.verbose, hasPassedGraphRoutes),
       ),
     });
@@ -398,7 +410,7 @@ export function formatTaskStatsLines(options: {
   const remaining = checkTasks.length - visibleCheckTasks.length;
   sections.push({
     emptyLine: '  (no checks reached)',
-    heading: 'Checks:',
+    heading: sectionHeading('Checks:', checks.durationMs),
     overflowLine: remaining > 0 ? `  ... ${remaining} more tasks` : undefined,
     rows: visibleCheckTasks.flatMap((task) =>
       buildTaskRows(task, options.verbose, hasPassedGraphRoutes),
@@ -410,7 +422,7 @@ export function formatTaskStatsLines(options: {
     options.run.cachePublishDurationMs !== undefined
   ) {
     sections.push({
-      heading: 'Finalize:',
+      heading: sectionHeading('Finalize:', options.run.cachePublishDurationMs),
       rows: [
         {
           duration: formatDuration(options.run.cachePublishDurationMs),

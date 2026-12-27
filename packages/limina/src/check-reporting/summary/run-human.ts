@@ -185,7 +185,9 @@ function createRunSummaryLines(options: {
 }): string[] {
   return [
     `Config: ${formatConfigPath(options.request.run, options.request.rootDir)}`,
-    formatRunDurationLine(options.request.run.durationMs),
+    formatRunDurationLine(
+      options.request.commandDurationMs ?? options.request.run.durationMs,
+    ),
     ...formatDaemonHeaderLines(options.request.run.daemon, options.verbose),
     ...formatRunExecutionLines({
       issueCount: options.request.issues.length,

@@ -73,3 +73,32 @@ export function finishCommand(
 export function withInvocation<T>(context: Invocation, run: () => T): T {
   return invocations.run(context, run);
 }
+
+type CommandReport = (commandDurationMs?: number) => void;
+const commandReports = new AsyncLocalStorage<CommandReport[]>();
+
+export function reportAfterCommand(report: CommandReport): void {
+  const reports = commandReports.getStore();
+  if (reports) reports.push(report);
+  else report();
+}
+
+export async function withCommandTiming(run: () => unknown): Promise<void> {
+  const reports: CommandReport[] = [];
+  let failure: { error: unknown } | undefined;
+  const startedAt = performance.now();
+  try {
+    await commandReports.run(reports, run);
+  } catch (error) {
+    failure = { error };
+  }
+  const durationMs = performance.now() - startedAt;
+  for (const report of reports.splice(0)) {
+    try {
+      report(durationMs);
+    } catch (error) {
+      failure ??= { error };
+    }
+  }
+  if (failure) throw failure.error;
+}

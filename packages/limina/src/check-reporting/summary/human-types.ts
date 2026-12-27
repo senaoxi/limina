@@ -13,6 +13,7 @@ export type StandaloneCheckDomain = 'graph' | 'source' | 'proof';
 
 export type CheckRunSummaryHumanOptions = {
   color: boolean;
+  commandDurationMs?: number;
   daemonBacked?: boolean;
   issues: readonly LiminaCheckIssue[];
   rootDir?: string;

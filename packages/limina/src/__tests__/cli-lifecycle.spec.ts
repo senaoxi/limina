@@ -1,12 +1,18 @@
 import type { cac } from 'cac';
 import readline from 'node:readline';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
+import { readCheckIssueSnapshot } from '../check-reporting/snapshot';
 import { executeCli } from '../cli';
+import { runConfiguredCheck } from '../cli/check-run';
+import * as commandRuntime from '../cli/command-runtime';
 import * as cliFactory from '../cli/factory';
 import { createCliFlow } from '../cli/flow';
+import { runStandaloneCommand } from '../cli/standalone';
+import { createSinglePackageFixture } from './helpers/single-package';
 import {
   setTerminal,
   spyOnTerminal,
+  stripAnsi,
   useTestTerminal,
 } from './helpers/terminal';
 
@@ -123,9 +129,115 @@ describe('CLI lifecycle screen clearing', () => {
       .spyOn(readline, 'clearScreenDown')
       .mockImplementation(() => true);
 
-    createCliFlow();
+    const flow = createCliFlow();
+    onTestFinished(() => flow.close());
 
     expect(cursorTo).not.toHaveBeenCalled();
     expect(clearScreenDown).not.toHaveBeenCalled();
+  });
+});
+
+describe('CLI command timing', () => {
+  useTestTerminal();
+
+  it('keeps command overhead out of the recorded pipeline run', async () => {
+    const fixture = await createSinglePackageFixture({
+      'limina.config.mjs':
+        "export default { pipelines: { quick: [{ type: 'command', command: process.execPath, args: ['--version'] }] } };",
+    });
+    try {
+      setTerminal({ isTTY: false, rows: 24 });
+      const { stdoutWrite } = spyOnTerminal();
+      const config = await fixture.load();
+      let now = 0;
+      vi.spyOn(performance, 'now').mockImplementation(() => now);
+      const cli = createFakeCli({
+        command: 'check',
+        async run() {
+          now += 1200;
+          await runConfiguredCheck({ config, flags: {}, pipeline: 'quick' });
+          now += 800;
+        },
+      });
+      vi.spyOn(cliFactory, 'createLiminaCli').mockReturnValue(cli);
+      await executeCli(['node', 'limina', 'check', 'quick']);
+
+      const output = stripAnsi(
+        stdoutWrite.mock.calls.map(([line]) => line).join(''),
+      );
+      expect(output).toContain('Duration: 2.0s (wall)');
+      const snapshot = await readCheckIssueSnapshot(fixture.rootDir);
+      expect(snapshot?.run).toMatchObject({ result: 'passed', durationMs: 0 });
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('includes publication and cleanup in a failed command but stops task timing at runner exit', async () => {
+    const fixture = await createSinglePackageFixture();
+    try {
+      const config = await fixture.load();
+      vi.spyOn(commandRuntime, 'loadStandaloneContext').mockResolvedValue({
+        config,
+        commandContext: {
+          configLoader: 'native',
+          cliEntryPath: fixture.path('limina.js'),
+          configPath: config.configPath,
+          mode: 'default',
+          nodeExecutablePath: process.execPath,
+          workspaceRoot: fixture.rootDir,
+        },
+      });
+      setTerminal({ isTTY: false, rows: 24 });
+      const { stdoutWrite } = spyOnTerminal();
+      vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      let now = 0;
+      vi.spyOn(performance, 'now').mockImplementation(() => now);
+      const error = new Error('publication failed');
+      const cli = createFakeCli({
+        command: 'graph',
+        async run() {
+          now += 100;
+          try {
+            await runStandaloneCommand({
+              domain: 'graph',
+              task: 'graph:check',
+              title: 'Graph check',
+              flags: {},
+              async run() {
+                now += 300;
+                return true;
+              },
+              async publish() {
+                now += 600;
+                throw error;
+              },
+            });
+          } finally {
+            now += 2500;
+          }
+        },
+      });
+      vi.spyOn(cliFactory, 'createLiminaCli').mockImplementation(() => {
+        now += 1200;
+        return cli;
+      });
+
+      await expect(
+        executeCli(['node', 'limina', 'graph', 'check']),
+      ).rejects.toBe(error);
+
+      const output = stripAnsi(
+        stdoutWrite.mock.calls.map(([line]) => line).join(''),
+      );
+      expect(output).toContain('Duration: 3.5s (wall)');
+      expect(output).toMatch(/Checks: +300ms │/u);
+      expect(output).toMatch(/✕ graph:check[^\n]*300ms/u);
+      expect(output).toMatch(
+        /Limina graph check summary.*Standalone issue invocation:/su,
+      );
+    } finally {
+      await fixture.cleanup();
+    }
   });
 });
