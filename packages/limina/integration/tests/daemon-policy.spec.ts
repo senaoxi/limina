@@ -646,7 +646,7 @@ it('keeps fact reads local across import edits and rechecks policy when a depend
   expect(profileMetric(profile, 'governance.source.authority.checked')).toBe(1);
 });
 
-it('retires and restores a selected package without discovering other workspace members', async () => {
+it('tracks a same-size member swap and manifest restoration in standalone Proof', async () => {
   const { root, file } = verdictWorkspace();
   writeFileSync(
     file('limina.config.mjs'),
@@ -660,25 +660,32 @@ it('retires and restores a selected package without discovering other workspace 
   const contents = readFileSync(manifest);
   await execute(root, ['proof', 'check']);
   const before = await status();
+  const check = async (files: string[]) => {
+    const result = await runLimina({
+      cwd: root,
+      args: ['proof', 'check'],
+      env: environment,
+      fixtureName: 'daemon-selected-package',
+    });
+    const output = result.stdout + result.stderr;
+    expect(result.code, output).toBe(1);
+    expect(output).toContain('LIMINA_PROOF_UNCOVERED_SOURCE_FILE');
+    for (const name of ['extra.ts', 'uncovered.ts']) {
+      if (files.includes(name)) expect(output).toContain(name);
+      else expect(output).not.toContain(name);
+    }
+  };
   rmSync(manifest);
-  await execute(root, ['proof', 'check']);
   mkdirSync(file('packages', 'new'));
   writeFileSync(file('packages', 'new', 'package.json'), '{"name":"new"}');
   writeFileSync(file('packages', 'new', 'extra.ts'), 'export const n = 1;');
   const uncovered = file('packages', 'pkg-b', 'uncovered.ts');
   writeFileSync(uncovered, 'export const b = 2;');
-  await execute(root, ['proof', 'check']);
+  await check(['extra.ts']);
   writeFileSync(manifest, contents);
-  const result = await runLimina({
-    cwd: root,
-    args: ['proof', 'check'],
-    env: environment,
-    fixtureName: 'daemon-selected-package',
-  });
-  const output = result.stdout + result.stderr;
-  expect(result.code, output).toBe(1);
-  expect(output).toContain('LIMINA_PROOF_UNCOVERED_SOURCE_FILE');
-  expect(output).toContain('uncovered.ts');
+  await check(['extra.ts', 'uncovered.ts']);
+  rmSync(file('packages', 'new', 'package.json'));
+  await check(['uncovered.ts']);
   rmSync(uncovered);
   await execute(root, ['proof', 'check']);
   expect((await status()).pid).toBe(before.pid);

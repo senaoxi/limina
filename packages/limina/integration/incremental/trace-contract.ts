@@ -33,6 +33,60 @@ function only<K extends IncrementalEvent['kind']>(
   return values[0]!;
 }
 
+// The CLI snapshots before end-command, excludes the optional timing frame,
+// and attributes acquire to queue time. A failed main reply counts in full.
+function checkTransport(
+  ipc: NonNullable<StepRecord['profile']['ipc']>,
+  summary: EventOf<'client-summary'>,
+) {
+  let calls = 0;
+  let bytes = 0;
+  let codecUs = 0;
+  let workUs = 0;
+  for (const group of ipc) {
+    const read = (key: string) => {
+      const value = group[key];
+      assert.ok(value !== undefined, `missing IPC measurement ${key}`);
+      return value;
+    };
+    const outcomes = Object.keys(group).filter((key) =>
+      /^[\w-]+\.(?:success|failed|fallback|cancelled|disconnected)$/u.test(key),
+    );
+    assert.equal(outcomes.length, 1, 'missing or duplicate IPC outcome');
+    assert.equal(read(outcomes[0]!), 1, 'repeated IPC outcome');
+    const [request, outcome] = outcomes[0]!.split('.', 2);
+    if (request === 'end-command') continue;
+    calls++;
+    assert.equal(read(`${request}.frames`), 1);
+    bytes += read(`${request}.bytes`);
+    codecUs += read(`${request}.encode`);
+    const replies = Object.keys(group).filter(
+      (key) =>
+        key.endsWith('.frames') &&
+        key !== `${request}.frames` &&
+        key !== 'response-timing.frames',
+    );
+    if (outcome === 'cancelled' || outcome === 'disconnected') {
+      assert.equal(replies.length, 0, 'unexpected reply after disconnect');
+      continue;
+    }
+    assert.equal(replies.length, 1, 'missing or duplicate IPC reply');
+    const reply = replies[0]!.slice(0, -'.frames'.length);
+    assert.equal(read(replies[0]!), 1);
+    if (outcome === 'failed') assert.equal(reply, 'failed');
+    else if (outcome === 'fallback') assert.equal(reply, 'foreground-required');
+    bytes += read(`${reply}.bytes`);
+    codecUs += read(`${reply}.decode`);
+    if (request === 'acquire') continue;
+    codecUs += read(`${request}.server.decode`);
+    workUs += read(`${request}.reply.work`);
+  }
+  assert.equal(summary.ipcCalls, calls, 'IPC call count');
+  assert.equal(summary.ipcBytes, bytes, 'IPC request and reply bytes');
+  assert.equal(summary.codecUs, codecUs, 'IPC codec time');
+  assert.equal(summary.workUs, workUs, 'IPC main reply work');
+}
+
 function identity({ rule, target }: { rule: string; target?: string }) {
   return target ? `${rule}@${target}` : rule;
 }
@@ -684,6 +738,7 @@ export class TraceHistory {
   checkProfile({
     invocation,
     incremental,
+    ipc,
   }: StepRecord['profile']): CheckedTrace {
     const { local, daemon } = incremental;
     assert.equal(local.id, invocation.id, 'profile and trace IDs differ');
@@ -736,6 +791,7 @@ export class TraceHistory {
     const summaries = events(local.events, 'client-summary');
     assert.ok(summaries.length <= 1, 'duplicate transport summary');
     if (summaries[0]) {
+      if (ipc) checkTransport(ipc, summaries[0]);
       assert.equal(
         summaries[0].mode,
         bound.mode ?? 'warm',

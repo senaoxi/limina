@@ -430,26 +430,45 @@ const batch: Workload = {
   ],
 };
 
+const newMember = {
+  [member]: json(manifest('d')),
+  [memberConfig]: initial[otherConfig],
+  [memberSource]: addedSource,
+};
+const missingParent = {
+  [memberConfig]: childConfig('../../shared/absent.json'),
+};
+const memberRemoval = {
+  [memberSource]: null,
+  [memberConfig]: null,
+  [member]: null,
+};
+
+// Exercise the first admission before any successful D binding or policy edit.
+// A rejected batch must neither hide the same error nor consume its repair.
+const arrival: Workload = {
+  initial,
+  links,
+  steps: [
+    ...warmup,
+    step('member-invalid-arrives', { ...newMember, ...missingParent }),
+    step('member-invalid-repeated'),
+    step('member-first-repair', { [memberConfig]: initial[otherConfig] }),
+    step('member-departed', memberRemoval),
+    step('recovery-hot'),
+  ],
+};
+
 const membership: Workload = {
   initial,
   links,
   steps: [
     ...warmup,
-    step('member-arrives', {
-      [member]: json(manifest('d')),
-      [memberConfig]: initial[otherConfig],
-      [memberSource]: addedSource,
-    }),
+    step('member-arrives', newMember),
     step('member-rebound', { [config]: relaxedPolicy }),
-    step('member-parent-missing', {
-      [memberConfig]: childConfig('../../shared/absent.json'),
-    }),
+    step('member-parent-missing', missingParent),
     step('member-repaired', { [memberConfig]: initial[otherConfig] }),
-    step('member-departed', {
-      [memberSource]: null,
-      [memberConfig]: null,
-      [member]: null,
-    }),
+    step('member-departed', memberRemoval),
     step('recovery-hot'),
   ],
 };
@@ -759,6 +778,7 @@ export const workloads: Readonly<Record<string, Workload>> = {
   burst,
   batch,
   membership,
+  arrival,
   policy: policySwitch,
   preset,
   main,

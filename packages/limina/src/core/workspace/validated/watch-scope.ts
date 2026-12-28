@@ -78,8 +78,8 @@ export class WorkspaceWatchScope {
         .toArray(),
     );
     for (const candidate of context.descriptorCandidates) {
-      // A member's own workspace declaration selects packages only at bind.
-      // Inside the member it can instead introduce a local structural cut.
+      // Membership discovery reads the workspace declaration separately.
+      // A nested declaration can still introduce a local structural cut.
       if (
         candidate.kind === 'pnpm-workspace' &&
         candidate.rootDir === candidate.ownerDirectory

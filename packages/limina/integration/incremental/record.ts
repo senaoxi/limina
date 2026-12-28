@@ -52,7 +52,15 @@ const change = z.object({
   file: z.string(),
   action: z.enum(['add', 'edit', 'delete']),
 });
-export const traceProfile = z.object({
+export const measurement = z.object({
+  key: z.string(),
+  scope: z.array(z.string()),
+  unit: z.string(),
+  value: z.int().nonnegative(),
+});
+
+const rpc = z.record(z.string(), z.int().nonnegative());
+const profile = z.object({
   schemaVersion: z.literal(2),
   metricRevision: z.literal(3),
   invocation: z.object({
@@ -63,7 +71,36 @@ export const traceProfile = z.object({
   }),
   tasks: z.array(task),
   incremental: incrementalReport,
+  // Older recordings can be compared, but cannot certify transport totals.
+  ipc: z.array(rpc).optional(),
 });
+
+export const rawProfile = profile.extend({ metrics: z.array(measurement) });
+
+// Preserve one group per request without retaining its random ID or duplicating
+// invocation counters. Verify the individual frames again on saved histories.
+export function projectProfile({
+  metrics,
+  ...rest
+}: z.infer<typeof rawProfile>) {
+  const requests = new Map<string, Record<string, number>>();
+  for (const { key, scope, value } of metrics) {
+    if (scope[0] !== 'daemon-request' || !key.startsWith('daemon.ipc.'))
+      continue;
+    const request = scope[1]!;
+    const group = requests.get(request) ?? {};
+    const name = key.slice('daemon.ipc.'.length);
+    assert.ok(
+      !Object.hasOwn(group, name),
+      `duplicate request measurement ${key}`,
+    );
+    group[name] = value;
+    requests.set(request, group);
+  }
+  return { ...rest, ipc: requests.values().toArray() };
+}
+
+export const traceProfile = rawProfile.transform(projectProfile);
 
 export const stepRecord = z.object({
   id: z.string(),
@@ -75,7 +112,7 @@ export const stepRecord = z.object({
   wallUs: z.int().nonnegative(),
   verdict,
   cold: verdict.optional(),
-  profile: traceProfile,
+  profile,
 });
 
 export type StepRecord = z.infer<typeof stepRecord>;

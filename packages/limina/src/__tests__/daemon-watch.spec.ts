@@ -351,6 +351,37 @@ it('recovers only the missing root even when its parent has no discovery subscri
   expect(session.changes.since(ready).files).toEqual([source]);
 });
 
+it('admits a restored member before its missing-root retry and ignores its retired stream', async () => {
+  const { file, root, project, session, source, refresh } = await fixture();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  const directories = new Set([root, project]);
+  const before = { directories, version: session.changes.version };
+  const old = stream(project);
+  renameSync(project, file('retired'));
+  emit(project, 'delete', old);
+  await vi.advanceTimersByTimeAsync(500);
+  // A selection that raced a deletion cannot release a still missing root.
+  session.reconcileWorkspaceMembers(directories, before);
+  expect(() => session.assertAvailable()).toThrow(
+    'Missing active workspace directory',
+  );
+
+  renameSync(file('retired'), project);
+  session.reconcileWorkspaceMembers(directories, before);
+  expect(() => session.assertAvailable()).not.toThrow();
+  const restored = session.changes.version;
+  expect(session.batchChanges(before.version).directories).toEqual([project]);
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(session.changes.version).toBe(restored);
+  vi.useRealTimers();
+  await refresh();
+  writeFileSync(source, 'export const recovered = true;');
+  emit(source, 'update', old);
+  expect(session.changes.version).toBe(restored);
+  emit(source);
+  expect(session.changes.since(restored).files).toEqual([source]);
+});
+
 it('filters both ignored trees and unrelated names on shared handles before eviction', async () => {
   const { file, sourceDirectory, session, refresh, root, project } =
     await fixture();

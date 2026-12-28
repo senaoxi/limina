@@ -203,9 +203,9 @@ If a script generates `rules.json`, let it finish before starting Limina. After 
 
 ### When should I list a lockfile?
 
-During a daemon session, installing dependencies or adding a package under a workspace glob does not by itself guarantee a refresh. Limina does not subscribe to `node_modules`, watch for future members or look for a lockfile in a parent workspace to invalidate analysis. This is separate from identifying the package manager when the workspace is first selected.
+List a lockfile when an installation change should invalidate analysis. Limina applies the workspace package manager’s selection rules and checks for added and removed members on the next check. A package matching an existing glob needs no lockfile edit or `--force`. A change outside watched directories may trigger no idle preparation. Limina does not subscribe to `node_modules` or use a parent workspace’s lockfile as an automatic invalidation signal.
 
-If the Limina config sits beside the pnpm workspace files, you can opt in to both signals with `cache: { dependencies: ['./pnpm-lock.yaml', './pnpm-workspace.yaml'] }`. A change to either file's effective version makes the next invocation rebind the configuration and discover members again. Use the actual relative paths for a nested config. A new package can match an existing glob without changing either file. In that case run `pnpm exec limina check --force`. This refreshes Limina's analysis and leaves each Checker's own incremental cache under its control.
+If the Limina config sits beside the pnpm workspace files, you can opt in to both signals with `cache: { dependencies: ['./pnpm-lock.yaml', './pnpm-workspace.yaml'] }`. A change to either file's effective version makes the next invocation rebind the configuration and discover members again. Use the actual relative paths for a nested config. After an installation change without a declared signal, use `pnpm exec limina check --force` to refresh Limina’s analysis. Each Checker manages its own incremental cache.
 
 ### Which external files should I list myself?
 

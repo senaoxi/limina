@@ -24,6 +24,7 @@ function isMissing(error: unknown): boolean {
 // A draft and its predecessor can share handles without sharing input roles.
 // Nothing in the resident history alone can authorize a new subscription.
 export class WatchInputs {
+  readonly #missingMembers = new Set<string>();
   readonly #anchors = new Map<string, Set<string>>();
   readonly #lookupAnchors = new Map<string, Set<string>>();
   #arrivals?: Map<string, string>;
@@ -224,6 +225,17 @@ export class WatchInputs {
       this.#anchor(logical, logical);
     }
     for (const file of scope.descriptors) this.observe(file);
+    // Keep an exact restoration probe while a former member directory remains.
+    // A deleted directory will be rediscovered at the next workspace admission.
+    const active = new Set(scope.roots.values());
+    const prior = new Set(previous.scope?.roots.values());
+    for (const root of prior.union(previous.#missingMembers)) {
+      if (active.has(root)) continue;
+      const file = path.join(root, 'package.json');
+      if (optionalLstat(file) || !optionalLstat(root)) continue;
+      this.#missingMembers.add(root);
+      this.observe(file);
+    }
     await this.flush(isActive);
   }
 

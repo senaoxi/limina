@@ -74,7 +74,7 @@ pnpm exec limina daemon stop
 
 需要立即重新分析时，运行 `pnpm exec limina check --force`。这也会重新发现工作区包。默认检查仍会运行选定的 Checker，Checker 或写入失败都会使命令失败。Checker 自己管理增量构建状态。
 
-Daemon 监听 `regions.scope` 激活包内的源码目录，包括空目录。即使排除根包 `.`，仍会使用根目录定位 `knip.json` 和配置。本地 `extends` 文件及已记录的解析候选也能触发更新。Daemon 不监听 `node_modules`，在同一次配置绑定期间默认安装内容和工作区成员保持稳定。需要让环境变化触发更新时，可在 [`cache.dependencies`](./config/config-file.md#cache-dependencies) 中声明锁文件或工作区声明文件。
+Daemon 监听 `regions.scope` 激活包内的源码目录，包括空目录。即使排除根包 `.`，仍会使用根目录定位 `knip.json` 和配置。本地 `extends` 文件及已记录的解析候选也能触发更新。即使成员增删没有触发空闲预热，下次检查也会识别工作区成员变化。Daemon 不监听 `node_modules`。需要让安装变化触发更新时，可在 [`cache.dependencies`](./config/config-file.md#cache-dependencies) 中声明锁文件或工作区声明文件。
 
 设置 `LIMINA_DAEMON_PREWARM=false` 可关闭后台计时。Daemon 仍会记录变更，首次绑定有效配置和前台分析请求仍会立即触发解析。`LIMINA_DAEMON_PREWARM_DEBOUNCE_MS` 用于设置静默时间，可取包括 `0` 在内的非负有限数值，单位为毫秒。500 毫秒的上限仍然生效。Limina 配置只在客户端求值。Checker、Knip 和文件发布都由前台执行。
 
@@ -108,7 +108,7 @@ Daemon 监听 `regions.scope` 激活包内的源码目录，包括空目录。�
 
 用 `--profile` 查看配置求值（`daemon.config`）、服务连接（`daemon.connect`）和等待命令放行（`daemon.queue`）的耗时。可将 `daemon.memory-restore` 与磁盘读取计数 `snapshot.read-bytes.elapsed-sum` 和 `snapshot.read-block.elapsed-sum` 对比。输入校验单独记在 `preflight.input-validation`。阶段可能重叠，端到端延迟以整个客户端进程的耗时为准。
 
-查看 IPC 耗时时，按 `invocation` 看汇总，按 `daemon-request` 看单次调用。两者相加会重复计数。往返耗时已包含服务端计算和序列化。发生本地回退时，`daemon.fallback.<stage>.<reason>` 记录阶段和原因。回退后仍然执行选定的检查。
+查看 IPC 耗时时，按 `invocation` 看汇总，按 `daemon-request` 看单次调用。两者相加会重复计数。往返耗时已包含服务端计算和序列化。CLI 统计请求和主回包的字节数，包括失败回包，不计辅助计时帧。主回包记录的服务端耗时见 `daemon.ipc.<kind>.reply.work`，它和稍后采集的 `server.work` 有重叠。发生本地回退时，`daemon.fallback.<stage>.<reason>` 记录阶段和原因。回退后仍然执行选定的检查。
 
 连续执行两次 `pnpm exec limina check --profile`，中间不修改文件。`daemon.prepare.reused` 为 1 表示 Daemon 复用了准备好的项目图。完整图写入单个产物目录后，只要输入和落盘文件仍匹配，下一条命令就可以复用这张图。Svelte 两阶段构建会分别核对生产者和消费者。可通过 `daemon.consumer.prepared` 或 `daemon.consumer.fallback` 区分消费者的分析路径。
 
@@ -295,7 +295,7 @@ pnpm exec limina source check --trace-incremental --profile-output ../profiles
 
 客户端和 Daemon 使用各自的时钟。`lookupUs` 包含在 Daemon 的 `durationUs` 中，客户端的 `rpcUs` 包含等待响应的时间。跳过回调时没有回调耗时。这些区间可能重叠，追踪本身也会增加工作量和 IPC 字节数。
 
-连续检查时保持追踪开启，才能记录空闲期间的预热。Daemon 重启或中途执行未开启追踪的检查后，新的事件流会重新开始。关闭 Daemon 时，请查看本地事件和缓存决策。缺少生产批次、`daemonStatus: "missing"` 或 `omitted` 大于零，都表示证据有缺口。如果结果产生于开启追踪之前，请在没有其他任务使用该 Daemon 时执行 `limina daemon stop`，从首次检查开始连续采集，另选一个空目录存放报告。事件被截断时，先缩小复现范围。新增工作区包后，可用 `limina check --force` 刷新已绑定的包选择。
+连续检查时保持追踪开启，才能记录空闲期间的预热。Daemon 重启或中途执行未开启追踪的检查后，新的事件流会重新开始。关闭 Daemon 时，请查看本地事件和缓存决策。缺少生产批次、`daemonStatus: "missing"` 或 `omitted` 大于零，都表示证据有缺口。如果结果产生于开启追踪之前，请在没有其他任务使用该 Daemon 时执行 `limina daemon stop`，从首次检查开始连续采集，另选一个空目录存放报告。事件被截断时，先缩小复现范围。如有 `workspace-members` 事件，可对照 `selected`、`present`、`active` 和 `configs`，判断哪些包和项目进入了本次检查。
 
 ## 检查源码和项目引用
 

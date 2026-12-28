@@ -169,6 +169,8 @@ Daemon 在结束解析等待时记录[变更日志](../../../packages/limina/src
 
 [计算客户端](../../../packages/limina/src/daemon/compute-client.ts)在匹配响应 ID 前处理 `workspace-changed`，取消治理并保持控制连接。[调度器](../../../packages/limina/src/execution/scheduler-loop.ts)停止启动新任务，等待在途任务退出。明确中止时不得回退到本地重跑。CLI 以非零状态退出并指出首个变更路径，结构化结果携带中止原因。完整检查获得执行权后，即使在绑定阶段中止也记录 `aborted`。独立命令中止不产生规则违规记录。
 
+[客户端统计](../../../packages/limina/src/daemon/telemetry.ts)在解释成功、失败或回退之前记录匹配的主回包。没有主回包时只计请求。`client-summary` 不计 `response-timing` 辅助帧，生成汇总后才发送的 `end-command` 也不计入。按[逐请求指标](../../../packages/limina/src/daemon/ipc-profile.ts)核对时，`acquire` 不带主回包服务端计时。`daemon.ipc.<kind>.reply.work` 来自主回包，`daemon.ipc.<kind>.server.work` 来自稍后取样的辅助帧，两者不能相加。
+
 [执行器](../../../packages/limina/src/execution/executor.ts)在处理分析缓存后、结束本轮执行前统一申请一次收尾。[独立命令](../../../packages/limina/src/cli/standalone.ts)获准后才展示治理结果。获准后即使在写入 Source 和完整检查结果之间观察到变更，也可继续发布本轮结果，新变更留给下一轮。只有获准后收到携带 `published: true` 的 `end-command` 才合并暂存的成功和撤销记录。其他规则违规不影响已通过的请求。中止、断线、其他轮次抢先发布或发布失败均丢弃暂存记录。[Source 和 Proof 磁盘候选](../../../packages/limina/src/governance/verdict-cache.ts)保留序列化数据和原始磁盘版本，结果发布后再复用现有写租约落盘。Source 和 Proof 部分通过的记录只留在内存中。
 
 单独运行 `source check` 或在流水线里只订阅 Source 和可选的 Proof 时，使用[源码视图](../../../packages/limina/src/core/build-graph/finish-prepared-graph.ts)。它要求源码证据完整，检查器路由明确，项目引用绑定通过校验。请求完整图时，才计算输出、校验声明上下文并判断能否构建。[Daemon](../../../packages/limina/src/daemon/compute-service.ts) 在内部保留该视图，构建不能将其当作已准备好的工程图。组合工作流可以向 Source 提供完整图。
@@ -193,7 +195,9 @@ Daemon 把完整图写入单个产物目录后，[准备快照](../../../package
 
 [服务端](../../../packages/limina/src/daemon/server.ts)按需报告 RSS、堆内存和外部内存。请求结束后，临时分配和分配器保留的内存仍可能占用 RSS，单看 RSS 无法判断哪些分析数据已经失效。RSS 不触发淘汰、限流、退出或延迟重启。状态查询不会延长空闲期限。[进程退出记录](../../../packages/limina/src/daemon/exit.ts)只用于诊断（保留 `reason`，在 `incompatible` 退出时附带可选且经校验的枚举 `trigger`，不持久化任何路径、参数或环境变量值），无法解释进程被强制终止的原因。
 
-[会话](../../../packages/limina/src/daemon/session.ts)先绑定根目录和本次客户端输入，再根据区域事实安装订阅。在配置有效版本变化或强制重新分析之前，[工作区成员选择](../../../packages/limina/src/core/workspace/package-discovery.ts)保持稳定。不为 workspace 通配符、静态前缀或公共祖先设置成员发现监听。锁文件名本身不触发环境失效。客户端可通过 `cache.dependencies` 声明锁文件或工作区声明文件。即使两者不变，也可能新增成员。激活包的清单仍有独立的分析职责。进程兼容性检查单独执行。已选成员的清单消失时，在本轮拓扑中移除该成员，仍保留原路径的精确监听，以便清单恢复时重新判断归属。缺失的根清单、损坏的链接、解析错误和拒绝访问仍按错误处理。
+[会话](../../../packages/limina/src/daemon/session.ts)先绑定根目录和本次客户端输入，再根据区域事实安装订阅。前台绑定（包括独立 Proof）和已经触发的后台批次在复用结果前，按[冷算时的包管理器规则](../../../packages/limina/src/core/workspace/package-discovery.ts)重新核对候选目录及清单是否存在。没有 CLI 绑定时，[直接调用准备入口](../../../packages/limina/src/daemon/compute-service.ts)也要先核对成员，再处理待执行的批次。空闲预热使用批次自身的配置。比较完整目录集合，成员数相等也可能发生替换。已有日志能说明成员变动时沿用该记录，否则补记对应的目录变动。即使预检失败，也可以记住这次探测的目录，但只有通过预检的成员选择才可复用。后台批次提交前不得发布新选择。
+
+不为 workspace 通配符、静态前缀或公共祖先设置成员发现监听。域外新增成员可能不会主动触发预热。原成员目录仍在但清单消失时，在本轮拓扑中移除该成员，保留清单原路径的精确监听。目录也已删除时，下次绑定可重新发现它。绑定时复核已知缺失的根目录，使同路径恢复的包无需等待重试计时器。缺失的根清单、损坏的链接、解析错误和拒绝访问仍按错误处理。激活包的清单仍有独立的分析职责。锁文件名本身不触发环境失效。客户端可通过 `cache.dependencies` 声明锁文件或工作区声明文件。进程兼容性检查单独执行。
 
 [Core](../../../packages/limina/src/core/workspace/validated/watch-scope.ts)将已验证的目录清单与包边界、输出索引相交，保留空目录和排除包下单独激活的后代。排除 `.` 后，精确输入仍可通过 `rootDir` 定位。[输入角色](../../../packages/limina/src/daemon/watch-inputs.ts)区分本地描述文件、根级 `knip.json`、本地 `extends` 依赖、实际命中和未命中的解析候选，包括按需解析的资源文件。目标缺失时，在最近的允许祖先目录上只匹配首个缺失名称。精确查找不授予源码成员资格。对逻辑路径和物理路径都排除输出目录、`.git`、`.limina`、`.tsbuild` 和 `node_modules`。通过链接引用的工作区基配置可登记本地真实文件。过滤无关名称及普通源码身份和内容均未改变的保存。
 

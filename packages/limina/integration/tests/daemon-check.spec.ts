@@ -480,8 +480,72 @@ it('rejects a read-only delta after an independent process replaces its parent',
   expect(readFileSync(index)).toEqual(replacement);
 });
 
+it.each(['check', 'graph', 'source'])(
+  'rejects a newly matching broken package before idle %s preparation can commit',
+  async (lane) => {
+    const { root, file } = verdictWorkspace(['pkg-a']);
+    // The new package itself cannot wake the old subscription here. A body
+    // edit in A must not certify its old workspace, even on the Source path.
+    writeFileSync(
+      file('limina.config.mjs'),
+      `export default { regions: { scope: { exclude: [
+      { kind: 'workspace-package', include: ['.'], reason: 'Packages only.' }
+    ] } } };`,
+    );
+    const arguments_ = lane === 'check' ? ['check'] : [lane, 'check'];
+    const status = async () =>
+      JSON.parse(await execute(root, ['daemon', 'status', '--json']));
+    await execute(root, arguments_);
+    const before = await status();
+    mkdirSync(file('packages', 'new'));
+    writeFileSync(file('packages', 'new', 'package.json'), '{"name":"new"}');
+    writeFileSync(
+      file('packages', 'new', 'tsconfig.json'),
+      '{"extends":"./missing.json"}',
+    );
+    writeFileSync(
+      file('packages', 'new', 'index.ts'),
+      'export const value = 2;',
+    );
+    writeFileSync(
+      file('packages', 'pkg-a', 'src', 'index.ts'),
+      'export const value_pkg_a: number = 2;',
+    );
+    let idle = await status();
+    for (let attempt = 0; attempt < 50; attempt++) {
+      if (
+        idle.prewarm.failed > before.prewarm.failed ||
+        idle.prewarm.completed > before.prewarm.completed
+      )
+        break;
+      idle = await status();
+    }
+    expect(idle.prewarm.failed).toBeGreaterThan(before.prewarm.failed);
+    expect(idle.prewarm).toMatchObject({
+      completed: before.prewarm.completed,
+      consumedThrough: before.prewarm.consumedThrough,
+      pending: true,
+    });
+    expect(idle.lastBatch.status).toBe('failed');
+    const invalid = await runLimina({
+      cwd: root,
+      args: arguments_,
+      env: environment,
+      fixtureName: 'daemon-member-rejection',
+    });
+    expect(invalid.code).toBe(1);
+    expect(invalid.stdout + invalid.stderr).toContain('TS5083');
+    rmSync(file('packages', 'new'), { recursive: true });
+    await execute(root, arguments_);
+    expect(await status()).toMatchObject({
+      pid: before.pid,
+      prewarm: { pending: false },
+    });
+  },
+);
+
 it.each([false, true])(
-  'keeps package selection fixed until force or a declared lockfile changes (declared %s)',
+  'admits new members independently of lockfile invalidation with the root excluded (declared %s)',
   async (declared) => {
     const { root, file } = verdictWorkspace(['pkg-a']);
     const config = {
@@ -510,7 +574,7 @@ it.each([false, true])(
         cwd: root,
         args: shouldForce ? ['check', '--force'] : ['check'],
         env: environment,
-        fixtureName: 'daemon-stable-members',
+        fixtureName: 'daemon-workspace-members',
       });
       const output = result.stdout + result.stderr;
       expect(result.code, output).toBe(isMissing ? 1 : 0);
@@ -528,25 +592,34 @@ it.each([false, true])(
       file('packages', 'new', 'extra.ts'),
       'export const extra = 1;',
     );
-    await check(false);
-    expect(await status()).toMatchObject({
-      pid: before.pid,
-      journal: { version: before.journal.version },
-      prewarm: { attempts: before.prewarm.attempts },
-    });
-    // A real structural change in the selected package cannot rediscover siblings.
+    await check(true);
+    const admitted = await status();
+    expect(admitted.pid).toBe(before.pid);
+    expect(admitted.configResets).toBe(before.configResets);
+    expect(admitted.journal.version).toBeGreaterThan(before.journal.version);
+    expect(admitted.prewarm.attempts).toBeGreaterThan(before.prewarm.attempts);
+    // An unrelated edit must not lose the new package's finding.
     writeFileSync(
       file('packages', 'pkg-a', 'src', 'more.ts'),
       'export const more = true;',
     );
-    await check(false);
+    await check(true);
     writeFileSync(
       file('package-lock.json'),
       '{"lockfileVersion":3,"packages":{"":{},"packages/new":{}}}',
     );
-    await check(declared);
+    await check(true);
+    expect((await status()).configResets).toBe(
+      before.configResets + Number(declared),
+    );
     await check(true, true);
-    expect((await status()).pid).toBe(before.pid);
+    rmSync(file('packages', 'new'), { recursive: true });
+    await check(false);
+    await check(false);
+    expect(await status()).toMatchObject({
+      pid: before.pid,
+      watch: { missingRoots: 0, degraded: false },
+    });
   },
 );
 

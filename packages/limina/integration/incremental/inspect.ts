@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { z } from 'zod';
+import type { z } from 'zod';
 import { summarizeTrace } from './compare';
-import { type StepRecord, traceProfile } from './record';
+import {
+  type measurement,
+  projectProfile,
+  rawProfile,
+  type StepRecord,
+} from './record';
 import { TraceHistory } from './trace-contract';
 
 type Profile = StepRecord['profile'];
@@ -18,13 +23,6 @@ interface MessageMeasurement {
 // Each request has its own metrics and also contributes to the invocation
 // counters. Use only the latter. A frame count, validation batch size or
 // merged peer count is not a new RPC. Timings can include parallel work.
-const measurement = z.object({
-  key: z.string(),
-  scope: z.array(z.string()),
-  unit: z.string(),
-  value: z.int().nonnegative(),
-});
-
 export function ipcByMessage(metrics: readonly z.infer<typeof measurement>[]) {
   const result = new Map<string, MessageMeasurement>();
   for (const { key, scope, value, unit } of metrics) {
@@ -64,10 +62,6 @@ export function ipcByMessage(metrics: readonly z.infer<typeof measurement>[]) {
     .toArray()
     .sort((left, right) => right.bytes - left.bytes);
 }
-
-const fileProfile = traceProfile.extend({
-  metrics: z.array(measurement).transform(ipcByMessage),
-});
 
 // Invocation UUIDs and filesystem times cannot order background work. Only
 // sequence numbers within a single Daemon stream provide this ordering.
@@ -139,15 +133,15 @@ export async function inspect(inputs: string[]) {
       : [input];
     if (names.length === 0) throw new Error(`No profiles in ${input}`);
     for (const name of names) {
-      const parsed = fileProfile.safeParse(
+      const parsed = rawProfile.safeParse(
         JSON.parse(await readFile(name, 'utf8')),
       );
       if (!parsed.success)
         throw new Error(
           `Expected a --trace-incremental profile in ${name} at ${parsed.error.issues[0]?.path.join('.')}`,
         );
-      const { metrics, ...profile } = parsed.data;
-      messages.set(profile.invocation.id, metrics);
+      const profile = projectProfile(parsed.data);
+      messages.set(profile.invocation.id, ipcByMessage(parsed.data.metrics));
       profiles.push(profile);
     }
   }

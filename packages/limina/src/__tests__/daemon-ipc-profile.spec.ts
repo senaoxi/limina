@@ -8,7 +8,12 @@ import {
 import { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
 import { DaemonComputeClient } from '../daemon/compute-client';
 import { prepareReply } from '../daemon/ipc-profile';
-import { messages, send } from '../daemon/protocol';
+import {
+  frameMeasurement,
+  type Message,
+  messages,
+  send,
+} from '../daemon/protocol';
 import { DaemonTelemetryCollector } from '../daemon/telemetry';
 import { withExecutionTaskContext } from '../execution/task-context';
 import { taskId } from '../execution/tasks';
@@ -212,6 +217,93 @@ it('distinguishes an unprofiled exchange, foreground fallback and cancellation b
     close();
   }
 });
+
+it.each([
+  [{ kind: 'failed', message: 'compute' }, 'DaemonComputeExecutionError'],
+  [
+    { kind: 'failed', message: 'drift', driftPath: 'input.ts' },
+    'AnalysisInputDriftError',
+  ],
+  [
+    {
+      kind: 'failed',
+      message: 'issues',
+      structuredIssues: [
+        { code: 'LIMINA_GRAPH_PREPARE_FAILED', title: 'Invalid graph' },
+      ],
+    },
+    'LiminaStructuredError',
+  ],
+  [{ kind: 'foreground-required' }, 'DaemonComputeDisconnectedError'],
+  [{ kind: 'finish-approved' }, 'DaemonComputeDisconnectedError'],
+] as const)(
+  'charges a rejected %j reply to its run and task exactly once',
+  async (response, name) => {
+    const telemetry = new DaemonTelemetryCollector({
+      connectDurationMs: 0,
+      spawned: false,
+    });
+    const { close, validate, peer, next } = await openChannel(telemetry);
+    const task = taskId('step:1:task:source:check');
+    try {
+      const pending = withExecutionTaskContext(task, validate);
+      const request = await next();
+      expect(request).not.toHaveProperty('trace');
+      const reply: Message = {
+        ...response,
+        id: request.id,
+        serverTiming: { decodeUs: 1234, workUs: 5678 },
+      };
+      send(peer, reply);
+      await expect(pending).rejects.toMatchObject({ name });
+      const bytes =
+        frameMeasurement(request)!.bytes + frameMeasurement(reply)!.bytes;
+      const { run, tasks } = telemetry.snapshot();
+      expect(run).toMatchObject({
+        ipcCalls: 1,
+        ipcBytes: bytes,
+        workDurationMs: 5.678,
+      });
+      expect(run.ipcCodecDurationMs).toBeGreaterThanOrEqual(1.234);
+      expect(tasks.get(task)).toMatchObject({
+        calls: 1,
+        bytes,
+        workDurationMs: 5.678,
+        codecDurationMs: run.ipcCodecDurationMs,
+        ipcDurationMs: run.ipcDurationMs,
+      });
+    } finally {
+      close();
+    }
+  },
+);
+
+it.each(['abort', 'disconnect'])(
+  'counts only a sent request on %s before its reply',
+  async (reason) => {
+    const telemetry = new DaemonTelemetryCollector({
+      connectDurationMs: 0,
+      spawned: false,
+    });
+    const { abort, close, validate, peer, next } = await openChannel(telemetry);
+    try {
+      const pending = validate();
+      const request = await next();
+      if (reason === 'abort') abort.abort();
+      else peer.end();
+      await expect(pending).rejects.toBeInstanceOf(
+        DaemonComputeDisconnectedError,
+      );
+      expect(telemetry.snapshot().run).toMatchObject({
+        ipcCalls: 1,
+        ipcBytes: frameMeasurement(request)!.bytes,
+        workDurationMs: 0,
+      });
+    } finally {
+      close();
+    }
+  },
+);
 
 it('rejects raw identifiers in a daemon request profile scope', () => {
   const observer = new AnalysisObserver('limina check', performance.now());

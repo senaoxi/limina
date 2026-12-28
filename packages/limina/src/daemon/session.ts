@@ -16,6 +16,15 @@ import { type SourceIdentity, WatchInputs } from './watch-inputs';
 
 type Invalidate = (file: string | undefined) => void;
 
+function isRootAvailable(logical: string): boolean {
+  try {
+    return statSync(logical, { throwIfNoEntry: false })?.isDirectory() === true;
+  } catch {
+    // Keep the gap sealed until the package path is accessible again.
+    return false;
+  }
+}
+
 function ordinaryIdentity(file: string): SourceIdentity | undefined {
   if (
     !/\.(?:tsx?|mts|cts|vue|astro|svelte)$/u.test(file) ||
@@ -120,13 +129,9 @@ export class WorkspaceSession {
   // promote an excluded parent into a discovery root.
   #recoverRoot(root: string, logical: string, delay = 50): void {
     if (this.#closed || this.#missing.has(root)) return;
-    try {
-      if (statSync(logical, { throwIfNoEntry: false })?.isDirectory()) {
-        if (delay !== 50) this.#recordDirectory(logical);
-        return;
-      }
-    } catch {
-      // Keep the gap sealed until the package path is accessible again.
+    if (isRootAvailable(logical)) {
+      if (delay !== 50) this.#recordDirectory(logical);
+      return;
     }
     const timer = setTimeout(() => {
       this.#missing.delete(root);
@@ -276,6 +281,40 @@ export class WorkspaceSession {
       Array.from(clientInputs, normalizeAbsolutePath),
     );
     this.#root = normalizeAbsolutePath(root);
+  }
+
+  // A package boundary can move outside the old watch scope. Directory
+  // invalidation retires exact reads but lets ProjectBatch qualify its peers.
+  reconcileWorkspaceMembers(
+    current: ReadonlySet<string>,
+    previous: { directories: ReadonlySet<string>; version: number },
+  ): boolean {
+    // A directory-loss notification can arrive after discovery. Wait for a
+    // missing source root only as long as it still belongs to this workspace.
+    for (const [physical, timer] of this.#missing) {
+      const logical = this.#current.scope?.roots.get(physical);
+      const selected = logical && current.has(logical);
+      // A replacement can reuse the same path before the retry timer fires.
+      if (selected && !isRootAvailable(logical)) continue;
+      clearTimeout(timer);
+      this.#missing.delete(physical);
+      if (selected) this.#recordDirectory(logical);
+    }
+    const changed = previous.directories.symmetricDifference(current);
+    if (changed.size === 0) return false;
+    // An observed package.json or directory change already invalidated this
+    // boundary. Do not count a second changed file for the same transition.
+    const changes = this.changes.batchSince(previous.version);
+    if (changes.overflow) return true;
+    const observed = new Set(changes.files);
+    for (const directory of changed) {
+      if (
+        !observed.has(directory) &&
+        !observed.has(path.join(directory, 'package.json'))
+      )
+        this.#recordDirectory(directory);
+    }
+    return true;
   }
 
   get watchGeneration(): symbol {

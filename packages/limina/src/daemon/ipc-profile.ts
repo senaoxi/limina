@@ -146,6 +146,10 @@ export function profileRequest(
         );
         attributed += measurement.durationUs;
       }
+      // The timing frame samples work later, after the server has collected
+      // its profile. Keep the main reply's stamp for exact CLI reconciliation.
+      if (reply?.serverTiming)
+        metric(`${key}.reply.work`, 'us', reply.serverTiming.workUs);
       if (server && reply) {
         const { decodeUs, workUs, encodeUs, metrics } = server;
         if (

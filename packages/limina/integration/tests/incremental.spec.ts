@@ -41,6 +41,10 @@ const smoke = [
   ['typed-proof', 10],
   ['routing-check', 7],
   ['malformed-source', 8],
+  ['arrival-check', 7],
+  ['arrival-graph', 7],
+  ['arrival-source', 7],
+  ['arrival-proof', 7],
   ['burst-proof', 3],
 ] as const;
 
@@ -72,6 +76,13 @@ it.each(smoke)(
     const history = new TraceHistory();
     for (const step of data.steps) expectBehavior(id, history.check(step));
     switch (id) {
+      case 'arrival-check':
+      case 'arrival-graph':
+      case 'arrival-source':
+      case 'arrival-proof': {
+        challengeArrival(data);
+        break;
+      }
       case 'knip-source': {
         challengeKnipTargets(data);
         break;
@@ -145,6 +156,92 @@ function changeEvent<K extends IncrementalEvent['kind']>(
   )?.event;
   expect(event?.kind).toBe(kind);
   return { copy, event: event as Extract<IncrementalEvent, { kind: K }> };
+}
+
+it('counts the structured failure of a forced check after a mixed package and source edit', async () => {
+  const suite = suites.find((item) => item.id === 'main-check')!;
+  const { steps } = suite.workload;
+  const nested = steps.find((step) => step.id === 'nested-package')!;
+  const body = steps.find((step) => step.id === 'body')!;
+  const sample = {
+    ...suite,
+    workload: {
+      ...suite.workload,
+      steps: [
+        steps[0]!,
+        { ...nested, edits: { ...nested.edits, ...body.edits }, force: true },
+      ],
+    },
+  };
+  const data = await replay(sample, { cold: true });
+  assertReplayInputs(sample, data);
+  const history = new TraceHistory();
+  for (const step of data.steps) expectBehavior(suite.id, history.check(step));
+  const failed = data.steps[1]!.profile.ipc!.filter(
+    (rpc) => rpc['failed.frames'],
+  );
+  expect(failed).toHaveLength(1);
+  expect(failed[0]!['prepare.failed']).toBe(1);
+});
+
+function challengeArrival(data: Recording) {
+  const verify = (copy: Recording) => {
+    const history = new TraceHistory();
+    for (const step of copy.steps)
+      expectBehavior(copy.suite, history.check(step));
+  };
+  const arrival = data.steps.findIndex(
+    (step) => step.id === 'member-invalid-arrives',
+  );
+  const departure = data.steps.findIndex(
+    (step) => step.id === 'member-departed',
+  );
+  const missed = structuredClone(data);
+  const first = missed.steps[arrival]!;
+  first.verdict = missed.steps[0]!.verdict;
+  first.profile.invocation.result = 'passed';
+  expect(() => verify(missed)).toThrow(/incremental verdict differs/u);
+
+  // Historical profiles remain comparable but cannot prove reply accounting.
+  const historical = structuredClone(data);
+  delete historical.steps[arrival]!.profile.ipc;
+  expect(compareRecordings(historical, data)).toEqual([]);
+  expect(() => verify(historical)).toThrow(/missing per-request IPC evidence/u);
+
+  // Even equal diagnostics can hide a missing or retained package.
+  const omitted = changeEvent(data, arrival, 'workspace-members');
+  omitted.event.active = omitted.event.active.filter(
+    (path) => path !== 'packages/d',
+  );
+  expect(() => verify(omitted.copy)).toThrow(/wrong active members/u);
+  const missingConfig = changeEvent(data, arrival, 'workspace-members');
+  missingConfig.event.configs = missingConfig.event.configs.filter(
+    (path) => path !== 'packages/d/tsconfig.json',
+  );
+  expect(() => verify(missingConfig.copy)).toThrow(/wrong member configs/u);
+  const retained = changeEvent(data, departure, 'workspace-members');
+  retained.event.selected = [...retained.event.selected, 'packages/d'];
+  expect(() => verify(retained.copy)).toThrow(/wrong selected members/u);
+
+  for (const [key, error] of [
+    ['ipcCalls', /IPC call count/u],
+    ['ipcBytes', /IPC request and reply bytes/u],
+    ['codecUs', /IPC codec time/u],
+    ['workUs', /IPC main reply work/u],
+  ] as const) {
+    const copy = structuredClone(data);
+    const event = events(
+      copy.steps[arrival]!.profile.incremental.local.events,
+      'client-summary',
+    )[0]!;
+    const failed = copy.steps[arrival]!.profile.ipc!.find(
+      (rpc) => rpc['failed.frames'] === 1,
+    )!;
+    // Reproduce the original byte omission exactly. Timing can round to zero.
+    if (key === 'ipcBytes') event[key] -= failed['failed.bytes']!;
+    else event[key]++;
+    expect(() => verify(copy)).toThrow(error);
+  }
 }
 
 function challengeCheckerExits(data: Recording) {
@@ -411,14 +508,32 @@ function challengeComparator(data: Recording) {
   copy.steps.pop();
   expect(() => compareRecordings(data, copy)).toThrow(/missing or reordered/u);
   const transport = structuredClone(data);
-  const summary = events(
-    transport.steps[2]!.profile.incremental.local.events,
-    'client-summary',
-  )[0]!;
+  const body = transport.steps[2]!.profile;
+  const summary = events(body.incremental.local.events, 'client-summary')[0]!;
+  const requests = body.ipc!;
+  const skip = requests.find(
+    (rpc) => rpc['governance-task-skip.frames'] === 1,
+  )!;
+  // Each recording must balance before comparing work across runs.
   summary.ipcUs += 100_000;
   summary.ipcBytes++;
+  expect(() => compareRecordings(data, transport)).toThrow(
+    /IPC request and reply bytes/u,
+  );
+  skip['governance-task-skip.bytes'] = skip['governance-task-skip.bytes']! + 1;
   expect(compareRecordings(data, transport)).toEqual([]);
   summary.ipcCalls++;
+  expect(() => compareRecordings(data, transport)).toThrow(/IPC call count/u);
+  // A second skip has a complete exchange, even if it executes no rule.
+  requests.splice(requests.indexOf(skip), 0, { ...skip });
+  summary.ipcBytes +=
+    skip['request-governance-task.bytes']! +
+    skip['governance-task-skip.bytes']!;
+  summary.codecUs +=
+    skip['request-governance-task.encode']! +
+    skip['request-governance-task.server.decode']! +
+    skip['governance-task-skip.decode']!;
+  summary.workUs += skip['request-governance-task.reply.work']!;
   expect(compareRecordings(data, transport)).toMatchObject([
     { suite: 'main-graph', step: 'body', facet: 'client.client-summary' },
   ]);
@@ -728,35 +843,4 @@ it('checks which disk projections and query receipts survive an edit or a new ro
   expect(() => expectBehavior(suite.id, addition)).toThrow(
     /wrong projection rejection for packages\/a\/tsconfig\.json/u,
   );
-});
-
-it('exposes a cold verdict outside a bound workspace and observes explicit reselection', async () => {
-  const suite = suites.find((item) => item.id === 'membership-check')!;
-  const { steps } = suite.workload;
-  const arrival = steps.find((step) => step.id === 'member-arrives')!;
-  const invalid = steps.find((step) => step.id === 'member-parent-missing')!;
-  const workload = {
-    ...suite.workload,
-    steps: [
-      steps[0]!,
-      { ...arrival, edits: { ...arrival.edits, ...invalid.edits } },
-      { ...invalid, edits: {}, force: true },
-    ],
-  };
-  const record = await replay({ ...suite, workload }, { cold: true });
-  const history = new TraceHistory();
-  const [baseline, bound, discovered] = record.steps.map((step) =>
-    history.check(step),
-  );
-  expectBehavior(suite.id, baseline!);
-  expect(
-    events(bound!.daemon, 'workspace-members').at(-1)?.selected,
-  ).not.toContain('packages/d');
-  expect(bound!.step.verdict.exit).toBe(0);
-  expect(bound!.step.cold?.codes).toContain('TS5083');
-  expect(() => expectBehavior(suite.id, bound!)).toThrow(
-    /incremental verdict differs/u,
-  );
-  expect(discovered!.step.verdict.codes).toContain('TS5083');
-  expectBehavior(suite.id, discovered!);
 });

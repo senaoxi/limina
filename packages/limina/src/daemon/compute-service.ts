@@ -11,6 +11,7 @@ import {
 } from '#core/tsconfig/actions';
 import {
   isNamedWorkspacePackage,
+  workspacePackageDirectories,
   type WorkspaceSelection,
 } from '#core/workspace/actions';
 import { analysisHash } from '#utils/analysis-hash';
@@ -1259,7 +1260,13 @@ export class DaemonComputeService {
   readonly #knipGovernance = new KnipGovernanceTracker();
   #command: ActiveCommand | undefined;
   #regions: WorkspaceRegionPathIndex | undefined;
-  #selection?: WorkspaceSelection;
+  // The candidate set is invalidation evidence only. A failed batch can
+  // advance that evidence, but cannot authorize reuse of a new selection.
+  #members?: {
+    directories: ReadonlySet<string>;
+    version: number;
+    admitted?: WorkspaceSelection;
+  };
   #directoryListings?: DirectoryReplay['previous'];
   readonly #lastExport = new Map<string, FileMetadataStamp>();
   #lastCommitId = 0;
@@ -1812,6 +1819,16 @@ export class DaemonComputeService {
     attempt: BatchAttempt,
   ): Promise<void> {
     const command = this.#command;
+    // A direct prepare can establish a prewarm binding without a CLI bind.
+    // Probe and compute against the same batch configuration.
+    const config = receiveConfig(binding.configBuffer);
+    if (!command) {
+      // A new member may arrive with an unrelated edit inside the watch
+      // scope. Discover it before a background Source fast path or batch
+      // can publish the previous selection. Journal drift restarts the batch.
+      await this.#refreshWorkspaceMembers(config, signal);
+      signal.throwIfAborted();
+    }
     const firstGraphBatch =
       command?.phase === 'waiting' &&
       attempt.changes.version === 0 &&
@@ -1852,7 +1869,7 @@ export class DaemonComputeService {
         batch.run(async () => {
           const snapshot = await this.#computePreparedSnapshot({
             capabilities: binding.capabilities,
-            config: receiveConfig(binding.configBuffer),
+            config,
             firstGraphBatch,
             force: false,
             prewarm: true,
@@ -1945,7 +1962,7 @@ export class DaemonComputeService {
             if (runtimeQueries) this.#runtimeQueries = runtimeQueries;
             this.#missedChange = undefined;
             this.#hardBoundaryCache = boundary.validation;
-            if (boundary.selection) this.#selection = boundary.selection;
+            if (boundary.selection) this.#admitSelection(boundary.selection);
             if (boundary.regions) this.#setRegions(boundary.regions);
             this.#directoryListings = directoryReplay.current;
             publish?.();
@@ -2100,7 +2117,9 @@ export class DaemonComputeService {
                           : 'read-only'),
                     config,
                     forceAnalysisCache: force,
-                    workspaceSelection: force ? undefined : this.#selection,
+                    workspaceSelection: force
+                      ? undefined
+                      : this.#members?.admitted,
                     sourceOnly: options.purpose === 'source',
                     sourceQueries: options.capabilities.includes('source:check')
                       ? (this.#sourceQueries ?? this.#runtimeQueries)
@@ -2830,11 +2849,11 @@ export class DaemonComputeService {
   ): Promise<void> {
     if (!this.#session.hasCurrentRegions)
       await this.#session.observeRegions(context, index);
-    const selection = bindWorkspaceSelection(context, this.#selection);
+    const selection = bindWorkspaceSelection(context);
     const trace = currentIncrementalTrace();
     trace?.emit({
       kind: 'workspace-members',
-      selection: this.#selection ? 'bound' : 'discovered',
+      selection: this.#members?.admitted ? 'bound' : 'discovered',
       selected: trace.paths(
         selection.packages.map((member) => member.directory),
       ),
@@ -2844,19 +2863,8 @@ export class DaemonComputeService {
       active: trace.paths(context.packages.map((member) => member.directory)),
       configs: trace.paths(context.sourceConfigPaths),
     });
-    if (selection.packages.length > context.rawPackages.length) {
-      const present = new Set(
-        context.rawPackages.map((member) => member.directory),
-      );
-      this.#session.observePaths(
-        selection.packages
-          .filter((member) => !present.has(member.directory))
-          .map((member) => path.join(member.directory, 'package.json')),
-      );
-      await this.#session.flushWatches();
-    }
     if (this.#draftBoundary) this.#draftBoundary.selection = selection;
-    else this.#selection = selection;
+    else this.#admitSelection(selection);
   }
 
   async #ensureHardBoundaryAdmitted(
@@ -2907,7 +2915,7 @@ export class DaemonComputeService {
       if (workspaceContext === undefined || pathIndex === undefined) {
         ownedPreflight = new LiminaPreflightManager({
           analysisCache: false,
-          workspaceSelection: this.#selection,
+          workspaceSelection: this.#members?.admitted,
           config,
           signal,
         });
@@ -3195,7 +3203,7 @@ export class DaemonComputeService {
         snapshot?.preflight ??
         new LiminaPreflightManager({
           analysisCache: false,
-          workspaceSelection: this.#selection,
+          workspaceSelection: this.#members?.admitted,
           config,
           signal,
           subscriptionPlan: planCapabilitySubscriptions(['proof:check']),
@@ -4016,6 +4024,43 @@ export class DaemonComputeService {
     };
   }
 
+  #admitSelection(selection: WorkspaceSelection): void {
+    this.#members = {
+      directories: new Set(
+        selection.packages.map((member) => member.directory),
+      ),
+      version: this.#session.changes.version,
+      admitted: selection,
+    };
+  }
+
+  async #refreshWorkspaceMembers(
+    config: ResolvedLiminaConfig,
+    signal: AbortSignal,
+  ) {
+    if (!this.#members || config.governanceRoot.kind === 'single-package')
+      return;
+    let directories: Set<string>;
+    try {
+      directories = await workspacePackageDirectories(config);
+    } catch {
+      signal.throwIfAborted();
+      // Let normal preparation report discovery errors through the owning
+      // task. An incomplete probe cannot qualify any previous result.
+      if (this.#members.admitted) {
+        this.#session.recordChange(undefined, 'unknown');
+        this.#members = {
+          directories: this.#members.directories,
+          version: this.#session.changes.version,
+        };
+      }
+      return;
+    }
+    signal.throwIfAborted();
+    if (this.#session.reconcileWorkspaceMembers(directories, this.#members))
+      this.#members = { directories, version: this.#session.changes.version };
+  }
+
   async #awaitBinding(
     request: BindWorkspaceRequest,
     signal: AbortSignal,
@@ -4045,6 +4090,7 @@ export class DaemonComputeService {
       files: trace.paths(clientInputs),
       cache: config.cache !== false,
     });
+    await this.#refreshWorkspaceMembers(config, signal);
     this.#session.assertAvailable();
     let activateOutcome: BatchActivateOutcome | undefined;
     if (
@@ -4212,7 +4258,7 @@ export class DaemonComputeService {
     this.#prewarm.close();
     this.endCommand(false);
     this.#regions = undefined;
-    this.#selection = undefined;
+    this.#members = undefined;
     this.#directoryListings = undefined;
     this.#lastExport.clear();
     this.#derivedGraphFastPath.clear();
@@ -4406,7 +4452,7 @@ export class DaemonComputeService {
     this.#runtimeQueries = undefined;
     this.#clearSnapshotCaches();
     this.#regions = undefined;
-    this.#selection = undefined;
+    this.#members = undefined;
     this.#directoryListings = undefined;
     this.#lastExport.clear();
     if (isReset) {
@@ -5085,9 +5131,6 @@ export class DaemonComputeService {
         !capabilities.includes('dependency-graph'))
     )
       throw new Error('Missing analysis subscription.');
-    if (!this.#command && !request.force) await this.#prewarm.flush(signal);
-    else if (this.#prewarm.status().active) await this.#prewarm.suspend(signal);
-    const version = this.#session.changes.version;
     signal.throwIfAborted();
     const configBuffer = Buffer.from(request.config);
     const config = receiveConfig(configBuffer);
@@ -5097,6 +5140,16 @@ export class DaemonComputeService {
     ) {
       throw new Error('Invalid workspace root for daemon prepare request.');
     }
+    if (!command && !request.force) {
+      // Direct callers lack the foreground admission in #awaitBinding.
+      // An unobserved new member must also wake a clean prewarm binding.
+      await this.#refreshWorkspaceMembers(config, signal);
+      await this.#prewarm.flush(signal);
+    } else if (this.#prewarm.status().active) {
+      await this.#prewarm.suspend(signal);
+    }
+    const version = this.#session.changes.version;
+    signal.throwIfAborted();
 
     // Pure-compute graph export path (never writes --output in daemon).
     if (request.needGraphExport !== undefined) {
@@ -5117,7 +5170,7 @@ export class DaemonComputeService {
                   forceAnalysisCache: request.force,
                   workspaceSelection: request.force
                     ? undefined
-                    : this.#selection,
+                    : this.#members?.admitted,
                   config,
                   signal,
                   subscriptionPlan: planCapabilitySubscriptions([

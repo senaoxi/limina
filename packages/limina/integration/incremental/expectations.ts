@@ -86,6 +86,8 @@ function expectVerdict({ step }: CheckedStep) {
     }
     case 'extend-missing':
     case 'member-parent-missing':
+    case 'member-invalid-arrives':
+    case 'member-invalid-repeated':
     case 'extend-deleted':
     case 'mixed-failed':
     case 'ancestor-redirected':
@@ -226,6 +228,58 @@ function projectScope(
         `Program created for reused project ${program.config}`,
       );
   }
+}
+
+function expectWorkspaceMembers({ daemon, step: { id, lane } }: CheckedStep) {
+  const isMemberStep = id.startsWith('member-');
+  if (
+    !isMemberStep &&
+    ![
+      'batch-expand',
+      'batch-contract',
+      'manifest-removed',
+      'manifest-added',
+    ].includes(id)
+  )
+    return;
+  assert.equal(
+    events(daemon, 'workspace-bound')[0]?.reset,
+    id === 'member-rebound',
+    'unexpected workspace reset',
+  );
+  const members = events(daemon, 'workspace-members').at(-1);
+  // Standalone Proof may reject the same invalid config without another
+  // selection. A failed project batch cannot publish a new selection.
+  const isRepeatedProof = lane === 'proof' && id === 'member-invalid-repeated';
+  if (isRepeatedProof && !members) return;
+  assert.ok(members, 'missing workspace membership');
+  const wasBound =
+    id === 'batch-expand' ||
+    id === 'member-repaired' ||
+    id === 'member-parent-missing' ||
+    (lane === 'proof' && id === 'member-first-repair') ||
+    isRepeatedProof;
+  assert.equal(members.selection, wasBound ? 'bound' : 'discovered');
+
+  // Without B's manifest the root owns its config. Removing D in the mixed
+  // batch also removes its config. Membership and project lists differ.
+  const hasD =
+    (isMemberStep && id !== 'member-departed') || id === 'batch-expand';
+  const packages = ['.', 'packages/a'];
+  if (id !== 'manifest-removed') packages.push('packages/b');
+  packages.push('packages/c');
+  if (hasD) packages.push('packages/d');
+  for (const field of ['selected', 'present', 'active'] as const)
+    assert.deepEqual(
+      members[field].toSorted(compareCodeUnits),
+      packages,
+      `wrong ${field} members`,
+    );
+  assert.deepEqual(
+    members.configs.toSorted(compareCodeUnits),
+    hasD ? [...initial, d] : initial,
+    'wrong member configs',
+  );
 }
 
 function selected(checked: CheckedStep, rules: readonly string[]) {
@@ -598,7 +652,9 @@ function expectDirectoryInputs({ step, daemon }: CheckedStep): void {
       file &&
       step.changes.some(
         (change) =>
-          change.action === 'add' && change.file.startsWith(`${file}/`),
+          (change.action === 'add' && change.file.startsWith(`${file}/`)) ||
+          (change.action === 'delete' &&
+            change.file === `${file}/package.json`),
       )
     )
       continue;
@@ -707,12 +763,26 @@ export function expectBehavior(suite: string, checked: CheckedStep): void {
   const { id, lane, verdict } = step;
   const expected = expectVerdict(checked);
   expectDirectoryInputs(checked);
-  if (step.mode === 'daemon' && verdict.exit === 0)
+  if (step.mode === 'daemon' && !verdict.rejection) {
+    assert.ok(
+      step.profile.ipc,
+      'missing per-request IPC evidence, record a new history',
+    );
     assert.equal(
       events(local, 'client-summary').length,
       1,
       'missing CLI transport summary',
     );
+    if (
+      (suite.startsWith('malformed-') || suite.startsWith('arrival-')) &&
+      verdict.exit !== 0
+    )
+      assert.equal(
+        step.profile.ipc.filter((rpc) => rpc['failed.frames'] === 1).length,
+        1,
+        'missing failed IPC reply',
+      );
+  }
   for (const { report, rule, validation } of requests) {
     if (report)
       assert.ok(
@@ -794,6 +864,7 @@ export function expectBehavior(suite: string, checked: CheckedStep): void {
     expectDisk(suite, checked);
     return;
   }
+  expectWorkspaceMembers(checked);
   if (id === 'base-option' || id === 'same-parent') {
     const dependent = events(daemon, 'journal').filter(
       (event) => event.viaExtends === 'shared/base.json',
@@ -811,6 +882,8 @@ export function expectBehavior(suite: string, checked: CheckedStep): void {
       'package-syntax',
       'extend-missing',
       'member-parent-missing',
+      'member-invalid-arrives',
+      'member-invalid-repeated',
       'reference-missing',
       'preset-delete',
       'extend-cycle',
@@ -822,14 +895,24 @@ export function expectBehavior(suite: string, checked: CheckedStep): void {
       'broken-winner-repeated',
     ].includes(id)
   ) {
-    if (suite.startsWith('malformed-')) {
+    if (suite.startsWith('malformed-') || suite.startsWith('arrival-')) {
       if (lane === 'proof')
         assert.equal(requests.length, 1, 'missing failed Proof read');
-      else
+      else {
+        // Background attempts can fail or be superseded before admission.
+        // The command still owns exactly one failed foreground preparation.
+        const starts = events(daemon, 'batch-start');
+        const attempts = events(daemon, 'batch-end');
+        const foreground = suite.startsWith('arrival-')
+          ? attempts.filter(
+              (_, index) => starts[index]?.trigger === 'foreground',
+            )
+          : attempts;
         assert.deepEqual(
-          events(daemon, 'batch-end').map((event) => event.status),
+          foreground.map((event) => event.status),
           ['failed'],
         );
+      }
     }
     assert.ok(
       requests.every((r) => r.memo.kind === 'memo-error'),
@@ -912,6 +995,8 @@ export function expectBehavior(suite: string, checked: CheckedStep): void {
     const projects = [
       'mixed-add',
       'batch-expand',
+      'member-arrives',
+      'member-first-repair',
       'member-rebound',
       'member-repaired',
     ].includes(id)
@@ -977,48 +1062,37 @@ export function expectBehavior(suite: string, checked: CheckedStep): void {
       break;
     }
     case 'member-arrives':
-    case 'member-rebound':
-    case 'member-repaired':
+    case 'member-first-repair': {
+      projectScope(checked, { full: [d] });
+      expectExecuted(checked, [
+        ...graphRules,
+        coverage,
+        ...sourceInventory,
+        ...membership(d),
+        imports(d),
+      ]);
+      break;
+    }
+    case 'member-rebound': {
+      projectScope(checked, { full: [...initial, d] });
+      expectExecuted(checked, checked.requests.map(requestKey));
+      break;
+    }
+    case 'member-repaired': {
+      projectScope(checked, { incremental: [d] });
+      expectExecuted(checked, []);
+      break;
+    }
     case 'member-departed': {
-      const members = events(daemon, 'workspace-members').at(-1);
-      assert.ok(members, 'missing workspace membership');
-      const isRebound = id === 'member-rebound';
-      const isActive = isRebound || id === 'member-repaired';
-      assert.equal(members.selection, isRebound ? 'discovered' : 'bound');
-      assert.equal(
-        members.selected.includes('packages/d'),
-        id !== 'member-arrives',
-      );
-      assert.equal(members.active.includes('packages/d'), isActive);
-      assert.equal(members.configs.includes(d), isActive);
-      if (isRebound) {
-        projectScope(checked, { full: [...initial, d] });
-        expectExecuted(checked, checked.requests.map(requestKey));
-      } else if (id === 'member-repaired') {
-        projectScope(checked, { incremental: [d] });
-        expectExecuted(checked, []);
-      } else if (id === 'member-departed') {
-        projectScope(checked, { removed: [d] });
-        expectRetirement(checked, d);
-        expectExecuted(checked, [...graphRules, coverage, ...sourceInventory]);
-      } else {
-        projectScope(checked, {});
-        expectExecuted(checked, [
-          'source:import-policy',
-          ...initial.map(imports),
-        ]);
-      }
+      projectScope(checked, { removed: [d] });
+      expectRetirement(checked, d);
+      expectExecuted(checked, [...graphRules, coverage, ...sourceInventory]);
       break;
     }
     case 'batch-expand':
     case 'batch-contract': {
       const isAdd = id === 'batch-expand';
       if (!isAdd) expectRetirement(checked, d);
-      assert.equal(
-        events(daemon, 'workspace-bound')[0]?.reset,
-        false,
-        'mixed changes reset the binding',
-      );
       projectScope(checked, {
         full: isAdd ? [a, b, d] : [a, b],
         incremental: [c],

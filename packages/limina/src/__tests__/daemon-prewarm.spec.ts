@@ -636,6 +636,29 @@ async function prepareGraph(
   return response;
 }
 
+it('rechecks membership when a direct prepare has no CLI binding or watch event', async () => {
+  const fixture = await createServiceFixture({ chain: true });
+  const { file } = fixture;
+  const member = file('packages', 'd');
+  const config = file('packages', 'd', 'tsconfig.json');
+  const initial = await prepareGraph(fixture);
+  expect(initial.workspaceContext?.sourceConfigPaths).not.toContain(config);
+  mkdirSync(file('packages', 'd', 'src'), { recursive: true });
+  writeFileSync(file('packages', 'd', 'package.json'), '{"name":"@impact/d"}');
+  writeFileSync(file('packages', 'd', 'src', 'index.ts'), 'export {};');
+  writeFileSync(config, '{"extends":"./absent-parent.json"}');
+
+  await expect(prepareGraph(fixture)).rejects.toThrow(/absent-parent.json/u);
+  writeFileSync(config, readFileSync(file('packages', 'c', 'tsconfig.json')));
+  const repaired = await prepareGraph(fixture);
+  expect(repaired.workspaceContext?.sourceConfigPaths).toContain(config);
+  rmSync(member, { recursive: true });
+  const removed = await prepareGraph(fixture);
+  expect(removed.workspaceContext?.sourceConfigPaths).toEqual(
+    initial.workspaceContext?.sourceConfigPaths,
+  );
+});
+
 it.each(['entry touch', 'import replacement'])(
   'keeps subsequent graph requests warm after a byte-identical config %s',
   async (edit) => {

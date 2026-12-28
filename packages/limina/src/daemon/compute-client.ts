@@ -55,7 +55,7 @@ export class DaemonComputeExecutionError extends Error {
 interface PendingReply {
   profile: RequestProfile | undefined;
   reject: (error: Error) => void;
-  resolve: (message: Message) => void;
+  receive: (message: Message) => void;
 }
 
 interface WaitingInputs {
@@ -121,34 +121,7 @@ export class DaemonComputeClient {
           continue;
         }
         this.#pending.delete(message.id);
-        if (message.kind === 'foreground-required') {
-          pending.profile?.finish('fallback', message);
-          pending.reject(
-            new DaemonComputeDisconnectedError(
-              'Framework configuration requires the caller environment.',
-              { reason: 'caller-environment' },
-            ),
-          );
-        } else if (message.kind === 'failed') {
-          pending.profile?.finish('failed', message);
-          if (message.driftPath !== undefined) {
-            pending.reject(new AnalysisInputDriftError(message.driftPath));
-          } else if (
-            message.structuredIssues !== undefined &&
-            message.structuredIssues.length > 0
-          ) {
-            pending.reject(
-              new LiminaStructuredError(
-                message.message,
-                message.structuredIssues as readonly LiminaCheckIssue[],
-              ),
-            );
-          } else {
-            pending.reject(new DaemonComputeExecutionError(message.message));
-          }
-        } else {
-          pending.resolve(message);
-        }
+        pending.receive(message);
         if (this.#pending.size === 0) this.#flushInputs();
       }
       this.#failAll(
@@ -241,10 +214,38 @@ export class DaemonComputeClient {
           recordTelemetry();
           reject(error);
         },
-        resolve: (reply) => {
+        receive: (reply) => {
+          // A rejected request still received a frame and may have run work.
+          // Only local cancellation and transport failure lack a reply.
           recordTelemetry(reply);
+          if (reply.kind === 'foreground-required') {
+            profile?.finish('fallback', reply);
+            reject(
+              new DaemonComputeDisconnectedError(
+                'Framework configuration requires the caller environment.',
+                { reason: 'caller-environment' },
+              ),
+            );
+            return;
+          }
+          if (reply.kind === 'failed') {
+            profile?.finish('failed', reply);
+            if (reply.driftPath !== undefined) {
+              reject(new AnalysisInputDriftError(reply.driftPath));
+            } else if (reply.structuredIssues?.length) {
+              reject(
+                new LiminaStructuredError(
+                  reply.message,
+                  reply.structuredIssues as readonly LiminaCheckIssue[],
+                ),
+              );
+            } else {
+              reject(new DaemonComputeExecutionError(reply.message));
+            }
+            return;
+          }
           if (!allowed.includes(reply.kind as T)) {
-            profile?.finish('failed');
+            profile?.finish('failed', reply);
             reject(
               new DaemonComputeDisconnectedError(
                 `Unexpected daemon reply "${reply.kind}" (expected "${allowed.join('" | "')}").`,

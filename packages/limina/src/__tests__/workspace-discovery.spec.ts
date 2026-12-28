@@ -395,6 +395,22 @@ describe('manager declaration and package selection', () => {
       ).toEqual(['', 'packages/b/c']);
     },
   );
+  it('distinguishes an absent manifest from a dangling entry and reads its repaired target', async () => {
+    const f = await fixture({
+      ...declaration('pnpm'),
+      'packages/a/index.ts': 'export {};',
+    });
+    const discover = () => collectRawWorkspacePackages(f.config);
+    await expect(discover()).resolves.toHaveLength(1);
+    const target = f.path('manifest.json');
+    await symlink(target, f.path('packages/a/package.json'), 'file');
+    await expect(discover()).rejects.toMatchObject({ code: 'ENOENT' });
+    await writeFile(target, json({ name: 'linked' }));
+    expect((await discover()).map((member) => member.name)).toEqual([
+      'linked',
+      'root',
+    ]);
+  });
   it('a broken link does not erase valid sibling directory candidates', async () => {
     const f = await fixture({
       ...declaration('pnpm'),

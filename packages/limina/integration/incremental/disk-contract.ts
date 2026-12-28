@@ -54,11 +54,14 @@ function diskGraph(suite: string, id: string) {
     case 'manifest-export':
     case 'manifest-removed':
     case 'own-config-excludes':
+    case 'member-invalid-arrives':
+    case 'member-invalid-repeated':
     case 'member-parent-missing':
     case 'preset-delete': {
       return { projects: initial, calls: 1 };
     }
     case 'batch-expand':
+    case 'member-first-repair':
     case 'member-arrives':
     case 'member-rebound':
     case 'member-repaired':
@@ -114,6 +117,8 @@ function diskCompilation(suite: string, step: CheckedStep['step']) {
     case 'cache-off-body':
     case 'cache-off-repeat':
     case 'batch-contract':
+    case 'member-invalid-arrives':
+    case 'member-invalid-repeated':
     case 'member-parent-missing':
     case 'mixed-repair': {
       return { projects: initial, calls: 1 };
@@ -124,6 +129,7 @@ function diskCompilation(suite: string, step: CheckedStep['step']) {
       const isRestored = id === 'member-rebound' && lane === 'source';
       return { projects: [...initial, d], calls: isRestored ? 0 : 1 };
     }
+    case 'member-first-repair':
     case 'member-arrives':
     case 'member-repaired':
     case 'mixed-failed': {

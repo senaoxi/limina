@@ -2,7 +2,6 @@ import type { ResolvedLiminaInputs } from '#config/runner';
 import { readAnalysisInput } from '#utils/analysis-input';
 import { hasManifestEntry } from '#utils/governance-manifest';
 import { normalizeAbsolutePath } from '#utils/path';
-import { existsSync } from 'node:fs';
 import path from 'pathe';
 import { currentProfile } from '../../application/analysis/observability';
 import { observeAsyncWork } from '../analysis-profile';
@@ -29,15 +28,14 @@ function createWorkspacePackage(
   };
 }
 
-async function collectDeclaredWorkspacePackages(
+// Foreground admission and cold discovery must apply the same manager policy,
+// including ordered exclusions, lexical aliases and missing manifests.
+export async function workspacePackageDirectories(
   config: ResolvedLiminaInputs,
-): Promise<WorkspacePackage[]> {
+): Promise<Set<string>> {
   const workspace = config.governanceRoot;
-  const rootPackage = createWorkspacePackage(
-    workspace.manifestPath,
-    workspace.manifest,
-  );
-  if (workspace.kind === 'single-package') return [rootPackage];
+  const members = new Set([workspace.rootDir]);
+  if (workspace.kind === 'single-package') return members;
   const policy =
     await workspacePackageManagerAdapters[
       workspace.packageManager
@@ -46,14 +44,26 @@ async function collectDeclaredWorkspacePackages(
     ...policy,
     rootDir: workspace.rootDir,
   });
-  return [
-    rootPackage,
-    ...[...new Set(directories)]
-      .filter((directory) => directory !== workspace.rootDir)
-      .map((directory) => path.join(directory, 'package.json'))
-      .filter((manifestPath) => existsSync(manifestPath))
-      .map((manifestPath) => createWorkspacePackage(manifestPath)),
-  ];
+  for (const directory of directories) {
+    if (
+      directory !== workspace.rootDir &&
+      hasManifestEntry(path.join(directory, 'package.json'))
+    )
+      members.add(directory);
+  }
+  return members;
+}
+
+async function collectDeclaredWorkspacePackages(
+  config: ResolvedLiminaInputs,
+): Promise<WorkspacePackage[]> {
+  const workspace = config.governanceRoot;
+  const directories = await workspacePackageDirectories(config);
+  return Array.from(directories, (directory) =>
+    directory === workspace.rootDir
+      ? createWorkspacePackage(workspace.manifestPath, workspace.manifest)
+      : createWorkspacePackage(path.join(directory, 'package.json')),
+  );
 }
 
 function compareNamedPriority(
@@ -113,8 +123,8 @@ export interface WorkspaceSelection {
   readonly active: ReadonlySet<string>;
 }
 
-// Selection is stable for one daemon binding. Active package manifests
-// remain analysis inputs, including dependency and package name changes.
+// Replay the admitted selection within a computation. Active manifests remain
+// independent inputs, including dependency and package name changes.
 export function readSelectedWorkspacePackages(
   selection: WorkspaceSelection,
 ): WorkspacePackage[] {
