@@ -2,6 +2,7 @@ import { isSourceKnipEnabled, type ResolvedLiminaConfig } from '#config/runner';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import { normalizeAbsolutePath } from '#utils/path';
 import { randomUUID } from 'node:crypto';
+import { currentClientGovernanceCollector } from '../application/analysis/daemon-governance-profile';
 import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { currentProfile } from '../application/analysis/observability';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
@@ -123,6 +124,7 @@ export async function isRunDaemonSourceCheck(
   ]);
   const isKnipEnabled = isSourceKnipEnabled(config);
   if (!isKnipEnabled) {
+    currentClientGovernanceCollector()?.recordKnipDisabled();
     live?.skip('knip source usage', 'source.knip is disabled');
   }
   const runDaemonSource = async (
@@ -587,6 +589,9 @@ export async function isRunDaemonSourceCheck(
           item,
         ]),
       );
+      const collector = currentClientGovernanceCollector();
+      let knipClientEvalUs = 0;
+      const knipPlanStarted = collector?.now();
       const planConfig = validateKnipPlanConfig(
         {
           checks: knip.checks,
@@ -596,6 +601,9 @@ export async function isRunDaemonSourceCheck(
         },
         packagesData.generatedKnipDiagnostics,
       );
+      if (collector !== undefined && knipPlanStarted !== undefined) {
+        knipClientEvalUs += Math.max(0, collector.now() - knipPlanStarted);
+      }
       const rootDirectory = normalizeAbsolutePath(
         config.governanceRoot.rootDir,
       );
@@ -645,6 +653,7 @@ export async function isRunDaemonSourceCheck(
         'items',
         fetchedPackages,
       );
+      const knipPrepareStarted = collector?.now();
       const plans = prepareKnipPackagePlans({
         checks: knip.checks,
         config,
@@ -667,10 +676,14 @@ export async function isRunDaemonSourceCheck(
         ],
         workspacePackages,
       });
+      if (collector !== undefined && knipPrepareStarted !== undefined) {
+        knipClientEvalUs += Math.max(0, collector.now() - knipPrepareStarted);
+      }
       if (knip.findings.length === 0) {
         if (packagesData.hasCacheDependencies && session.completion)
           session.completion.requiresKnipValidation = true;
         knip.checks.add(packagesData.reusedChecks);
+        const knipExecStarted = collector?.now();
         const outcomes = await executeKnipPackagePlans({
           assertCurrent: () => readView?.assertCurrent(),
           cachePolicyForPlan: (plan) => {
@@ -687,11 +700,16 @@ export async function isRunDaemonSourceCheck(
           workspaceContext,
           workspacePackages,
         });
+        if (collector !== undefined && knipExecStarted !== undefined) {
+          knipClientEvalUs += Math.max(0, collector.now() - knipExecStarted);
+        }
         const completed: { checks: number; packageDirectory: string }[] = [];
         const cacheRefreshed: string[] = [];
+        let failedPackages = 0;
         for (const outcome of outcomes) {
           knip.checks.add(outcome.checks);
           if (outcome.issues.length > 0) {
+            failedPackages += 1;
             sourceIssues.push(...outcome.issues);
           } else if (outcome.cacheEnabled) {
             completed.push({
@@ -703,6 +721,18 @@ export async function isRunDaemonSourceCheck(
             cacheRefreshed.push(outcome.directory);
           }
         }
+        collector?.recordKnipSummary({
+          totalTargets: packagesData.totalTargets,
+          reusedPackages: packagesData.reusedPackages,
+          executedPackages: outcomes.length,
+          failedPackages,
+          clientEvalUs: knipClientEvalUs,
+          details: outcomes.map((outcome) => ({
+            directory: outcome.directory,
+            outcome: outcome.issues.length > 0 ? 'failed' : 'executed',
+            durationUs: outcome.durationUs ?? 0,
+          })),
+        });
         recordKnipWorkMetrics({
           executed: outcomes.length,
           reused: packagesData.reusedPackages,
@@ -723,6 +753,13 @@ export async function isRunDaemonSourceCheck(
           areAllAccepted &&= isAccepted;
         }
       } else {
+        collector?.recordKnipSummary({
+          totalTargets: packagesData.totalTargets,
+          reusedPackages: packagesData.reusedPackages,
+          executedPackages: 0,
+          failedPackages: 0,
+          clientEvalUs: knipClientEvalUs,
+        });
         knip.reused = false;
       }
       finishPhase(knip, 'knip source usage', sourceIssues.length);
@@ -820,6 +857,10 @@ export async function isRunDaemonSourceCheck(
       runDaemonSource(live, request),
     );
     if (result === undefined) {
+      currentClientGovernanceCollector()?.recordDomainFallback(
+        'source',
+        'unavailable',
+      );
       currentIncrementalTrace()?.emit({
         kind: 'client-fallback',
         domain: 'source',

@@ -4,6 +4,7 @@ import {
 } from '#utils/resolved-config-cache';
 import { withSourceConfigTextScope } from '#utils/source-config-text';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { currentDaemonGovernanceCollector } from '../../application/analysis/daemon-governance-profile';
 import { currentIncrementalTrace } from '../../application/analysis/incremental-trace';
 import type { ResolvedConfigProjection } from '../../checker/resolved-config';
 import type { AnalysisCacheMetrics } from './contracts';
@@ -82,6 +83,7 @@ export class InvocationConfigReads {
               layer: 'resolved-config-projection',
             });
             this.#metrics.resolvedConfigProjectionHits++;
+            currentDaemonGovernanceCollector()?.recordConfigProjectionHit();
             return restored.value as ReturnType<typeof parse>;
           }
         }

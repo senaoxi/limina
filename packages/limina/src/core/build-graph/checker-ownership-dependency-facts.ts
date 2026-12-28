@@ -4,6 +4,7 @@ import { toRelativePath } from '#utils/path';
 import { requestSignal } from '#utils/request-signal';
 import { workflowMode } from '#utils/workflow-mode';
 import { setImmediate } from 'node:timers/promises';
+import { currentDaemonGovernanceCollector } from '../../application/analysis/daemon-governance-profile';
 import { currentIncrementalTrace } from '../../application/analysis/incremental-trace';
 import { currentProfile } from '../../application/analysis/observability';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
@@ -198,8 +199,10 @@ async function collectAllProjectFacts(
   const pending = new Map<string, () => ProjectFacts>();
   const ready = new Map<string, ProjectFacts>();
   const trace = currentIncrementalTrace();
+  const collector = currentDaemonGovernanceCollector();
   for (const configPath of schedule.inspection) {
     const inspectedAt = trace?.now();
+    const selectStartUs = collector?.now();
     let decision: 'adopt' | 'handoff' | 'pending' | 'failed' = 'failed';
     try {
       const verifiedHandoff =
@@ -261,6 +264,12 @@ async function collectAllProjectFacts(
         );
       }
     } finally {
+      if (collector !== undefined && selectStartUs !== undefined) {
+        collector.recordProjectSemanticInterval(configPath, [
+          selectStartUs,
+          Math.max(selectStartUs, collector.now()),
+        ]);
+      }
       trace?.emit({
         kind: 'core-select',
         config: trace.path(configPath),
@@ -287,8 +296,9 @@ async function collectAllProjectFacts(
     requestSignal()?.throwIfAborted();
     const run = pending.get(configPath);
     if (!run) continue;
-    if (trace) {
-      const collectedAt = trace.now();
+    if (trace || collector) {
+      const collectedAt = trace?.now();
+      const collectStartUs = collector?.now();
       let outcome: 'completed' | 'unavailable' | 'failed' | 'drift' = 'failed';
       try {
         ready.set(configPath, run());
@@ -301,7 +311,13 @@ async function collectAllProjectFacts(
         if (error instanceof AnalysisInputDriftError) outcome = 'drift';
         throw error;
       } finally {
-        trace.emit({
+        if (collector !== undefined && collectStartUs !== undefined) {
+          collector.recordProjectSemanticInterval(configPath, [
+            collectStartUs,
+            Math.max(collectStartUs, collector.now()),
+          ]);
+        }
+        trace?.emit({
           kind: 'core-collect',
           config: trace.path(configPath),
           outcome,

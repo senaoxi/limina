@@ -43,6 +43,12 @@ import { setImmediate } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import path from 'pathe';
 import {
+  classifySliceStatus,
+  computeSliceKeyDiff,
+  currentDaemonGovernanceCollector,
+  type GovernanceDataStructureSubSlice,
+} from '../application/analysis/daemon-governance-profile';
+import {
   currentIncrementalTrace,
   type IncrementalTrace,
 } from '../application/analysis/incremental-trace';
@@ -1290,6 +1296,7 @@ export class DaemonComputeService {
   #boundConfigBuffer: Buffer | undefined;
   #configResets = 0;
   #lastCommandBatchVersion = 0;
+  #lastConsumedBatchVersion = 0;
 
   constructor(options: {
     root: string;
@@ -1326,10 +1333,96 @@ export class DaemonComputeService {
     }
   }
 
+  #recordPublishedProjection(
+    projection: GovernanceProjection,
+    previous: ReadonlyMap<string, PublishedInput> | undefined,
+    inputs: ReadonlyMap<string, PublishedInput>,
+    profileInfo?: {
+      readonly durationUs: number;
+      readonly directoryVersionAdvanced?: boolean;
+      readonly retiredMemos?: number;
+    },
+  ): void {
+    const collector = currentDaemonGovernanceCollector();
+    if (collector === undefined) return;
+    const durationUs = Math.max(0, Math.round(profileInfo?.durationUs ?? 0));
+    if (inputs.size === 0 && (previous?.size ?? 0) === 0) {
+      collector.recordDataStructure({
+        kind: projection,
+        status: 'rebuilt',
+        execution: 'computed',
+        durationUs,
+      });
+      return;
+    }
+    const shouldExcludeLazyFacts =
+      projection === 'source-projects-manifest' &&
+      !inputs.values().some((value) => value.kind === 'source-project-facts');
+    const previousEntries = previous ?? [];
+    const previousCommits = new Map<string, number>();
+    for (const [key, value] of previousEntries) {
+      if (shouldExcludeLazyFacts && value.kind === 'source-project-facts')
+        continue;
+      previousCommits.set(key, value.commitId);
+    }
+    const nextCommits = new Map<string, number>();
+    const kinds = new Set<string>();
+    for (const [key, value] of inputs) {
+      nextCommits.set(key, value.commitId);
+      kinds.add(value.kind);
+    }
+    const previousValues = previous?.values() ?? [];
+    for (const value of previousValues) {
+      if (shouldExcludeLazyFacts && value.kind === 'source-project-facts')
+        continue;
+      kinds.add(value.kind);
+    }
+    const sliceDiff = computeSliceKeyDiff(previousCommits, nextCommits);
+    const subSlices: GovernanceDataStructureSubSlice[] = [];
+    if (kinds.size > 1) {
+      const sortedKinds = kinds.values().toArray().sort(compareCodeUnits);
+      for (const kind of sortedKinds) {
+        const previousKind = new Map<string, number>();
+        for (const [key, value] of previousEntries) {
+          if (value.kind === kind) previousKind.set(key, value.commitId);
+        }
+        const nextKind = new Map<string, number>();
+        for (const [key, value] of inputs) {
+          if (value.kind === kind) nextKind.set(key, value.commitId);
+        }
+        subSlices.push({
+          kind,
+          diff: computeSliceKeyDiff(previousKind, nextKind),
+        });
+      }
+    }
+    collector.recordDataStructure({
+      kind: projection,
+      status: classifySliceStatus(sliceDiff, previous !== undefined),
+      execution: 'computed',
+      durationUs,
+      sliceDiff,
+      ...(subSlices.length > 0 && { subSlices }),
+      ...(profileInfo?.directoryVersionAdvanced && {
+        directoryVersionAdvanced: true,
+      }),
+      ...(profileInfo?.retiredMemos !== undefined &&
+        profileInfo.retiredMemos > 0 && {
+          retiredMemos: profileInfo.retiredMemos,
+        }),
+    });
+  }
+
   #publishInputs(
     projection: GovernanceProjection,
     entry: CachedGovernanceData,
     slices: readonly GovernanceInput[],
+    profileInfo?: {
+      readonly durationUs: number;
+      readonly directoryVersionAdvanced?: boolean;
+      readonly retiredMemos?: number;
+      readonly deferProfileRecord?: boolean;
+    },
   ): CachedGovernanceData {
     const previous = this.#latestData.get(projection)?.inputs;
     const inputs = new Map<string, PublishedInput>();
@@ -1356,6 +1449,14 @@ export class DaemonComputeService {
       commitId: inputs.get('derived-reference-graph')?.commitId,
     };
     this.#latestData.set(projection, published);
+    if (!profileInfo?.deferProfileRecord) {
+      this.#recordPublishedProjection(
+        projection,
+        previous,
+        inputs,
+        profileInfo,
+      );
+    }
     const trace = currentIncrementalTrace();
     if (trace) {
       for (const [key, { kind, target, commitId }] of inputs) {
@@ -1376,22 +1477,51 @@ export class DaemonComputeService {
     return published;
   }
 
-  #publishDerivedGraph(entry: CachedGovernanceData): CachedGovernanceData {
-    return this.#publishInputs('derived-reference-graph', entry, [
-      {
-        kind: 'derived-reference-graph',
-        dataVersion: entry.dataVersion,
-        payload: entry.payload,
-      },
-    ]);
+  #publishDerivedGraph(
+    entry: CachedGovernanceData,
+    durationUs = 0,
+  ): CachedGovernanceData {
+    return this.#publishInputs(
+      'derived-reference-graph',
+      entry,
+      [
+        {
+          kind: 'derived-reference-graph',
+          dataVersion: entry.dataVersion,
+          payload: entry.payload,
+        },
+      ],
+      { durationUs },
+    );
   }
 
-  #publishOwners(entry: CachedGovernanceData): CachedGovernanceData {
+  #publishOwners(
+    entry: CachedGovernanceData,
+    durationUs = 0,
+  ): CachedGovernanceData {
+    const previousVersion =
+      this.#latestData.get('region-file-owners')?.dataVersion;
     const published = {
       ...entry,
       watchGeneration: this.#session.watchGeneration,
     };
     this.#latestData.set('region-file-owners', published);
+    const collector = currentDaemonGovernanceCollector();
+    if (collector !== undefined) {
+      const hasBaseline = previousVersion !== undefined;
+      const modified =
+        hasBaseline && previousVersion !== entry.dataVersion ? 1 : 0;
+      const added = hasBaseline ? 0 : 1;
+      const retained = hasBaseline && modified === 0 ? 1 : 0;
+      const sliceDiff = { added, removed: 0, modified, retained, total: 1 };
+      collector.recordDataStructure({
+        kind: 'region-file-owners',
+        status: classifySliceStatus(sliceDiff, hasBaseline),
+        execution: 'computed',
+        durationUs: Math.max(0, Math.round(durationUs)),
+        sliceDiff,
+      });
+    }
     return published;
   }
 
@@ -1451,6 +1581,8 @@ export class DaemonComputeService {
     ) {
       requireCallerEnvironment();
     }
+    const fastPathCollector = currentDaemonGovernanceCollector();
+    const fastPathStartUs = fastPathCollector?.now();
     const result = this.#derivedGraphFastPath.tryAdvance({
       changes: this.#session.changes,
       configHash,
@@ -1460,8 +1592,12 @@ export class DaemonComputeService {
       signal,
     });
     if (result.kind === 'hit') {
-      this.#publishDerivedGraph(result.derivedEntry);
-      this.#publishOwners(result.ownersEntry);
+      const fastPathUs =
+        fastPathStartUs === undefined
+          ? 0
+          : Math.max(0, fastPathCollector!.now() - fastPathStartUs);
+      this.#publishDerivedGraph(result.derivedEntry, fastPathUs);
+      this.#publishOwners(result.ownersEntry, 0);
     }
     return result;
   }
@@ -1529,6 +1665,8 @@ export class DaemonComputeService {
       collectDerivedObservedPaths(snapshot, this.#root),
       this.#latestData.get('derived-reference-graph')?.stamps,
     );
+    const pubCollector = currentDaemonGovernanceCollector();
+    const derivedStartUs = pubCollector?.now();
     const derived = await withRawSourceConfigCache(() =>
       Promise.resolve(
         buildDerivedReferenceGraphData({
@@ -1540,10 +1678,19 @@ export class DaemonComputeService {
         }),
       ),
     );
+    const derivedUs =
+      derivedStartUs === undefined
+        ? 0
+        : Math.max(0, pubCollector!.now() - derivedStartUs);
+    const ownersStartUs = pubCollector?.now();
     const owners = buildRegionFileOwnersData(
       snapshot.config.rootDir,
       snapshot.graph,
     );
+    const ownersUs =
+      ownersStartUs === undefined
+        ? 0
+        : Math.max(0, pubCollector!.now() - ownersStartUs);
     signal.throwIfAborted();
     const desiredRevision = snapshot.graph.artifactPlan.desiredRevision;
     const producerReceiptIdentity =
@@ -1569,8 +1716,8 @@ export class DaemonComputeService {
       stamps: entry.stamps,
       publish: () => {
         this.#setPreparedSnapshotCache(entry);
-        this.#publishDerivedGraph(derivedEntry);
-        this.#publishOwners(ownersEntry);
+        this.#publishDerivedGraph(derivedEntry, derivedUs);
+        this.#publishOwners(ownersEntry, ownersUs);
         // This optional accelerator has no authority over the committed graph.
         try {
           this.#captureDerivedGraphFastPath(
@@ -1640,7 +1787,9 @@ export class DaemonComputeService {
     const directory = previous.payload as SourceDirectory;
     if (directory.loaded !== directory.byTarget.size) return false;
     const trace = currentIncrementalTrace();
+    const govCollector = currentDaemonGovernanceCollector();
     const started = trace?.now();
+    const deltaStartUs = govCollector?.now();
     const batch = new ProjectBatch(this.#projects, attempt.changes);
     const generation = this.#session.cache.generation;
     const isProfiled =
@@ -1763,6 +1912,64 @@ export class DaemonComputeService {
             this.#missedChange = undefined;
             if (this.#command?.phase === 'waiting')
               this.#command.batchTelemetry = telemetry;
+            if (govCollector !== undefined && deltaStartUs !== undefined) {
+              const deltaUs = Math.max(0, govCollector.now() - deltaStartUs);
+              govCollector.recordForegroundBatch({
+                isBaseline: false,
+                overflow: attempt.changes.overflow,
+                contentOnly: attempt.changes.contentOnly,
+                durationUs: deltaUs,
+                files: attempt.changes.files,
+                directories: attempt.changes.directories,
+              });
+              govCollector.recordSharedSourceCheckpoint({
+                affectedConfigs: update.affected,
+                durationUs: deltaUs,
+                reusedCount: summary.reused,
+                totalCount: this.#projects!.projects.size,
+              });
+              const manifestSliceCount = inputs
+                .values()
+                .filter((item) => item.kind !== 'source-project-facts')
+                .toArray().length;
+              govCollector.recordDataStructure({
+                kind: 'source-projects-manifest',
+                status: 'unchanged',
+                execution: 'computed',
+                durationUs: 0,
+                sliceDiff: {
+                  added: 0,
+                  removed: 0,
+                  modified: 0,
+                  retained: manifestSliceCount,
+                  total: manifestSliceCount,
+                },
+                directoryVersionAdvanced: true,
+              });
+              const factTotal = directory.byTarget.size;
+              const modifiedFacts = update.moves.size;
+              govCollector.recordDataStructure({
+                kind: 'source-project-facts',
+                status: modifiedFacts > 0 ? 'updated' : 'unchanged',
+                execution: 'computed',
+                durationUs: deltaUs,
+                sliceDiff: {
+                  added: 0,
+                  removed: 0,
+                  modified: modifiedFacts,
+                  retained: Math.max(0, factTotal - modifiedFacts),
+                  total: factTotal,
+                },
+                factCollection: {
+                  visited: update.affected.size,
+                  collected: 0,
+                  relocated: modifiedFacts,
+                  reused: Math.max(0, factTotal - update.affected.size),
+                  validationUs: 0,
+                  collectionUs: deltaUs,
+                },
+              });
+            }
             trace?.emit({
               kind: 'source-checkpoint',
               version: update.checkpoint.version,
@@ -1851,6 +2058,9 @@ export class DaemonComputeService {
       // No staged read survived drift. Retry through complete admission.
     }
     this.#workspaceAdmitted = false;
+    const batchCollector = currentDaemonGovernanceCollector();
+    const batchStartUs = batchCollector?.now();
+    const hasPreviousProjects = this.#projects !== undefined;
     const batch = new ProjectBatch(this.#projects, attempt.changes);
     const watches = this.#session.beginBatch(attempt.changes.overflow);
     const directoryReplay: DirectoryReplay = {
@@ -1947,6 +2157,16 @@ export class DaemonComputeService {
             if (stamps && !this.#currentStamps(stamps))
               throw new AnalysisInputDriftError(this.#root);
             watches.commit(() => attempt.commit(batch.summary()));
+            if (batchCollector !== undefined && batchStartUs !== undefined) {
+              batchCollector.recordForegroundBatch({
+                isBaseline: !hasPreviousProjects || attempt.changes.overflow,
+                overflow: attempt.changes.overflow,
+                contentOnly: attempt.changes.contentOnly,
+                durationUs: Math.max(0, batchCollector.now() - batchStartUs),
+                files: attempt.changes.files,
+                directories: attempt.changes.directories,
+              });
+            }
             this.#projects = next;
             if (knipPathIndex) {
               this.#knipGovernance.applyProjectBatchImpact({
@@ -3150,11 +3370,19 @@ export class DaemonComputeService {
       if (!handle || handle.aborted)
         throw new Error('Unknown governance snapshot.');
     }
+    const govCollector = currentDaemonGovernanceCollector();
+    const ensureStartUs = govCollector?.now();
     if (
       options?.isCacheEnabled !== false &&
       this.#isCachedGovernanceDataReusable(dataKind, existing, snapshotId)
     ) {
       if (dataKind !== 'source-projects-manifest') {
+        govCollector?.recordDataStructure({
+          kind: dataKind,
+          status: 'reused',
+          execution: 'reused',
+          durationUs: 0,
+        });
         // A prior version passed its complete stamp check above. Carry the
         // read through that journal position once, not on every later query.
         const version = this.#session.changes.version;
@@ -3167,6 +3395,12 @@ export class DaemonComputeService {
       // a live provider. A partial read never certifies the missing projects.
       const directory = existing.payload as SourceDirectory;
       if (directory.loaded === directory.byTarget.size) {
+        govCollector?.recordDataStructure({
+          kind: dataKind,
+          status: 'reused',
+          execution: 'reused',
+          durationUs: 0,
+        });
         // A complete batch can qualify an existing detached directory. Bind
         // that exact directory to its new reader only after admission above.
         const batch = this.#sourceBatch();
@@ -3188,6 +3422,7 @@ export class DaemonComputeService {
     }
 
     if (dataKind === 'proof-coverage') {
+      const proofStartUs = govCollector?.now();
       const selected =
         snapshotId === undefined
           ? this.#liveHandles
@@ -3292,6 +3527,12 @@ export class DaemonComputeService {
               snapshot?.graph.producerBuildReceipt?.identity,
           },
           built.slices,
+          {
+            durationUs:
+              proofStartUs === undefined
+                ? 0
+                : Math.max(0, govCollector!.now() - proofStartUs),
+          },
         );
         this.#proofBaseline = undefined;
         const telemetry = observer
@@ -3306,6 +3547,18 @@ export class DaemonComputeService {
             )
           : undefined;
         return { entry, telemetry };
+      } catch (error) {
+        govCollector?.recordDataStructure({
+          kind: dataKind,
+          status: 'failed',
+          execution: 'failed',
+          durationUs:
+            proofStartUs === undefined
+              ? 0
+              : Math.max(0, govCollector.now() - proofStartUs),
+          failureReason: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
       } finally {
         if (!snapshot) preflight.dispose();
       }
@@ -3541,6 +3794,7 @@ export class DaemonComputeService {
           stamps = captureStamps(baseObservedPaths, cachedDerived?.stamps);
         }
         const changeVersion = this.#session.changes.version;
+        const derivedStartUs = govCollector?.now();
         const derived = await withRawSourceConfigCache(() =>
           Promise.resolve(
             buildDerivedReferenceGraphData({
@@ -3558,7 +3812,12 @@ export class DaemonComputeService {
           payload: derived,
           stamps,
         });
-        return this.#publishDerivedGraph(derivedEntry);
+        return this.#publishDerivedGraph(
+          derivedEntry,
+          derivedStartUs === undefined
+            ? 0
+            : Math.max(0, govCollector!.now() - derivedStartUs),
+        );
       };
 
       if (
@@ -3572,6 +3831,7 @@ export class DaemonComputeService {
           ));
         assertBuildSnapshot(activeSnapshot);
         const derivedEntry = await ensureDerivedGraph(graphRoute);
+        const ownersStartUs = govCollector?.now();
         const owners = buildRegionFileOwnersData(
           config.rootDir,
           activeSnapshot.graph,
@@ -3583,6 +3843,9 @@ export class DaemonComputeService {
             payload: owners,
             stamps: derivedEntry.stamps,
           }),
+          ownersStartUs === undefined
+            ? 0
+            : Math.max(0, govCollector!.now() - ownersStartUs),
         );
         this.#captureDerivedGraphFastPath(
           activeSnapshot,
@@ -3608,6 +3871,7 @@ export class DaemonComputeService {
 
       if (dataKind === 'source-knip-plan') {
         const changeVersion = this.#session.changes.version;
+        const knipPlanStartUs = govCollector?.now();
         const built = await runScoped(() =>
           buildSourceKnipPlanEntry({
             activeSnapshot,
@@ -3627,6 +3891,12 @@ export class DaemonComputeService {
             stamps: built.stamps,
           }),
           [],
+          {
+            durationUs:
+              knipPlanStartUs === undefined
+                ? 0
+                : Math.max(0, govCollector!.now() - knipPlanStartUs),
+          },
         );
         return { entry, telemetry: ownedTelemetry };
       }
@@ -3635,6 +3905,8 @@ export class DaemonComputeService {
       // topology only after complete preparation.
       const graphVersion = ++this.#lastCommitId;
       const changeVersion = this.#session.changes.version;
+      const sourceDirectoryStartUs = govCollector?.now();
+      const previousSourceInputs = this.#latestData.get(dataKind)?.inputs;
       const built = await runScoped(() =>
         buildSourceDirectory({
           activeSnapshot,
@@ -3660,6 +3932,7 @@ export class DaemonComputeService {
           stamps: built.stamps,
         }),
         built.slices,
+        { durationUs: 0, deferProfileRecord: true },
       );
       const { manifest, byTarget } = built.directory;
       const keep = new Set(
@@ -3667,6 +3940,7 @@ export class DaemonComputeService {
       );
       for (const path of this.#sourceProjectFactsCache.keys())
         if (!keep.has(path)) this.#sourceProjectFactsCache.delete(path);
+      let retiredMemos = 0;
       for (const [key, memo] of this.#taskMemo) {
         const retired = memo.versions.find(
           ({ target, kind }) =>
@@ -3677,6 +3951,7 @@ export class DaemonComputeService {
         );
         if (retired?.target === undefined) continue;
         this.#taskMemo.delete(key);
+        retiredMemos += 1;
         const trace = currentIncrementalTrace();
         if (!trace) continue;
         // The key was issued by governanceKey for this targeted rule.
@@ -3688,6 +3963,19 @@ export class DaemonComputeService {
           versions: memoVersions(trace, memo.versions),
         });
       }
+      this.#recordPublishedProjection(
+        dataKind,
+        previousSourceInputs,
+        entry.inputs!,
+        {
+          durationUs:
+            sourceDirectoryStartUs === undefined
+              ? 0
+              : Math.max(0, govCollector!.now() - sourceDirectoryStartUs),
+          directoryVersionAdvanced: previousSourceInputs !== undefined,
+          retiredMemos,
+        },
+      );
       // Retain the providers only for the command that can request more rows.
       this.#retainPreflight(activeSnapshot.preflight);
       return {
@@ -3696,6 +3984,16 @@ export class DaemonComputeService {
         telemetry: ownedTelemetry,
       };
     } catch (error) {
+      govCollector?.recordDataStructure({
+        kind: dataKind,
+        status: 'failed',
+        execution: 'failed',
+        durationUs:
+          ensureStartUs === undefined
+            ? 0
+            : Math.max(0, govCollector.now() - ensureStartUs),
+        failureReason: error instanceof Error ? error.message : String(error),
+      });
       if (command?.phase === 'aborted' || command !== this.#command)
         throw error;
       this.#latestData.delete(dataKind);
@@ -3790,12 +4088,28 @@ export class DaemonComputeService {
         missing.set(project.configPath, target);
     }
     const trace = currentIncrementalTrace();
+    const govCollector = currentDaemonGovernanceCollector();
+    const rowsStartUs = govCollector?.now();
     trace?.emit({
       kind: 'source-rows',
       requested: trace.paths(targets),
       missing: trace.paths(missing.values()),
     });
     if (missing.size === 0) {
+      govCollector?.recordDataStructure({
+        kind: 'source-project-facts',
+        status: 'reused',
+        execution: 'reused',
+        durationUs: 0,
+        factCollection: {
+          visited: targets.length,
+          collected: 0,
+          relocated: 0,
+          reused: targets.length,
+          validationUs: 0,
+          collectionUs: 0,
+        },
+      });
       return {
         visited: targets.length,
         collected: 0,
@@ -3845,6 +4159,9 @@ export class DaemonComputeService {
     for (const file of addObservedParentDirectories(observed, this.#root)) {
       if (!entry.stamps.has(file)) entry.stamps.set(file, statStamp(file));
     }
+    let factAdded = 0;
+    let factModified = 0;
+    let factRetained = 0;
     for (const [path, target] of missing) {
       const row = rows.get(path)!;
       const previous = this.#sourceProjectFactsCache.get(path);
@@ -3859,6 +4176,9 @@ export class DaemonComputeService {
         previous.packageVersion === packageVersion
           ? previous.commitId
           : ++this.#lastCommitId;
+      if (previous === undefined) factAdded += 1;
+      else if (commitId === previous.commitId) factRetained += 1;
+      else factModified += 1;
       this.#sourceProjectFactsCache.set(path, {
         ...row,
         commitId,
@@ -3887,6 +4207,36 @@ export class DaemonComputeService {
     directory.loaded += missing.size;
     // The next receipt must cover the additional physical inputs just read.
     read.validatedAt = undefined;
+    if (govCollector !== undefined && rowsStartUs !== undefined) {
+      const durationUs = Math.max(0, govCollector.now() - rowsStartUs);
+      const hasBaseline = factRetained > 0 || factModified > 0;
+      const sliceDiff = {
+        added: factAdded,
+        removed: 0,
+        modified: factModified,
+        retained: factRetained + Math.max(0, targets.length - missing.size),
+        total: directory.byTarget.size,
+      };
+      const status =
+        factAdded === 0 && factModified === 0 && metrics.collected === 0
+          ? 'reused'
+          : classifySliceStatus(sliceDiff, hasBaseline);
+      govCollector.recordDataStructure({
+        kind: 'source-project-facts',
+        status,
+        execution: status === 'reused' ? 'reused' : 'computed',
+        durationUs,
+        sliceDiff,
+        factCollection: {
+          visited: metrics.visited,
+          collected: metrics.collected,
+          relocated: 0,
+          reused: metrics.reused + metrics.adopted,
+          validationUs: metrics.validationUs,
+          collectionUs: metrics.collectionUs,
+        },
+      });
+    }
     return metrics;
   }
 
@@ -4272,6 +4622,7 @@ export class DaemonComputeService {
     this.#missedChange = undefined;
     this.#boundConfigBuffer = undefined;
     this.#proofBaseline = undefined;
+    this.#lastConsumedBatchVersion = 0;
     this.#sourceQueries = undefined;
     this.#runtimeQueries = undefined;
     this.#clearSnapshotCaches();
@@ -4403,13 +4754,52 @@ export class DaemonComputeService {
         this.#boundConfigBuffer = buffer;
       }
       this.#monitor?.refreshConfigClosure();
+      const preBindLastBatch = this.#prewarm.status().lastBatch;
+      const preBindConsumedVersion = this.#lastConsumedBatchVersion;
       const activateOutcome = await this.#awaitBinding(request, signal);
-      return {
-        analysis: this.#summarizeBindAnalysis({
-          activateOutcome,
-          isForced: false,
-          isNewBind: false,
+      const analysis = this.#summarizeBindAnalysis({
+        activateOutcome,
+        isForced: false,
+        isNewBind: false,
+      });
+      const latestBatch =
+        activateOutcome?.lastBatch ?? this.#prewarm.status().lastBatch;
+      if (
+        activateOutcome !== undefined &&
+        latestBatch?.status === 'committed'
+      ) {
+        this.#lastConsumedBatchVersion = Math.max(
+          this.#lastConsumedBatchVersion,
+          latestBatch.version,
+        );
+      }
+      const hasPriorBackground =
+        preBindLastBatch?.status === 'committed' &&
+        preBindLastBatch.version > preBindConsumedVersion;
+      currentDaemonGovernanceCollector()?.recordBind({
+        bindMode: analysis.mode,
+        batchAnalysisRequested: request.analysis !== undefined,
+        batchConsumed: activateOutcome !== undefined,
+        cacheEnabled: this.#boundConfig?.cache !== false,
+        forced: false,
+        reset: false,
+        ...(this.#command?.failure && {
+          deferredFailure:
+            this.#command.failure.error instanceof Error
+              ? this.#command.failure.error.message
+              : String(this.#command.failure.error),
         }),
+        ...(hasPriorBackground && {
+          priorBackgroundUnobserved: {
+            lastBatchFiles: preBindLastBatch.files,
+            lastBatchDurationMs: preBindLastBatch.durationMs,
+          },
+        }),
+        totalProjects: analysis.totalProjects,
+        reusedProjects: analysis.reusedProjects,
+      });
+      return {
+        analysis,
         configHash: request.configHash,
         reset: false,
         ...(this.#command?.batchTelemetry !== undefined && {
@@ -4418,6 +4808,7 @@ export class DaemonComputeService {
       };
     }
     const isReset = this.#boundConfigHash !== undefined;
+    this.#lastConsumedBatchVersion = 0;
     await this.#prewarm.reset();
     signal.throwIfAborted();
     for (const snapshotId of this.#liveHandles.keys()) {
@@ -4499,12 +4890,37 @@ export class DaemonComputeService {
     } finally {
       this.#sourceQueries = undefined;
     }
-    return {
-      analysis: this.#summarizeBindAnalysis({
-        activateOutcome,
-        isForced: request.analysis?.force === true,
-        isNewBind: true,
+    const analysis = this.#summarizeBindAnalysis({
+      activateOutcome,
+      isForced: request.analysis?.force === true,
+      isNewBind: true,
+    });
+    const latestBatch =
+      activateOutcome?.lastBatch ?? this.#prewarm.status().lastBatch;
+    if (activateOutcome !== undefined && latestBatch?.status === 'committed') {
+      this.#lastConsumedBatchVersion = Math.max(
+        this.#lastConsumedBatchVersion,
+        latestBatch.version,
+      );
+    }
+    currentDaemonGovernanceCollector()?.recordBind({
+      bindMode: analysis.mode,
+      batchAnalysisRequested: request.analysis !== undefined,
+      batchConsumed: activateOutcome !== undefined,
+      cacheEnabled: this.#boundConfig?.cache !== false,
+      forced: request.analysis?.force === true,
+      reset: isReset,
+      ...(this.#command?.failure && {
+        deferredFailure:
+          this.#command.failure.error instanceof Error
+            ? this.#command.failure.error.message
+            : String(this.#command.failure.error),
       }),
+      totalProjects: analysis.totalProjects,
+      reusedProjects: analysis.reusedProjects,
+    });
+    return {
+      analysis,
       configHash: request.configHash,
       reset: isReset,
       ...(this.#command?.batchTelemetry !== undefined && {
@@ -4567,6 +4983,8 @@ export class DaemonComputeService {
       if (!canCache) {
         this.#knipGovernance.resetAll(this.#session.changes.version);
       }
+      const knipCollector = currentDaemonGovernanceCollector();
+      const knipSelectStartUs = knipCollector?.now();
       this.#knipGovernance.syncBeforeQuery({
         config: this.#boundConfig,
         currentStamps: knip.read.entry.stamps,
@@ -4604,6 +5022,20 @@ export class DaemonComputeService {
         canCache,
         targets,
       });
+      if (knipCollector !== undefined && knipSelectStartUs !== undefined) {
+        knipCollector.recordDataStructure({
+          kind: 'source-knip-plan',
+          status: 'reused',
+          execution: 'reused',
+          durationUs: 0,
+          knipSelection: {
+            pending: selection.pendingPackages.length,
+            reused: selection.reusedPackages,
+            total: selection.totalTargets,
+            durationUs: Math.max(0, knipCollector.now() - knipSelectStartUs),
+          },
+        });
+      }
       if (this.#command) {
         this.#command.knipRead = {
           cacheableTargetDirectories: new Set(
@@ -5258,6 +5690,14 @@ export class DaemonComputeService {
       }
       if (candidate) {
         signal.throwIfAborted();
+        const candidateProjects = new Set(
+          candidate.snapshot.graph.governedSources
+            .values()
+            .flatMap((units) => units.keys()),
+        ).size;
+        currentDaemonGovernanceCollector()?.recordReusedSnapshotProjects(
+          candidateProjects,
+        );
         if (
           candidate.batch &&
           request.canPublish &&

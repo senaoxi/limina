@@ -1,3 +1,4 @@
+import type { DaemonGovernanceReportView } from '../application/analysis/daemon-governance-profile';
 import type { AnalysisProfile } from '../application/analysis/observability';
 import { ownedContextCacheDecisions } from '../application/analysis/observability-summary';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
@@ -8,6 +9,7 @@ import {
   indentMessage,
 } from '../flow/render-model';
 import { isSupportsInteractiveTerminal } from '../terminal-environment';
+import { daemonProfileLines, incrementalTraceLines } from './report-daemon';
 import { describeFailedStages, failedStages } from './report-failures';
 import { encodeAnalysisProfile } from './report-schema';
 import { writeAnalysisProfile } from './report-storage';
@@ -264,41 +266,8 @@ function profileLines(
       depth: 0,
     },
     info(`Analysis cache: ${cacheState(profile)}`, 1),
+    ...incrementalTraceLines(profile),
   ];
-  if (profile.incremental) {
-    const { daemon, local, daemonStatus } = profile.incremental;
-    const omitted = local.omitted + (daemon?.omitted ?? 0);
-    const events = daemon?.events;
-    const consumed = events?.findLast(
-      (row) => row.event.kind === 'batch-consumed',
-    )?.event;
-    const producer =
-      consumed?.kind === 'batch-consumed' ? consumed.producer : undefined;
-    const observed = events?.filter(
-      (row) => row.event.kind === 'batch-end',
-    ).length;
-    const decisions = events?.flatMap(({ event }) =>
-      event.kind === 'memo' ? [event] : [],
-    );
-    const skipped = decisions?.filter(
-      (memo) => memo.decision === 'skip',
-    ).length;
-    rows.push(
-      info(
-        daemon
-          ? `Incremental trace · ${observed} batch attempts${consumed ? ` · producer ${producer ?? 'unobserved'}` : ''} · ${skipped}/${decisions?.length} Memo decisions skipped`
-          : `Incremental trace · ${local.events.length} local events · Daemon ${daemonStatus}`,
-        1,
-      ),
-    );
-    if (omitted || daemonStatus === 'missing')
-      rows.push({
-        status: 'warn',
-        depth: 1,
-        message:
-          'Incomplete incremental trace. Do not use this report as a regression baseline.',
-      });
-  }
   for (const failure of describeFailedStages(
     profile,
     failures,
@@ -359,6 +328,7 @@ export async function emitAnalysisProfile(options: {
   outputDirectory: string | undefined;
   profile: AnalysisProfile;
   stderr: 'silent' | 'summary' | 'verbose';
+  daemonGovernance?: DaemonGovernanceReportView;
   failureDetail?: (work: string) => unknown;
 }): Promise<void> {
   const { stderr } = options;
@@ -415,11 +385,30 @@ export async function emitAnalysisProfile(options: {
     // Report storage is best effort and reported alongside the profile.
   }
   if (stderr === 'silent') return;
-  const rows = profileLines(
-    profile,
-    stderr === 'verbose',
-    options.failureDetail,
-  );
+  const { daemonGovernance } = options;
+  const isDaemonView =
+    daemonGovernance !== undefined &&
+    (daemonGovernance.daemonProfileStatus === 'received' ||
+      daemonGovernance.daemonProfileStatus === 'missing');
+  const rows = isDaemonView
+    ? daemonProfileLines(
+        profile,
+        daemonGovernance,
+        stderr === 'verbose',
+        options.failureDetail,
+      )
+    : profileLines(profile, stderr === 'verbose', options.failureDetail);
+  if (
+    !isDaemonView &&
+    daemonGovernance?.daemonProfileStatus === 'fallback' &&
+    daemonGovernance.fallback !== undefined
+  ) {
+    rows.splice(1, 0, {
+      status: 'warn',
+      depth: 1,
+      message: `Daemon fallback (${daemonGovernance.fallback.stage}: ${daemonGovernance.fallback.code}; ran locally)`,
+    });
+  }
   if (destination === undefined)
     rows.push({
       status: 'warn',

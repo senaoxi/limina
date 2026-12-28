@@ -271,9 +271,19 @@ pnpm exec limina proof check --profile
 
 第一次看性能报告，先对照终端里的慢任务，再看 JSON 里的耗时。报告会区分“已算出项目之间的关系”和“已写好一整套可供检查器使用的配置”。时间戳和耗时单位都是微秒，重叠的工作不能重复相加，`null` 或缺失的时间点表示没有测到。需要从进程启动算到退出时，请在命令外计时。
 
-安装的包在 `limina/schemas/analysis-profile.schema.json` 提供机器可读的 schema。报告使用项目相对路径，外部路径以不透明的标识符表示。stderr 报告包含项目行。添加 `--verbose` 可查看上下文工作、已记录操作和缓存分类原因。报告写入失败不会改变检查结果。若尚未确定治理根目录时就发生配置加载错误，可显式指定调用工作目录以外的安全目录来记录这次失败。
+安装的包在 `limina/schemas/analysis-profile.schema.json` 提供机器可读的 schema。报告使用项目相对路径，外部路径以不透明的标识符表示。终端摘要只输出到 stderr，不会改变命令的 stdout（包括 `graph export --profile`）。报告写入失败不会改变检查结果。若尚未确定治理根目录时就发生配置加载错误，可显式指定调用工作目录以外的安全目录来记录这次失败。
 
-执行 `check [pipeline]` 时，可用 `LIMINA_PROFILE=1` 写入性能报告并省略终端摘要。
+在 Daemon 模式下，stderr 面板会呈现本次命令的 Daemon 租约、互不重叠的 CLI 阶段、调度任务以及五类诊断区块：
+
+1. **Subscribed data structures（订阅的数据结构）** — 直接读取命令订阅计划得到的 Core facts，以及各治理域实际请求的治理数据种类。
+2. **Processed changed files（处理的变更文件）** — 将前台批次与前置后台预热分开列出。开启性能分析前已提交的后台预热会标明 `unobserved`（如需完整后台历史，请连续开启 `--trace-incremental`）。不请求批次分析的命令（如独立 `proof check`）会如实说明，而不会误报工作区零变更。
+3. **Source config parsing & semantic work（源码配置解析与语义工作）** — 真实 `parseConfig` 解析、单项目批次或非批次语义工作（同钟嵌套区间求并去重）、单独计时的多项目共享 `source-checkpoint` 增量阶段，以及 Proof 成员关系投影。
+4. **Governance data structures（治理数据结构）** — 访问状态（`reused`、`initial`、`unchanged`、`updated`、`rebuilt` 或 `failed`）、耗时、完整切片键集差异（`added`、`removed`、`modified`）、退役 Memo 计数、目录代次推进及 Knip 包选择情况。
+5. **Client governance breakdown（客户端治理明细）** — 按域与按规则汇总 RPC 往返墙钟、服务端耗时、`est. IPC/overhead`（扣除服务端工作后的估算开销，包含编解码、排队、传输与事件循环等待）、传输字节数、调用次数（完整计入 `report-governance-task` 回执）、缓存命中分类（`daemon hit`、`local verdict hit`、`miss` 或 `partial`）、客户端评估耗时及独立的 `source:knip` 行。各域汇总与 `task.daemon` 对账，顶部 `all-command RPC` 汇总覆盖包含准备、物化与 Checker 校验在内的整条命令。
+
+Daemon 面板中的长列表最多采集 256 项，默认展示前 10 项；添加 `--verbose` 可展开全部已保留项并注明截断遗漏数。关闭 Daemon 或回退到本地执行时，stderr 保留本地项目清单视图，添加 `--verbose` 可查看上下文工作、已记录操作和缓存分类原因。
+
+执行 `check [pipeline]` 时，可用 `LIMINA_PROFILE=1` 静默写入 schema v2 性能报告，不输出 stderr 面板，也不会向 Daemon 请求收尾摘要。
 
 #### 追踪一次增量检查
 

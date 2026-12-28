@@ -1,5 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { randomUUID } from 'node:crypto';
+import { currentClientGovernanceCollector } from '../application/analysis/daemon-governance-profile';
 import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { currentProfile } from '../application/analysis/observability';
 import type { GovernanceTaskSummary } from '../daemon/protocol';
@@ -73,13 +74,23 @@ async function prepareProof(
       policyDigest,
     });
     if (coverage) {
-      if (!isEnabled) return { coverage };
+      if (!isEnabled) {
+        currentClientGovernanceCollector()?.recordRuleDisabled(
+          'proof',
+          'proof:ancestor-entry',
+        );
+        return { coverage };
+      }
       const ancestors = await requestGovernanceRule<readonly AncestorInput[]>({
         ...common,
         subtaskId: 'proof:ancestor-entry',
       });
       if (ancestors) return { coverage, ancestors };
     }
+    currentClientGovernanceCollector()?.recordDomainFallback(
+      'proof',
+      'unavailable',
+    );
     currentIncrementalTrace()?.emit({
       kind: 'client-fallback',
       domain: 'proof',

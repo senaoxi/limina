@@ -1,4 +1,5 @@
 import { workflowMode } from '#utils/workflow-mode';
+import { currentDaemonGovernanceCollector } from '../../application/analysis/daemon-governance-profile';
 import { currentIncrementalTrace } from '../../application/analysis/incremental-trace';
 import { currentProfile } from '../../application/analysis/observability';
 import type { ReferenceFactOrigin } from '../../profiling/incremental-core';
@@ -73,15 +74,23 @@ export function readReferenceGraphFacts(
   input: ProjectDependencyRequest,
 ): ReferenceGraphFacts {
   const trace = currentIncrementalTrace();
-  if (!trace) return readFacts(input);
-  const started = trace.now();
+  const collector = currentDaemonGovernanceCollector();
+  if (!trace && !collector) return readFacts(input);
+  const started = trace?.now();
+  const startUs = collector?.now();
   const read: ReferenceRead = { origin: 'unavailable' };
   let result: ReferenceGraphFacts | undefined;
   try {
     result = readFacts(input, read);
     return result;
   } finally {
-    trace.emit({
+    if (collector !== undefined && startUs !== undefined) {
+      collector.recordProjectSemanticInterval(input.context.configPath, [
+        startUs,
+        Math.max(startUs, collector.now()),
+      ]);
+    }
+    trace?.emit({
       kind: 'reference-facts',
       config: trace.path(input.context.configPath),
       origin: read.origin,

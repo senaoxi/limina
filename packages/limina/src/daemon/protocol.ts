@@ -3,6 +3,7 @@ import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import type { PackageOwner, WorkspacePackage } from '#core/workspace/actions';
 import type { Socket } from 'node:net';
 import { deserialize, serialize } from 'node:v8';
+import type { DaemonGovernanceProfile } from '../application/analysis/daemon-governance-profile';
 import type { IncrementalStream } from '../application/analysis/incremental-trace';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
 import type { WorkspaceDependencyDeclaration } from '../core/packages/authority';
@@ -312,6 +313,7 @@ type BaseMessage =
       runtime?: ClientRuntimeHello;
       caller?: ReturnType<typeof callerIdentity>;
       canShareCwd?: boolean;
+      governanceProfile?: boolean;
       root: string;
     }
   | {
@@ -336,7 +338,12 @@ type BaseMessage =
       published: boolean;
       exportPaths?: readonly string[];
     }
-  | { kind: 'command-ended'; id: string; incremental?: IncrementalStream }
+  | {
+      kind: 'command-ended';
+      id: string;
+      incremental?: IncrementalStream;
+      daemonProfile?: DaemonGovernanceProfile;
+    }
   | { kind: 'bind-workspace'; id: string; request: BindWorkspaceRequest }
   | { kind: 'workspace-bound'; id: string; response: BindWorkspaceResponse }
   | { kind: 'validate-workspace'; id: string }

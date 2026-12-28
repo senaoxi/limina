@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { Socket } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
+import { currentClientGovernanceCollector } from '../application/analysis/daemon-governance-profile';
 import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { currentProfile } from '../application/analysis/observability';
 import { LiminaStructuredError } from '../check-reporting/errors';
@@ -180,20 +181,43 @@ export class DaemonComputeClient {
     const outgoing = observer ? { ...message, trace: true } : message;
     const profile = observer && profileRequest(observer, outgoing, queuedAt);
     const telemetry = this.#telemetry;
+    const governanceCollector = currentClientGovernanceCollector();
     const taskId =
-      telemetry === undefined ? undefined : currentExecutionTaskId();
+      telemetry === undefined && governanceCollector === undefined
+        ? undefined
+        : currentExecutionTaskId();
     const startedAtMs = telemetry === undefined ? 0 : performance.now();
+    const rpcStartUs =
+      governanceCollector === undefined ? 0 : governanceCollector.now();
     const recordTelemetry = (reply?: Message) => {
+      const requestFrame =
+        telemetry !== undefined || governanceCollector !== undefined
+          ? frameMeasurement(outgoing)
+          : undefined;
+      const replyFrame =
+        reply !== undefined &&
+        (telemetry !== undefined || governanceCollector !== undefined)
+          ? frameMeasurement(reply)
+          : undefined;
+      const serverTiming = reply?.serverTiming;
+      const bytes = (requestFrame?.bytes ?? 0) + (replyFrame?.bytes ?? 0);
+      if (governanceCollector !== undefined && message.kind !== 'end-command') {
+        const rpcEndUs = governanceCollector.now();
+        governanceCollector.recordRpc({
+          id: message.id,
+          taskId,
+          kind: message.kind,
+          interval: [rpcStartUs, Math.max(rpcStartUs, rpcEndUs)],
+          serverWorkUs: serverTiming?.workUs ?? 0,
+          bytes,
+        });
+      }
       if (telemetry === undefined) return;
       const endedAtMs = performance.now();
-      const requestFrame = frameMeasurement(outgoing);
-      const replyFrame =
-        reply === undefined ? undefined : frameMeasurement(reply);
-      const serverTiming = reply?.serverTiming;
       const computeSummary =
         reply?.kind === 'prepared' ? reply.response.computeSummary : undefined;
       telemetry.recordRpc({
-        bytes: (requestFrame?.bytes ?? 0) + (replyFrame?.bytes ?? 0),
+        bytes,
         codecUs:
           (requestFrame?.durationUs ?? 0) +
           (serverTiming?.decodeUs ?? 0) +
@@ -335,6 +359,10 @@ export class DaemonComputeClient {
     );
     if (response.incremental)
       currentIncrementalTrace()?.receiveDaemon(response.incremental);
+    if (response.daemonProfile)
+      currentClientGovernanceCollector()?.receiveDaemonProfile(
+        response.daemonProfile,
+      );
   }
 
   async bindWorkspace(
@@ -357,10 +385,11 @@ export class DaemonComputeClient {
 
   async readGovernanceData(
     request: ReadGovernanceDataRequest,
+    rpcId?: string,
   ): Promise<ReadGovernanceDataResponse> {
     return (
       await this.#request(
-        { id: randomUUID(), kind: 'read-governance-data', request },
+        { id: rpcId ?? randomUUID(), kind: 'read-governance-data', request },
         'governance-data',
       )
     ).response;
@@ -376,10 +405,13 @@ export class DaemonComputeClient {
     return reply.response;
   }
 
-  async reportGovernanceTask(request: ReportGovernanceTask): Promise<boolean> {
+  async reportGovernanceTask(
+    request: ReportGovernanceTask,
+    rpcId?: string,
+  ): Promise<boolean> {
     return (
       await this.#request(
-        { id: randomUUID(), kind: 'report-governance-task', request },
+        { id: rpcId ?? randomUUID(), kind: 'report-governance-task', request },
         'governance-task-reported',
       )
     ).accepted;
@@ -387,10 +419,11 @@ export class DaemonComputeClient {
 
   async reportKnipPackages(
     request: ReportKnipPackagesRequest,
+    rpcId?: string,
   ): Promise<boolean> {
     return (
       await this.#request(
-        { id: randomUUID(), kind: 'report-knip-packages', request },
+        { id: rpcId ?? randomUUID(), kind: 'report-knip-packages', request },
         'knip-packages-reported',
       )
     ).accepted;

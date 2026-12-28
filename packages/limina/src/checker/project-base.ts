@@ -9,6 +9,7 @@ import { normalizeAbsolutePath } from '#utils/path';
 import { parseLiveConfig } from '#utils/resolved-config-cache';
 import { readSourceConfigText } from '#utils/source-config-text';
 import ts from 'typescript';
+import { currentDaemonGovernanceCollector } from '../application/analysis/daemon-governance-profile';
 import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import {
   currentProfile,
@@ -298,18 +299,30 @@ export function parseTypeScriptCommandLine(
 
 function parseConfig(options: ConfigParseRequest): ResolvedConfigProjection {
   const trace = currentIncrementalTrace();
-  if (!trace) return readConfig(options);
-  const started = trace.now();
+  const collector = currentDaemonGovernanceCollector();
+  if (!trace && !collector) return readConfig(options);
+  const started = trace?.now();
+  const startUs = collector?.now();
   let result: ResolvedConfigProjection | undefined;
   try {
     result = readConfig(options);
     return result;
   } finally {
-    trace.emit({
+    const role = options.roleOnly ? 'probe' : 'project';
+    const outcome = result ? 'parsed' : 'failed';
+    if (collector !== undefined && startUs !== undefined) {
+      collector.recordConfigParse(
+        options.parseOptions.configPath,
+        role,
+        outcome,
+        [startUs, Math.max(startUs, collector.now())],
+      );
+    }
+    trace?.emit({
       kind: 'config-parse',
       config: trace.path(options.parseOptions.configPath),
-      role: options.roleOnly ? 'probe' : 'project',
-      outcome: result ? 'parsed' : 'failed',
+      role,
+      outcome,
       durationUs: trace.elapsed(started),
       roots: result && trace.paths(result.parsed.fileNames, 4096),
       closure:

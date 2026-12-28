@@ -1,5 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { randomUUID } from 'node:crypto';
+import { currentClientGovernanceCollector } from '../application/analysis/daemon-governance-profile';
 import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { LiminaCheckItemUnit } from '../check-reporting/snapshot';
@@ -66,6 +67,7 @@ export async function runDerivedGraphCheck(
         | 'inconsistent'
         | 'access-denied',
     ): undefined {
+      currentClientGovernanceCollector()?.recordDomainFallback('graph', reason);
       currentIncrementalTrace()?.emit({
         kind: 'client-fallback',
         domain: 'graph',

@@ -2,6 +2,10 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
+  ClientGovernanceCollector,
+  runWithClientGovernanceCollector,
+} from '../application/analysis/daemon-governance-profile';
+import {
   IncrementalTrace,
   runWithIncrementalTrace,
 } from '../application/analysis/incremental-trace';
@@ -25,6 +29,7 @@ const RSS_SAMPLE_INTERVAL_MS = 50;
 class CliAnalysisObserver extends AnalysisObserver {
   namespace?: LiminaArtifactNamespace;
   incremental?: IncrementalTrace;
+  daemonGovernance?: ClientGovernanceCollector;
 }
 
 export interface CliProfiling {
@@ -240,6 +245,10 @@ function createCliProfileState(options: {
     );
     if (options.incremental)
       observer.incremental = new IncrementalTrace(observer.invocationId, cwd);
+    if (options.stderr !== 'silent') {
+      observer.daemonGovernance = new ClientGovernanceCollector();
+      observer.daemonGovernance.setRoot(cwd);
+    }
     recordRuntime(observer, options.profiling.entry);
     return {
       cwd,
@@ -306,9 +315,10 @@ export async function executeProfiledCommand(options: {
   try {
     return await runWithProfile(active.observer, () => {
       isEnteredCommand = true;
-      return runWithIncrementalTrace(
-        active.observer.incremental,
-        options.execute,
+      return runWithClientGovernanceCollector(
+        active.observer.daemonGovernance,
+        () =>
+          runWithIncrementalTrace(active.observer.incremental, options.execute),
       );
     });
   } catch (error) {
@@ -351,6 +361,9 @@ export async function finishCliProfiling(
       outputDirectory: active.outputDirectory,
       profile,
       stderr: active.stderr,
+      daemonGovernance: observer.daemonGovernance?.snapshot(
+        profile.incremental,
+      ),
       failureDetail: (work) => observer.failureDetail(work),
     });
   } catch {
@@ -365,6 +378,7 @@ export function bindCliProfileRoot(rootDirectory: string): void {
     observer.setRoot(rootDirectory);
     if (observer instanceof CliAnalysisObserver) {
       observer.incremental?.setRoot(rootDirectory);
+      observer.daemonGovernance?.setRoot(rootDirectory);
       const work = observer.start('profile.namespace-binding');
       try {
         observer.namespace = createLiminaArtifactNamespace({

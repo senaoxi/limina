@@ -2,6 +2,11 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import {
+  type ClientGovernanceCollector,
+  currentClientGovernanceCollector,
+  type GovernanceDomainName,
+} from '../application/analysis/daemon-governance-profile';
+import {
   currentIncrementalTrace,
   type IncrementalTrace,
 } from '../application/analysis/incremental-trace';
@@ -186,6 +191,14 @@ interface CallbackObservation {
   readonly request: string;
 }
 
+interface CallbackProfileContext {
+  readonly collector: ClientGovernanceCollector;
+  readonly domain: GovernanceDomainName;
+  readonly rule: string;
+  readonly target?: string;
+  readonly reusedClientPayload: boolean;
+}
+
 export type GovernanceDelivery<T> = {
   readonly requestId: string;
   readonly dataVersion: string;
@@ -196,6 +209,7 @@ export type GovernanceDelivery<T> = {
       readonly kind: 'execute';
       readonly payload: T;
       readonly observation?: CallbackObservation;
+      readonly profileContext?: CallbackProfileContext;
       readonly report: (result: RuleResult) => Promise<boolean>;
     }
 );
@@ -209,31 +223,74 @@ export interface CallbackWork {
 }
 
 export function evaluateGovernanceRule<T, R>(
-  delivery: { readonly payload: T; readonly observation?: CallbackObservation },
+  delivery: {
+    readonly payload: T;
+    readonly observation?: CallbackObservation;
+    readonly profileContext?: CallbackProfileContext;
+  },
   run: (payload: T, work?: CallbackWork) => R,
 ): R {
   const observation = delivery.observation;
-  if (!observation) return run(delivery.payload);
-  const { trace, request, pending } = observation;
-  pending.delete(request);
+  const profileContext = delivery.profileContext;
+  if (!observation && !profileContext) return run(delivery.payload);
+  observation?.pending.delete(observation.request);
   const work: CallbackWork = { outcome: 'evaluated' };
-  const started = trace.now();
+  const traceStarted = observation?.trace.now();
+  const profileStarted = profileContext?.collector.now();
   try {
     const result = run(delivery.payload, work);
-    trace.emit({
-      kind: 'client-callback',
-      request,
-      durationUs: trace.elapsed(started),
-      ...work,
-    });
+    if (observation) {
+      observation.trace.emit({
+        kind: 'client-callback',
+        request: observation.request,
+        durationUs: observation.trace.elapsed(traceStarted),
+        ...work,
+      });
+    }
+    if (profileContext) {
+      const evalUs = Math.max(
+        0,
+        profileContext.collector.now() - profileStarted!,
+      );
+      profileContext.collector.recordRuleOutcome(
+        profileContext.domain,
+        profileContext.rule,
+        work.outcome === 'local-reuse' ? 'localReuse' : 'evaluated',
+        {
+          clientEvalUs: evalUs,
+          target: profileContext.target,
+          reusedClientPayload: profileContext.reusedClientPayload,
+          hitFiles: work.hitFiles,
+          dirtyFiles: work.dirtyFiles,
+        },
+      );
+    }
     return result;
   } catch (error) {
-    trace.emit({
-      kind: 'client-callback',
-      request,
-      outcome: 'failed',
-      durationUs: trace.elapsed(started),
-    });
+    if (observation) {
+      observation.trace.emit({
+        kind: 'client-callback',
+        request: observation.request,
+        outcome: 'failed',
+        durationUs: observation.trace.elapsed(traceStarted),
+      });
+    }
+    if (profileContext) {
+      const evalUs = Math.max(
+        0,
+        profileContext.collector.now() - profileStarted!,
+      );
+      profileContext.collector.recordRuleOutcome(
+        profileContext.domain,
+        profileContext.rule,
+        'failed',
+        {
+          clientEvalUs: evalUs,
+          target: profileContext.target,
+          reusedClientPayload: profileContext.reusedClientPayload,
+        },
+      );
+    }
     throw error;
   }
 }
@@ -270,6 +327,13 @@ export function withGovernanceRequests<T>(
   })();
 }
 
+function domainForTaskId(
+  taskId: RequestGovernanceTask['taskId'],
+): GovernanceDomainName {
+  if (taskId === 'graph:check') return 'graph';
+  return taskId === 'proof:check' ? 'proof' : 'source';
+}
+
 // All reads happen before client-visible work. A plain disconnect can fall
 // back to local governance, while a workspace abort must propagate.
 export async function readGovernanceData<T>(
@@ -277,11 +341,61 @@ export async function readGovernanceData<T>(
 ): Promise<T | undefined> {
   const session = currentDaemonSession();
   if (!session || session.client.isClosed) return undefined;
+  const collector = currentClientGovernanceCollector();
+  const rpcId = collector ? randomUUID() : undefined;
+  if (collector && rpcId !== undefined) {
+    switch (options.kind) {
+      case 'source-knip-packages':
+      case 'source-knip-package-files': {
+        collector.recordSubscribedData('source', 'source-knip-plan');
+        collector.attachKnipRpc(rpcId);
+        break;
+      }
+      case 'source-projects-manifest': {
+        collector.recordSubscribedData('source', 'source-projects-manifest');
+        collector.attachReadRpc(
+          'source',
+          'read source-projects-manifest',
+          options.kind,
+          rpcId,
+        );
+        break;
+      }
+      case 'source-project-facts': {
+        collector.recordSubscribedData('source', 'source-project-facts');
+        collector.attachReadRpc(
+          'source',
+          options.includeImports
+            ? 'read source-project-facts (imports)'
+            : 'read source-project-facts (probe)',
+          options.kind,
+          rpcId,
+        );
+        break;
+      }
+      case 'source-import-policy': {
+        collector.recordSubscribedData('source', 'source-import-policy');
+        collector.attachReadRpc(
+          'source',
+          'read source-import-policy',
+          options.kind,
+          rpcId,
+        );
+        break;
+      }
+      default: {
+        break;
+      }
+    }
+  }
   try {
-    const response = await session.client.readGovernanceData({
-      ...options,
-      profile: session.profile || currentProfile() !== undefined,
-    });
+    const response = await session.client.readGovernanceData(
+      {
+        ...options,
+        profile: session.profile || currentProfile() !== undefined,
+      },
+      rpcId,
+    );
     session.replayProfileTelemetry(currentProfile(), response.telemetry);
     return response.payload as T;
   } catch (error) {
@@ -296,11 +410,17 @@ export async function isKnipPackagesReported(
 ): Promise<boolean> {
   const session = currentDaemonSession();
   if (!session || session.client.isClosed) return false;
+  const collector = currentClientGovernanceCollector();
+  const rpcId = collector ? randomUUID() : undefined;
+  collector?.attachKnipRpc(rpcId);
   try {
-    return await session.client.reportKnipPackages({
-      ...options,
-      profile: session.profile || currentProfile() !== undefined,
-    });
+    return await session.client.reportKnipPackages(
+      {
+        ...options,
+        profile: session.profile || currentProfile() !== undefined,
+      },
+      rpcId,
+    );
   } catch (error) {
     if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
     error.reportFallback();
@@ -317,6 +437,14 @@ async function requestGovernanceRule<T>(
   const { taskId, subtaskId, target } = options;
   const requestId = randomUUID();
   const dependencies = ruleDependencies[subtaskId];
+  const collector = currentClientGovernanceCollector();
+  const domain = domainForTaskId(taskId);
+  if (collector) {
+    for (const dependency of dependencies) {
+      collector.recordSubscribedData(domain, dependency);
+    }
+    collector.attachRuleRpc(domain, subtaskId, requestId, false);
+  }
   const canCache = options.cache && !session.force;
   // Only the three Graph rules share an IPC payload. Project rows are read
   // separately by source node, never cached by data kind alone.
@@ -340,23 +468,23 @@ async function requestGovernanceRule<T>(
       profile: session.profile || currentProfile() !== undefined,
     });
   } catch (error) {
+    const isDisconnected = error instanceof DaemonComputeDisconnectedError;
+    collector?.recordRuleOutcome(domain, subtaskId, 'failed', {
+      fallbackReason: isDisconnected ? 'disconnected' : 'failed',
+    });
     trace?.emit({
       kind: 'client-delivery',
       request: requestId,
       rpcUs: trace.elapsed(started),
-      delivery:
-        error instanceof DaemonComputeDisconnectedError ? 'fallback' : 'failed',
-      reason:
-        error instanceof DaemonComputeDisconnectedError
-          ? 'disconnected'
-          : undefined,
+      delivery: isDisconnected ? 'fallback' : 'failed',
+      reason: isDisconnected ? 'disconnected' : undefined,
     });
     trace?.emit({
       kind: 'client-callback',
       request: requestId,
       outcome: 'omitted',
     });
-    if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
+    if (!isDisconnected) throw error;
     error.reportFallback();
     return undefined;
   }
@@ -364,6 +492,9 @@ async function requestGovernanceRule<T>(
   session.replayProfileTelemetry(currentProfile(), reply.telemetry);
   const { dataVersion, versions } = reply;
   function fallback(reason: 'versions' | 'summary' | 'client-data'): undefined {
+    collector?.recordRuleOutcome(domain, subtaskId, 'failed', {
+      fallbackReason: reason,
+    });
     trace?.emit({
       kind: 'client-delivery',
       request: requestId,
@@ -380,6 +511,9 @@ async function requestGovernanceRule<T>(
   if (versions.length !== dependencies.length) return fallback('versions');
   if (reply.kind === 'skip') {
     if (!hasRuleSummary(subtaskId, reply.summary)) return fallback('summary');
+    collector?.recordRuleOutcome(domain, subtaskId, 'daemonSkip', {
+      hitFiles: reply.summary.counts?.importFiles,
+    });
     trace?.emit({
       kind: 'client-delivery',
       request: requestId,
@@ -429,24 +563,39 @@ async function requestGovernanceRule<T>(
         outcome: 'omitted',
       });
   }
+  const profileContext: CallbackProfileContext | undefined = collector
+    ? {
+        collector,
+        domain,
+        rule: subtaskId,
+        target,
+        reusedClientPayload: reply.reuseClientData === true,
+      }
+    : undefined;
   return {
     kind: 'execute',
     requestId,
     observation,
+    profileContext,
     versions,
     dataVersion,
     payload: payload as T,
     async report(result) {
       if (!canCache && result.status === 'ok') return false;
+      const receiptRpcId = collector ? randomUUID() : undefined;
+      collector?.attachRuleRpc(domain, subtaskId, receiptRpcId, true);
       try {
-        return await session.client.reportGovernanceTask({
-          requestId,
-          taskId,
-          subtaskId,
-          target,
-          versions,
-          ...result,
-        });
+        return await session.client.reportGovernanceTask(
+          {
+            requestId,
+            taskId,
+            subtaskId,
+            target,
+            versions,
+            ...result,
+          },
+          receiptRpcId,
+        );
       } catch (error) {
         if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
         error.reportFallback();

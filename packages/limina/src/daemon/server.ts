@@ -6,6 +6,10 @@ import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { createServer, type Socket } from 'node:net';
 import {
+  DaemonGovernanceCollector,
+  runWithDaemonGovernanceCollector,
+} from '../application/analysis/daemon-governance-profile';
+import {
   currentIncrementalTrace,
   IncrementalTrace,
   runWithIncrementalTrace,
@@ -498,6 +502,7 @@ async function serve(socket: Socket) {
     return;
   }
   const hasCallerEnvironment = hello.caller.environment === caller.environment;
+  const shouldCollectGovernanceProfile = hello.governanceProfile === true;
   state.clients++;
   computeService.setActiveClients(state.clients);
   const controller = new AbortController();
@@ -526,110 +531,118 @@ async function serve(socket: Socket) {
       const trace = invocation
         ? (previous ?? new IncrementalTrace(randomUUID(), location.root))
         : undefined;
+      const governanceProfile = shouldCollectGovernanceProfile
+        ? new DaemonGovernanceCollector(location.root)
+        : undefined;
       session.changes.trace = trace;
       let isEnded = false;
-      await runWithIncrementalTrace(trace, async () => {
-        try {
-          if (invocation)
-            trace?.emit({
-              kind: 'command-admitted',
-              invocation,
+      await runWithDaemonGovernanceCollector(governanceProfile, () =>
+        runWithIncrementalTrace(trace, async () => {
+          try {
+            if (invocation)
+              trace?.emit({
+                kind: 'command-admitted',
+                invocation,
+                queueUs,
+                history: previous ? 'continuation' : 'start',
+                version: session.changes.version,
+                generation: session.cache.generation,
+              });
+            admissionReply.profile?.metric(
+              'daemon.ipc.acquire.server.queue',
+              ['invocation'],
+              'us',
               queueUs,
-              history: previous ? 'continuation' : 'start',
-              version: session.changes.version,
-              generation: session.cache.generation,
-            });
-          admissionReply.profile?.metric(
-            'daemon.ipc.acquire.server.queue',
-            ['invocation'],
-            'us',
-            queueUs,
-          );
-          computeService.admitCommand((files) => {
-            if (socket.writable)
-              send(socket, { kind: 'workspace-changed', files });
-          }, true);
-          admissionReply.reply({ id: admission.id, kind: 'admitted' });
-          for await (const message of input) {
-            const { profile, reply } = prepareReply(socket, message);
-            // A framework that requires the caller environment stops remote
-            // compute. The client still owns the permit while it finishes locally.
-            if (message.kind === 'begin-finish') {
-              if (socket.writable) {
-                const isApproved = computeService.beginFinish();
-                trace?.emit({
-                  kind: 'command-finish',
-                  version: session.changes.version,
-                  approved: isApproved,
-                });
-                reply(
-                  isApproved
-                    ? { kind: 'finish-approved', id: message.id }
-                    : {
-                        kind: 'failed',
-                        id: message.id,
-                        message: 'Governance has already stopped.',
-                      },
-                );
-              }
-              continue;
-            }
-            if (message.kind === 'end-command') {
-              const isPublished =
-                message.published && !controller.signal.aborted;
-              computeService.endCommand(isPublished, message.exportPaths);
-              if (socket.writable) {
-                if (invocation)
+            );
+            computeService.admitCommand((files) => {
+              if (socket.writable)
+                send(socket, { kind: 'workspace-changed', files });
+            }, true);
+            admissionReply.reply({ id: admission.id, kind: 'admitted' });
+            for await (const message of input) {
+              const { profile, reply } = prepareReply(socket, message);
+              // A framework that requires the caller environment stops remote
+              // compute. The client still owns the permit while it finishes locally.
+              if (message.kind === 'begin-finish') {
+                if (socket.writable) {
+                  const isApproved = computeService.beginFinish();
                   trace?.emit({
-                    kind: 'command-ended',
-                    invocation,
-                    publishRequested: isPublished,
+                    kind: 'command-finish',
                     version: session.changes.version,
-                    generation: session.cache.generation,
+                    approved: isApproved,
                   });
-                reply({
-                  kind: 'command-ended',
-                  id: message.id,
-                  ...(trace && {
-                    incremental: trace.drain(session.cache.retainedBytes),
-                  }),
-                });
-                isEnded = true;
+                  reply(
+                    isApproved
+                      ? { kind: 'finish-approved', id: message.id }
+                      : {
+                          kind: 'failed',
+                          id: message.id,
+                          message: 'Governance has already stopped.',
+                        },
+                  );
+                }
+                continue;
               }
-              break;
-            }
-            if (!controller.signal.aborted) {
-              const dispatch = () =>
-                missingCallerEnvironment.run(
-                  hasCallerEnvironment ? undefined : controller,
-                  () =>
-                    dispatchComputeMessage({
-                      controller,
-                      message,
-                      ownedSnapshots,
-                      respond: reply,
-                      socket,
+              if (message.kind === 'end-command') {
+                const isPublished =
+                  message.published && !controller.signal.aborted;
+                computeService.endCommand(isPublished, message.exportPaths);
+                if (socket.writable) {
+                  if (invocation)
+                    trace?.emit({
+                      kind: 'command-ended',
+                      invocation,
+                      publishRequested: isPublished,
+                      version: session.changes.version,
+                      generation: session.cache.generation,
+                    });
+                  reply({
+                    kind: 'command-ended',
+                    id: message.id,
+                    ...(trace && {
+                      incremental: trace.drain(session.cache.retainedBytes),
                     }),
-                );
-              if (profile) await runWithProfile(profile, dispatch);
-              else await dispatch();
+                    ...(governanceProfile && {
+                      daemonProfile: governanceProfile.snapshot(),
+                    }),
+                  });
+                  isEnded = true;
+                }
+                break;
+              }
+              if (!controller.signal.aborted) {
+                const dispatch = () =>
+                  missingCallerEnvironment.run(
+                    hasCallerEnvironment ? undefined : controller,
+                    () =>
+                      dispatchComputeMessage({
+                        controller,
+                        message,
+                        ownedSnapshots,
+                        respond: reply,
+                        socket,
+                      }),
+                  );
+                if (profile) await runWithProfile(profile, dispatch);
+                else await dispatch();
+              }
+              if (
+                controller.signal.reason instanceof CallerEnvironmentRequired &&
+                socket.writable &&
+                'id' in message &&
+                message.id
+              )
+                reply({ kind: 'foreground-required', id: message.id });
             }
-            if (
-              controller.signal.reason instanceof CallerEnvironmentRequired &&
-              socket.writable &&
-              'id' in message &&
-              message.id
-            )
-              reply({ kind: 'foreground-required', id: message.id });
+          } finally {
+            computeService.endCommand(false);
+            if (!isEnded) session.changes.trace = undefined;
+            for (const snapshotId of ownedSnapshots) {
+              computeService.releaseSnapshot(snapshotId, true);
+            }
           }
-        } finally {
-          computeService.endCommand(false);
-          if (!isEnded) session.changes.trace = undefined;
-          for (const snapshotId of ownedSnapshots) {
-            computeService.releaseSnapshot(snapshotId, true);
-          }
-        }
-      });
+        }),
+      );
     });
   } finally {
     socket.off('close', cancel);

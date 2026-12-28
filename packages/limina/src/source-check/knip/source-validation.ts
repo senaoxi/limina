@@ -1,5 +1,6 @@
 import { isSourceKnipEnabled, type ResolvedLiminaConfig } from '#config/runner';
 import type { WorkspacePackage } from '#core/workspace/actions';
+import { currentClientGovernanceCollector } from '../../application/analysis/daemon-governance-profile';
 import { currentIncrementalTrace } from '../../application/analysis/incremental-trace';
 import { currentProfile } from '../../application/analysis/observability';
 import { AnalysisInputDriftError } from '../../core/analysis-cache/contracts';
@@ -74,6 +75,7 @@ export interface ExecutedKnipPackageOutcome {
   readonly cacheRefreshed: boolean;
   readonly checks: number;
   readonly directory: string;
+  readonly durationUs?: number;
   readonly issues: SourceCheckIssue[];
   readonly target: PackageOwnerIdentity;
 }
@@ -161,6 +163,8 @@ async function runPackage(
 ): Promise<ExecutedKnipPackageOutcome> {
   const trace = currentIncrementalTrace();
   const started = trace?.now();
+  const profileCollector = currentClientGovernanceCollector();
+  const profileStarted = profileCollector?.now();
   let knipIssues;
   try {
     knipIssues = await collectKnipSourceIssues({
@@ -206,11 +210,16 @@ async function runPackage(
       pathIndex: options.pathIndex,
     });
   }
+  const durationUs =
+    profileCollector !== undefined && profileStarted !== undefined
+      ? Math.max(0, profileCollector.now() - profileStarted)
+      : undefined;
   return {
     cacheEnabled: plan.cacheEnabled,
     cacheRefreshed: cacheLocation !== undefined,
     checks: checks.value,
     directory: plan.directory,
+    ...(durationUs !== undefined && { durationUs }),
     issues,
     target: plan.target,
   };

@@ -271,9 +271,19 @@ By default, the report goes to `.limina/profiles/<invocation-id>.json` under the
 
 Start with the slow task in the terminal, then look at its timings in the JSON report. The report distinguishes deriving project relationships from finishing the first complete set of generated checker files. Timestamps and durations are in microseconds. Avoid double-counting overlapping work. A missing milestone or `null` duration means it was not measured. Use an external timer to include process startup and exit.
 
-The installed package includes the machine-readable schema at `limina/schemas/analysis-profile.schema.json`. The report uses project-relative paths and opaque aliases for external paths. The stderr report includes project rows. Add `--verbose` for context work, recorded operations and cache classification causes. A report write failure leaves the check result intact. If configuration loading fails before the governance root is known, use a safe explicit directory outside the invocation's working directory to capture the failure.
+The installed package includes the machine-readable schema at `limina/schemas/analysis-profile.schema.json`. The report uses project-relative paths and opaque aliases for external paths. Report output always goes to stderr so command stdout (including `graph export --profile`) stays unchanged. A report write failure leaves the check result intact. If configuration loading fails before the governance root is known, use a safe explicit directory outside the invocation's working directory to capture the failure.
 
-Set `LIMINA_PROFILE=1` to write a performance report for `check [pipeline]` without printing the summary.
+In daemon mode, the stderr panel summarizes the command's daemon lease, non-overlapping CLI phases, scheduled tasks, and five diagnostic sections:
+
+1. **Subscribed data structures** — Core facts resolved by the command's subscription plan and the governance data kinds requested per domain.
+2. **Processed changed files** — Foreground batches and any prior background prewarm kept separate. Background prewarm committed before profiling is reported as `unobserved` (use continuous `--trace-incremental` to capture full background history). Commands that do not request batch analysis (such as standalone `proof check`) state that explicitly instead of reporting zero workspace changes.
+3. **Source config parsing & semantic work** — Live `parseConfig` parses, per-project batch/unbatched semantic work (deduplicated with interval unions), multi-project shared `source-checkpoint` deltas reported on their own line, and Proof membership projections.
+4. **Governance data structures** — Access status (`reused`, `initial`, `unchanged`, `updated`, `rebuilt`, or `failed`), duration, slice key-set diffs (`added`, `removed`, `modified`), retired memos, directory version advances, and Knip package selection.
+5. **Client governance breakdown** — Per-domain and per-rule RPC wall time, server work, `est. IPC/overhead` (wall minus server work, covering encoding, queuing, transport, and event-loop wait), bytes, call counts (including `report-governance-task` receipts), cache outcome (`daemon hit`, `local verdict hit`, `miss`, or `partial`), client evaluation time, and a dedicated `source:knip` line. Domain totals reconcile with `task.daemon`, while the top `all-command RPC` line covers the whole run including preparation, materialization, and checker verification.
+
+Long lists in the daemon panel cap capture at 256 items per list, show the top 10 by default, and expand all retained items with `--verbose` while reporting any omitted count. When the daemon is disabled or falls back locally, stderr shows the local project inventory and `--verbose` adds context work, recorded operations, and cache classification causes.
+
+Set `LIMINA_PROFILE=1` to write a schema v2 performance report for `check [pipeline]` without printing the stderr panel or requesting the daemon closing profile summary.
 
 #### Trace an incremental check
 

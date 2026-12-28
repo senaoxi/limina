@@ -6,6 +6,12 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { serialize } from 'node:v8';
 import { expect, it, vi } from 'vitest';
+import {
+  ClientGovernanceCollector,
+  createBoundedList,
+  type DaemonGovernanceProfile,
+  runWithClientGovernanceCollector,
+} from '../application/analysis/daemon-governance-profile';
 import { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
 import { DaemonComputeClient } from '../daemon/compute-client';
 import {
@@ -615,6 +621,118 @@ it('batches only unread plan checks and rejects queued work on disconnect', asyn
     );
     client.close();
     await Promise.all(disconnected);
+  } finally {
+    close();
+  }
+});
+
+it('keeps acquire and end-command main frames byte-identical when governance profiling is enabled, delivers daemonProfile on command-ended, and degrades on dropped reply', async () => {
+  async function measureAcquireAndEnd(hasCollector: boolean) {
+    const { client, peer, wire, close } = await openComputeClient();
+    const collector = hasCollector
+      ? new ClientGovernanceCollector()
+      : undefined;
+    try {
+      let acquireBytes = 0;
+      let endCommandBytes = 0;
+      const sampleProfile: DaemonGovernanceProfile = {
+        version: 1,
+        batch: {
+          bindMode: 'warm',
+          batchAnalysisRequested: true,
+          batchConsumed: true,
+          cacheEnabled: true,
+          forced: false,
+          reset: false,
+          priorBackground: { kind: 'none' },
+          foreground: {
+            batchesRun: 0,
+            isBaseline: false,
+            overflow: false,
+            contentOnly: false,
+            durationUs: 0,
+            files: createBoundedList([]),
+            directories: createBoundedList([]),
+          },
+        },
+        sourceConfigs: {
+          liveParses: createBoundedList([]),
+          liveParseTotalUs: 0,
+          projectionHits: 1,
+          batchProjects: {
+            mode: 'reused-snapshot',
+            reusedCount: 1,
+            totalProjects: 1,
+            affected: createBoundedList([]),
+          },
+          sharedWork: [],
+        },
+        dataStructures: [],
+      };
+      await runWithClientGovernanceCollector(collector, async () => {
+        const pendingAcquire = client.acquire();
+        const acquireFrame = await wire.next();
+        if (acquireFrame.done || acquireFrame.value.kind !== 'acquire') {
+          throw new Error('Expected acquire frame.');
+        }
+        acquireBytes = frameMeasurement(acquireFrame.value)?.bytes ?? 0;
+        send(peer, { kind: 'admitted', id: acquireFrame.value.id });
+        await pendingAcquire;
+        collector?.expectDaemonProfile();
+
+        const pendingEnd = client.endCommand(true);
+        const endFrame = await wire.next();
+        if (endFrame.done || endFrame.value.kind !== 'end-command') {
+          throw new Error('Expected end-command frame.');
+        }
+        endCommandBytes = frameMeasurement(endFrame.value)?.bytes ?? 0;
+        send(peer, {
+          kind: 'command-ended',
+          id: endFrame.value.id,
+          ...(hasCollector && { daemonProfile: sampleProfile }),
+        });
+        await pendingEnd;
+      });
+      return {
+        acquireBytes,
+        endCommandBytes,
+        snapshot: collector?.snapshot(),
+      };
+    } finally {
+      close();
+    }
+  }
+
+  const baseline = await measureAcquireAndEnd(false);
+  const profiled = await measureAcquireAndEnd(true);
+  expect(profiled.acquireBytes).toBe(baseline.acquireBytes);
+  expect(profiled.endCommandBytes).toBe(baseline.endCommandBytes);
+  expect(profiled.snapshot?.daemonProfileStatus).toBe('received');
+  expect(profiled.snapshot?.daemonProfile?.batch.bindMode).toBe('warm');
+
+  // Dropped command-ended leaves status as missing rather than throwing an unhandled state.
+  const { client, peer, wire, close } = await openComputeClient();
+  const droppedCollector = new ClientGovernanceCollector();
+  try {
+    await runWithClientGovernanceCollector(droppedCollector, async () => {
+      const pendingAcquire = client.acquire();
+      const acquireFrame = await wire.next();
+      if (acquireFrame.done || acquireFrame.value.kind !== 'acquire') {
+        throw new Error('Expected acquire frame.');
+      }
+      send(peer, { kind: 'admitted', id: acquireFrame.value.id });
+      await pendingAcquire;
+      droppedCollector.expectDaemonProfile();
+
+      const pendingEnd = client.endCommand(true);
+      const endFrame = await wire.next();
+      if (endFrame.done || endFrame.value.kind !== 'end-command') {
+        throw new Error('Expected end-command frame.');
+      }
+      peer.destroy();
+      await expect(pendingEnd).rejects.toThrow(DaemonComputeDisconnectedError);
+    });
+    expect(droppedCollector.snapshot().daemonProfileStatus).toBe('missing');
   } finally {
     close();
   }

@@ -4,6 +4,7 @@ import {
   resolvePhysicalPath,
 } from '#utils/physical-file-identity';
 import { isPlainRecord } from '#utils/values';
+import { currentDaemonGovernanceCollector } from '../../application/analysis/daemon-governance-profile';
 import {
   currentIncrementalTrace,
   type IncrementalTrace,
@@ -453,6 +454,7 @@ export class ProjectBatch {
     this.#actions.clear();
     this.#plannedActions.clear();
     const trace = currentIncrementalTrace();
+    const collector = currentDaemonGovernanceCollector();
     const previous = this.#previous;
     const directories =
       this.#changes.directories?.map((file) => `${this.#key(file)}/`) ?? [];
@@ -504,6 +506,7 @@ export class ProjectBatch {
         if (!this.#definitions.has(config)) {
           this.#actions.set(config, 'removed');
           this.#plannedActions.set(config, 'removed');
+          collector?.recordProjectBatchPlan(config, 'removed', ['removed']);
           trace?.emit({
             kind: 'project-plan',
             discovery: this.#counts.discoveries,
@@ -543,23 +546,28 @@ export class ProjectBatch {
     for (const [config, definition] of this.#definitions) {
       const prior = previous?.projects.get(config);
       const evidence = inputs && new PlanEvidence(inputs);
+      const planReasons =
+        collector && !evidence ? new Set<ProjectPlanReason>() : undefined;
+      const addReason = (reason: ProjectPlanReason, file?: string) => {
+        evidence?.add(reason, file);
+        planReasons?.add(reason);
+      };
       let shouldInvalidate =
         !prior ||
         this.#changes.overflow ||
         prior.environment !== definition.environment;
-      if (evidence && shouldInvalidate) {
-        if (!prior) evidence.add(previous ? 'added' : 'initial');
-        if (this.#changes.overflow) evidence.add('overflow');
+      if (shouldInvalidate && (evidence || planReasons)) {
+        if (!prior) addReason(previous ? 'added' : 'initial');
+        if (this.#changes.overflow) addReason('overflow');
         if (prior && prior.environment !== definition.environment) {
-          evidence.add('environment');
+          addReason('environment');
           const project =
             discovery.frozenProjectsByConfigPath.get(config)!.project;
           const source = this.#key(config);
-          if (changed.has(source)) evidence.add('config', source);
+          if (changed.has(source)) addReason('config', source);
           for (const { filePath } of project.configClosure) {
             const key = this.#key(filePath);
-            if (key !== source && changed.has(key))
-              evidence.add('extends', key);
+            if (key !== source && changed.has(key)) addReason('extends', key);
           }
         }
       }
@@ -568,21 +576,21 @@ export class ProjectBatch {
       if (prior && !shouldInvalidate) {
         const roots = definition.roots;
         isDirty = roots.size !== prior.roots.size;
-        if (evidence)
+        if (evidence || planReasons)
           for (const file of prior.roots.keys())
-            if (!roots.has(file)) evidence.add('root-removed', file);
+            if (!roots.has(file)) addReason('root-removed', file);
         for (const [file, scope] of roots) {
           const priorScope = prior.roots.get(file);
           if (priorScope === undefined || changed.has(file)) {
             isDirty = true;
-            evidence?.add(
+            addReason(
               priorScope === undefined ? 'root-added' : 'root-changed',
               file,
             );
           }
           if (priorScope === undefined || priorScope === scope) continue;
           shouldInvalidate = true;
-          evidence?.add('root-scope', file);
+          addReason('root-scope', file);
         }
         for (const file of changed) {
           if (
@@ -592,14 +600,14 @@ export class ProjectBatch {
           )
             continue;
           shouldInvalidate = true;
-          evidence?.add('prior-read', file);
+          addReason('prior-read', file);
         }
         if (
           !prior.complete &&
           (isDirty || changed.size > 0 || probes.size > 0)
         ) {
           shouldInvalidate = true;
-          evidence?.add('incomplete');
+          addReason('incomplete');
         }
         if (directories.length > 0) {
           const matched = isInsideDirectory(this.#key(config))
@@ -608,11 +616,13 @@ export class ProjectBatch {
               prior.reads.values().find(isInsideDirectory));
           if (matched !== undefined) {
             shouldInvalidate = true;
-            evidence?.add('directory', matched);
+            addReason('directory', matched);
           }
         }
-        if (!shouldInvalidate)
+        if (!shouldInvalidate) {
           hasLookup = this.#hasLookupChange(prior.paths, probes, evidence);
+          if (hasLookup) planReasons?.add('lookup');
+        }
       }
       // A lookup hit schedules the consumer. For complete Native projects the
       // same root diff, input versions, target owners and query receipts as a
@@ -625,6 +635,11 @@ export class ProjectBatch {
             : 'reused';
       this.#actions.set(config, action);
       this.#plannedActions.set(config, action);
+      if (collector) {
+        collector.recordProjectBatchPlan(config, action, [
+          ...(evidence?.reasons ?? planReasons ?? []),
+        ]);
+      }
       if (trace && evidence)
         trace.emit({
           kind: 'project-plan',
@@ -718,6 +733,7 @@ export class ProjectBatch {
       });
     }
     const trace = currentIncrementalTrace();
+    currentDaemonGovernanceCollector()?.recordProjectBatchFinish(this.#actions);
     if (trace)
       for (const [config, action] of this.#actions) {
         const next = projects.get(config);

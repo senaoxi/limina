@@ -2,6 +2,7 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import { spawn } from 'node:child_process';
 import { createConnection } from 'node:net';
 import path from 'pathe';
+import { currentClientGovernanceCollector } from '../application/analysis/daemon-governance-profile';
 import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { currentProfile } from '../application/analysis/observability';
 import { daemonDisabledReason } from '../cli/daemon-policy';
@@ -11,6 +12,7 @@ import type {
   GovernanceCommand,
   PreinitializedCliFlow,
 } from '../cli/invocation';
+import { planCapabilitySubscriptions } from '../core/facts/subscription';
 import { publishVerdict } from '../governance/verdict-store';
 import { planPipelineSubscriptions } from '../pipeline/steps';
 import {
@@ -105,6 +107,7 @@ async function connect(
   operation: Control,
   deadline: number,
   canShareCwd = false,
+  hasGovernanceProfile = false,
 ) {
   let owner = readOwner(location);
   let isSpawned = false;
@@ -146,6 +149,8 @@ async function connect(
           ? callerIdentity(location.root)
           : undefined,
       canShareCwd,
+      ...(operation === 'compute' &&
+        hasGovernanceProfile && { governanceProfile: true }),
       kind: 'hello',
       operation,
       protocol,
@@ -187,7 +192,11 @@ async function connect(
   }
 }
 
-async function ready(location: Endpoint, canShareCwd = false) {
+async function ready(
+  location: Endpoint,
+  canShareCwd = false,
+  hasGovernanceProfile = false,
+) {
   const deadline = Date.now() + handshakeTimeoutMs;
   for (let index = 0; index < 2; index++) {
     const connection = await connect(
@@ -195,6 +204,7 @@ async function ready(location: Endpoint, canShareCwd = false) {
       'compute',
       deadline,
       canShareCwd,
+      hasGovernanceProfile,
     );
     if (!connection) break;
     if (connection.response.kind === 'ready') return connection;
@@ -298,7 +308,9 @@ export async function dispatch(options: {
 }): Promise<CommandResult> {
   const { command, config, preinitializedFlow, signal, structured } = options;
   const profile = currentProfile();
+  const governanceCollector = currentClientGovernanceCollector();
   const local = (failure: EndpointFailure) => {
+    governanceCollector?.recordDaemonFallback(failure.stage, failure.code);
     currentIncrementalTrace()?.emit({
       kind: 'daemon-fallback',
       stage: failure.stage,
@@ -334,7 +346,11 @@ export async function dispatch(options: {
       command.action === 'export' &&
       path.isAbsolute(command.flags.config ?? '') &&
       path.isAbsolute(config.configPath);
-    connection = await ready(endpoint(config.rootDir), canShareCwd);
+    connection = await ready(
+      endpoint(config.rootDir),
+      canShareCwd,
+      governanceCollector !== undefined,
+    );
   } catch (error) {
     return local(endpointFailure('connect', error));
   }
@@ -380,6 +396,7 @@ export async function dispatch(options: {
     const queuedAt = performance.now();
     try {
       await client.acquire();
+      governanceCollector?.expectDaemonProfile();
       const queueDurationMs = Math.max(0, performance.now() - queuedAt);
       telemetryCollector.recordQueue(queueDurationMs);
       profile?.metric(
@@ -402,6 +419,15 @@ export async function dispatch(options: {
           ? planPipelineSubscriptions(config, command.pipeline)
           : undefined;
       if (capabilities) session.subscriptionPlan = capabilities;
+      if (governanceCollector !== undefined) {
+        const effectivePlan =
+          capabilities ??
+          planCapabilitySubscriptions(commandCapabilitiesForPrepare(command));
+        governanceCollector.setSubscriptions(
+          effectivePlan.capabilities,
+          effectivePlan.products,
+        );
+      }
       const requiresGraph =
         capabilities?.requiresSemanticFacts ??
         (command.name !== 'proof' &&
@@ -479,6 +505,7 @@ export async function dispatch(options: {
       aborted: { reason: cause.reason, files: cause.files },
     };
   } finally {
+    governanceCollector?.recordRunTelemetry(telemetryCollector.snapshot());
     try {
       if (isAdmitted && !client.isClosed)
         await client.endCommand(
