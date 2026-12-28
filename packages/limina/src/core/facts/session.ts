@@ -1,3 +1,4 @@
+import { currentIncrementalTrace } from '../../application/analysis/incremental-trace';
 import {
   compressedEvidencePage,
   type CompressedEvidencePage,
@@ -164,7 +165,27 @@ export class CoreFactSession {
     if (cached !== undefined) {
       this.#runtimeCollectionReuses += 1;
       if (unit) this.#governedRuntime.set(unit, cached);
-      return readRuntime(cached);
+      const trace = currentIncrementalTrace();
+      if (!trace) return readRuntime(cached);
+      const started = trace.now();
+      let result: ProjectDependencyCollection | undefined;
+      try {
+        result = readRuntime(cached);
+        return result;
+      } finally {
+        trace.emit({
+          kind: 'runtime-collection',
+          config: trace.path(request.context.configPath),
+          hit: true,
+          fileSlots: 0,
+          preparationHits: 0,
+          preparationMisses: 0,
+          directEvidence: 0,
+          dependencies: result?.dependencies.length ?? 0,
+          outcome: result?.failures.length === 0 ? 'completed' : 'failed',
+          durationUs: trace.elapsed(started),
+        });
+      }
     }
     return withProjectEvidence(this.#projectDependencies, () => {
       const isPaged =

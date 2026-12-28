@@ -72,7 +72,11 @@ Flow 的 `default check` 和命名流水线行计量从执行已准备的计划�
 
 沿[调度器](../../../packages/limina/src/daemon/prewarm.ts)从变更日志版本追到每次尝试和上次提交结果的批次。失败或被抢占的尝试不推进消费版本。[变更日志](../../../packages/limina/src/daemon/change-journal.ts)用 `viaExtends` 标出父配置触发的依赖配置更新。日志完整时，下一批必须包括所有待处理路径，目录变更也不能遗漏。批次内对照[项目计划](../../../packages/limina/src/core/analysis-cache/project-batch.ts)、快照对象身份、实际采集、Program 创建和[编译器回调](../../../packages/limina/src/core/typescript-semantic/native-program-host.ts)。回调可直接复用收据，省去新的解析器调用。计算图差异需要可比较的图。Source 可以只提交检查点，无须发布新图。探测退回完整分析时，单列放弃的探测所创建的 Program，与最终提交的计数分别核对。
 
-[治理决策](../../../packages/limina/src/daemon/compute-service.ts)记录规则、目标、输入提交版本、策略比较、交付方式和待发布结果。按请求 ID 关联[客户端](../../../packages/limina/src/preflight/daemon-bridge.ts)。跳过规则要能追溯到已发布的成功结果，执行规则仍可复用本地记录。`governance-validation` 记录读取投影或校验收据时在哪一步作出判断，遇到过期戳时附上第一个失败路径。读取通过本身不能授权写入。目标离开投影后，`governance-retirement` 记录相应 Memo 的移除。命令通过结束检查后还要核对实际发布，包括 Knip 的包级结果。客户端重放 Daemon 遥测时不能重复记录服务端的工作。RPC、查表和回调的计时范围不同，可能重叠。耗时供分析使用，工作量变化用[行为契约](../../../packages/limina/integration/incremental/expectations.ts)核对。
+[治理决策](../../../packages/limina/src/daemon/compute-service.ts)记录规则、目标、输入提交版本、策略比较、交付方式和待发布结果。按请求 ID 关联[客户端](../../../packages/limina/src/preflight/daemon-bridge.ts)。跳过规则要能追溯到已发布的成功结果，执行规则仍可复用本地记录。`governance-validation` 记录读取投影或校验收据时在哪一步作出判断，遇到过期戳时附上第一个失败路径。读取通过本身不能授权写入。目标离开投影后，`governance-retirement` 记录相应 Memo 的移除。命令通过结束检查后还要核对实际发布，包括 Knip 的包级结果。客户端重放 Daemon 遥测时不能重复记录服务端的工作。RPC、查表和回调的计时范围不同，可能重叠。用[行为契约](../../../packages/limina/integration/incremental/expectations.ts)核对决策，另按[增量成本比较](./development-workflow.md#比较增量成本)判定工作量和耗时变化。
+
+[工作事件](../../../packages/limina/src/profiling/incremental-work.ts)也统计复用项目中的实际操作。`runtime-collection` 区分依赖缓存命中和重新遍历，文件循环中断时只计已经进入的部分。`epoch-validation` 携带事件流内的输入集合 ID、回放 ID 和修订号。整轮复用可跳过遍历，逐项命中仍会访问条目。`checkpoint-validation` 记录执行检查点校验到首个失败为止实际访问的状态戳数。`workspace-discovery` 测量通配符展开和成员选择。`managed-writes` 分别记录请求处理的输出数和已完成的登记数。两者都不能证明发布成功。事件流先递增 `workCounts`，再检查行数限制，丢行时仍可发现工作量缺口。
+
+[资源采样](../../../packages/limina/src/profiling/incremental-resources.ts)分开统计 CLI 和 Daemon 进程。后台尝试跨过命令准入时，仍将整段计入后台。上次取回事件后到下一次准入之间的其余时间归入 `ambient`，包括等待下次命令的时间。CPU 涵盖本进程全部线程，不包含子工具。结束时的内存读数与[常驻缓存计数](../../../packages/limina/src/utils/resident-analysis.ts)口径不同，两者都不是峰值。缺少资源读数或工作明细不完整时，无法作出性能判定。治理请求在 Memo 前取消时，必须有匹配的取消记录、失败的交付、未执行的回调和中止且未发布的命令。这可以解释失败报告，但不能让脚本回放通过。
 
 [Knip](../../../packages/limina/src/daemon/knip-governance-state.ts) 独立于 Memo 决策选包。项目变化、日志记录和文件状态比对都可能让同一个包失效。先保留每次失效的输入，再按包统计执行次数。`missing` 表示探测未找到文件或路径不可读，`untracked` 表示状态表中没有这一项。仅凭两者之间的切换无法判断文件是否删除。包有诊断时，仍可刷新缓存，但可能没有可复用的成功结果。
 

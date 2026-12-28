@@ -6,6 +6,7 @@ import {
 } from '../../src/__tests__/helpers/fixture-files';
 import { createFixturePathResolver } from '../../src/__tests__/helpers/path';
 import type { IncrementalEvent } from '../../src/application/analysis/incremental-trace';
+import { challengeRecording } from '../incremental/challenge';
 import {
   compareRecordings,
   comparisonRows,
@@ -59,6 +60,15 @@ it.each(smoke)(
     const sample = { ...suite, workload };
     const data = await replay(sample, { cold: true });
     assertReplayInputs(sample, data);
+    if (id.startsWith('main-')) {
+      const original = structuredClone(data);
+      expect(challengeRecording(data)).toEqual({
+        suite: id,
+        steps: length,
+        transported: length,
+      });
+      expect(data).toEqual(original);
+    }
     if (id === 'main-check') {
       challengeCheckerExits(data);
       // The final bytes are identical. A different intermediate save must
@@ -81,6 +91,34 @@ it.each(smoke)(
       case 'arrival-source':
       case 'arrival-proof': {
         challengeArrival(data);
+        break;
+      }
+      case 'malformed-source': {
+        const stream = new TraceHistory();
+        const failure = data.steps
+          .map((step) => stream.check(step))
+          .find(({ step }) => step.id === 'config-syntax')!;
+        const attempt = failure.daemon.filter(
+          (row) =>
+            row.event.kind === 'batch-start' || row.event.kind === 'batch-end',
+        );
+        expect(attempt).toHaveLength(2);
+        const background = structuredClone(attempt);
+        const start = background[0]!.event;
+        if (start.kind !== 'batch-start')
+          throw new Error('Missing failed preparation');
+        start.trigger = 'background';
+        // Exercise the fixture expectation in isolation. The full history also
+        // has to pass sequence and batch validation in the replay runner.
+        const extra = {
+          ...failure,
+          daemon: [...background, ...failure.daemon],
+        };
+        expect(() => expectBehavior(id, extra)).toThrow();
+        extra.step.capture!.prewarmMs = 300;
+        expect(() => expectBehavior(id, extra)).not.toThrow();
+        start.trigger = 'foreground';
+        expect(() => expectBehavior(id, extra)).toThrow();
         break;
       }
       case 'knip-source': {
@@ -809,6 +847,11 @@ it('checks which disk projections and query receipts survive an edit or a new ro
     { ...suite, workload },
     { cold: true, mode: 'disk' },
   );
+  expect(challengeRecording(record)).toEqual({
+    suite: suite.id,
+    steps: workload.steps.length,
+    transported: 0,
+  });
   const history = new TraceHistory();
   for (const step of record.steps)
     expectBehavior(suite.id, history.check(step));

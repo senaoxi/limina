@@ -247,6 +247,11 @@ function prepareProjectFile(
   });
   const base = { base: options, cacheKey, failureStart, observationStart };
   const cached = getCachedPreparation(base);
+  const work = options.request.runtimeWork;
+  if (work) {
+    if (cached === undefined) work.preparationMisses++;
+    else work.preparationHits++;
+  }
   if (cached !== undefined) return cached;
   return prepareUncachedProjectFile({
     base: options,

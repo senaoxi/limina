@@ -30,6 +30,8 @@ Hyperfine 仅用于基准测试，来自上游 Rust 项目（MIT OR Apache-2.0�
 
 ### 常驻增量治理
 
+用[增量成本比较](./development-workflow.md#比较增量成本)检查带追踪的历史中每次编辑的工作量、传输量和资源预算。用下文关闭追踪的常驻基准测量用户实际等待的时间。CLI 耗时下降时，后台 CPU 开销或保存到首个任务结果的等待时间仍可能增加。
+
 准备已安装相同依赖的两份独立工作区 A 和 B，初始都不含生成产物。构建 Limina 后执行 `pnpm run bench:daemon --standalone A --resident B --pairs 30 check`。[计时脚本](../../../packages/limina/bench/daemon.ts)排除首次配对，交替执行两组命令，报告完整 CLI 进程耗时的 P50 和 P95。两组须保持相同的 Checker 增量状态。编辑后立即发起请求与等待空闲计算完成后再请求，要分别计时。
 
 对照两版常驻服务时，执行 `pnpm run bench:daemon --baseline 'A/{pair}' --baseline-cli old/dist/bin/limina.js --resident 'B/{pair}' --pairs 10 --replay edits.json graph check`。配对从 0 开始，每对使用两个独立、已安装依赖、无生成产物且未启动服务的临时工作区。[回放脚本](../../../packages/limina/bench/daemon-replay.ts)会直接编辑文件，交替安排先运行的版本。JSON 数组中的步骤示例为 `[{"name":"leaf","wait":"settled","edits":[{"path":"src/index.ts","contents":"export const n = 2;"}]}]`。`null` 表示删除文件，`afterMs` 表示写入前的等待时间。`immediate` 在写入后立刻计时前台命令，`settled` 先等到观察到完成。输入不一致、发生本地回退或进程身份改变时，舍弃本轮。两边都能观察到的轮询时间上界与新版提供的保存至提交时间分列。堆和 RSS 最大值来自状态查询采样，可能漏掉瞬时峰值。每步的批次计数用于核对实际工作量，与计时分布分开报告。

@@ -176,6 +176,12 @@ export interface ProjectDependencyRequest {
   readonly residentOwner?: 'locked-project';
   vueGraphFacts?: VueGraphFactReader;
   purpose?: 'runtime-source';
+  runtimeWork?: {
+    fileSlots: number;
+    preparationHits: number;
+    preparationMisses: number;
+    directEvidence: number;
+  };
   runtimeFileNames?: readonly string[];
   runtimeSourceResolver?: RuntimeSourceResolver;
   compilationObligationScope?: 'generated-declaration-project-v1';

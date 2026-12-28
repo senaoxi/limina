@@ -129,6 +129,7 @@ export interface CheckedTrace {
   local: readonly IncrementalRow[];
   daemon: readonly IncrementalRow[];
   requests: RuleExecution[];
+  cancelled?: EventOf<'client-request'>[];
 }
 
 function byRequest(rows: readonly IncrementalRow[]) {
@@ -706,7 +707,16 @@ export class TraceHistory {
       throw new Error(
         `unexpected local fallback at ${fallback.stage} (${fallback.code})`,
       );
+    if (step.capture?.retirement)
+      throw new Error(
+        `Daemon retired (${step.capture.retirement}), background evidence may be incomplete`,
+      );
     const checked = this.checkProfile(step.profile);
+    assert.equal(
+      events(checked.daemon, 'command-aborted').length,
+      0,
+      'aborted command cannot certify a scripted step',
+    );
     const config = only(checked.local, 'limina-config');
     assert.equal(
       config.outcome,
@@ -739,6 +749,7 @@ export class TraceHistory {
     invocation,
     incremental,
     ipc,
+    cancelledGovernance = [],
   }: StepRecord['profile']): CheckedTrace {
     const { local, daemon } = incremental;
     assert.equal(local.id, invocation.id, 'profile and trace IDs differ');
@@ -750,6 +761,11 @@ export class TraceHistory {
     const config = only(local.events, 'limina-config');
     if (incremental.daemonStatus === 'not-requested') {
       assert.equal(daemon, undefined, 'unexpected Daemon evidence');
+      assert.equal(
+        cancelledGovernance.length,
+        0,
+        'cancellation without a Daemon',
+      );
       assert.equal(
         events(local.events, 'client-summary').length,
         0,
@@ -825,6 +841,45 @@ export class TraceHistory {
     this.#verifyRows(daemon.events, bound.reset);
     const clients = byRequest(local.events);
     const servers = byRequest(daemon.events);
+    const cancelled: EventOf<'client-request'>[] = [];
+    if (cancelledGovernance.length > 0) {
+      assert.ok(ipc && summaries[0], 'missing cancellation transport evidence');
+      assert.equal(
+        invocation.result,
+        'failed',
+        'cancellation without a failed command',
+      );
+      assert.equal(end.publishRequested, false, 'cancelled command published');
+      only(daemon.events, 'command-aborted');
+      assert.equal(
+        ipc.filter((group) => group['request-governance-task.cancelled'] === 1)
+          .length,
+        cancelledGovernance.length,
+        'wrong cancellation count',
+      );
+      for (const id of cancelledGovernance) {
+        const rows = clients.get(id);
+        assert.ok(rows, 'unknown cancelled request');
+        // A Memo recorded before interruption must still pass normal checks.
+        if (servers.has(id)) continue;
+        assert.deepEqual(
+          rows.map(({ event }) => event.kind),
+          ['client-request', 'client-delivery', 'client-callback'],
+          'interrupted request has unexpected work',
+        );
+        const callback = only(rows, 'client-callback');
+        assert.equal(only(rows, 'client-delivery').delivery, 'failed');
+        assert.ok(
+          callback.outcome === 'omitted' &&
+            callback.durationUs === undefined &&
+            callback.hitFiles === undefined &&
+            callback.dirtyFiles === undefined,
+          'cancelled request executed a callback',
+        );
+        cancelled.push(only(rows, 'client-request'));
+        clients.delete(id);
+      }
+    }
     assert.deepEqual(
       new Set(clients.keys()),
       new Set(servers.keys()),
@@ -838,7 +893,7 @@ export class TraceHistory {
         this.#sourceOwners,
       ),
     );
-    return { local: local.events, daemon: daemon.events, requests };
+    return { local: local.events, daemon: daemon.events, requests, cancelled };
   }
 }
 

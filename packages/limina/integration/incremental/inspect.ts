@@ -3,6 +3,7 @@ import { readdir, readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import type { z } from 'zod';
 import { summarizeTrace } from './compare';
+import { profileMetrics } from './performance-metrics';
 import {
   type measurement,
   projectProfile,
@@ -102,7 +103,23 @@ export function inspectProfiles(profiles: readonly Profile[]) {
           return { ...observation, error: `Incomplete history since ${gap}` };
         try {
           const trace = history.checkProfile(profile);
-          return { ...observation, work: summarizeTrace(trace) };
+          const work = summarizeTrace(trace);
+          // Old profiles can still prove a behavior contract. Keep missing
+          // performance evidence visible without losing a valid stream.
+          try {
+            return {
+              ...observation,
+              work,
+              performance: profileMetrics(profile),
+            };
+          } catch (error) {
+            return {
+              ...observation,
+              work,
+              performanceError:
+                error instanceof Error ? error.message : String(error),
+            };
+          }
         } catch (error) {
           gap = invocation.id;
           return {

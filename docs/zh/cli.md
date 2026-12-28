@@ -293,6 +293,10 @@ pnpm exec limina source check --trace-incremental --profile-output ../profiles
 
 例如，修改包预设会让一个内容未变的文件退出项目。`project-probes.ownership` 记录变更前后的归属。查找时先取 `batch-start.files`（`contentOnly` 时从空列表开始），再按顺序追加归属变化的文件，跳过重复项。编译器将多个输入视为同一路径时，`project-probes.inputIndices` 记录各输入首次出现的下标，从零开始。同一轮项目发现中，`project-plan.lookup.checked` 记录查到首次命中或查完整个列表所用的次数。命中时，`project-plan.evidence` 保留输入首次出现时的路径拼写。
 
+想知道复用项目后还做了哪些工作，可以按 `config` 查找 `runtime-collection`。命中时直接返回已有依赖。重新收集时会记录实际进入的文件槽数、准备阶段的命中与未命中次数，以及检查了多少条直接证据。查看 `epoch-validation` 和 `checkpoint-validation` 时，对照 `visited` 与条目或状态戳总数。整轮复用时不遍历条目，失败时可能在首个过期输入处停止。各事件流的 `workCounts` 也会统计工作区发现和受管输出登记的次数。
+
+`usage.command` 记录当前进程在追踪区间内的耗时、用户态和内核态 CPU 时间，单位为微秒。Daemon 单列后台批次和命令之间其余时间（`ambient`）。CPU 统计包含本进程的线程，不含子工具进程。`usage.end` 以字节记录区间结束时的内存，无法据此判断峰值。`residentCacheBytes` 采用 Daemon 内部缓存的记账口径，不能和 RSS 相加。旧报告或采样失败时可能缺少这些字段。
+
 客户端和 Daemon 使用各自的时钟。`lookupUs` 包含在 Daemon 的 `durationUs` 中，客户端的 `rpcUs` 包含等待响应的时间。跳过回调时没有回调耗时。这些区间可能重叠，追踪本身也会增加工作量和 IPC 字节数。
 
 连续检查时保持追踪开启，才能记录空闲期间的预热。Daemon 重启或中途执行未开启追踪的检查后，新的事件流会重新开始。关闭 Daemon 时，请查看本地事件和缓存决策。缺少生产批次、`daemonStatus: "missing"` 或 `omitted` 大于零，都表示证据有缺口。如果结果产生于开启追踪之前，请在没有其他任务使用该 Daemon 时执行 `limina daemon stop`，从首次检查开始连续采集，另选一个空目录存放报告。事件被截断时，先缩小复现范围。如有 `workspace-members` 事件，可对照 `selected`、`present`、`active` 和 `configs`，判断哪些包和项目进入了本次检查。

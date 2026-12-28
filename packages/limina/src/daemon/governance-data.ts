@@ -10,6 +10,7 @@ import {
 import { createHash } from 'node:crypto';
 import { type BigIntStats, lstatSync, readdirSync, statSync } from 'node:fs';
 import path from 'pathe';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import type { SourceImportMove } from '../core/analysis-cache/source-impact';
@@ -281,7 +282,39 @@ export function areStampsCurrent(
   hasSameContent?: (file: string) => boolean,
   onStale?: (file: string) => void,
 ): boolean {
-  for (const [file, expected] of stamps) {
+  return areEntriesCurrent(stamps, stamps, verified, hasSameContent, onStale);
+}
+
+export function areExecutionStampsCurrent(
+  stamps: Map<string, string>,
+): boolean {
+  const trace = currentIncrementalTrace();
+  if (!trace) return areStampsCurrent(stamps);
+  const started = trace.now();
+  let visited = 0;
+  const entries = stamps.entries().map((entry) => {
+    visited++;
+    return entry;
+  });
+  const isCurrent = areEntriesCurrent(stamps, entries);
+  trace.emit({
+    kind: 'checkpoint-validation',
+    stamps: stamps.size,
+    visited,
+    hit: isCurrent,
+    durationUs: trace.elapsed(started),
+  });
+  return isCurrent;
+}
+
+function areEntriesCurrent(
+  stamps: Map<string, string>,
+  entries: Iterable<[string, string]>,
+  verified?: ReadonlyMap<string, string>,
+  hasSameContent?: (file: string) => boolean,
+  onStale?: (file: string) => void,
+): boolean {
+  for (const [file, expected] of entries) {
     if (verified?.get(file) === expected) continue;
     if (expected.startsWith('d:')) {
       if (!isDirectoryStampCurrent(file, expected, stamps)) {

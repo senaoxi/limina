@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { currentIncrementalTrace } from '../../application/analysis/incremental-trace';
 import { EpochInputs } from '../../core/analysis-cache/epoch-inputs';
 import {
   type ExecutionInputScope,
@@ -261,16 +262,33 @@ export class ExecutionInputCoordinator {
     }
   }
   #recordWrites(outputs: ReadonlySet<string>): void {
-    const roots = protectedInputPaths(this.#original);
-    const receipts = EpochInputs.managedOutputs(outputs.difference(roots));
-    for (const [file, observation] of receipts) {
-      this.#writes.add(file);
-      this.#outputObservations.set(file, observation);
-      this.#preflight.recordManagedOutput(this.#snapshot, file, observation);
+    const trace = currentIncrementalTrace();
+    const started = trace?.now();
+    let registered = 0;
+    let outcome: 'completed' | 'failed' = 'failed';
+    try {
+      const roots = protectedInputPaths(this.#original);
+      const receipts = EpochInputs.managedOutputs(outputs.difference(roots));
+      for (const [file, observation] of receipts) {
+        this.#writes.add(file);
+        this.#outputObservations.set(file, observation);
+        this.#preflight.recordManagedOutput(this.#snapshot, file, observation);
+        if (trace) registered++;
+      }
+      if (outputs.size > 0) {
+        this.#writeBatch += 1;
+        this.#validation.invalidate();
+      }
+      outcome = 'completed';
+    } finally {
+      trace?.emit({
+        kind: 'managed-writes',
+        outputs: outputs.size,
+        registered,
+        outcome,
+        durationUs: trace.elapsed(started),
+      });
     }
-    if (outputs.size === 0) return;
-    this.#writeBatch += 1;
-    this.#validation.invalidate();
   }
   #completeWrites(outputs: ReadonlySet<string>, hasWritten: boolean): void {
     if (hasWritten) this.#recordWrites(outputs);

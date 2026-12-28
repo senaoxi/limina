@@ -24,6 +24,8 @@ import {
 import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import { workflowMode } from '#utils/workflow-mode';
 import ts from 'typescript';
+import { currentIncrementalTrace } from '../../application/analysis/incremental-trace';
+import type { WorkTraceEvent } from '../../profiling/incremental-work';
 import { currentBatchObservation } from './batch-observation';
 import { AnalysisInputDriftError, type DiscoveryRecord } from './contracts';
 import { pathBindingHash, PathBindingReplay } from './directory-fingerprint';
@@ -1060,6 +1062,22 @@ interface ReceiptSequence {
   values(): Iterable<Observation>;
 }
 
+// Count checks where the replay actually answers them. In particular, a
+// failed read can leave a suffix unvisited, even for compacted receipts.
+function observeValidation(replay: EpochInputReplay) {
+  const counts = {
+    visited: 0,
+    hits: 0,
+    isVerifiedStable(prior: Observation): boolean {
+      counts.visited++;
+      const isStable = replay.isVerifiedStable(prior);
+      if (isStable) counts.hits++;
+      return isStable;
+    },
+  };
+  return counts;
+}
+
 // Count distinct file observations so failed resolution candidates do not
 // trigger large directory scans. Replay still checks each entry and binding.
 function* observedFiles(reads: Iterable<Observation>): Iterable<string> {
@@ -1483,9 +1501,23 @@ export class EpochInputs {
     outputs?: ReadonlySet<string>,
     replay: EpochInputReplay = new EpochInputReplay(),
   ): Promise<void> {
+    const trace = currentIncrementalTrace();
+    const started = trace?.now();
     const revision = this.#revision;
-    if (replay.isStableEpoch(this, revision)) return;
-    await replay.runBindings(async () => {
+    const isReused = replay.isStableEpoch(this, revision);
+    if (isReused && !trace) return;
+    const entries = trace
+      ? this.#reads instanceof Map
+        ? this.#reads.size
+        : this.#reads.length
+      : 0;
+    const counts = trace && observeValidation(replay);
+    const checks = counts ?? replay;
+    let outcome: Extract<
+      WorkTraceEvent,
+      { kind: 'epoch-validation' }
+    >['outcome'] = isReused ? 'reused' : 'failed';
+    const validate = async () => {
       preparePhysicalPathBatch(observedFiles(this.#reads.values()));
       let hasManagedException = false;
       let pending:
@@ -1499,7 +1531,7 @@ export class EpochInputs {
           )[]
         | undefined;
       for (const prior of this.#reads.values()) {
-        if (replay.isVerifiedStable(prior)) {
+        if (checks.isVerifiedStable(prior)) {
           replay.readProfile?.record(prior);
           continue;
         }
@@ -1545,7 +1577,24 @@ export class EpochInputs {
       if (!hasManagedException && this.#revision === revision) {
         replay.markStableEpoch(this, revision);
       }
-    });
+      outcome = hasManagedException ? 'managed' : 'stable';
+    };
+    try {
+      if (!isReused) await replay.runBindings(validate);
+    } finally {
+      if (trace && counts)
+        trace.emit({
+          kind: 'epoch-validation',
+          epoch: trace.workId(this),
+          replay: trace.workId(replay),
+          revision,
+          entries,
+          visited: counts.visited,
+          hits: counts.hits,
+          outcome,
+          durationUs: trace.elapsed(started),
+        });
+    }
   }
   stagedFiles(): string[] {
     const files = new Set<string>();

@@ -40,7 +40,7 @@ const sourceInventory = [
 const uncovered = 'LIMINA_PROOF_UNCOVERED_SOURCE_FILE';
 const unresolved = 'LIMINA_GRAPH_WORKSPACE_IMPORT_UNRESOLVED';
 
-function coldAgreement({
+export function coldAgreement({
   checkerExits: _checkerExits,
   ...diagnostics
 }: Verdict) {
@@ -903,11 +903,12 @@ export function expectBehavior(suite: string, checked: CheckedStep): void {
         // The command still owns exactly one failed foreground preparation.
         const starts = events(daemon, 'batch-start');
         const attempts = events(daemon, 'batch-end');
-        const foreground = suite.startsWith('arrival-')
-          ? attempts.filter(
-              (_, index) => starts[index]?.trigger === 'foreground',
-            )
-          : attempts;
+        const foreground =
+          suite.startsWith('arrival-') || step.capture?.prewarmMs !== undefined
+            ? attempts.filter(
+                (_, index) => starts[index]?.trigger === 'foreground',
+              )
+            : attempts;
         assert.deepEqual(
           foreground.map((event) => event.status),
           ['failed'],

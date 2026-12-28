@@ -3,6 +3,7 @@ import { readAnalysisInput } from '#utils/analysis-input';
 import { hasManifestEntry } from '#utils/governance-manifest';
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
+import { currentIncrementalTrace } from '../../application/analysis/incremental-trace';
 import { currentProfile } from '../../application/analysis/observability';
 import { observeAsyncWork } from '../analysis-profile';
 import { expandPackageGlobs } from './expand-package-globs';
@@ -33,25 +34,42 @@ function createWorkspacePackage(
 export async function workspacePackageDirectories(
   config: ResolvedLiminaInputs,
 ): Promise<Set<string>> {
+  const trace = currentIncrementalTrace();
+  const started = trace?.now();
   const workspace = config.governanceRoot;
   const members = new Set([workspace.rootDir]);
-  if (workspace.kind === 'single-package') return members;
-  const policy =
-    await workspacePackageManagerAdapters[
-      workspace.packageManager
-    ].readSelectionPolicy(workspace);
-  const directories = await expandPackageGlobs({
-    ...policy,
-    rootDir: workspace.rootDir,
-  });
-  for (const directory of directories) {
-    if (
-      directory !== workspace.rootDir &&
-      hasManifestEntry(path.join(directory, 'package.json'))
-    )
-      members.add(directory);
+  let candidates = 0;
+  let outcome: 'completed' | 'failed' = 'failed';
+  try {
+    if (workspace.kind !== 'single-package') {
+      const policy =
+        await workspacePackageManagerAdapters[
+          workspace.packageManager
+        ].readSelectionPolicy(workspace);
+      const directories = await expandPackageGlobs({
+        ...policy,
+        rootDir: workspace.rootDir,
+      });
+      candidates = directories.length;
+      for (const directory of directories) {
+        if (
+          directory !== workspace.rootDir &&
+          hasManifestEntry(path.join(directory, 'package.json'))
+        )
+          members.add(directory);
+      }
+    }
+    outcome = 'completed';
+    return members;
+  } finally {
+    trace?.emit({
+      kind: 'workspace-discovery',
+      candidates,
+      members: members.size,
+      outcome,
+      durationUs: trace.elapsed(started),
+    });
   }
-  return members;
 }
 
 async function collectDeclaredWorkspacePackages(

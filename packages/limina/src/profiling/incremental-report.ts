@@ -11,6 +11,8 @@ import { factsTraceEvent } from './incremental-facts';
 import { traceCount, traceOrdinal, traceRequest } from './incremental-fields';
 import { lifecycleTraceEvent } from './incremental-lifecycle';
 import { memoTraceEvent } from './incremental-memo';
+import { incrementalResourceUsage } from './incremental-resources';
+import { workTraceCounts, workTraceEvent } from './incremental-work';
 
 const event: z.ZodType<IncrementalEvent> = z.union([
   lifecycleTraceEvent,
@@ -18,6 +20,7 @@ const event: z.ZodType<IncrementalEvent> = z.union([
   compilerTraceEvent,
   factsTraceEvent,
   memoTraceEvent,
+  workTraceEvent,
   clientTraceEvent,
 ]);
 const row = z.object({
@@ -29,7 +32,9 @@ const row = z.object({
 const stream: z.ZodType<IncrementalStream> = z.object({
   id: traceRequest,
   omitted: traceCount,
+  workCounts: workTraceCounts.optional(),
   events: z.array(row),
+  usage: incrementalResourceUsage.optional(),
 });
 export const incrementalReport: z.ZodType<IncrementalReport> = z.object({
   version: z.literal(1),

@@ -590,7 +590,9 @@ async function serve(socket: Socket) {
                 reply({
                   kind: 'command-ended',
                   id: message.id,
-                  ...(trace && { incremental: trace.drain() }),
+                  ...(trace && {
+                    incremental: trace.drain(session.cache.retainedBytes),
+                  }),
                 });
                 isEnded = true;
               }

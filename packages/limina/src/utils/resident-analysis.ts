@@ -393,6 +393,9 @@ export class ResidentAnalysis {
   get generation(): number {
     return this.#generation;
   }
+  get retainedBytes(): number {
+    return this.#bytes;
+  }
   drop(key: string): void {
     this.#remove(key);
   }

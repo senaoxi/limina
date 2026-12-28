@@ -165,6 +165,7 @@ import type {
 } from './fact-manifest';
 import {
   addObservedParentDirectories,
+  areExecutionStampsCurrent,
   areStampsCurrent,
   buildProofCoverageEntry,
   buildSourceDirectory,
@@ -2669,7 +2670,7 @@ export class DaemonComputeService {
           checkpoint.changeVersion,
           checkpoint.stamps,
         ) &&
-        areStampsCurrent(checkpoint.stamps),
+        areExecutionStampsCurrent(checkpoint.stamps),
       onReuse: () => {
         profile?.metric(
           'daemon.execution.validate.reused',

@@ -104,6 +104,44 @@ pnpm run test:incremental --mode disk --output ../disk
 
 [历史检查](../../../packages/limina/integration/incremental/trace-contract.ts)要求事件流完整，生产批次、输入和发布关系成立。[比较器](../../../packages/limina/integration/incremental/compare.ts)要求运行环境、场景和编辑历史一致。结构有差异时返回非零退出状态，包括诊断未变但工作重复的情况。即使差异来自有意改进，也需要审阅。耗时、已有文件写入时的通知差异和能独立核对的首次命中顺序仅供观察。对于之前未观察过的新文件，单次通知也可能只报告写入。只有本次唯一的前台批次已提交，且具备下列任一证据，才把这项差异单列在 `variations` 中。一是工作区重置使整个旧日志范围在重建基线前失效。二是增量批次消费了该输入，项目发现也独立记录了文件从无归属到有归属的变化。缺少这些证据时仍区分创建和单独的写入。这些波动不能证明性能改善，也不能作为增加解析器调用的理由。
 
+### 比较增量成本
+
+行为和[性能](../../../packages/limina/integration/incremental/performance-run.ts)分别判定。相同的 Memo 决策可能多做状态戳检查，或返回更多字节。此时 `compare` 可以接受两条历史，`performance` 仍会指出成本增长。审查优化时也要运行结构对比。
+
+先构建两个检出目录。使用同一台机器，从其中一个目录运行同一套回放器，输出到新目录。两份构建都需要提供[工作量和资源证据](./lifecycle.md#增量检查证据)。下面先用同一构建做初筛，再记录两种缓存路线上的全部场景。
+
+```sh
+pnpm run test:incremental pair . . --suite batch-graph --output ../screen
+pnpm run test:incremental performance ../screen
+pnpm run test:incremental pair ../before-build ../after-build --pairs 10 --output ../paired
+pnpm run test:incremental compare ../paired/daemon/1/before ../paired/daemon/1/after
+pnpm run test:incremental compare ../paired/disk/1/before ../paired/disk/1/after
+pnpm run test:incremental performance ../paired --full --confirm
+pnpm run test:incremental metrics ../paired/daemon/1/after --suite imports-source
+pnpm run test:incremental challenge ../paired/daemon/1/after
+pnpm run test:incremental challenge ../paired/disk/1/after
+```
+
+[配对采集](../../../packages/limina/integration/incremental/record-history.ts)每轮交换两份构建的先后顺序。每一对都在两个独立工作区分别运行一条完整历史。两侧可使用同一构建，检查本机负载下的误报。回放器对构建产物、包清单、锁文件和采集代码计算指纹，全部完成后才写入 `pairs.json`。判定时重新检查原始步骤、诊断一致性、事件流身份和调用是否重复。缺失样本、追踪不完整或帧统计不符会让比较失效。`--full` 还要求按顺序覆盖全部场景、两种缓存路线和独立冷算。
+
+在 `pair` 上指定 `--mode daemon --prewarm-ms 500` 可启用后台预热，防抖时间为 100 ms，每步最后一次编辑后请求等待 500 ms。传入 0 仍会开启预热，随后立即启动命令。与默认实验分开采集。核对实际的 `batch-start.trigger` 和 `batch-consumed.producer`，等待过一段时间无法证明预热命中。配置变更可能让进程在下一次回包前退出。保留这份不完整的记录，并用连续的前台历史检查该变更。后台失败和前台重试各有工作量。Proof 可能没有后台批次。
+
+[指标命令](../../../packages/limina/integration/incremental/performance-metrics.ts)从原始记录还原绝对值，未变的工作量也会列出。可按场景、步骤、命令、指标名和目标查看。项目候选范围与实际工作量需分开看。同一项目还可按文件、查询哈希和解析模式核对脏文件和模块查询。回调命中已有凭据时可以不调用 TypeScript。`command.wall` 从启动计到进程关闭。发生编辑的步骤还会从最后一次写入或移除开始，分别计到首次输出、首个任务结果（如有）和进程关闭，实际启动前等待只计一次。编辑步骤缺少保存时间时，即使对照双方都缺失，性能分析也会拒绝这组记录。启动信息可能早于有用结果。详细输出回放中，记录列出任务时必须采集首个结果的时间。没有任务的提前退出可以缺少这个时间点。排队时间、并行任务和子进程运行区间的并集需分开看。磁盘缓存大小按退出后普通文件的长度统计。读写量另查快照操作计数。IPC 主统计不含计时帧和最后一次取回追踪数据的通信。分别查看这些开销，以及请求和回包的大小。
+
+[预算](../../../packages/limina/integration/incremental/performance.ts)独立约束每项成本，也按具体目标核对。额外工作次数的容差为零。字节数默认容差为 1 KiB 和 5%，结束时的内存为 16 MiB 和 20%，耗时为 50 ms 和 20%（初筛时为 250 ms 和 50%）。必须同时超过两个限值。覆盖范围、复用次数和重叠时间用作解释。只有完整记录中未发生的操作才能按零次处理。用 `--budget FILE` 精确替换限值，例如 `{"version":1,"rules":[{"key":"command.wall","unit":"us","suite":"imports-source","step":"repair","mode":"daemon","absolute":75000,"relative":0.2}]}`。还可指定 `lane`、`target`、`file`、`query` 和 `resolutionMode`，取值见 `metrics` 的输出。字段未知、单位错误、规则未命中或相互重叠都会使比较失败。
+
+每对先求差值，再取中位数。差值中位数的绝对值超过预算且大于差值的两倍中位绝对偏差，并有至少 80% 的样本对同向超限，才判为持续变化。中位数超限却缺乏上述支持时标为不稳定。个别超限会保留为离群项。用 `summary.opposingChanges` 中从零起算的行号和变化序号，查看同一编辑在不同目标、资源、命令或路线上的反向变化，也可追踪同一指标和目标在不同步骤间的反向变化。这些线索不能证明因果，下降项也不能抵消退化。
+
+| 结果            | 退出码 | 含义                                                                                        |
+| --------------- | ------ | ------------------------------------------------------------------------------------------- |
+| `within-budget` | 0      | 至少十对交替执行且有冷算对照，所测范围内没有持续增长或不稳定的中位数。                      |
+| `screened`      | 0      | 初筛未见增长或不稳定的中位数。手工指定的记录目录对、轮数不足或使用 `--no-cold` 都只能初筛。 |
+| `inconclusive`  | 2      | 中位数不稳定、初筛发现增长，或指定了 `--confirm` 但证据不足。                               |
+| `regression`    | 1      | 满足配对条件，至少一项成本持续增长。                                                        |
+| `invalid`       | 1      | 输入、行为、证据或预算校验失败。先检查错误再重新测量。                                      |
+
+[故障注入](../../../packages/limina/integration/incremental/challenge.ts)逐步用原始记录与自身对照，再在副本里改变耗时、工作区发现次数，以及方向相反的内存或磁盘成本。存在 RPC 记录时还会分别检验通信量增长，以及总字节数不变时请求和回包之间的成本转移。合成结果只检验识别能力，不计入独立采样。涉及用户实际等待时间的结论需另做[关闭追踪的测量](./startup-performance.md#常驻增量治理)。
+
 ## 验证与交付
 
 工作区所有 Vitest 配置都将 `testTimeout` 和 `hookTimeout` 设为 `0`。Vitest 和 `node:test` 都不为用例、钩子或测试启动的命令设置运行时限，也不传入表示超时的数字参数。这些测试及其 CLI、编译器进程的总运行时间只受 [Actions 作业](../../../.github/workflows/ci.yml)限制。本地运行可能需要手动取消。Windows 上同一条继承 `outFile` 的检查曾在 [11.561 秒内通过](https://github.com/senaoxi/limina/actions/runs/49095442238/job/151023042977)，也曾[触及原先的 30 秒时限](https://github.com/senaoxi/limina/actions/runs/49106741318/job/151058499657)。单凭耗时无法判断安全检查是否失败。

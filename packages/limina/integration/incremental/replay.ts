@@ -1,10 +1,11 @@
 import { compareCodeUnits } from '#utils/collections';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { realpathSync } from 'node:fs';
-import { mkdir, readdir, readFile, rm, symlink } from 'node:fs/promises';
+import { realpathSync, statSync } from 'node:fs';
+import { mkdir, readdir, readFile, rm, stat, symlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import {
@@ -19,6 +20,7 @@ import {
 import { readStandaloneIssueInvocation } from '../../src/check-reporting/invocation-snapshot';
 import { readCheckIssueSnapshot } from '../../src/check-reporting/snapshot/check-io';
 import { endpoint } from '../../src/daemon/endpoint';
+import { lastExit } from '../../src/daemon/exit';
 import { runLimina, type RunLiminaResult } from '../helpers/run-limina';
 import {
   lanes,
@@ -57,7 +59,9 @@ function diagnosticReason(reason: string) {
   return text.replaceAll(/error TS18000:[^\r\n]+/gu, () => chains.shift()!);
 }
 
-const packageRoot = fileURLToPath(new URL('../../dist/', import.meta.url));
+const localDistribution = fileURLToPath(
+  new URL('../../dist/', import.meta.url),
+);
 const typescript = path.dirname(
   createRequire(import.meta.url).resolve('typescript/package.json'),
 );
@@ -66,13 +70,14 @@ async function prepare(
   root: string,
   files: Workload['initial'],
   links: Workload['links'],
+  distribution: string,
 ) {
   await writeFiles(root, files);
   const file = createFixturePathResolver(root);
   const targets = new Map(
     Object.entries(links).map(([link, target]) => [link, file(target)]),
   );
-  targets.set('node_modules/limina', packageRoot);
+  targets.set('node_modules/limina', distribution);
   targets.set('node_modules/typescript', typescript);
   for (const [link, target] of targets) {
     const destination = file(link);
@@ -81,14 +86,27 @@ async function prepare(
   }
 }
 
-function invoke(cwd: string, arguments_: string[], shouldUseDaemon: boolean) {
+function invoke(
+  distribution: string,
+  cwd: string,
+  arguments_: string[],
+  shouldUseDaemon: boolean,
+  onOutput?: (chunk: string) => void,
+  isPrewarmEnabled = false,
+) {
   return runLimina({
+    entry: {
+      executable: process.execPath,
+      args: [path.join(distribution, 'bin', 'limina.js')],
+    },
+    onOutput,
     cwd,
     args: arguments_,
     fixtureName: 'incremental',
     env: {
       LIMINA_DAEMON: String(shouldUseDaemon),
-      LIMINA_DAEMON_PREWARM: 'false',
+      LIMINA_DAEMON_PREWARM: String(isPrewarmEnabled),
+      LIMINA_DAEMON_PREWARM_DEBOUNCE_MS: '100',
       // Invalid and missing config steps must not race the independent idle
       // compatibility poll. daemon.spec.ts exercises process retirement.
       LIMINA_DAEMON_IDLE_CHECK_MS: '3600000',
@@ -221,7 +239,31 @@ function arguments_(lane: Lane, step: Scenario) {
   return [...flags, '--verbose'];
 }
 
+// The fixed replay workspaces use the default artifact namespace. Inspect
+// the cache after exit, outside the timed interval and before the cold run.
+// Do not count profile files, checker outputs or symlink targets as cache.
+async function cacheFootprint(root: string) {
+  const cache = path.join(root, '.limina', 'cache');
+  let cacheFiles = 0;
+  let cacheBytes = 0;
+  const directory = statSync(cache, { throwIfNoEntry: false });
+  if (directory) {
+    assert.ok(directory.isDirectory(), 'Expected a cache directory');
+    const files = await readdir(cache, {
+      recursive: true,
+      withFileTypes: true,
+    });
+    for (const file of files) {
+      if (!file.isFile()) continue;
+      cacheBytes += (await stat(path.join(file.parentPath, file.name))).size;
+      cacheFiles++;
+    }
+  }
+  return { cacheFiles, cacheBytes };
+}
+
 async function coldControl(
+  distribution: string,
   workload: Workload,
   files: Workload['initial'],
   lane: Lane,
@@ -231,11 +273,11 @@ async function coldControl(
     // Match the live workspace depth. Diagnostics for external files contain
     // relative paths, including each parent directory on the way out.
     const root = path.join(realpathSync.native(temporary), 'live');
-    await prepare(root, files, workload.links);
+    await prepare(root, files, workload.links, distribution);
     return result(
       root,
       lane,
-      await invoke(root, arguments_(lane, step), false),
+      await invoke(distribution, root, arguments_(lane, step), false),
     );
   });
 }
@@ -305,19 +347,28 @@ export async function replay(
   options: {
     cold: boolean;
     mode?: ReplayMode;
+    distribution?: string;
+    prewarmMs?: number;
     onStep?: (step: StepRecord) => void;
   },
 ): Promise<Recording> {
   const { workload } = suite;
+  const distribution = options.distribution ?? localDistribution;
   const mode = options.mode ?? 'daemon';
   const isUseDaemon = mode === 'daemon';
+  const { prewarmMs } = options;
+  assert.ok(
+    isUseDaemon || prewarmMs === undefined,
+    'Prewarm requires a Daemon',
+  );
   return withTemporaryDirectory('limina-incremental-', async (temporary) => {
     const directory = realpathSync.native(temporary);
     const root = path.join(directory, 'live');
     const file = createFixturePathResolver(root);
     const files = { ...workload.initial };
     const steps: StepRecord[] = [];
-    await prepare(root, files, workload.links);
+    let lastExitAt = 0;
+    await prepare(root, files, workload.links, distribution);
     try {
       for (const { step, command, edits, input } of replayPlan(suite)) {
         const { lane } = input;
@@ -330,14 +381,55 @@ export async function replay(
             files[name] = content;
           }
         }
+        // Only an edit has a save boundary. Let real background work race or
+        // finish during this optional gap. Never infer a hit from the delay.
+        const savedAt = edits.length > 0 ? performance.now() : undefined;
+        if (savedAt !== undefined && prewarmMs) await wait(prewarmMs);
         const output = path.join(directory, step.id);
+        let firstOutputUs: number | undefined;
+        let firstResultUs: number | undefined;
+        let tail = '';
         const started = performance.now();
+        const elapsed = () => Math.round((performance.now() - started) * 1000);
         const run = await invoke(
+          distribution,
           root,
           [...command, '--trace-incremental', '--profile-output', output],
           isUseDaemon,
+          (chunk) => {
+            if (firstResultUs !== undefined) return;
+            const text = tail + stripVTControlCharacters(chunk);
+            if (text.trim()) firstOutputUs ??= elapsed();
+            // A startup banner is feedback, but not a task result. Keep
+            // results optional for early exits and silent commands.
+            if (/^\s*\[(?:pass|fail|skip|error)\]/mu.test(text))
+              firstResultUs = elapsed();
+            tail = text.slice(text.lastIndexOf('\n') + 1).slice(0, 32);
+          },
+          prewarmMs !== undefined,
         );
-        const wallUs = Math.round((performance.now() - started) * 1000);
+        const wallUs = elapsed();
+        const exit =
+          isUseDaemon && prewarmMs !== undefined
+            ? lastExit(endpoint(root))
+            : undefined;
+        const retirement =
+          exit && exit.at > lastExitAt
+            ? exit.trigger
+              ? (`incompatible.${exit.trigger}` as const)
+              : exit.reason
+            : undefined;
+        if (exit) lastExitAt = exit.at;
+        const capture = {
+          prewarmMs,
+          firstOutputUs,
+          ...(savedAt !== undefined && {
+            saveToLaunchUs: Math.round((started - savedAt) * 1000),
+          }),
+          ...(retirement && { retirement }),
+          firstResultUs,
+          ...(await cacheFootprint(root)),
+        };
         const verdict = await result(root, lane, run);
         const names = await readdir(output);
         assert.equal(names.length, 1, `${suite.id}/${step.id}: ${run.stderr}`);
@@ -345,12 +437,13 @@ export async function replay(
         const profile = traceProfile.parse(JSON.parse(raw));
         assert.equal(names[0], `${profile.invocation.id}.json`);
         const cold = options.cold
-          ? await coldControl(workload, files, lane, step)
+          ? await coldControl(distribution, workload, files, lane, step)
           : undefined;
         const record: StepRecord = {
           ...input,
           mode,
           wallUs,
+          capture,
           verdict,
           cold,
           profile,
@@ -368,7 +461,14 @@ export async function replay(
             file('limina.config.mjs'),
             workload.initial['limina.config.mjs']!,
           );
-        const stop = await invoke(root, ['daemon', 'stop', '--json'], true);
+        const stop = await invoke(
+          distribution,
+          root,
+          ['daemon', 'stop', '--json'],
+          true,
+          undefined,
+          prewarmMs !== undefined,
+        );
         assert.equal(stop.code, 0, stop.stderr);
         await rm(`${endpoint(root).file}.exit`, { force: true });
       }

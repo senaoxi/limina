@@ -2,6 +2,7 @@ import { compareCodeUnits } from '#utils/collections';
 import assert from 'node:assert/strict';
 import { isDeepStrictEqual } from 'node:util';
 import type { IncrementalEvent } from '../../src/application/analysis/incremental-trace';
+import { isWorkTraceEvent } from '../../src/profiling/incremental-work';
 import type { Recording, StepRecord } from './record';
 import {
   type CheckedStep,
@@ -264,8 +265,16 @@ function facets(
     ['memo', requests.map(ruleKey)],
   ]);
   for (const [side, rows] of [
-    ['client', local],
-    ['daemon', comparisonRows(daemon, step.changes)],
+    // Work-only events still participate in the trace sequence, but only
+    // the performance gate judges their quantities, timing and targets.
+    ['client', local.filter(({ event }) => !isWorkTraceEvent(event))],
+    [
+      'daemon',
+      comparisonRows(
+        daemon.filter(({ event }) => !isWorkTraceEvent(event)),
+        step.changes,
+      ),
+    ],
   ] as const) {
     let batchFiles: string[] = [];
     let variableChecks = 0;
@@ -444,12 +453,22 @@ export function summarize({ step, ...trace }: CheckedStep) {
     checkerExits: step.verdict.checkerExits,
     coldCheckerExits: step.cold?.checkerExits,
     wallUs: step.wallUs,
+    capture: step.capture,
+    resources: {
+      local: step.profile.incremental.local.usage,
+      daemon: step.profile.incremental.daemon?.usage,
+    },
     commandUs: step.profile.invocation.commandInvocationUs,
     ...summarizeTrace(trace),
   };
 }
 
-export function summarizeTrace({ daemon, local, requests }: CheckedTrace) {
+export function summarizeTrace({
+  daemon,
+  local,
+  requests,
+  cancelled,
+}: CheckedTrace) {
   const all = [...daemon, ...local];
   const cells = events(daemon, 'project-result');
   const attempts = events(daemon, 'batch-end');
@@ -477,6 +496,14 @@ export function summarizeTrace({ daemon, local, requests }: CheckedTrace) {
     }),
   );
   return {
+    measuredWork: {
+      local: local.flatMap(({ event }) =>
+        isWorkTraceEvent(event) ? [event] : [],
+      ),
+      daemon: daemon.flatMap(({ event }) =>
+        isWorkTraceEvent(event) ? [event] : [],
+      ),
+    },
     transport: events(local, 'client-summary')[0],
     fallback: events(local, 'daemon-fallback')[0],
     journal: events(daemon, 'journal'),
@@ -485,6 +512,7 @@ export function summarizeTrace({ daemon, local, requests }: CheckedTrace) {
     attempts,
     publication: events(daemon, 'command-ended'),
     aborted: events(daemon, 'command-aborted'),
+    cancelled,
     members: events(daemon, 'workspace-members'),
     dependencies: events(all, 'config-dependencies'),
     consumption: events(daemon, 'batch-consumed'),

@@ -8,6 +8,11 @@ import type { CoreTraceEvent } from '../../profiling/incremental-core';
 import type { FactsTraceEvent } from '../../profiling/incremental-facts';
 import type { LifecycleTraceEvent } from '../../profiling/incremental-lifecycle';
 import type { MemoTraceEvent } from '../../profiling/incremental-memo';
+import type { IncrementalResourceUsage } from '../../profiling/incremental-resources';
+import type {
+  WorkTraceCounts,
+  WorkTraceEvent,
+} from '../../profiling/incremental-work';
 import { ProfileInventory } from './observability-inventory';
 
 export type IncrementalEvent =
@@ -16,6 +21,7 @@ export type IncrementalEvent =
   | CompilerTraceEvent
   | FactsTraceEvent
   | MemoTraceEvent
+  | WorkTraceEvent
   | ClientTraceEvent;
 
 export interface IncrementalRow {
@@ -30,7 +36,9 @@ export interface IncrementalRow {
 export interface IncrementalStream {
   id: string;
   omitted: number;
+  workCounts?: WorkTraceCounts;
   events: IncrementalRow[];
+  usage?: IncrementalResourceUsage;
 }
 
 export interface IncrementalReport {
@@ -64,13 +72,112 @@ const maxEvents = 32_768;
 const maxBytes = 8 * 1024 * 1024;
 const maxPaths = 256;
 
+const emptyWorkCounts: WorkTraceCounts = {
+  'runtime-collection': 0,
+  'epoch-validation': 0,
+  'checkpoint-validation': 0,
+  'workspace-discovery': 0,
+  'managed-writes': 0,
+};
+
+function processSample(): IncrementalResourceUsage['command'] | undefined {
+  try {
+    const { user, system } = process.cpuUsage();
+    return {
+      wallUs: Math.round(performance.now() * 1000),
+      userUs: user,
+      systemUs: system,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function emptyWindows() {
+  return {
+    command: { wallUs: 0, userUs: 0, systemUs: 0 },
+    background: { wallUs: 0, userUs: 0, systemUs: 0 },
+    ambient: { wallUs: 0, userUs: 0, systemUs: 0 },
+  };
+}
+
+// A single process clock includes all its threads and excludes child tools.
+// An idle batch can outlive admission. Keep its entire window in background
+// and resume charging the command when that attempt settles.
+class ProcessResources {
+  #previous = processSample();
+  #windows = emptyWindows();
+  #admitted = true;
+  #background = false;
+
+  #advance(): void {
+    const before = this.#previous;
+    if (!before) return;
+    const after = processSample();
+    this.#previous = after;
+    if (!after) return;
+    const window = this.#background
+      ? this.#windows.background
+      : this.#admitted
+        ? this.#windows.command
+        : this.#windows.ambient;
+    window.wallUs += after.wallUs - before.wallUs;
+    window.userUs += after.userUs - before.userUs;
+    window.systemUs += after.systemUs - before.systemUs;
+  }
+
+  observe(event: IncrementalEvent): void {
+    if (event.kind === 'command-admitted' && !this.#admitted) {
+      this.#advance();
+      this.#admitted = true;
+    } else if (event.kind === 'batch-start' && event.trigger === 'background') {
+      this.#advance();
+      this.#background = true;
+    } else if (event.kind === 'batch-end' && this.#background) {
+      this.#advance();
+      this.#background = false;
+    }
+  }
+
+  drain(residentCacheBytes?: number): IncrementalResourceUsage | undefined {
+    this.#advance();
+    const windows = this.#windows;
+    this.#windows = emptyWindows();
+    this.#admitted = residentCacheBytes === undefined;
+    if (!this.#previous) {
+      // A failed sample invalidates the interval. Start fresh at this drain.
+      this.#previous = processSample();
+      return undefined;
+    }
+    try {
+      const { rss, heapUsed, external } = process.memoryUsage();
+      return {
+        ...(residentCacheBytes === undefined
+          ? { command: windows.command }
+          : { ...windows, residentCacheBytes }),
+        end: {
+          rssBytes: rss,
+          heapUsedBytes: heapUsed,
+          externalBytes: external,
+        },
+      };
+    } catch {
+      return undefined;
+    }
+  }
+}
+
 export class IncrementalTrace {
   readonly #origin = performance.now();
+  readonly #resources = new ProcessResources();
   readonly #producers = new WeakMap<object, number>();
+  readonly #workIds = new WeakMap<object, number>();
+  #nextWorkId = 1;
   #inventory = new ProfileInventory();
   #canonicalRoot?: string;
   #events: IncrementalRow[] = [];
   #omitted = 0;
+  #workCounts = { ...emptyWorkCounts };
   #bytes = 0;
   #sequence = 0;
   #requested = false;
@@ -139,6 +246,16 @@ export class IncrementalTrace {
     return this.#producers.get(snapshot);
   }
 
+  // A Daemon trace can span several drains. A receipt or replay keeps its ID
+  // for that stream only, without extending the object's lifetime.
+  workId(value: object): number {
+    const existing = this.#workIds.get(value);
+    if (existing !== undefined) return existing;
+    const id = this.#nextWorkId++;
+    this.#workIds.set(value, id);
+    return id;
+  }
+
   key(value: string): string {
     return createHash('sha256').update(value).digest('hex').slice(0, 16);
   }
@@ -148,6 +265,10 @@ export class IncrementalTrace {
   }
 
   emit(event: IncrementalEvent): void {
+    this.#resources.observe(event);
+    // Count before admission so a truncated stream cannot report zero work.
+    if (Object.hasOwn(this.#workCounts, event.kind))
+      this.#workCounts[event.kind as keyof WorkTraceCounts]++;
     if (this.#full) {
       this.truncate();
       return;
@@ -168,15 +289,18 @@ export class IncrementalTrace {
     this.#events.push(row);
   }
 
-  drain(): IncrementalStream {
+  drain(residentCacheBytes?: number): IncrementalStream {
     const stream = {
       id: this.id,
       omitted: this.#omitted,
+      workCounts: this.#workCounts,
       events: this.#events,
+      usage: this.#resources.drain(residentCacheBytes),
     };
     this.#events = [];
     this.#bytes = 0;
     this.#omitted = 0;
+    this.#workCounts = { ...emptyWorkCounts };
     const { root } = this.#inventory;
     this.#inventory = new ProfileInventory();
     if (root) this.#inventory.setRoot(root);
