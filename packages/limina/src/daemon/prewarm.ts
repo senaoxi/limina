@@ -3,6 +3,10 @@ import {
   CallerEnvironmentRequired,
   missingCallerEnvironment,
 } from '#utils/request-signal';
+import {
+  currentIncrementalTrace,
+  runWithIncrementalTrace,
+} from '../application/analysis/incremental-trace';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import type { ProjectBatchSummary } from '../core/analysis-cache/project-batch';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
@@ -119,6 +123,7 @@ export class BatchScheduler {
   #failedThrough?: number;
   #preemptions = 0;
   #lastBatch?: BatchSummary;
+  #producer?: { stream: string; attempt: number };
   readonly #stats = {
     aborts: 0,
     attempts: 0,
@@ -196,7 +201,14 @@ export class BatchScheduler {
       done: completion.promise,
     };
     this.#active = active;
-    completion.resolve(this.#execute(binding, active));
+    const trace = this.#session.changes.trace;
+    completion.resolve(
+      runWithIncrementalTrace(
+        trace,
+        () => this.#execute(binding, active),
+        this.#stats.attempts + 1,
+      ),
+    );
     return active;
   }
 
@@ -212,7 +224,22 @@ export class BatchScheduler {
     const usage = process.cpuUsage();
     let summary: ProjectBatchSummary | undefined;
     let committedAt: number | undefined;
-    this.#stats.attempts++;
+    const attempt = ++this.#stats.attempts;
+    const trace = currentIncrementalTrace();
+    const began = trace?.now();
+    trace?.emit({
+      kind: 'batch-start',
+      from: this.#stats.consumedThrough,
+      version,
+      generation: this.#session.cache.generation,
+      files: trace.paths(changes.files),
+      directories: trace.paths(changes.directories ?? []),
+      overflow: changes.overflow,
+      contentOnly: changes.contentOnly,
+      baseline: this.#baseline,
+      capabilities: binding.capabilities,
+      trigger: this.#waiters > 0 ? 'foreground' : 'background',
+    });
     try {
       const mismatch = this.#options.checkRuntime?.();
       const caller = callerIdentity(this.#options.root);
@@ -260,6 +287,7 @@ export class BatchScheduler {
               this.#failedThrough = undefined;
               this.#stats.completed++;
               this.#stats.consumedThrough = version;
+              this.#producer = trace && { stream: trace.id, attempt };
             },
           }),
       );
@@ -298,6 +326,16 @@ export class BatchScheduler {
         durationMs: this.#stats.lastRunMs,
         preemptions: this.#preemptions,
       };
+      trace?.emit({
+        kind: 'batch-end',
+        version,
+        generation: this.#session.cache.generation,
+        consumedThrough: this.#stats.consumedThrough,
+        preemptions: this.#preemptions,
+        status: this.#lastBatch.status,
+        summary,
+        durationUs: trace.elapsed(began),
+      });
       if (active.committed) this.#preemptions = 0;
       this.#active = undefined;
       if (
@@ -319,6 +357,8 @@ export class BatchScheduler {
     signal: AbortSignal,
   ): Promise<BatchActivateOutcome> {
     signal.throwIfAborted();
+    const trace = currentIncrementalTrace();
+    const started = trace?.now();
     const previous = this.#binding;
     const narrowsToSource =
       binding.capabilities.length === 1 &&
@@ -353,6 +393,21 @@ export class BatchScheduler {
       }
     }
     const flushed = await this.flush(signal);
+    if (this.#binding)
+      trace?.emit({
+        kind: 'batch-consumed',
+        version: this.#session.changes.version,
+        generation: this.#session.cache.generation,
+        producer:
+          this.#producer?.stream === trace.id
+            ? this.#producer.attempt
+            : undefined,
+        consumedThrough: this.#stats.consumedThrough,
+        baseline: wasBaseline,
+        batchesRun: flushed.batchesRun,
+        capabilities: binding.capabilities,
+        durationUs: trace.elapsed(started),
+      });
     return {
       ...flushed,
       lastBatch: this.#lastBatch,
@@ -415,6 +470,7 @@ export class BatchScheduler {
     )
       return;
     this.#stats.consumedThrough = version;
+    this.#producer = undefined;
     this.#baseline = false;
     this.#binding = {
       caller: callerIdentity(this.#options.root),
@@ -434,6 +490,7 @@ export class BatchScheduler {
     this.#baseline = false;
     this.#first = undefined;
     this.#failedThrough = undefined;
+    this.#producer = undefined;
     if (!shouldKeepChanges)
       this.#stats.consumedThrough = this.#session.changes.version;
   }

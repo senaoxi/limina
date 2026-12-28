@@ -2,6 +2,7 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import { spawn } from 'node:child_process';
 import { createConnection } from 'node:net';
 import path from 'pathe';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { currentProfile } from '../application/analysis/observability';
 import { daemonDisabledReason } from '../cli/daemon-policy';
 import { executeGovernance } from '../cli/governance';
@@ -298,6 +299,11 @@ export async function dispatch(options: {
   const { command, config, preinitializedFlow, signal, structured } = options;
   const profile = currentProfile();
   const local = (failure: EndpointFailure) => {
+    currentIncrementalTrace()?.emit({
+      kind: 'daemon-fallback',
+      stage: failure.stage,
+      code: failure.code,
+    });
     profile?.metric(
       `daemon.fallback.${failure.stage}.${failure.code}`,
       ['invocation'],

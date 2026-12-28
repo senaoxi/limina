@@ -5,6 +5,7 @@ import { writeFileSync } from 'node:fs';
 import { mkdir, writeFile } from 'node:fs/promises';
 import nativePath from 'node:path';
 import path from 'pathe';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { currentProfile } from '../application/analysis/observability';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import { LiminaStructuredError } from '../check-reporting/errors';
@@ -72,6 +73,8 @@ async function isRunLocalGraphCheck(
   options: RunGraphCheckImplOptions,
   capture?: CaptureTaskReadView,
 ): Promise<boolean> {
+  const trace = currentIncrementalTrace();
+  const started = trace?.now();
   let state;
   let preparePhase: ExecutionPhaseItemSnapshot | undefined;
   try {
@@ -116,6 +119,12 @@ async function isRunLocalGraphCheck(
   const total = state.projectPaths.length;
   const reused =
     'reused' in state ? total : (state.incremental?.hits.size ?? 0);
+  trace?.emit({
+    kind: 'client-graph-pass',
+    projects: total,
+    reused,
+    durationUs: trace.elapsed(started),
+  });
   reportGovernanceWork(options, {
     unit: 'project',
     reused,

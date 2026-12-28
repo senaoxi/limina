@@ -6,6 +6,7 @@ import {
 import type { NativeEvidenceFailure } from '../../domain/analysis/native-evidence';
 import { recordBatchProgram } from '../analysis-cache/batch-observation';
 import { observeWork, profileContextScope } from '../analysis-profile';
+import { traceProgramCreation } from '../incremental-program';
 import { measureBoundedProgram } from './metrics';
 import type { NativeProgramObservationOptions } from './native-observation-adapter';
 import { initializeNativeCompiler } from './native-observation-failure';
@@ -17,6 +18,7 @@ import type { NativeProgramFrontier } from './native-program-frontier';
 import {
   createNativeProgramHost,
   type NativeProgramHost,
+  nativeProgramSourceConfig,
 } from './native-program-host';
 import { collectNativeProgramInventory } from './native-program-inventory';
 import { NativeProgramLoads } from './native-program-loads';
@@ -84,16 +86,26 @@ export function createBoundedProgramClosure(
       syntaxFiles: options.syntaxFiles,
     });
     host = passHost;
+    const passNumber = ++pass;
     const create = () =>
-      initializeNativeCompiler(() =>
-        compiler.createProgram({
-          rootNames: [...observationRootNames],
-          options: project.options,
-          projectReferences: project.projectReferences,
-          host: passHost,
+      traceProgramCreation(
+        () => ({
+          category: 'native',
+          config: nativeProgramSourceConfig(project),
+          role: nativeProgramRole(options),
+          pass: passNumber,
+          roots: observationRootNames,
         }),
+        () =>
+          initializeNativeCompiler(() =>
+            compiler.createProgram({
+              rootNames: [...observationRootNames],
+              options: project.options,
+              projectReferences: project.projectReferences,
+              host: passHost,
+            }),
+          ),
       );
-    const passNumber = observer === undefined ? undefined : ++pass;
     recordBatchProgram();
     const rawProgram = measureBoundedProgram(
       observer === undefined
@@ -157,26 +169,28 @@ export function createBoundedProgramClosure(
   return { program, host, modules, requests, loads, configReads, failures };
 }
 
+function nativeProgramRole({
+  project,
+  profileRole,
+}: NativeProgramObservationOptions) {
+  if (project.declarationContextValidation) return 'declaration-candidate';
+  if (profileRole) return profileRole;
+  return project.analysisBinding?.checker.endsWith(':output')
+    ? 'output-projection'
+    : (project.analysisBinding?.phase ?? 'dependency');
+}
+
 function nativeProgramProfileScope(
   observer: AnalysisObserver,
-  { project, context, profileRole }: NativeProgramObservationOptions,
+  options: NativeProgramObservationOptions,
 ) {
-  const declaration = project.declarationContextValidation;
+  const { project, context } = options;
   return profileContextScope(observer, {
     instance: context,
-    configPath:
-      declaration?.sourceConfig ??
-      project.sourceConfigPath ??
-      project.configPath,
+    configPath: nativeProgramSourceConfig(project),
     checker: project.analysisBinding?.checker.replace(/:output$/u, '') ?? 'tsc',
     provider: 'typescript',
-    role:
-      declaration === undefined
-        ? (profileRole ??
-          (project.analysisBinding?.checker.endsWith(':output')
-            ? 'output-projection'
-            : (project.analysisBinding?.phase ?? 'dependency')))
-        : 'declaration-candidate',
+    role: nativeProgramRole(options),
   });
 }
 

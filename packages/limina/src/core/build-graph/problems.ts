@@ -5,6 +5,7 @@ import {
   createTaskFailureIssue,
   type LiminaCheckIssue,
 } from '../../check-reporting/snapshot';
+import { invalidSolutionTarget } from '../tsconfig/reference-paths';
 import {
   createAmbiguousCrossCheckerProviderIssue,
   createOutputBuildCacheBoundaryConflictIssue,
@@ -146,7 +147,9 @@ function createDefaultGeneratedGraphProblemIssue(options: {
     code: LIMINA_CHECK_ISSUE_CODES.graphPrepareFailed,
     detailLines: options.lines,
     filePath: filePath ?? options.config.configPath,
-    fix: 'Inspect the generated graph diagnostic, then update checker.include, tsconfig references, or generated graph configuration before rerunning `limina graph prepare`.',
+    fix: options.title.startsWith(`${invalidSolutionTarget.title} `)
+      ? invalidSolutionTarget.fix
+      : 'Inspect the generated graph diagnostic, then update checker.include, tsconfig references, or generated graph configuration before rerunning `limina graph prepare`.',
     reason: reason ?? options.fallback,
     rootDir: options.config.rootDir,
     task: 'graph:prepare',

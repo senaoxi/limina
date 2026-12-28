@@ -10,6 +10,7 @@ import { missingCallerEnvironment } from '#utils/request-signal';
 import { workflowMode } from '#utils/workflow-mode';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -30,6 +31,10 @@ import { promisify } from 'node:util';
 import path from 'pathe';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  IncrementalTrace,
+  runWithIncrementalTrace,
+} from '../application/analysis/incremental-trace';
+import {
   AnalysisObserver,
   runWithProfile,
 } from '../application/analysis/observability';
@@ -37,12 +42,19 @@ import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import type { LiminaCheckIssue } from '../check-reporting/snapshot';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
+import {
+  collectValidatedWorkspaceContext,
+  WorkspaceRegionPathIndex,
+} from '../core/workspace/validated-context';
+import { ChangeJournal } from '../daemon/change-journal';
 import type { DaemonComputeClient } from '../daemon/compute-client';
 import { DaemonComputeService } from '../daemon/compute-service';
 import {
   rehydratePreparedGraph,
   rehydrateValidatedWorkspace,
 } from '../daemon/compute-snapshot';
+import { statStamp } from '../daemon/governance-data';
+import { KnipGovernanceTracker } from '../daemon/knip-governance-state';
 import type {
   PrepareRequest,
   ReadGovernanceDataRequest,
@@ -1672,6 +1684,90 @@ export default {
       expect(service.status().taskMemoSize).toBe(0);
     });
 
+    it('traces discarded Source receipts separately from published writes and evictions', async () => {
+      const { service, signal, open, workspace, b } = await sourcePair();
+      const trace = new IncrementalTrace(randomUUID(), workspace.root);
+      const issue = async (rule: RequestGovernanceTask) => {
+        const request = { ...rule, requestId: randomUUID() };
+        const reply = await service.requestGovernanceTask(request, signal);
+        expect(reply.kind).toBe('execute');
+        return {
+          ...request,
+          versions: reply.versions,
+          status: 'ok',
+          summary: { checks: 0, counts: { importFiles: 0 } },
+        } as const;
+      };
+      const events = () => trace.drain().events.map(({ event }) => event);
+      await runWithIncrementalTrace(trace, async () => {
+        const { rule } = await open('replaced');
+        const first = await issue(rule);
+        expect(service.reportGovernanceTask({ ...first, target: b })).toBe(
+          false,
+        );
+        expect(service.reportGovernanceTask(first)).toBe(true);
+        const replacement = await issue(rule);
+        expect(service.reportGovernanceTask(replacement)).toBe(true);
+        expect(service.beginFinish()).toBe(true);
+        service.endCommand(false);
+        const rejected = events();
+        expect(
+          rejected.filter((event) => event.kind === 'memo-report'),
+        ).toMatchObject([
+          {
+            request: first.requestId,
+            target: 'a/tsconfig.json',
+            accepted: false,
+            reason: 'target',
+          },
+          { request: first.requestId, accepted: true, pending: 'write' },
+          { request: replacement.requestId, accepted: true, pending: 'write' },
+        ]);
+        expect(
+          rejected.filter((event) => event.kind === 'memo-publication'),
+        ).toMatchObject([
+          { request: first.requestId, action: 'discard', reason: 'superseded' },
+          {
+            request: replacement.requestId,
+            action: 'discard',
+            reason: 'unpublished',
+          },
+        ]);
+
+        const aborted = await issue((await open('interrupted')).rule);
+        expect(service.reportGovernanceTask(aborted)).toBe(true);
+        runWithIncrementalTrace(undefined, () =>
+          workspace.write('b/index.ts', 'export const b = 3;\n'),
+        );
+        expect(service.beginFinish()).toBe(false);
+        service.endCommand(false);
+        expect(
+          events().filter((event) => event.kind === 'memo-publication'),
+        ).toMatchObject([
+          { request: aborted.requestId, action: 'discard', reason: 'aborted' },
+        ]);
+
+        const written = await issue((await open('published')).rule);
+        expect(service.reportGovernanceTask(written)).toBe(true);
+        publishCommand(service);
+        const forced = await issue({
+          ...(await open('error')).rule,
+          cache: false,
+        });
+        expect(
+          service.reportGovernanceTask({ ...forced, status: 'error' }),
+        ).toBe(true);
+        publishCommand(service);
+        expect(
+          events().filter((event) => event.kind === 'memo-publication'),
+        ).toMatchObject([
+          { request: written.requestId, action: 'write' },
+          { request: forced.requestId, action: 'evict' },
+        ]);
+        expect(service.status().taskMemoSize).toBe(0);
+      });
+    });
+
     it('drops provisional project receipts on region edits while keeping analysis available to the next command', async () => {
       const { service, signal, open, workspace } = await sourcePair();
       const { rule } = await open('before');
@@ -2026,6 +2122,55 @@ export default {
         service.endCommand(false);
       },
     );
+
+    it('reports the first stale Graph stamp when a change precedes watcher delivery', async () => {
+      const { request, service, signal, workspace } = await graphPair();
+      const trace = new IncrementalTrace(randomUUID(), workspace.root);
+      const requestId = randomUUID();
+      await runWithIncrementalTrace(trace, async () => {
+        service.admitCommand(vi.fn());
+        const read = await service.requestGovernanceTask(
+          { ...request, checkId: 'delayed', requestId },
+          signal,
+        );
+        workspace.write(
+          'a/index.ts',
+          "export { b as a } from '../b/index.js';\n",
+        );
+        expect(
+          service.reportGovernanceTask({
+            ...request,
+            requestId,
+            status: 'ok',
+            versions: read.versions,
+            summary: { checks: 0, projects: 2 },
+          }),
+        ).toBe(false);
+        service.endCommand(false);
+      });
+      expect(
+        trace
+          .drain()
+          .events.map(({ event }) => event)
+          .filter((event) => 'request' in event && event.request === requestId),
+      ).toMatchObject([
+        { kind: 'memo', decision: 'execute' },
+        {
+          kind: 'governance-validation',
+          projection: 'derived-reference-graph',
+          purpose: 'receipt',
+          outcome: 'stamps-changed',
+          file: 'a/index.ts',
+        },
+        {
+          kind: 'memo-report',
+          accepted: false,
+          reason: 'stale-inputs',
+          pending: 'unchanged',
+        },
+      ]);
+      expect(service.status().taskMemoSize).toBe(0);
+    });
 
     it('matches Graph receipts to an issued rule and a commit even when the projection changes back', async () => {
       const { request, service, session, signal, workspace } =
@@ -3181,6 +3326,65 @@ export default {
       publishCommand(service);
       expect(prepareSpy).toHaveBeenCalledTimes(0);
       expect(openFactsSpy).toHaveBeenCalledTimes(0);
+    });
+
+    it('traces a retired negative Knip probe without inventing a deletion', async () => {
+      const manifest = { name: '@ws/app' };
+      const workspace = createWorkspace({
+        'package.json': JSON.stringify(manifest),
+      });
+      const config = makeConfig(workspace.root, { source: { knip: true } });
+      const context = await collectValidatedWorkspaceContext({
+        config,
+        rawPackages: [
+          { directory: workspace.root, name: manifest.name, manifest },
+        ],
+      });
+      const tracker = new KnipGovernanceTracker();
+      const options = {
+        config,
+        isDegraded: false,
+        journal: new ChangeJournal(),
+        packageFingerprints: new Map([
+          [
+            workspace.root,
+            { membersDigest: 'members', structureDigest: 'structure' },
+          ],
+        ]),
+        pathIndex: new WorkspaceRegionPathIndex(context),
+        sourceConfigPaths: [],
+      };
+      const file = workspace.file('absent.d.ts');
+      const missing = statStamp(file);
+      expect(missing).toBe('missing');
+      tracker.syncBeforeQuery({
+        ...options,
+        currentStamps: new Map([[file, missing]]),
+      });
+      const trace = new IncrementalTrace(randomUUID(), workspace.root);
+      runWithIncrementalTrace(trace, () => {
+        tracker.syncBeforeQuery({
+          ...options,
+          currentStamps: new Map([[file, missing]]),
+        });
+        expect(trace.drain().events).toEqual([]);
+        tracker.syncBeforeQuery({ ...options, currentStamps: new Map() });
+      });
+      expect(options.journal.version).toBe(0);
+      expect(trace.drain().events.map((row) => row.event)).toMatchObject([
+        {
+          kind: 'knip-package',
+          packageDirectory: '.',
+          action: 'invalidated',
+          reason: 'file',
+          input: {
+            via: 'stamp',
+            path: 'absent.d.ts',
+            before: 'missing',
+            after: 'untracked',
+          },
+        },
+      ]);
     });
 
     it('clears Knip caches only for consumers of changed file dependencies', async () => {

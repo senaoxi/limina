@@ -1,5 +1,6 @@
 import type { ProjectInfo } from '#core/import-graph/context';
 import { appendRecords } from '#utils/collections';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import { addDeniedReferenceProblems } from './access-denied';
 import { addDtsOptionProblems } from './dts-declaration-options';
@@ -79,9 +80,19 @@ export function runProjectReferencePhase(
   state: GraphCheckState,
   options?: { readonly skipDerivedReferenceChecks?: boolean },
 ): void {
+  const trace = currentIncrementalTrace();
+  const rule = 'graph:project-references';
   const isSkipDerived = options?.skipDerivedReferenceChecks === true;
   state.checkItems.start('project references');
   if ('reused' in state) {
+    if (trace)
+      for (const config of state.projectPaths)
+        trace.emit({
+          kind: 'client-graph-project',
+          config: trace.path(config),
+          rule,
+          outcome: 'local-reuse',
+        });
     state.checks.add(state.reused.references);
     state.checkItems.record('project references', {
       isCacheHit: true,
@@ -92,9 +103,16 @@ export function runProjectReferencePhase(
   for (const project of state.projects) {
     const cached = state.incremental?.hits.get(project.configPath);
     if (cached !== undefined) {
+      trace?.emit({
+        kind: 'client-graph-project',
+        config: trace.path(project.configPath),
+        rule,
+        outcome: 'local-reuse',
+      });
       state.checks.add(cached.checks);
       continue;
     }
+    const started = trace?.now();
     const startFinding = state.findings.length;
     const startChecks = state.checks.value;
     addTypecheckParityProblems(
@@ -110,6 +128,13 @@ export function runProjectReferencePhase(
       state.incremental?.inputs(project.configPath).companion,
     );
     validateProjectReferences(state, project, isSkipDerived);
+    trace?.emit({
+      kind: 'client-graph-project',
+      config: trace.path(project.configPath),
+      rule,
+      outcome: 'evaluated',
+      durationUs: trace.elapsed(started),
+    });
     if (state.incremental === undefined) continue;
     const { digest, factsDigest } = state.incremental.inputs(
       project.configPath,
@@ -159,8 +184,18 @@ export function runProjectReferencePhase(
 }
 
 export function runReferenceCompletenessPhase(state: GraphCheckState): void {
+  const trace = currentIncrementalTrace();
+  const rule = 'graph:reference-completeness';
   state.checkItems.start('reference completeness');
   if ('reused' in state) {
+    if (trace)
+      for (const config of state.projectPaths)
+        trace.emit({
+          kind: 'client-graph-project',
+          config: trace.path(config),
+          rule,
+          outcome: 'local-reuse',
+        });
     state.checks.add(state.reused.completeness);
     state.checkItems.record('reference completeness', {
       isCacheHit: true,
@@ -178,9 +213,16 @@ export function runReferenceCompletenessPhase(state: GraphCheckState): void {
   for (const project of state.projects) {
     const cached = state.incremental?.hits.get(project.configPath);
     if (cached) {
+      trace?.emit({
+        kind: 'client-graph-project',
+        config: trace.path(project.configPath),
+        rule,
+        outcome: 'local-reuse',
+      });
       state.checks.add(cached.completenessChecks);
       continue;
     }
+    const started = trace?.now();
     const startFinding = state.findings.length;
     const startChecks = state.checks.value;
     const expectationFindings =
@@ -206,6 +248,13 @@ export function runReferenceCompletenessPhase(state: GraphCheckState): void {
       projectCheckerNamesByPath: state.projectCheckerNamesByPath,
       projects: [project],
       projectsByPath: state.projectsByPath,
+    });
+    trace?.emit({
+      kind: 'client-graph-project',
+      config: trace.path(project.configPath),
+      rule,
+      outcome: 'evaluated',
+      durationUs: trace.elapsed(started),
     });
     if (state.incremental === undefined) continue;
     const existing = state.incremental.projects[project.configPath];

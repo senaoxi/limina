@@ -6,6 +6,7 @@ import {
   toRelativePath,
 } from '#utils/path';
 import path from 'pathe';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { currentProfile } from '../application/analysis/observability';
 import { LIMINA_CHECK_ISSUE_CODES as C } from '../check-reporting/codes';
 import { compileProofGlob } from '../config/proof-glob';
@@ -68,6 +69,7 @@ export function evaluateCoverage(
   input: ProofCoverage,
   policy: string,
   cached?: ProofVerdictCacheData['coverage'],
+  request?: string,
 ): NonNullable<ProofVerdictCacheData['coverage']> {
   const previous = new Set(cached?.policy === policy ? cached.allowed : []);
   const allowed: string[] = [];
@@ -84,6 +86,13 @@ export function evaluateCoverage(
     }
     allowed.push(gap.file);
   }
+  currentIncrementalTrace()?.emit({
+    kind: 'client-proof-coverage',
+    request,
+    files: input.files,
+    gaps: input.gaps.length,
+    checked: evaluated,
+  });
   currentProfile()?.metric(
     'governance.proof.allowlist.checked',
     ['invocation'],
@@ -126,12 +135,21 @@ export function evaluateAncestors(
   state: ProofRunState,
   inputs: readonly AncestorInput[],
   cached: ProofVerdictCacheData['ancestors'] = {},
+  request?: string,
 ): { entries: Record<string, string>; isCacheHit: boolean } {
+  const trace = currentIncrementalTrace();
   const next: Record<string, string> = {};
   let checked = 0;
   for (const input of inputs) {
     const digest = hashGovernanceInput([input.commonDirectory, input.entries]);
-    if (cached[input.configPath] !== digest) {
+    const isCached = cached[input.configPath] === digest;
+    trace?.emit({
+      kind: 'client-proof-ancestor',
+      request,
+      config: trace.path(input.configPath),
+      outcome: isCached ? 'local-reuse' : 'evaluated',
+    });
+    if (!isCached) {
       checked++;
       if (
         input.entries.every(

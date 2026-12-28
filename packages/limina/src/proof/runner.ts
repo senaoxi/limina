@@ -1,5 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { randomUUID } from 'node:crypto';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { currentProfile } from '../application/analysis/observability';
 import type { GovernanceTaskSummary } from '../daemon/protocol';
 import { reportGovernanceWork } from '../execution/progress';
@@ -20,9 +21,11 @@ import {
 import { ProofLogger } from '../logger';
 import {
   currentDaemonSession,
+  evaluateGovernanceRule,
   getHydratedGraphBinding,
   type GovernanceDelivery,
-  requestGovernanceRule,
+  type RequestGovernanceRule,
+  withGovernanceRequests,
 } from '../preflight/daemon-bridge';
 import { withPreflight } from '../preflight/resolve';
 import {
@@ -48,6 +51,7 @@ interface ProofReads {
 
 async function prepareProof(
   state: ProofRunState,
+  requestGovernanceRule: RequestGovernanceRule,
   policyDigest: string,
   scope: VerdictCacheScope,
   canUseDaemon: boolean,
@@ -76,6 +80,11 @@ async function prepareProof(
       });
       if (ancestors) return { coverage, ancestors };
     }
+    currentIncrementalTrace()?.emit({
+      kind: 'client-fallback',
+      domain: 'proof',
+      reason: 'unavailable',
+    });
   }
   const reads = readView?.queries ?? preflight;
   const load = async (): Promise<ProofInputs> =>
@@ -118,7 +127,10 @@ async function isReportAccepted(
   );
 }
 
-async function isProofValid(state: ProofRunState): Promise<boolean> {
+async function isProofValid(
+  state: ProofRunState,
+  request: RequestGovernanceRule,
+): Promise<boolean> {
   const { config, options, preflight, checks, checkItems, readView } = state;
   const session = currentDaemonSession();
   const isCustom =
@@ -149,7 +161,7 @@ async function isProofValid(state: ProofRunState): Promise<boolean> {
     ? undefined
     : readVerdictCache<ProofVerdictCacheData>(scope, 'proof');
   const reads = await checkItems.observe('prepare proof inputs', () =>
-    prepareProof(state, policy, scope, canUseDaemon, previous),
+    prepareProof(state, request, policy, scope, canUseDaemon, previous),
   );
   const { coverage, ancestors } = reads;
   const cached = canUseDaemon
@@ -169,11 +181,21 @@ async function isProofValid(state: ProofRunState): Promise<boolean> {
     const input = coverage.payload;
     count = input.files;
     checkerCount = count - input.gaps.length;
-    covered = evaluateCoverage(state, input, policy, cached?.coverage);
-    isReused =
-      covered.digest !== undefined &&
-      covered.digest === cached?.coverage?.digest &&
-      policy === cached.coverage.policy;
+    covered = evaluateGovernanceRule(coverage, (data, work) => {
+      const result = evaluateCoverage(
+        state,
+        data,
+        policy,
+        cached?.coverage,
+        coverage.kind === 'execute' ? coverage.requestId : undefined,
+      );
+      isReused =
+        result.digest !== undefined &&
+        result.digest === cached?.coverage?.digest &&
+        policy === cached.coverage.policy;
+      if (work && isReused) work.outcome = 'local-reuse';
+      return result;
+    });
   }
   checks.add(count);
   checkItems.record('source coverage', { isCacheHit: isReused, unit: 'files' });
@@ -192,10 +214,18 @@ async function isProofValid(state: ProofRunState): Promise<boolean> {
     let isCacheHit = true;
     if (ancestors.kind === 'skip') entryChecks = ancestors.summary.checks;
     else {
-      ({ entries, isCacheHit } = evaluateAncestors(
-        state,
-        ancestors.payload,
-        cached?.ancestors,
+      ({ entries, isCacheHit } = evaluateGovernanceRule(
+        ancestors,
+        (data, work) => {
+          const result = evaluateAncestors(
+            state,
+            data,
+            cached?.ancestors,
+            ancestors.kind === 'execute' ? ancestors.requestId : undefined,
+          );
+          if (work && result.isCacheHit) work.outcome = 'local-reuse';
+          return result;
+        },
       ));
       entryChecks = ancestors.payload.length;
     }
@@ -262,8 +292,11 @@ export async function isRunProofCheckImpl(
 ): Promise<boolean> {
   return withPreflight(config, options, 'proof:check', (preflight) => {
     const run = (borrow?: CaptureTaskReadView) =>
-      isProofValid(
-        createProofRunState(config, options, preflight, borrow?.(preflight)),
+      withGovernanceRequests((request) =>
+        isProofValid(
+          createProofRunState(config, options, preflight, borrow?.(preflight)),
+          request,
+        ),
       );
     return capture === undefined
       ? withTaskReadView('proof', run)

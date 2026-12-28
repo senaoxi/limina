@@ -8,6 +8,7 @@ import {
   createTaskFailureIssue,
   type LiminaCheckIssue,
 } from '../../check-reporting/snapshot';
+import { describeInvalidSolutionTarget } from './reference-paths';
 import type { UserTsconfigGraph } from './user-graph';
 
 export type UserTsconfigViolation =
@@ -167,25 +168,12 @@ function violationToIssue(
       });
     }
     case 'invalid-reference-target': {
-      const reason = violation.isLiminaArtifact
-        ? 'Solution membership target must not point into Limina-managed .limina artifacts'
-        : 'Solution membership target is missing or is not an ordinary config';
-      const title = `Invalid solution membership target ${relative(violation.targetPath)}`;
       return createTaskFailureIssue({
         code: LIMINA_CHECK_ISSUE_CODES.graphPrepareFailed,
-        detailLines: [
-          title,
-          `  config: ${relative(violation.configPath)}`,
-          '  field: references',
-          `  reference: ${violation.rawPath}`,
-          `  reason: ${reason}.`,
-        ],
+        ...describeInvalidSolutionTarget(config.rootDir, violation),
         filePath: violation.configPath,
-        fix: 'Point each solution reference to an existing ordinary tsconfig*.json inside activated regions.',
-        reason: `${reason}.`,
         rootDir: config.rootDir,
         task: 'graph:prepare',
-        title,
         verifyCommands: ['limina graph prepare'],
       });
     }

@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import type { Socket } from 'node:net';
 import { isDeepStrictEqual } from 'node:util';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { currentProfile } from '../application/analysis/observability';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import type { LiminaCheckIssue } from '../check-reporting/snapshot';
@@ -299,7 +300,16 @@ export class DaemonComputeClient {
   }
 
   async acquire(): Promise<void> {
-    await this.#request({ id: randomUUID(), kind: 'acquire' }, 'admitted');
+    const trace = currentIncrementalTrace();
+    trace?.expectDaemon();
+    await this.#request(
+      {
+        id: randomUUID(),
+        kind: 'acquire',
+        ...(trace && { incremental: trace.id }),
+      },
+      'admitted',
+    );
   }
 
   async beginFinish(): Promise<void> {
@@ -313,7 +323,7 @@ export class DaemonComputeClient {
     isPublished: boolean,
     exportPaths?: readonly string[],
   ): Promise<void> {
-    await this.#request(
+    const response = await this.#request(
       {
         id: randomUUID(),
         kind: 'end-command',
@@ -322,6 +332,8 @@ export class DaemonComputeClient {
       },
       'command-ended',
     );
+    if (response.incremental)
+      currentIncrementalTrace()?.receiveDaemon(response.incremental);
   }
 
   async bindWorkspace(

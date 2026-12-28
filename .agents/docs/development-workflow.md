@@ -56,6 +56,50 @@ The [portable-path comparison ESLint rule](../../packages/gates/src/eslint/plugi
 
 The [repository gates](./gates.md) package owns executable repository checks. Before a commit, `gates:staged` reviews the actual index through the tracked pre-commit hook; `gates:check` reviews the working tree and is required by CI. Comments do not establish configuration consistency.
 
+## Replay incremental checks
+
+After `pnpm run build`, use the [replay runner](../../packages/limina/integration/incremental/run.ts) from the repository root. It uses the built CLI, real files and independent temporary workspaces. Keep each build unchanged during a recording. Choose a fresh output directory for each run or omit `--output` to allocate one. The [integration tests](../../packages/limina/integration/tests/incremental.spec.ts) run a representative subset.
+
+```sh
+pnpm run test:incremental --list
+pnpm run test:incremental --list --suite routing-check
+pnpm run test:incremental inspect ../profiles
+pnpm run test:incremental --suite imports-source --suite extends-proof
+pnpm run test:incremental --output ../before
+pnpm run test:incremental --output ../after
+pnpm run test:incremental verify ../after
+pnpm run test:incremental compare ../before ../after
+pnpm run test:incremental --mode disk --output ../disk
+```
+
+Use `--list --suite NAME` to see each command, force flag and ordered file edits before running it. The suffix selects `check`, `graph`, `source` or `proof`. The `switch` sequence alternates commands in one workspace.
+
+| Suites                                | What to check                                                                                                      |
+| ------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `main`, `identity`, `declaration`     | Compare a body edit, identical writes, a log statement and declaration changes against an unchanged run.           |
+| `imports`, `chain`, `routing`         | Follow query reuse, real provider changes, ordered `extends` precedence, graph edges and where propagation stops.  |
+| `extends`, `preset`, `solution`       | Check nested missing candidates, package presets, solution membership, target removal and recovery.                |
+| `ownership`, `membership`, `manifest` | Track root transfers, workspace selection, package boundaries, exports and dependencies.                           |
+| `policy`, `knip`, `switch`            | Compare cache policy, package scans and results consumed across commands.                                          |
+| `typed`                               | Distinguish a TypeScript config import from a source root and check Proof when the root project leaves or returns. |
+| `batch`, `burst`, `malformed`         | Check combined edits with stable policy, several writes before one check and recovery after an invalid input.      |
+
+`verify` applies the current [behavior expectations](../../packages/limina/integration/incremental/expectations.ts) to saved raw histories without rerunning the CLI or changing the files. It checks each step against the scenario, including intermediate writes and the initial workspace. A new input sequence needs a new recording. Keep the original failure report to distinguish a revised expectation from a repaired implementation.
+
+In `typed-check` the same edit to `shared/policy.ts` has two effects depending on its role. While imported by `limina.config.ts` it changes the policy. After detachment only the root project needs a new Program and the Memo inventory can be reused. Removing the root `tsconfig.json` then leaves both TypeScript files uncovered. In `typed-source` the detached edit commits a Source checkpoint. Look at `project-probes.ownership` to identify untouched files that gained or lost an owner during discovery.
+
+The [disk contract](../../packages/limina/integration/incremental/disk-contract.ts) checks which projects reuse a parsed configuration, which reject an older one and why. For example, in `imports-source` changing `value + 1` to `value + 2` in A preserves the configurations for A, B and C. Adding a root in A invalidates only A's projection. Skipping its lookup can yield the same parse count as checking the old inputs and rejecting the projection. The contract checks both paths separately from Program creation and native module resolution.
+
+For a real edit, collect [CLI profiles](../../docs/en/cli.md#trace-an-incremental-check) in a dedicated directory. Pass that directory or the individual JSON files to [`inspect`](../../packages/limina/integration/incremental/inspect.ts). It groups commands by Daemon stream and orders them by sequence. A missing producer, a broken link or a gap fails the inspection for that history. Separate streams and local-only reports have no common clock. Inspection can validate the evidence but has no independent cold control. Compare `work.transport` with the CLI summary captured by the [run recorder](../../packages/limina/src/execution/run-recorder.ts). It precedes the final trace reply. An extra IPC call is a work change. Timing and encoded byte counts are observations. Check `work.fallback` for local dispatch after a failed connection. For a full CLI profile, `ipcByMessage` groups invocation counters by message type. Calls count requests, bytes include request and reply frames, and round trips can overlap. Keep `end-command`, `command-ended` and `response-timing` separate when reconciling with the earlier CLI snapshot.
+
+Rebuild the candidate between `before` and `after`. Record a separate pair for `disk`. The default mode gives each [scenario sequence](../../packages/limina/integration/incremental/scenarios.ts) one Daemon. It disables idle prewarming and keeps the idle compatibility poll away from temporary configuration failures. [Daemon integration](../../packages/limina/integration/tests/daemon.spec.ts) covers background work and retirement independently. Disk mode keeps the files and artifacts between CLI processes with the Daemon disabled. Each step also runs an untraced cold control from the same final inputs in another fresh directory. `--no-cold` omits that independent check.
+
+Read `summary.json` for each change, actual work, rule targets and measured times. `failures.json` distinguishes replay, trace integrity, unexpected input and behavior failures. An `input` failure means the watcher reported a directory outside the parents of files added in this step. Check the journal and project results before attributing the work to the scripted edits. Keep that recording and repeat in a fresh workspace. A broken history leaves later steps unchecked. Compare the raw recordings even if a behavior assertion failed. Check `invalid` for histories excluded from the comparison, `diffs` for structural changes and `variations` for watcher delivery and first-hit probe counts. Each suite file retains both event streams when available, normalized issue details and the CLI exit result. Keep the underlying TypeScript build exit codes separately because a failed incremental build can emit different outputs. A new workspace package can be outside the current Daemon binding until re-selection. Compare the selected and present members before inferring coverage from equal diagnostics.
+
+Run `knip-check` and `knip-source` in both modes to check package selection. Compare `knipPackages` with `knipClient` and `knipPublications` in the summary. `inspect` checks that the client ran only pending packages and that each published package ran. If the Daemon and client agree on the wrong package, `verify` uses the edited paths in the workload to catch the error. Both modes also check which packages were reused.
+
+The [history checks](../../packages/limina/integration/incremental/trace-contract.ts) require complete streams and valid producer, input and publication links. The [comparison](../../packages/limina/integration/incremental/compare.ts) requires matching environments, scenarios and edit histories. It returns a failing status for structural differences, including duplicate work with unchanged diagnostics. Review differences even when an improvement is intentional. Timing, watch delivery variants for an existing edit and independently accounted first-hit probe order are observations. A single notification for a new, previously unobserved file can also arrive as a write. Keep this difference in `variations` only for a single committed foreground batch. Either a workspace reset retired the whole range before the new baseline, or the incremental batch consumed that input and discovery independently shows that the file gained its first owner. Without this evidence the write remains distinct from creation. These variations cannot establish a performance improvement or justify extra resolver calls.
+
 ## Validation and handoff
 
 Set Vitest `testTimeout` and `hookTimeout` to `0` across the workspace. For both Vitest and `node:test`, omit time limits on cases, hooks and test-launched commands, including positional timeouts. Only the [Actions job](../../.github/workflows/ci.yml) limits the total running time of these tests and their CLI and compiler processes. Local runs can require manual cancellation. The same inherited `outFile` check on Windows [passed in 11.561 seconds](https://github.com/senaoxi/limina/actions/runs/49095442238/job/151023042977) and [hit the former 30-second limit](https://github.com/senaoxi/limina/actions/runs/49106741318/job/151058499657). Elapsed time alone does not identify a failed safety check.

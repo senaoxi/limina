@@ -89,6 +89,7 @@ export function affectedConsumers(
   batch: ReadonlySet<string>,
   previous: ReadonlyMap<string, FactSignature>,
   collected: ReadonlyMap<string, FactSignature>,
+  impact?: { changed: number; consumers: number },
 ): Set<string> {
   const next = new Set<string>();
   for (const project of batch) {
@@ -102,6 +103,10 @@ export function affectedConsumers(
     )
       continue;
     const consumers = index.dependents.get(project);
+    if (impact) {
+      impact.changed++;
+      impact.consumers += consumers?.size ?? 0;
+    }
     if (!consumers) continue;
     for (const consumer of consumers)
       if (!collected.has(consumer)) next.add(consumer);

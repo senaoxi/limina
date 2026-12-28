@@ -275,6 +275,28 @@ pnpm exec limina proof check --profile
 
 执行 `check [pipeline]` 时，可用 `LIMINA_PROFILE=1` 写入性能报告并省略终端摘要。
 
+#### 追踪一次增量检查
+
+`check [pipeline]`、`graph check`、`source check` 和 `proof check` 支持 `--trace-incremental`。该选项默认关闭，开启后会启用性能报告，并在同一份 JSON 里增加 `incremental`。问题查询、`graph prepare` 和 `graph export` 不接受该选项。
+
+例如，在项目根目录执行一次下面的命令，只修改一个函数的函数体，再执行同一条命令。保留两份报告，第二次检查复用的结果可能产生于第一次检查。
+
+```sh
+pnpm exec limina source check --trace-incremental --profile-output ../profiles
+```
+
+1. 在 `/incremental/daemon/events` 中找到该文件。`journal` 记录文件通知和 Limina 实际采用的分类。有 `viaExtends` 时，这条更新由该字段指向的父配置触发。在同一事件流中，用 `batch-consumed.producer` 查找对应的行级 `batch` 编号。后台批次可以在命令获准执行前完成。每行的事件字段都在 `event` 中。
+2. Source 能直接更新自身事实时，`source-checkpoint` 会列出受影响的项目。若转入完整分析，`source-expansion` 会保留之前放弃的工作。分析项目图时，对照 `project-plan` 和 `project-result`。复用的快照可以追溯到更早的批次。分别查看 `program-create`、`resolution-callback` 和 `native-module-resolution`。编译器回调可能直接复用已有收据，实际解析器调用次数为零。存在可比较的项目图时，`project-edges` 会列出项目关系的变化。
+3. 按 `request` 把 `memo` 与 `/incremental/local/events` 中的 `client-request`、`client-delivery`、`client-callback` 关联起来。即使规则执行，客户端也可能复用已有文件结果。再看 `memo-report` 和 `memo-publication`，了解哪些结果已发布、可供后续复用。收据因输入过期被拒绝时，可从对应的 `governance-validation` 定位失败的检查。项目移除后，`governance-retirement` 会列出清理掉的 Memo。
+4. 启用 Knip 时，单独看 `knip-package`。文件引起失效时，`input.path` 标出文件，`input.via` 说明 Daemon 如何发现变化。例如，`stamp` 比对中，`missing`（探测失败）可能变成 `untracked`（本次不再跟踪）。即使没有删除文件，也可能让包失效。按目录把待处理的包和 `client-knip-package` 对上，再从 `knip-publication` 核对哪些结果已保存供后续复用。
+5. 核对终端 IPC 摘要时，查看本地的 `client-summary`。两处的调用次数、字节数和计时来自同一份快照。完整性能报告的指标还包含稍后用于带回追踪数据的 `end-command`。调度转到本地执行时，`daemon-fallback` 会记录阶段和原因，回退可能发生在客户端向 Daemon 请求追踪之前。
+
+例如，修改包预设会让一个内容未变的文件退出项目。`project-probes.ownership` 记录变更前后的归属。查找时先取 `batch-start.files`（`contentOnly` 时从空列表开始），再按顺序追加归属变化的文件，跳过重复项。编译器将多个输入视为同一路径时，`project-probes.inputIndices` 记录各输入首次出现的下标，从零开始。同一轮项目发现中，`project-plan.lookup.checked` 记录查到首次命中或查完整个列表所用的次数。命中时，`project-plan.evidence` 保留输入首次出现时的路径拼写。
+
+客户端和 Daemon 使用各自的时钟。`lookupUs` 包含在 Daemon 的 `durationUs` 中，客户端的 `rpcUs` 包含等待响应的时间。跳过回调时没有回调耗时。这些区间可能重叠，追踪本身也会增加工作量和 IPC 字节数。
+
+连续检查时保持追踪开启，才能记录空闲期间的预热。Daemon 重启或中途执行未开启追踪的检查后，新的事件流会重新开始。关闭 Daemon 时，请查看本地事件和缓存决策。缺少生产批次、`daemonStatus: "missing"` 或 `omitted` 大于零，都表示证据有缺口。如果结果产生于开启追踪之前，请在没有其他任务使用该 Daemon 时执行 `limina daemon stop`，从首次检查开始连续采集，另选一个空目录存放报告。事件被截断时，先缩小复现范围。新增工作区包后，可用 `limina check --force` 刷新已绑定的包选择。
+
 ## 检查源码和项目引用
 
 单独执行检查时，任务树只显示当前任务的步骤。例如，`limina graph check` 结束时会显示 `Limina graph check summary`，列出耗时和各项图检查的结果。只有发现问题时，摘要才会用 `Open issues` 显示问题总数。加上 `--verbose` 可以让已完成的步骤保持展开。这些命令会保留最近一次 `limina check` 的记录。检查失败时，使用终端打印的带 `--invocation` 的命令查询本次问题。

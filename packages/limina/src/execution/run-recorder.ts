@@ -1,3 +1,4 @@
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import type {
   LiminaCheckRunCheckItemSummary,
   LiminaCheckRunDaemonSummary,
@@ -410,7 +411,23 @@ function createRecorder(state: RecorderState): CheckRunRecorder {
       state.run.cachePublishDurationMs = Math.max(0, durationMs);
     },
     recordDaemonTelemetry: (telemetry) => {
-      state.run.daemon = { ...telemetry.run };
+      const { run } = telemetry;
+      state.run.daemon = { ...run };
+      // Match the summary shown by the CLI. The later end-command exchange
+      // is present in the full IPC metrics but cannot be in this snapshot.
+      currentIncrementalTrace()?.emit({
+        kind: 'client-summary',
+        mode: run.analysisMode,
+        ipcCalls: run.ipcCalls,
+        ipcBytes: run.ipcBytes,
+        ipcUs: Math.round(run.ipcDurationMs * 1000),
+        codecUs: Math.round(run.ipcCodecDurationMs * 1000),
+        workUs: Math.round(run.workDurationMs * 1000),
+        analysisUs: Math.round(run.analysisDurationMs * 1000),
+        queueUs: Math.round(run.queueDurationMs * 1000),
+        connectUs: Math.round(run.connectDurationMs * 1000),
+        bindUs: Math.round(run.bindDurationMs * 1000),
+      });
       for (const [id, taskDaemon] of telemetry.tasks) {
         const task = state.taskById.get(id);
         if (

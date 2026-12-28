@@ -31,7 +31,14 @@ it('checks both compiler scopes through the repository typecheck pipeline', asyn
     );
     await writeFile(
       fixturePath('pnpm-workspace.yaml'),
-      'packages:\n  - packages/*\n  - smoke\n',
+      'packages:\n  - packages/*\n  - examples/*\n  - smoke\n',
+    );
+    // The real config may exclude example packages. Workspace validation
+    // requires an actual candidate for each exclusion, even without a project.
+    await mkdir(fixturePath('examples', 'sample'), { recursive: true });
+    await writeFile(
+      fixturePath('examples', 'sample', 'package.json'),
+      '{"name":"@fixture/example","private":true}',
     );
     await writeFile(
       fixturePath('limina.config.ts'),

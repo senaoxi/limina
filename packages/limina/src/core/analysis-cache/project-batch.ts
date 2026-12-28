@@ -4,8 +4,20 @@ import {
   resolvePhysicalPath,
 } from '#utils/physical-file-identity';
 import { isPlainRecord } from '#utils/values';
+import {
+  currentIncrementalTrace,
+  type IncrementalTrace,
+} from '../../application/analysis/incremental-trace';
+import type {
+  OwnershipChange,
+  ProjectEdgeChange,
+  ProjectPlanReason,
+} from '../../profiling/incremental-core';
 import type { CheckerOwnershipDiscovery } from '../build-graph/checker-ownership-discovery';
-import type { AnalyzedTsconfigGraph } from '../build-graph/types';
+import type {
+  AnalyzedTsconfigGraph,
+  GeneratedDependencyEdge,
+} from '../build-graph/types';
 import { effectiveCompilerOptions } from '../typescript-semantic/compiler-options';
 import { nativeCompilerPathPolicy } from '../typescript-semantic/compiler-path-key';
 import { observeBatch } from './batch-observation';
@@ -214,6 +226,136 @@ class LookupPaths {
 
 type Action = 'full' | 'incremental' | 'reused' | 'removed';
 
+// The host may fold case or otherwise canonicalize an input. Keep the
+// spelling that introduced each probe and its position before deduplication.
+// The keys used for invalidation remain the compiler's own keys.
+function planInputs(
+  trace: IncrementalTrace,
+  changes: BatchChanges,
+  keys: readonly string[],
+) {
+  const first = new Map<string, number>();
+  for (const [index, key] of keys.entries())
+    if (!first.has(key)) first.set(key, index);
+  const inputIndices =
+    changes.contentOnly || first.size === keys.length
+      ? undefined
+      : first.values().toArray();
+  if (inputIndices && inputIndices.length > 256) {
+    trace.truncate();
+    inputIndices.length = 256;
+  }
+  const ownership: OwnershipChange[] = [];
+  function display(file: string) {
+    const index = first.get(file);
+    return trace.path(index === undefined ? file : changes.files[index]!);
+  }
+  // Ownership adds probes even if the file itself never changed on disk.
+  // Keep overlaps with the journal here. The lookup Set removes them.
+  function ownerChange(
+    file: string,
+    previous: ReadonlySet<string> | undefined,
+    current: ReadonlySet<string> | undefined,
+  ) {
+    if (ownership.length >= 256) {
+      trace.truncate();
+      return;
+    }
+    ownership.push({
+      path: display(file),
+      previous: trace.paths(previous ?? []),
+      current: trace.paths(current ?? []),
+    });
+  }
+  return { trace, display, ownerChange, ownership, inputIndices };
+}
+
+class PlanEvidence {
+  readonly #inputs: ReturnType<typeof planInputs>;
+  readonly reasons = new Set<ProjectPlanReason>();
+  lookup?: { candidates: number; checked: number };
+  readonly paths: { reason: ProjectPlanReason; path: string }[] = [];
+
+  constructor(inputs: ReturnType<typeof planInputs>) {
+    this.#inputs = inputs;
+  }
+
+  add(reason: ProjectPlanReason, path?: string): void {
+    this.reasons.add(reason);
+    if (path === undefined) return;
+    if (this.paths.length < 256)
+      this.paths.push({ reason, path: this.#inputs.display(path) });
+    else this.#inputs.trace.truncate();
+  }
+}
+
+type ProjectGraph = Pick<AnalyzedTsconfigGraph, 'purpose' | 'dependencyEdges'>;
+
+// Project relations can have many import occurrences. Moving an occurrence
+// within a file does not remove and recreate the project relation.
+function projectEdges(graph: ProjectGraph) {
+  const edges = new Map<string, GeneratedDependencyEdge>();
+  for (const edge of graph.dependencyEdges)
+    edges.set(
+      JSON.stringify([edge.kind, edge.fromConfigPath, edge.toConfigPath]),
+      edge,
+    );
+  return edges;
+}
+
+export function traceProjectEdges(
+  previous: ProjectGraph | undefined,
+  current: ProjectGraph,
+): void {
+  const trace = currentIncrementalTrace();
+  if (!trace) return;
+  const next = projectEdges(current);
+  const purpose = current.purpose;
+  if (!previous || previous.purpose !== purpose) {
+    trace.emit({
+      kind: 'project-edges',
+      purpose,
+      total: next.size,
+      baseline: 'unavailable',
+    });
+    return;
+  }
+  const prior = projectEdges(previous);
+  const changes: ProjectEdgeChange[] = [];
+  const difference = (
+    source: typeof next,
+    other: typeof next,
+    action: ProjectEdgeChange['action'],
+  ) => {
+    let count = 0;
+    for (const [key, edge] of source) {
+      if (other.has(key)) continue;
+      count++;
+      if (changes.length < 256)
+        changes.push({
+          action,
+          relation: edge.kind,
+          from: trace.path(edge.fromConfigPath),
+          to: trace.path(edge.toConfigPath),
+        });
+    }
+    return count;
+  };
+  const added = difference(next, prior, 'added');
+  const removed = difference(prior, next, 'removed');
+  if (added + removed > changes.length)
+    trace.truncate(added + removed - changes.length);
+  trace.emit({
+    kind: 'project-edges',
+    purpose,
+    total: next.size,
+    baseline: 'available',
+    added,
+    removed,
+    changes,
+  });
+}
+
 export class ProjectBatch {
   readonly #key = nativeCompilerPathPolicy().key;
   readonly #previous: ProjectVersion | undefined;
@@ -239,11 +381,24 @@ export class ProjectBatch {
   #hasLookupChange(
     paths: ReadonlySet<string>,
     probes: ReadonlySet<string>,
+    evidence?: PlanEvidence,
   ): boolean {
+    const start = this.#counts.lookups;
     for (const file of probes) {
       this.#counts.lookups++;
-      if (paths.has(file)) return true;
+      if (paths.has(file)) {
+        if (evidence) {
+          evidence.add('lookup', file);
+          evidence.lookup = {
+            candidates: probes.size,
+            checked: this.#counts.lookups - start,
+          };
+        }
+        return true;
+      }
     }
+    if (evidence)
+      evidence.lookup = { candidates: probes.size, checked: probes.size };
     return false;
   }
 
@@ -297,12 +452,15 @@ export class ProjectBatch {
     this.#owners.clear();
     this.#actions.clear();
     this.#plannedActions.clear();
+    const trace = currentIncrementalTrace();
     const previous = this.#previous;
     const directories =
       this.#changes.directories?.map((file) => `${this.#key(file)}/`) ?? [];
     const isInsideDirectory = (file: string) =>
       directories.some((prefix) => file.startsWith(prefix));
-    const changed = new Set(this.#changes.files.map(this.#key));
+    const keys = this.#changes.files.map(this.#key);
+    const changed = new Set(keys);
+    const inputs = trace && planInputs(trace, this.#changes, keys);
     const probes = this.#changes.contentOnly
       ? new Set<string>()
       : new Set(changed);
@@ -346,52 +504,115 @@ export class ProjectBatch {
         if (!this.#definitions.has(config)) {
           this.#actions.set(config, 'removed');
           this.#plannedActions.set(config, 'removed');
+          trace?.emit({
+            kind: 'project-plan',
+            discovery: this.#counts.discoveries,
+            config: trace.path(config),
+            action: 'removed',
+            priorComplete: previous.projects.get(config)?.complete,
+            reasons: ['removed'],
+            evidence: [],
+          });
         }
       for (const [file, owners] of previous.owners) {
         const current = this.#owners.get(file);
         if (
-          !current ||
-          owners.size !== current.size ||
-          !owners.isSubsetOf(current)
+          current &&
+          owners.size === current.size &&
+          owners.isSubsetOf(current)
         )
-          probes.add(file);
+          continue;
+        probes.add(file);
+        inputs?.ownerChange(file, owners, current);
       }
       for (const file of this.#owners.keys())
-        if (!previous.owners.has(file)) probes.add(file);
+        if (!previous.owners.has(file)) {
+          probes.add(file);
+          inputs?.ownerChange(file, undefined, this.#owners.get(file));
+        }
     }
+    if (inputs)
+      inputs.trace.emit({
+        kind: 'project-probes',
+        discovery: this.#counts.discoveries,
+        candidates: probes.size,
+        inputIndices: inputs.inputIndices,
+        ownership: inputs.ownership,
+      });
     const invalidated: string[] = [];
     for (const [config, definition] of this.#definitions) {
       const prior = previous?.projects.get(config);
+      const evidence = inputs && new PlanEvidence(inputs);
       let shouldInvalidate =
         !prior ||
         this.#changes.overflow ||
         prior.environment !== definition.environment;
+      if (evidence && shouldInvalidate) {
+        if (!prior) evidence.add(previous ? 'added' : 'initial');
+        if (this.#changes.overflow) evidence.add('overflow');
+        if (prior && prior.environment !== definition.environment) {
+          evidence.add('environment');
+          const project =
+            discovery.frozenProjectsByConfigPath.get(config)!.project;
+          const source = this.#key(config);
+          if (changed.has(source)) evidence.add('config', source);
+          for (const { filePath } of project.configClosure) {
+            const key = this.#key(filePath);
+            if (key !== source && changed.has(key))
+              evidence.add('extends', key);
+          }
+        }
+      }
       let isDirty = false;
       let hasLookup = false;
       if (prior && !shouldInvalidate) {
         const roots = definition.roots;
         isDirty = roots.size !== prior.roots.size;
+        if (evidence)
+          for (const file of prior.roots.keys())
+            if (!roots.has(file)) evidence.add('root-removed', file);
         for (const [file, scope] of roots) {
           const priorScope = prior.roots.get(file);
-          if (priorScope === undefined || changed.has(file)) isDirty = true;
-          if (priorScope !== undefined && priorScope !== scope)
-            shouldInvalidate = true;
+          if (priorScope === undefined || changed.has(file)) {
+            isDirty = true;
+            evidence?.add(
+              priorScope === undefined ? 'root-added' : 'root-changed',
+              file,
+            );
+          }
+          if (priorScope === undefined || priorScope === scope) continue;
+          shouldInvalidate = true;
+          evidence?.add('root-scope', file);
         }
         for (const file of changed) {
-          if (!prior.reads.has(file) || roots.has(file)) continue;
-          if (!prior.roots.has(file)) shouldInvalidate = true;
+          if (
+            !prior.reads.has(file) ||
+            roots.has(file) ||
+            prior.roots.has(file)
+          )
+            continue;
+          shouldInvalidate = true;
+          evidence?.add('prior-read', file);
         }
-        if (!prior.complete && (isDirty || changed.size > 0 || probes.size > 0))
-          shouldInvalidate = true;
         if (
-          directories.length > 0 &&
-          (isInsideDirectory(this.#key(config)) ||
-            prior.paths.values().some(isInsideDirectory) ||
-            prior.reads.values().some(isInsideDirectory))
-        )
+          !prior.complete &&
+          (isDirty || changed.size > 0 || probes.size > 0)
+        ) {
           shouldInvalidate = true;
+          evidence?.add('incomplete');
+        }
+        if (directories.length > 0) {
+          const matched = isInsideDirectory(this.#key(config))
+            ? config
+            : (prior.paths.values().find(isInsideDirectory) ??
+              prior.reads.values().find(isInsideDirectory));
+          if (matched !== undefined) {
+            shouldInvalidate = true;
+            evidence?.add('directory', matched);
+          }
+        }
         if (!shouldInvalidate)
-          hasLookup = this.#hasLookupChange(prior.paths, probes);
+          hasLookup = this.#hasLookupChange(prior.paths, probes, evidence);
       }
       // A lookup hit schedules the consumer. For complete Native projects the
       // same root diff, input versions, target owners and query receipts as a
@@ -404,6 +625,17 @@ export class ProjectBatch {
             : 'reused';
       this.#actions.set(config, action);
       this.#plannedActions.set(config, action);
+      if (trace && evidence)
+        trace.emit({
+          kind: 'project-plan',
+          discovery: this.#counts.discoveries,
+          config: trace.path(config),
+          action,
+          priorComplete: prior?.complete,
+          reasons: [...evidence.reasons],
+          lookup: evidence.lookup,
+          evidence: evidence.paths,
+        });
       if (previous && (shouldInvalidate || (hasLookup && !definition.native)))
         invalidated.push(config);
     }
@@ -485,6 +717,24 @@ export class ProjectBatch {
         ...(receipts.size > 0 && { frameworkReceipts: receipts }),
       });
     }
+    const trace = currentIncrementalTrace();
+    if (trace)
+      for (const [config, action] of this.#actions) {
+        const next = projects.get(config);
+        const isSameSnapshot =
+          next !== undefined && next === this.#previous?.projects.get(config);
+        trace.emit({
+          kind: 'project-result',
+          discovery: this.#counts.discoveries,
+          config: trace.path(config),
+          purpose: graph.purpose,
+          action,
+          planned: this.#plannedActions.get(config)!,
+          sameSnapshot: isSameSnapshot,
+          producer: next && trace.snapshotProducer(next, isSameSnapshot),
+          complete: next?.complete,
+        });
+      }
     return { projects, owners: this.#owners };
   }
 

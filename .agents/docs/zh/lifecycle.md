@@ -66,6 +66,16 @@ Flow 的 `default check` 和命名流水线行计量从执行已准备的计划�
 
 [Preflight manager](../../../packages/limina/src/preflight/manager.ts)已经返回的 negative 路由决定属于 analysis generation，因为调用者已经选择 producer／consumer 分支。Provider 替换和后续 positive 路由查询不能撤销这个决定。分析重试或 producer-plan 查询结束后、物化之前，manager 拒绝与它冲突的最终 Svelte 图。Pending managed refresh 继承此约束；推进 analysis generation 才解除。该冲突是要求新调用的普通失败，不是能自动重试并丢失调用者分支选择的 input error。当前有效的 analysis DTO 仍可发布，但不授予执行许可。[路由回归](../../../packages/limina/src/__tests__/core-svelte-routing.spec.ts)覆盖作用域冲突、解析缓存隔离、epoch retry、两种 preparation purpose、managed refresh、决定保留及新 generation 恢复。
 
+### 增量检查证据
+
+每条检查命令单独选择是否[开启追踪](../../../packages/limina/src/application/analysis/incremental-trace.ts)。[CLI 性能报告](../../../packages/limina/src/cli/profiling.ts)在已有报告中增加可选的 `incremental` 字段，内部版本为 1。[服务端](../../../packages/limina/src/daemon/server.ts)在连续开启追踪的命令及其间的空闲预热中共用一条事件流。命令申请执行时携带调用 ID，结束响应带回并清空本段事件。没有追踪或连接中断都会结束这段连续历史。各事件流独立计时和编号。每次取回最多 32,768 行，行编码合计最多 8 MiB，路径列表另有上限，取回后重置外部路径别名。明细截断、响应缺失、未观察到生产批次都表示证据不完整。
+
+沿[调度器](../../../packages/limina/src/daemon/prewarm.ts)从变更日志版本追到每次尝试和上次提交结果的批次。失败或被抢占的尝试不推进消费版本。[变更日志](../../../packages/limina/src/daemon/change-journal.ts)用 `viaExtends` 标出父配置触发的依赖配置更新。日志完整时，下一批必须包括所有待处理路径，目录变更也不能遗漏。批次内对照[项目计划](../../../packages/limina/src/core/analysis-cache/project-batch.ts)、快照对象身份、实际采集、Program 创建和[编译器回调](../../../packages/limina/src/core/typescript-semantic/native-program-host.ts)。回调可直接复用收据，省去新的解析器调用。计算图差异需要可比较的图。Source 可以只提交检查点，无须发布新图。探测退回完整分析时，单列放弃的探测所创建的 Program，与最终提交的计数分别核对。
+
+[治理决策](../../../packages/limina/src/daemon/compute-service.ts)记录规则、目标、输入提交版本、策略比较、交付方式和待发布结果。按请求 ID 关联[客户端](../../../packages/limina/src/preflight/daemon-bridge.ts)。跳过规则要能追溯到已发布的成功结果，执行规则仍可复用本地记录。`governance-validation` 记录读取投影或校验收据时在哪一步作出判断，遇到过期戳时附上第一个失败路径。读取通过本身不能授权写入。目标离开投影后，`governance-retirement` 记录相应 Memo 的移除。命令通过结束检查后还要核对实际发布，包括 Knip 的包级结果。客户端重放 Daemon 遥测时不能重复记录服务端的工作。RPC、查表和回调的计时范围不同，可能重叠。耗时供分析使用，工作量变化用[行为契约](../../../packages/limina/integration/incremental/expectations.ts)核对。
+
+[Knip](../../../packages/limina/src/daemon/knip-governance-state.ts) 独立于 Memo 决策选包。项目变化、日志记录和文件状态比对都可能让同一个包失效。先保留每次失效的输入，再按包统计执行次数。`missing` 表示探测未找到文件或路径不可读，`untracked` 表示状态表中没有这一项。仅凭两者之间的切换无法判断文件是否删除。包有诊断时，仍可刷新缓存，但可能没有可复用的成功结果。
+
 ## Cache identity 与能力范围
 
 | Cache / context                                                            | Key / lifetime owner                                                                                                                                                                          | Invalidation 与限制                                                                                                                                                                                                                 |
@@ -206,6 +216,8 @@ Daemon 把完整图写入单个产物目录后，[准备快照](../../../package
 [变更日志](../../../packages/limina/src/daemon/change-journal.ts)为每条路径保留最近一次观测，最多保留 4,096 条路径。每个候选从自己的版本开始读取变更。未知事件或历史淘汰可能造成缺口，此时不能靠这段历史缩小工作范围。请求完成时保留其间发生的新变更。
 
 [批次调度](../../../packages/limina/src/daemon/prewarm.ts)在首次合格且订阅语义分析的 `bind-workspace` 后立即启动。后续变更按静默 100 毫秒或首个有效变更后 500 毫秒收批，以先到者为准。`LIMINA_DAEMON_PREWARM_DEBOUNCE_MS` 接受非负有限数值，只覆盖静默时间。`LIMINA_DAEMON_PREWARM=false` 关闭后台计时，首次绑定和前台分析请求仍会立即处理待办变更。接纳命令时暂停空闲后台调度，前台读取或准备在修改 `WorkspaceSession` 之前会先中止并等待仍在运行中的后台批次，避免前后台区域订阅并发冲突。兼容的前台请求加入正在进行的解析，取消等待只解除当前请求。强制分析、关闭缓存和配置身份不完整时沿用原有复用限制。Checker 执行、Knip、问题记录和磁盘发布留在前台。Svelte 生产者计划仍须交接给消费者。预热命中显示已提交批次的耗时，当前命令的绑定耗时另计。纯内容批次复查目录身份和时间戳后可复用目录清单摘要。结构变更重新采集摘要。
+
+[配置依赖](../../../packages/limina/src/core/tsconfig/user-graph.ts)记录编译器在整条 `extends` 链中查找失败的文件。尚不存在的精确路径，优先级可能高于已有的 `.json` 文件。[嵌套和多父配置测试](../../../packages/limina/src/__tests__/tsconfig-extends-probes.spec.ts)覆盖候选出现和退出。探测结果可使所属配置失效，不会赋予候选文件源码成员身份。
 
 [项目计划](../../../packages/limina/src/core/analysis-cache/project-batch.ts)比较当前配置发现结果与上次提交的管辖映射。文件内容未变也要比较两版的全部管辖配置。移除退出的配置，完整解析新增或失效的配置，其余根文件变化按 Source Config 合并。每份配置的路径集合覆盖选中的模块路径、原始路径、失败候选和影响解析的输入。对于通过链接引入的工作区包，同时保留包的逻辑路径和工作区内的实际路径，也覆盖尚不存在的子路径，无需监听安装目录。结构变更先查询旧集合。只有 TypeScript、Vue、Astro、Svelte 普通实现文件的稳定内容修改可以跳过反查。直接管辖方和实际读取内容的配置仍要复核输入。声明文件、包元数据和文件替换保留结构检查。按消费项目实际命中的路径判断，同批无关写入不扩大查询失效范围。查找路径命中就调度消费项目，包括根文件出现或消失的情况。若 Native 观察完整且环境稳定，则沿用磁盘恢复时的观察计划，核对根文件变化，逐条检查查询输入、目标归属和回执。已有根文件的包作用域变化仍会使上下文失效，即使同一批次也修改了它的正文。证据不足时扩大解析范围。同一份配置可能发生回退或多次调用编译器，因此单独统计 Program 创建次数。
 

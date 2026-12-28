@@ -4,6 +4,9 @@ import type {
 } from '#config/runner';
 import {
   collectReferencePathInfosFromConfigObject,
+  describeInvalidSolutionTarget,
+  invalidSolutionTarget,
+  isLiminaArtifactPath,
   isLiminaSolutionConfig,
   isOrdinaryTypecheckConfigPath,
   type JsonObject,
@@ -197,6 +200,7 @@ function collectOwnedSolutionReference(options: {
 function collectSolutionReference(options: {
   context: CollectionContext;
   fromConfigPath: string;
+  rawPath: string;
   referencePath: string;
   referenceSourceConfigPaths: string[];
 }): void {
@@ -209,22 +213,24 @@ function collectSolutionReference(options: {
     const { collection, config, onInvalidReference, problems } =
       options.context;
     collection.incompleteTopology = true;
-    const reason =
-      'Solution membership target is missing or is not an ordinary config';
     if (onInvalidReference) {
       onInvalidReference(
         options.fromConfigPath,
-        new TsconfigInputError(`${reason}: ${options.referencePath}`),
+        new TsconfigInputError(
+          `${invalidSolutionTarget.missing}: ${options.referencePath}`,
+        ),
       );
     } else {
-      problems.push(
-        [
-          `Invalid solution membership target ${toRelativePath(config.rootDir, options.referencePath)}`,
-          `  config: ${toRelativePath(config.rootDir, options.fromConfigPath)}`,
-          '  field: references',
-          `  reason: ${reason}.`,
-        ].join('\n'),
-      );
+      const diagnostic = describeInvalidSolutionTarget(config.rootDir, {
+        configPath: options.fromConfigPath,
+        rawPath: options.rawPath,
+        targetPath: options.referencePath,
+        isLiminaArtifact: isLiminaArtifactPath(
+          options.referencePath,
+          config.rootDir,
+        ),
+      });
+      problems.push(diagnostic.detailLines.join('\n'));
     }
     return;
   }
@@ -248,6 +254,7 @@ function collectSolutionReferences(
     collectSolutionReference({
       context: options,
       fromConfigPath: options.sourceConfigPath,
+      rawPath: reference.rawPath,
       referencePath: reference.resolvedPath,
       referenceSourceConfigPaths: sourceConfigPaths,
     });

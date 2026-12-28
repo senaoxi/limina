@@ -275,6 +275,28 @@ The installed package includes the machine-readable schema at `limina/schemas/an
 
 Set `LIMINA_PROFILE=1` to write a performance report for `check [pipeline]` without printing the summary.
 
+#### Trace an incremental check
+
+Use `--trace-incremental` with `check [pipeline]`, `graph check`, `source check` or `proof check`. It enables profiling and adds an `incremental` section to the same report. Tracing is off by default. Issue queries, graph preparation and graph export reject this flag.
+
+For example, run the following command from the project root, edit the body of one function, then run the same command again. Keep both reports. The first can contain the work that produced a result reused by the second.
+
+```sh
+pnpm exec limina source check --trace-incremental --profile-output ../profiles
+```
+
+1. Find the file in `/incremental/daemon/events`. A `journal` event records the notification and how Limina classified it. If `viaExtends` is present, that parent triggered an update to a dependent configuration. Match `batch-consumed.producer` to the row's `batch` number in the same stream. A background batch can precede command admission. Each row stores the event fields under `event`.
+2. A `source-checkpoint` lists the affected projects when Source can update its own facts directly. A `source-expansion` records work abandoned before a full pass. For a graph pass, compare `project-plan` with `project-result`. A reused snapshot can point back to an earlier producer. Check `program-create`, `resolution-callback` and `native-module-resolution` separately. A compiler callback can reuse a receipt with zero resolver calls. `project-edges` records relation changes when a comparable graph exists.
+3. Match `memo` to `client-request`, `client-delivery` and `client-callback` in `/incremental/local/events` by `request`. A rule can execute and still reuse local file results. Check `memo-report` and `memo-publication` to see which results became reusable. When a receipt is rejected for stale inputs, find the matching `governance-validation` to see which input check failed. When a project disappears, `governance-retirement` identifies removed Memo entries.
+4. When Knip is enabled, check `knip-package` separately. For file invalidations, `input.path` identifies the file and `input.via` shows how the Daemon found the change. A `stamp` comparison can move from `missing` (a lookup failed) to `untracked` (the entry left the set). This can invalidate a package even without a file deletion. Match pending packages to `client-knip-package` by directory and check `knip-publication` for results saved for reuse.
+5. To read the IPC line in the terminal, find the local `client-summary`. Its call count, bytes and timings come from the same snapshot. Full profile metrics also include the later `end-command` exchange that carries the trace back. When dispatch falls back to the local process, `daemon-fallback` records the stage and code. A fallback can happen before the client requests a trace from the daemon.
+
+For example, changing a package preset can move an untouched file out of a project. `project-probes.ownership` shows its previous and current owners. Form the probe list from `batch-start.files` (empty for `contentOnly`), then append ownership changes in order, skipping duplicates. When the compiler folds input paths together, `project-probes.inputIndices` identifies the first occurrence of each distinct input by its zero-based position. Within that discovery, `project-plan.lookup.checked` counts probes through the first hit or the end of the list. A hit in `project-plan.evidence` preserves the first input spelling.
+
+The CLI and daemon have separate clocks. `lookupUs` is part of the daemon's `durationUs`. The client's `rpcUs` includes waiting for the reply. A skipped callback has no measured duration. These intervals can overlap. Tracing itself adds work and IPC bytes.
+
+Keep tracing enabled across consecutive checks to capture idle preparation. A daemon restart or an intervening untraced check starts a new history. With the daemon disabled, inspect the local events and cache decisions. A missing producer, `daemonStatus: "missing"` or a positive `omitted` count marks a gap in the evidence. If a result predates tracing, run `limina daemon stop` when no other task uses that daemon. Capture every check from the first one in a new, empty output directory. For truncated traces, reduce the reproduction first. For a newly added workspace package, use `limina check --force` to refresh the bound package selection.
+
 ## Check source and references
 
 Each standalone check shows the steps for one task. For example, `limina graph check` ends with `Limina graph check summary`, which lists the elapsed time and results for each graph check. The summary shows `Open issues` only when the check finds issues. Use `--verbose` to keep completed steps expanded. These commands leave the latest `limina check` record intact. If a check fails, use the printed `--invocation` command to inspect that failure.

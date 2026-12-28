@@ -713,6 +713,19 @@ it('gives graph export a Core milestone and preserves stdout and a warm cache', 
 
 it.each([
   {
+    scenario: 'a trace flag with a pipeline name as a value',
+    args: ['check', '--trace-incremental=probe'],
+    explicitOutput: true,
+    diagnostic: '--trace-incremental does not take a value.',
+  },
+  {
+    scenario: 'a trace requested outside governance checks',
+    args: ['graph', 'prepare', '--trace-incremental'],
+    explicitOutput: true,
+    diagnostic:
+      '--trace-incremental is available for check, graph check, source check and proof check.',
+  },
+  {
     scenario: 'an inline switch value that names a configured pipeline',
     args: ['check', '--profile=probe'],
     explicitOutput: true,

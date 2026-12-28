@@ -6,6 +6,7 @@ import { recordBatchProgram } from '../analysis-cache/batch-observation';
 import { analysisHash } from '../analysis-cache/identity';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import { observeWork, profileContextScope } from '../analysis-profile';
+import { traceProgramCreation } from '../incremental-program';
 import { areLibraryReplacementsAbsent, libraryCatalog } from './library-lookup';
 import { nativeLibraryFileNames } from './native-library-api';
 import {
@@ -175,11 +176,21 @@ export function collectLibrarySelections(
     'library-selection-program-create',
     () => {
       recordBatchProgram();
-      return compiler.createProgram({
-        rootNames: [probe],
-        options,
-        host: compilerHost,
-      });
+      return traceProgramCreation(
+        () => ({
+          category: 'library',
+          config: input.profile?.sourceConfigPath ?? configPath,
+          role: input.kind,
+          pass: 1,
+          roots: [probe],
+        }),
+        () =>
+          compiler.createProgram({
+            rootNames: [probe],
+            options,
+            host: compilerHost,
+          }),
+      );
     },
     scope,
   ) as NativeObservedProgram;

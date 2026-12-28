@@ -56,6 +56,50 @@ fixture 需要将预期路径与 resolver realpath 比较时，应先通过 `rea
 
 [仓库门禁](./gates.md)包负责可执行的仓库检查。提交前，跟踪的 pre-commit 钩子通过 `gates:staged` 审查实际暂存区；`gates:check` 审查工作区，并由 CI 必需执行。注释不能确立配置一致性。
 
+## 回放增量检查
+
+执行 `pnpm run build` 后，在仓库根目录使用[回放工具](../../../packages/limina/integration/incremental/run.ts)。工具使用已构建的 CLI、真实文件和独立的临时工作区。采集期间保持构建产物不变。每次指定一个尚不存在的输出目录，或省略 `--output` 让工具分配目录。[集成测试](../../../packages/limina/integration/tests/incremental.spec.ts)会执行一组代表性场景。
+
+```sh
+pnpm run test:incremental --list
+pnpm run test:incremental --list --suite routing-check
+pnpm run test:incremental inspect ../profiles
+pnpm run test:incremental --suite imports-source --suite extends-proof
+pnpm run test:incremental --output ../before
+pnpm run test:incremental --output ../after
+pnpm run test:incremental verify ../after
+pnpm run test:incremental compare ../before ../after
+pnpm run test:incremental --mode disk --output ../disk
+```
+
+先用 `--list --suite 名称` 查看每步命令、是否强制刷新、按顺序执行的文件变更。套件后缀选择 `check`、`graph`、`source` 或 `proof`。`switch` 在同一工作区交替执行不同命令。
+
+| 套件                                  | 核对内容                                                                      |
+| ------------------------------------- | ----------------------------------------------------------------------------- |
+| `main`、`identity`、`declaration`     | 对照未修改时的结果，分别观察修改函数体、原样重写、增加日志和修改声明。        |
+| `imports`、`chain`、`routing`         | 追踪查询复用、实际解析目标、多个 `extends` 的优先级、图边变化和传播停止位置。 |
+| `extends`、`preset`、`solution`       | 检查嵌套缺失候选、包内预设、solution 成员关系、目标移除和恢复。               |
+| `ownership`、`membership`、`manifest` | 检查根文件归属转移、工作区选择、包边界、导出和依赖声明。                      |
+| `policy`、`knip`、`switch`            | 核对缓存策略、包扫描范围，以及不同命令能否消费先前的结果。                    |
+| `typed`                               | 区分配置依赖与受管源码，检查根项目移除和恢复时的 Proof 覆盖。                 |
+| `batch`、`burst`、`malformed`         | 检查策略不变时的混合变更、一次检查前连续保存、输入无效后的恢复。              |
+
+`verify` 用当前[行为预期](../../../packages/limina/integration/incremental/expectations.ts)复核原始记录，不重跑 CLI，也不改动记录。它逐步核对场景输入，包括中间写入和初始工作区。输入序列变更后需要重新采集。保留原始失败报告，可以区分修订预期和修复实现。
+
+在 `typed-check` 中，同样修改 `shared/policy.ts`，结果取决于它的角色。`limina.config.ts` 仍导入它时，修改会改变治理策略。移除导入后再修改，只有根项目需要新建 Program，所有 Memo 仍可复用。此时删除根 `tsconfig.json`，两个 TypeScript 文件都会失去覆盖。在 `typed-source` 中，移除导入后的修改会提交 Source 检查点。查看 `project-probes.ownership`，可以找到内容未改、归属发生变化的文件。
+
+[磁盘契约](../../../packages/limina/integration/incremental/disk-contract.ts)逐项目检查已解析配置的复用范围和拒绝原因。例如在 `imports-source` 中，把 A 的 `value + 1` 改为 `value + 2` 可以复用 A、B、C 的配置，给 A 新增根文件则只会让 A 的配置失效。跳过查找和核对旧输入后拒绝复用，可能产生相同的解析次数。契约分别检查这两条路径，并单独核对 Program 创建和原生模块解析。
+
+要检查实际编辑，先把 [CLI 报告](../../../docs/zh/cli.md#追踪一次增量检查)保存到单独的目录。把目录或各个 JSON 文件传给 [`inspect`](../../../packages/limina/integration/incremental/inspect.ts)。工具按 Daemon 事件流分组，在组内按序号排列命令。找不到生产者、关联错误或序号不连续都会让该组检查失败。不同事件流和仅有本地事件的报告没有共同的时钟。检查实际报告可以核对证据的完整性，缺少独立的冷启动对照。用 `work.transport` 对照[运行记录器](../../../packages/limina/src/execution/run-recorder.ts)在接收最后一条追踪回复前生成的 CLI 摘要。额外的 IPC 调用属于工作量变化。计时和编码字节数仅供观察。连接失败后转到本地执行时，查看 `work.fallback`。对于完整 CLI 报告，`ipcByMessage` 会按消息类型汇总命令级指标。调用次数只计请求，字节数包括请求帧和回复帧，往返时间可能重叠。与较早生成的 CLI 摘要对账时，单列 `end-command`、`command-ended` 和 `response-timing`。
+
+在记录 `before` 和 `after` 之间重新构建候选版本。`disk` 模式另录一对。默认每条[场景序列](../../../packages/limina/integration/incremental/scenarios.ts)共用一个 Daemon。回放关闭后台预热，让空闲兼容性轮询避开配置临时失效的步骤。[Daemon 集成测试](../../../packages/limina/integration/tests/daemon.spec.ts)单独覆盖后台工作和进程退出。磁盘模式关闭 Daemon，在多个 CLI 进程间保留输入和产物。每步还会在另一个干净目录用相同的最终输入执行一次不带追踪的冷启动对照。`--no-cold` 会省略这项独立检查。
+
+从 `summary.json` 查看每步变更、实际工作、规则目标和实测耗时。`failures.json` 区分回放失败、追踪证据不完整、计划之外的输入和行为断言失败。`input` 表示监听器报告的目录不属于本步新增文件的任一上级目录。先核对变更日志和项目实际动作，再判断额外工作是否由脚本中的改动引起。保留本轮记录，在新工作区复跑。历史中断时，后续步骤标记为未检查。行为断言失败后仍可比较原始记录。查看 `invalid` 中未参与比较的历史、`diffs` 中的结构差异，以及 `variations` 中的通知差异和首次命中前的探测次数。各套件文件保留能取得的两端事件流、规范化的问题明细和 CLI 退出结果。增量构建失败时 TypeScript 可能产出不同的文件，因此单列其底层退出码。全新的工作区成员在重新选择之前可能不在当前 Daemon 的绑定范围内。即使诊断一致，也要先核对已选成员与当前实际存在的成员，再判断治理覆盖范围。
+
+在两种模式下分别跑 `knip-check` 和 `knip-source`，核对选包范围。对照摘要里的 `knipPackages`、`knipClient` 和 `knipPublications`。`inspect` 会核对客户端执行的包是否都在待处理名单内，以及发布的包是否都执行过。如果 Daemon 和客户端一致地选错了包，`verify` 会依据场景中的实际改动路径发现错误。两种模式还会核对复用了哪些包。
+
+[历史检查](../../../packages/limina/integration/incremental/trace-contract.ts)要求事件流完整，生产批次、输入和发布关系成立。[比较器](../../../packages/limina/integration/incremental/compare.ts)要求运行环境、场景和编辑历史一致。结构有差异时返回非零退出状态，包括诊断未变但工作重复的情况。即使差异来自有意改进，也需要审阅。耗时、已有文件写入时的通知差异和能独立核对的首次命中顺序仅供观察。对于之前未观察过的新文件，单次通知也可能只报告写入。只有本次唯一的前台批次已提交，且具备下列任一证据，才把这项差异单列在 `variations` 中。一是工作区重置使整个旧日志范围在重建基线前失效。二是增量批次消费了该输入，项目发现也独立记录了文件从无归属到有归属的变化。缺少这些证据时仍区分创建和单独的写入。这些波动不能证明性能改善，也不能作为增加解析器调用的理由。
+
 ## 验证与交付
 
 工作区所有 Vitest 配置都将 `testTimeout` 和 `hookTimeout` 设为 `0`。Vitest 和 `node:test` 都不为用例、钩子或测试启动的命令设置运行时限，也不传入表示超时的数字参数。这些测试及其 CLI、编译器进程的总运行时间只受 [Actions 作业](../../../.github/workflows/ci.yml)限制。本地运行可能需要手动取消。Windows 上同一条继承 `outFile` 的检查曾在 [11.561 秒内通过](https://github.com/senaoxi/limina/actions/runs/49095442238/job/151023042977)，也曾[触及原先的 30 秒时限](https://github.com/senaoxi/limina/actions/runs/49106741318/job/151058499657)。单凭耗时无法判断安全检查是否失败。

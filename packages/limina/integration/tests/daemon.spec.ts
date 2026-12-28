@@ -350,6 +350,34 @@ async function runWithTestDaemon(
   }
 }
 
+it('records a rejected handshake even when local governance succeeds', async () => {
+  const { root } = fixture();
+  const directory = mkdtempSync(path.join(tmpdir(), 'limina-handshake-'));
+  try {
+    const { sent, output } = await runWithTestDaemon(
+      root,
+      ['proof', 'check', '--trace-incremental', '--profile-output', directory],
+      { accepted: false },
+    );
+    expect(output.code, output.stderr).toBe(0);
+    expect(sent.map((message) => message.kind)).toEqual(['hello']);
+    const profile = await readAnalysisProfile(directory);
+    expect(
+      profileMetric(profile, 'daemon.fallback.handshake.disconnected'),
+    ).toBe(1);
+    expect(profile.incremental?.daemonStatus).toBe('not-requested');
+    expect(
+      profile.incremental?.local.events.map((row) => row.event),
+    ).toContainEqual({
+      kind: 'daemon-fallback',
+      stage: 'handshake',
+      code: 'disconnected',
+    });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 it.each([
   { args: ['check'], interruptAt: 'bind-workspace' },
   { args: ['graph', 'check'], interruptAt: 'request-governance-task' },
@@ -450,78 +478,164 @@ it.each([
   },
 );
 
-it('prewarms after edits without writing outputs and reuses the prepared snapshot and facts', async () => {
-  const { root, file } = fixture();
-  const prewarmEnvironment = {
-    ...environment,
-    LIMINA_DAEMON_PREWARM_DEBOUNCE_MS: '50',
-  };
-  const runPrewarm = async (...arguments_: string[]) => {
-    const result = await runLimina({
-      cwd: root,
-      args: arguments_,
-      env: prewarmEnvironment,
-      fixtureName: 'daemon-prewarm',
-    });
-    expect(result.code, result.stderr + result.stdout).toBe(0);
-    return result.stdout;
-  };
-  const getStatus = async () =>
-    JSON.parse(await runPrewarm('daemon', 'status', '--json'));
+it.each([false, true])(
+  'prewarms after edits without writing outputs and reuses the prepared snapshot and facts (trace=%s)',
+  async (isTraced) => {
+    const { root, file } = fixture();
+    const prewarmEnvironment = {
+      ...environment,
+      LIMINA_DAEMON_PREWARM_DEBOUNCE_MS: '50',
+    };
+    const runPrewarm = async (...arguments_: string[]) => {
+      const result = await runLimina({
+        cwd: root,
+        args: arguments_,
+        env: prewarmEnvironment,
+        fixtureName: 'daemon-prewarm',
+      });
+      expect(result.code, result.stderr + result.stdout).toBe(0);
+      return result.stdout;
+    };
+    const getStatus = async () =>
+      JSON.parse(await runPrewarm('daemon', 'status', '--json'));
 
-  await runPrewarm('check');
-  const baseline = await getStatus();
-  const manifestPath = file('.limina', 'manifest.json');
-  const manifestBefore = readFileSync(manifestPath, 'utf8');
-  const mtimeBefore = statSync(manifestPath).mtimeMs;
+    const flags = isTraced ? ['--trace-incremental'] : [];
+    await runPrewarm('check', ...flags);
+    const baseline = await getStatus();
+    const manifestPath = file('.limina', 'manifest.json');
+    const manifestBefore = readFileSync(manifestPath, 'utf8');
+    const mtimeBefore = statSync(manifestPath).mtimeMs;
 
-  writeFileSync(file('src', 'index.ts'), 'export const value: number = 99;');
+    writeFileSync(file('src', 'index.ts'), 'export const value: number = 99;');
 
-  let current = await getStatus();
-  for (let attempt = 0; attempt < 50; attempt += 1) {
-    if (
-      current.prewarm?.completed > baseline.prewarm.completed &&
-      !current.prewarm.active
-    ) {
-      break;
+    let current = await getStatus();
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      if (
+        current.prewarm?.completed > baseline.prewarm.completed &&
+        !current.prewarm.active
+      ) {
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      current = await getStatus();
     }
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    current = await getStatus();
-  }
-  expect(current.prewarm).toMatchObject({
-    enabled: true,
-  });
-  expect(current.prewarm.completed).toBeGreaterThan(baseline.prewarm.completed);
-  expect(current.activeHandles).toBe(0);
-  // Background prewarm must never mutate workspace outputs or re-evaluate user config JS.
-  expect(readFileSync(manifestPath, 'utf8')).toBe(manifestBefore);
-  expect(statSync(manifestPath).mtimeMs).toBe(mtimeBefore);
-  expect(readFileSync(file('calls'), 'utf8').trim().split('\n')).toEqual([
-    'check',
-  ]);
-
-  const output = mkdtempSync(path.join(tmpdir(), 'limina-prewarm-profile-'));
-  const report = createFixturePathResolver(output);
-  try {
-    await runPrewarm(
-      'source',
-      'check',
-      '--profile-output',
-      report('prewarm-hit'),
+    expect(current.prewarm).toMatchObject({
+      enabled: true,
+    });
+    expect(current.prewarm.completed).toBeGreaterThan(
+      baseline.prewarm.completed,
     );
-    const profile = await readAnalysisProfile(report('prewarm-hit'));
-    // A full prewarm delivers the already prepared read-only snapshot and its
-    // project facts directly, without reopening a session candidate.
-    expect(profileMetric(profile, 'daemon.prepare.reused')).toBe(1);
-    expect(profileMetric(profile, 'governance.source.facts.adopted')).toBe(1);
-    expect(profileMetric(profile, 'governance.source.facts.collected')).toBe(0);
-    const after = await getStatus();
-    expect(after.activeHandles).toBe(0);
-    expect(after.cache.hits).toBeGreaterThan(current.cache.hits);
+    expect(current.activeHandles).toBe(0);
+    // Background prewarm must never mutate workspace outputs or re-evaluate user config JS.
+    expect(readFileSync(manifestPath, 'utf8')).toBe(manifestBefore);
+    expect(statSync(manifestPath).mtimeMs).toBe(mtimeBefore);
     expect(readFileSync(file('calls'), 'utf8').trim().split('\n')).toEqual([
       'check',
-      'source',
     ]);
+
+    const output = mkdtempSync(path.join(tmpdir(), 'limina-prewarm-profile-'));
+    const report = createFixturePathResolver(output);
+    try {
+      await runPrewarm(
+        'source',
+        'check',
+        ...flags,
+        '--profile-output',
+        report('prewarm-hit'),
+      );
+      const profile = await readAnalysisProfile(report('prewarm-hit'));
+      // A full prewarm delivers the already prepared read-only snapshot and its
+      // project facts directly, without reopening a session candidate.
+      expect(profileMetric(profile, 'daemon.prepare.reused')).toBe(1);
+      expect(profileMetric(profile, 'governance.source.facts.adopted')).toBe(1);
+      expect(profileMetric(profile, 'governance.source.facts.collected')).toBe(
+        0,
+      );
+      if (isTraced) {
+        const stream = profile.incremental?.daemon;
+        expect(stream?.omitted).toBe(0);
+        const rows = stream!.events;
+        const start = rows.find((row) => row.event.kind === 'batch-start');
+        expect(start?.event).toMatchObject({
+          trigger: 'background',
+          files: ['src/index.ts'],
+        });
+        const end = rows.find(
+          (row) => row.batch === start?.batch && row.event.kind === 'batch-end',
+        );
+        expect(end?.event).toMatchObject({
+          status: 'committed',
+          summary: { incremental: 1 },
+        });
+        expect(end!.seq).toBeLessThan(
+          rows.find((row) => row.event.kind === 'command-admitted')!.seq,
+        );
+        expect(
+          rows.find((row) => row.event.kind === 'batch-consumed')?.event,
+        ).toMatchObject({ producer: start!.batch, batchesRun: 0 });
+        expect(
+          rows.find((row) => row.event.kind === 'workspace-bound')?.event,
+        ).toMatchObject({ mode: 'prewarm' });
+        const summary = profile.incremental!.local.events.find(
+          (row) => row.event.kind === 'client-summary',
+        )?.event;
+        if (summary?.kind !== 'client-summary')
+          throw new Error('missing transport summary');
+        expect(summary.mode).toBe('prewarm');
+        expect(summary.ipcBytes).toBeGreaterThan(0);
+        const calls = profile.metrics
+          .filter(
+            (metric) =>
+              metric.scope[0] === 'invocation' &&
+              metric.key.startsWith('daemon.ipc.') &&
+              metric.key.endsWith('.success'),
+          )
+          .reduce((total, metric) => total + metric.value, 0);
+        expect(profileMetric(profile, 'daemon.ipc.end-command.success')).toBe(
+          1,
+        );
+        expect(summary.ipcCalls).toBe(calls - 1);
+      } else {
+        expect(profile.incremental).toBeUndefined();
+      }
+      const after = await getStatus();
+      expect(after.activeHandles).toBe(0);
+      expect(after.cache.hits).toBeGreaterThan(current.cache.hits);
+      expect(readFileSync(file('calls'), 'utf8').trim().split('\n')).toEqual([
+        'check',
+        'source',
+      ]);
+    } finally {
+      rmSync(output, { recursive: true, force: true });
+    }
+  },
+);
+
+it('starts a new trace after an ordinary profiled command', async () => {
+  const { root } = fixture();
+  const output = mkdtempSync(path.join(tmpdir(), 'limina-trace-gap-'));
+  const capture = async (id: string, isTraced: boolean) => {
+    const directory = path.join(output, id);
+    await execute(root, [
+      'proof',
+      'check',
+      isTraced ? '--trace-incremental' : '--profile',
+      '--profile-output',
+      directory,
+    ]);
+    return (await readAnalysisProfile(directory)).incremental;
+  };
+  try {
+    const before = await capture('first', true);
+    expect(before?.daemonStatus).toBe('received');
+    expect(await capture('ordinary', false)).toBeUndefined();
+    const after = await capture('next', true);
+    expect(after?.daemonStatus).toBe('received');
+    expect(after?.daemon?.id).not.toBe(before?.daemon?.id);
+    expect(after?.daemon?.events[0]).toMatchObject({
+      seq: 1,
+      event: { kind: 'command-admitted', history: 'start' },
+    });
   } finally {
     rmSync(output, { recursive: true, force: true });
   }

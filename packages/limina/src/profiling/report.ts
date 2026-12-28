@@ -265,6 +265,40 @@ function profileLines(
     },
     info(`Analysis cache: ${cacheState(profile)}`, 1),
   ];
+  if (profile.incremental) {
+    const { daemon, local, daemonStatus } = profile.incremental;
+    const omitted = local.omitted + (daemon?.omitted ?? 0);
+    const events = daemon?.events;
+    const consumed = events?.findLast(
+      (row) => row.event.kind === 'batch-consumed',
+    )?.event;
+    const producer =
+      consumed?.kind === 'batch-consumed' ? consumed.producer : undefined;
+    const observed = events?.filter(
+      (row) => row.event.kind === 'batch-end',
+    ).length;
+    const decisions = events?.flatMap(({ event }) =>
+      event.kind === 'memo' ? [event] : [],
+    );
+    const skipped = decisions?.filter(
+      (memo) => memo.decision === 'skip',
+    ).length;
+    rows.push(
+      info(
+        daemon
+          ? `Incremental trace · ${observed} batch attempts${consumed ? ` · producer ${producer ?? 'unobserved'}` : ''} · ${skipped}/${decisions?.length} Memo decisions skipped`
+          : `Incremental trace · ${local.events.length} local events · Daemon ${daemonStatus}`,
+        1,
+      ),
+    );
+    if (omitted || daemonStatus === 'missing')
+      rows.push({
+        status: 'warn',
+        depth: 1,
+        message:
+          'Incomplete incremental trace. Do not use this report as a regression baseline.',
+      });
+  }
   for (const failure of describeFailedStages(
     profile,
     failures,
@@ -327,13 +361,29 @@ export async function emitAnalysisProfile(options: {
   stderr: 'silent' | 'summary' | 'verbose';
   failureDetail?: (work: string) => unknown;
 }): Promise<void> {
-  const { profile, stderr } = options;
+  const { stderr } = options;
+  let { profile } = options;
   const isInteractive =
     stderr !== 'silent' &&
     isSupportsInteractiveTerminal(process.env, process.stderr);
   let content: string;
   try {
-    content = encodeAnalysisProfile(profile);
+    try {
+      content = encodeAnalysisProfile(profile);
+    } catch (error) {
+      // A different Daemon build can return an incompatible stream. Keep
+      // the CLI profile and make the evidence gap explicit.
+      if (!profile.incremental?.daemon) throw error;
+      profile = {
+        ...profile,
+        incremental: {
+          version: 1,
+          local: profile.incremental.local,
+          daemonStatus: 'missing',
+        },
+      };
+      content = encodeAnalysisProfile(profile);
+    }
   } catch {
     if (stderr !== 'silent')
       await writeStderr([

@@ -32,6 +32,7 @@ import {
 import { FrameworkCompilerRequests } from '../framework-semantic/compiler-requests';
 import type { FrameworkRuntimeModuleResolver } from '../framework-semantic/runtime-dependencies';
 import { createVolarRuntimeResolution } from '../framework-semantic/volar-runtime-resolution';
+import { traceProgramCreation } from '../incremental-program';
 import { compilerPathPolicy } from '../typescript-semantic/compiler-path-key';
 import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
 import { createWorkspaceSourceBoundary } from '../typescript-semantic/workspace-source-boundary';
@@ -44,6 +45,13 @@ import {
 } from './context-lazy-state';
 import { resolveModuleNameLiteralMap } from './context-resolution';
 import { vueProfileConfigPath, vueProjectConfigFiles } from './output-identity';
+
+function vueProgramRole(identity: VueProjectSemanticIdentity) {
+  return identity.outputProjection === undefined
+    ? (identity.declarationLoading?.purpose ?? 'source')
+    : 'output-projection';
+}
+
 interface SnapshotEntry {
   snapshot: ts.IScriptSnapshot;
   text: string;
@@ -396,7 +404,7 @@ export class VueSemanticContext {
           }
         : undefined;
     do {
-      pass++;
+      const passNumber = ++pass;
       observeWork(
         observer,
         'vue-bounded-host-prepare',
@@ -408,14 +416,25 @@ export class VueSemanticContext {
         languageService: this.languageService,
         observer: this.#onProgramCreated,
       };
+      const create = () =>
+        traceProgramCreation(
+          () => ({
+            category: 'vue',
+            config: vueProfileConfigPath(this.identity),
+            role: vueProgramRole(this.identity),
+            pass: passNumber,
+            roots: this.identity.fileNames,
+          }),
+          () => createMeasuredProgram(request),
+        );
       recordBatchProgram();
       const program =
         observer === undefined
-          ? createMeasuredProgram(request)
+          ? create()
           : observeWork(
               observer,
               'vue-program-create',
-              () => createMeasuredProgram(request),
+              create,
               scope,
               pass,
               'computed',
@@ -437,10 +456,7 @@ export class VueSemanticContext {
       configPath: vueProfileConfigPath(this.identity),
       checker: 'vue-tsc',
       provider: 'vue',
-      role:
-        this.identity.outputProjection === undefined
-          ? (this.identity.declarationLoading?.purpose ?? 'source')
-          : 'output-projection',
+      role: vueProgramRole(this.identity),
     });
   }
 

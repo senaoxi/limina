@@ -9,6 +9,7 @@ import { normalizeAbsolutePath } from '#utils/path';
 import { parseLiveConfig } from '#utils/resolved-config-cache';
 import { readSourceConfigText } from '#utils/source-config-text';
 import ts from 'typescript';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import {
   currentProfile,
   observeWork,
@@ -296,6 +297,29 @@ export function parseTypeScriptCommandLine(
 }
 
 function parseConfig(options: ConfigParseRequest): ResolvedConfigProjection {
+  const trace = currentIncrementalTrace();
+  if (!trace) return readConfig(options);
+  const started = trace.now();
+  let result: ResolvedConfigProjection | undefined;
+  try {
+    result = readConfig(options);
+    return result;
+  } finally {
+    trace.emit({
+      kind: 'config-parse',
+      config: trace.path(options.parseOptions.configPath),
+      role: options.roleOnly ? 'probe' : 'project',
+      outcome: result ? 'parsed' : 'failed',
+      durationUs: trace.elapsed(started),
+      roots: result && trace.paths(result.parsed.fileNames, 4096),
+      closure:
+        result &&
+        trace.paths(result.configClosure.map((entry) => entry.filePath)),
+    });
+  }
+}
+
+function readConfig(options: ConfigParseRequest): ResolvedConfigProjection {
   const diagnostics: ts.Diagnostic[] = [];
   const contentByPath = new Map<string, string>();
   const rootSelectors: Parameters<typeof ts.sys.readDirectory>[] = [];

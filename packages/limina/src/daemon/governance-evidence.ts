@@ -1,4 +1,5 @@
 import { deserialize, serialize } from 'node:v8';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import type {
   AnalysisInput,
@@ -21,6 +22,11 @@ import {
   indexConsumers,
   type ProjectBoundary,
 } from '../governance/impact';
+import type {
+  FactProjectAction,
+  FactTraceScope,
+  FactWaveStop,
+} from '../profiling/incremental-facts';
 import type { ComputedSnapshot } from './compute-service';
 import type {
   SerializedGraphProjectFacts,
@@ -35,6 +41,24 @@ import type { WorkspaceSession } from './session';
 export type ProjectFacts =
   | SerializedGraphProjectFacts
   | SerializedSourceProjectFacts;
+
+interface FactObservation {
+  readonly scope: FactTraceScope;
+  readonly counts: Record<FactProjectAction, number>;
+  readonly units: ReadonlyMap<string, { readonly configPath: string }>;
+}
+
+function waveStop(
+  isPartial: boolean,
+  next: ReadonlySet<string> | undefined,
+  impact: { changed: number; consumers: number },
+): FactWaveStop {
+  if (isPartial) return 'partial';
+  if (!next) return 'no-baseline';
+  if (next.size > 0) return 'propagate';
+  if (impact.changed === 0) return 'unchanged';
+  return impact.consumers === 0 ? 'no-consumers' : 'already-collected';
+}
 
 interface Candidate {
   readonly version: number;
@@ -157,6 +181,7 @@ export class GovernanceEvidence {
   readonly #shared: EpochInputs;
   readonly #projectReads = new Map<string, EpochInputs>();
   readonly #isBackground: boolean;
+  readonly #observation?: FactObservation;
   readonly #signatures = new Map<string, FactSignature>();
   readonly #prewarmed = new Map<string, Uint8Array>();
   #candidate?: Candidate;
@@ -174,7 +199,9 @@ export class GovernanceEvidence {
     projects: readonly GovernanceProject[],
     isBackground: boolean,
     factContext?: GraphFactContext,
+    observation?: FactObservation,
   ) {
+    this.#observation = observation;
     this.#session = session;
     this.#projects = projects;
     this.#version = session.changes.version;
@@ -211,20 +238,27 @@ export class GovernanceEvidence {
   async #qualify(
     cache: NativeAnalysisCache,
     candidate: Candidate,
-  ): Promise<Set<string> | undefined> {
+  ): Promise<
+    | Set<string>
+    | 'journal-overflow'
+    | 'unqualified-input'
+    | 'unknown-consumer'
+    | 'shared-reads'
+  > {
     const changes = this.#session.changes.since(candidate.version);
-    if (changes.overflow) return undefined;
+    if (changes.overflow) return 'journal-overflow';
     const context = this.#context!;
     const affected = new Set<string>();
     const changed = changedInputs(cache, candidate, context, affected);
-    if (!changed) return undefined;
+    if (!changed) return 'unqualified-input';
     const ordered = changes.files.filter((path) => changed.has(path));
     const touched = affectedProjects(candidate.index, [...ordered, ...changed]);
-    if (!touched) return undefined;
+    if (!touched) return 'unknown-consumer';
     for (const path of touched) affected.add(path);
     const replay = new EpochInputReplay({ physicalInputs: cache.inputs });
     const shared = new EpochInputs(cache.inputs);
-    if (!(await shared.validate(candidate.reads, replay))) return undefined;
+    if (!(await shared.validate(candidate.reads, replay)))
+      return 'shared-reads';
     this.#shared.append(shared);
     for (const [path, digest] of context.projects)
       if (candidate.projects.get(path) !== digest) affected.add(path);
@@ -253,6 +287,37 @@ export class GovernanceEvidence {
     return affected;
   }
 
+  #observeProject(
+    config: string,
+    action: FactProjectAction,
+    current?: FactSignature,
+  ): void {
+    const trace = currentIncrementalTrace();
+    if (!trace || !this.#observation) return;
+    const { scope, counts, units } = this.#observation;
+    counts[action]++;
+    const source = units.get(config)?.configPath;
+    const prior = this.#candidate?.signatures.get(config);
+    const before = current && prior && new Set(prior.targets);
+    const after = current && prior && new Set(current.targets);
+    trace.emit({
+      kind: 'facts-project',
+      ...scope,
+      config: trace.path(config),
+      sourceConfig: source === undefined ? undefined : trace.path(source),
+      action,
+      matched: this.matches.has(config),
+      digestChanged: current && prior && current.digest !== prior.digest,
+      outgoingChanged:
+        current?.outgoing !== undefined && prior?.outgoing !== undefined
+          ? current.outgoing !== prior.outgoing
+          : undefined,
+      targetsChanged: current && prior && !hasSameTargets(prior, current),
+      addedTargets: before && after && trace.paths(after.difference(before)),
+      removedTargets: before && after && trace.paths(before.difference(after)),
+    });
+  }
+
   projectInputs(path: string): EpochInputs {
     const reads = new EpochInputs(this.#cache?.inputs);
     this.#projectReads.set(path, reads);
@@ -260,43 +325,79 @@ export class GovernanceEvidence {
   }
 
   async select(known: ReadonlyMap<string, string>): Promise<void> {
+    const trace = this.#observation && currentIncrementalTrace();
+    const started = trace?.now();
     const cache = this.#cache;
     const candidate = cache && this.#session.cache.borrow<Candidate>(this.#key);
     const affected =
       cache && candidate && candidate.context === this.#context?.shared
         ? await this.#qualify(cache, candidate)
-        : undefined;
-    if (!candidate || !affected) {
+        : cache
+          ? candidate
+            ? 'context-changed'
+            : 'no-candidate'
+          : 'cache-unavailable';
+    if (!candidate || typeof affected === 'string') {
       for (const project of this.#projects) this.targets.add(project.path);
-      return;
+    } else {
+      this.#candidate = candidate;
+      for (const [path, row] of candidate.signatures) {
+        if (
+          affected.has(path) ||
+          (!this.#isBackground &&
+            known.get(path) !== row.digest &&
+            !candidate.prewarmed?.has(path))
+        )
+          this.targets.add(path);
+      }
     }
-    this.#candidate = candidate;
-    for (const [path, row] of candidate.signatures) {
-      if (
-        affected.has(path) ||
-        (!this.#isBackground &&
-          known.get(path) !== row.digest &&
-          !candidate.prewarmed?.has(path))
-      )
-        this.targets.add(path);
-    }
+    if (trace && this.#observation)
+      trace.emit({
+        kind: 'facts-selection',
+        ...this.#observation.scope,
+        durationUs: trace.elapsed(started),
+        reason: typeof affected === 'string' ? affected : 'qualified',
+        direct:
+          typeof affected === 'string' ? undefined : trace.paths(affected),
+        selected: trace.paths(this.targets),
+      });
   }
 
   async collect(
     visit: (batch: ReadonlySet<string>) => Promise<void>,
   ): Promise<void> {
     const candidate = this.#candidate;
+    const trace = this.#observation && currentIncrementalTrace();
+    let wave = 0;
     let batch = this.targets;
     while (batch.size > 0) {
+      const started = trace?.now();
       const current = batch;
       await this.#shared.collect(() => visit(current));
-      if (!candidate) break;
-      batch = affectedConsumers(
-        candidate.index,
-        batch,
-        candidate.signatures,
-        this.#signatures,
-      );
+      const impact = trace && { changed: 0, consumers: 0 };
+      const next =
+        candidate &&
+        affectedConsumers(
+          candidate.index,
+          batch,
+          candidate.signatures,
+          this.#signatures,
+          impact,
+        );
+      if (trace && impact && this.#observation) {
+        const { scope } = this.#observation;
+        trace.emit({
+          kind: 'facts-wave',
+          ...scope,
+          durationUs: trace.elapsed(started),
+          wave: ++wave,
+          from: trace.paths(current),
+          to: next ? trace.paths(next) : [],
+          stop: waveStop(scope.partial, next, impact),
+        });
+      }
+      if (!next) break;
+      batch = next;
       for (const path of batch) this.targets.add(path);
     }
   }
@@ -323,6 +424,15 @@ export class GovernanceEvidence {
       }
       this.#signatures.set(path, row);
       if (bytes && !this.#isBackground) this.adopted++;
+      if (this.#observation)
+        this.#observeProject(
+          path,
+          this.#isBackground
+            ? 'retained'
+            : this.matches.has(path)
+              ? 'reused'
+              : 'adopted',
+        );
     }
   }
 
@@ -335,6 +445,7 @@ export class GovernanceEvidence {
       this.work.set(path, facts);
       if (this.#isBackground) this.#prewarmed.set(path, serialize(facts));
     }
+    if (this.#observation) this.#observeProject(path, 'collected', row);
   }
 
   retain(): void {

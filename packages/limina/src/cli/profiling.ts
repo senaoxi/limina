@@ -2,6 +2,10 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
+  IncrementalTrace,
+  runWithIncrementalTrace,
+} from '../application/analysis/incremental-trace';
+import {
   AnalysisObserver,
   type AnalysisProfile,
   currentProfile,
@@ -20,6 +24,7 @@ const RSS_SAMPLE_INTERVAL_MS = 50;
 
 class CliAnalysisObserver extends AnalysisObserver {
   namespace?: LiminaArtifactNamespace;
+  incremental?: IncrementalTrace;
 }
 
 export interface CliProfiling {
@@ -42,8 +47,10 @@ function hasProfileArgument(argv: readonly string[]): boolean {
     const argument = argv[index];
     if (argument === '--') return false;
     if (
+      argument === '--trace-incremental' ||
       argument === '--profile' ||
       argument === '--profile-output' ||
+      argument?.startsWith('--trace-incremental=') ||
       argument?.startsWith('--profile=') ||
       argument?.startsWith('--profile-output=')
     )
@@ -121,6 +128,12 @@ export function assertCliProfileArgv(argv: readonly string[]): void {
     if (argument === '--') return;
     // CAC treats other inline boolean values as positional arguments.
     if (
+      argument !== '--trace-incremental=true' &&
+      argument !== '--trace-incremental=false' &&
+      argument?.startsWith('--trace-incremental=')
+    )
+      throw new Error('--trace-incremental does not take a value.');
+    if (
       argument !== '--profile=true' &&
       argument !== '--profile=false' &&
       argument?.startsWith('--profile=')
@@ -130,6 +143,22 @@ export function assertCliProfileArgv(argv: readonly string[]): void {
 }
 
 export function getCliProfileOptionsError(cli: LiminaCli): Error | undefined {
+  const incremental: unknown = cli.options?.traceIncremental;
+  if (incremental !== undefined && typeof incremental !== 'boolean')
+    return new Error('--trace-incremental does not take a value.');
+  if (
+    incremental === true &&
+    ![
+      'limina check',
+      'limina check pipeline',
+      'limina graph check',
+      'limina source check',
+      'limina proof check',
+    ].includes(getProfileCommand(cli) ?? '')
+  )
+    return new Error(
+      '--trace-incremental is available for check, graph check, source check and proof check.',
+    );
   const profile: unknown = cli.options?.profile;
   if (profile !== undefined && typeof profile !== 'boolean')
     return new Error('--profile does not take a value.');
@@ -194,6 +223,7 @@ function recordRuntime(
 
 function createCliProfileState(options: {
   command: string;
+  incremental: boolean;
   directory: string | undefined;
   profiling: CliProfiling;
   stderr: CliProfileState['stderr'];
@@ -208,6 +238,8 @@ function createCliProfileState(options: {
       options.command,
       options.profiling.startedAt,
     );
+    if (options.incremental)
+      observer.incremental = new IncrementalTrace(observer.invocationId, cwd);
     recordRuntime(observer, options.profiling.entry);
     return {
       cwd,
@@ -231,6 +263,7 @@ export function captureProfiledParseFailure(
   if (command === undefined || directory === undefined) return;
   profiling.active = createCliProfileState({
     command,
+    incremental: cli.options.traceIncremental === true,
     directory,
     profiling,
     stderr: cli.options.verbose === true ? 'verbose' : 'summary',
@@ -248,7 +281,9 @@ export async function executeProfiledCommand(options: {
   const command = getProfileCommand(cli);
   if (command === undefined) return options.execute();
   const isExplicit =
-    cli.options.profile === true || cli.options.profileOutput !== undefined;
+    cli.options.traceIncremental === true ||
+    cli.options.profile === true ||
+    cli.options.profileOutput !== undefined;
   if (
     !isExplicit &&
     !(profiling.fromEnvironment && cli.matchedCommand?.name === 'check')
@@ -256,6 +291,7 @@ export async function executeProfiledCommand(options: {
     return options.execute();
   const active = createCliProfileState({
     command,
+    incremental: cli.options.traceIncremental === true,
     directory: readOutputDirectoryFlag(cli),
     profiling,
     stderr: isExplicit
@@ -270,7 +306,10 @@ export async function executeProfiledCommand(options: {
   try {
     return await runWithProfile(active.observer, () => {
       isEnteredCommand = true;
-      return options.execute();
+      return runWithIncrementalTrace(
+        active.observer.incremental,
+        options.execute,
+      );
     });
   } catch (error) {
     if (isEnteredCommand) throw error;
@@ -296,6 +335,8 @@ export async function finishCliProfiling(
       active.finishRss();
     }
     profile = observer.snapshot();
+    if (observer.incremental)
+      profile.incremental = observer.incremental.report();
   } catch {
     // A projection failure must preserve the command outcome.
     return;
@@ -323,6 +364,7 @@ export function bindCliProfileRoot(rootDirectory: string): void {
   try {
     observer.setRoot(rootDirectory);
     if (observer instanceof CliAnalysisObserver) {
+      observer.incremental?.setRoot(rootDirectory);
       const work = observer.start('profile.namespace-binding');
       try {
         observer.namespace = createLiminaArtifactNamespace({

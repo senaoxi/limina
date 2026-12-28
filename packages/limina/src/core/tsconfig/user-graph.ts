@@ -2,9 +2,10 @@ import type { ResolvedLiminaInputs } from '#config/runner';
 import { analysisHash } from '#utils/analysis-hash';
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath, toPosixPath } from '#utils/path';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import path from 'pathe';
 import ts from 'typescript';
+import { currentIncrementalTrace } from '../../application/analysis/incremental-trace';
 import type { JsonObject } from './action-types';
 import {
   isDefaultTsconfigPath,
@@ -94,28 +95,6 @@ function readText(
   }
 }
 
-function collectRawRelativeExtends(
-  configPath: string,
-  configObject: JsonObject,
-): string[] {
-  const raw = configObject.extends;
-  const specifiers =
-    typeof raw === 'string'
-      ? [raw]
-      : Array.isArray(raw)
-        ? raw.filter((entry): entry is string => typeof entry === 'string')
-        : [];
-  const directory = path.dirname(configPath);
-  const candidates: string[] = [];
-  for (const specifier of specifiers) {
-    if (!specifier.startsWith('.') && !path.isAbsolute(specifier)) continue;
-    const base = path.resolve(directory, specifier);
-    const resolved = path.extname(base) === '.json' ? base : `${base}.json`;
-    candidates.push(normalizeAbsolutePath(resolved));
-  }
-  return candidates;
-}
-
 function isFastPathEmptySolution(configObject: JsonObject): boolean {
   return (
     Array.isArray(configObject.files) &&
@@ -154,9 +133,16 @@ function inspectTsconfigSemantics(options: {
   const sourceFile = ts.readJsonConfigFile(configPath, (filePath) =>
     readText(normalizeAbsolutePath(filePath), virtualFiles),
   );
+  // An ancestor can resolve via .json while the exact name is still absent.
+  // Keep the compiler's failed probes at every depth for Daemon invalidation.
+  const unresolvedSet = new Set<string>();
   const host: ts.ParseConfigHost = {
-    fileExists: (filePath) =>
-      isExistingFile(normalizeAbsolutePath(filePath), virtualFiles),
+    fileExists(filePath) {
+      const file = normalizeAbsolutePath(filePath);
+      const isFile = isExistingFile(file, virtualFiles);
+      if (!isFile) unresolvedSet.add(file);
+      return isFile;
+    },
     readDirectory: needFileCount
       ? (rootDirectory, extensions, excludes, includes, depth) =>
           ts.sys.readDirectory(
@@ -182,21 +168,15 @@ function inspectTsconfigSemantics(options: {
   );
   const normalizedSelf = normalizeAbsolutePath(configPath);
   const extendedSet = new Set<string>();
-  const unresolvedSet = new Set<string>();
   const extendedSourceFiles = sourceFile.extendedSourceFiles ?? [];
   for (const extended of extendedSourceFiles) {
     const normalized = normalizeAbsolutePath(extended);
     if (normalized === normalizedSelf) continue;
     extendedSet.add(normalized);
   }
-  for (const candidate of collectRawRelativeExtends(configPath, configObject)) {
-    if (!existsSync(candidate) && !virtualFiles?.has(candidate)) {
-      unresolvedSet.add(candidate);
-    }
-  }
   return {
     effectiveFileCount: parsed.fileNames.length,
-    extendedSourceFiles: [...extendedSet].sort(compareCodeUnits),
+    extendedSourceFiles: [...extendedSet],
     unresolvedExtends: [...unresolvedSet].sort(compareCodeUnits),
   };
 }
@@ -217,6 +197,8 @@ export function collectUserTsconfigGraph(
     visited.add(configPath);
     if (!isInActivatedRegion(configPath)) continue;
 
+    const trace = currentIncrementalTrace();
+    const started = trace?.now();
     let configObject: JsonObject;
     try {
       configObject = readJsonConfig(config, configPath, virtualFiles);
@@ -272,16 +254,26 @@ export function collectUserTsconfigGraph(
         };
       },
     );
+    // Capture compiler traversal and declared reference order before
+    // canonicalizing the sets used for invalidation and graph identity.
+    trace?.emit({
+      kind: 'config-dependencies',
+      config: trace.path(configPath),
+      role,
+      extended: trace.paths(semantics.extendedSourceFiles),
+      missing: trace.paths(semantics.unresolvedExtends),
+      references: trace.paths(edges.map((edge) => edge.resolvedPath)),
+      durationUs: trace.elapsed(started),
+    });
     edges.sort(
       (left, right) =>
         compareCodeUnits(left.resolvedPath, right.resolvedPath) ||
         compareCodeUnits(left.rawPath, right.rawPath),
     );
-
     nodes.push({
       configPath,
       effectiveFileCount: semantics.effectiveFileCount,
-      extendedSourceFiles: semantics.extendedSourceFiles,
+      extendedSourceFiles: semantics.extendedSourceFiles.sort(compareCodeUnits),
       hasReferences,
       referenceProblems: [...rawReferences.problems],
       references: edges,

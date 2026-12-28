@@ -3,6 +3,7 @@ import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import type { PackageOwner, WorkspacePackage } from '#core/workspace/actions';
 import type { Socket } from 'node:net';
 import { deserialize, serialize } from 'node:v8';
+import type { IncrementalStream } from '../application/analysis/incremental-trace';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
 import type { WorkspaceDependencyDeclaration } from '../core/packages/authority';
 import type { PackageOwnerIdentity } from '../core/workspace/owner-identity';
@@ -323,7 +324,7 @@ type BaseMessage =
     }
   | { kind: 'restart-binding'; request: BindWorkspaceRequest }
   | { kind: 'reload-required' }
-  | { kind: 'acquire'; id: string }
+  | { kind: 'acquire'; id: string; incremental?: string }
   | { kind: 'foreground-required'; id: string }
   | { kind: 'admitted'; id: string }
   | { kind: 'workspace-changed'; files: readonly string[] }
@@ -335,7 +336,7 @@ type BaseMessage =
       published: boolean;
       exportPaths?: readonly string[];
     }
-  | { kind: 'command-ended'; id: string }
+  | { kind: 'command-ended'; id: string; incremental?: IncrementalStream }
   | { kind: 'bind-workspace'; id: string; request: BindWorkspaceRequest }
   | { kind: 'workspace-bound'; id: string; response: BindWorkspaceResponse }
   | { kind: 'validate-workspace'; id: string }

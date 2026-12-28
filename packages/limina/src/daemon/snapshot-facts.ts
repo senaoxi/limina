@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import {
   EpochInputReplay,
@@ -14,6 +15,7 @@ import {
 } from '../core/facts/source-projects';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
 import { createFileOwnerLookup } from '../core/import-graph/project-lookup';
+import { createUnitByProjectPath } from '../core/project-dependencies/project-alignment';
 import { graphFactDigest } from '../governance/graph-inputs';
 import {
   projectSourceImports,
@@ -166,6 +168,8 @@ export class SnapshotFacts {
     },
   ): Promise<LiveFactSet> {
     signal.throwIfAborted();
+    const trace = currentIncrementalTrace();
+    const started = trace?.now();
     const start = performance.now();
     const { config, graph, preflight } = snapshot;
     const { domain, configVersion, generation, snapshotId } = request;
@@ -248,6 +252,18 @@ export class SnapshotFacts {
             projectCheckerNamesByPath: context.projectCheckerNamesByPath,
           }
         : undefined;
+    // A partial read uses the complete workspace for resolution but cannot
+    // replace a complete impact index. Unrequested rows retain their own
+    // checkpoint until a later full qualification.
+    const isPartial =
+      source !== undefined && source.targetPaths.size < boundary.length;
+    // Manifest matches can include freshly collected rows. A prewarmed match
+    // suppresses a payload without decoding it. Count those decisions separately.
+    const observation = trace && {
+      scope: { domain, background: isBackground, partial: isPartial },
+      counts: { collected: 0, reused: 0, adopted: 0, retained: 0 },
+      units: createUnitByProjectPath(graph),
+    };
     const evidence = new GovernanceEvidence(
       this.#session,
       snapshot,
@@ -255,14 +271,19 @@ export class SnapshotFacts {
       boundary,
       isBackground,
       factContext,
+      observation,
     );
-    // A partial read uses the complete workspace for resolution but cannot
-    // replace a complete impact index. Unrequested rows retain their own
-    // checkpoint until a later full qualification.
-    const isPartial =
-      source !== undefined && source.targetPaths.size < boundary.length;
     if (isPartial) {
+      const selectionStart = trace?.now();
       for (const target of source.targetPaths) evidence.targets.add(target);
+      if (trace && observation)
+        trace.emit({
+          kind: 'facts-selection',
+          ...observation.scope,
+          durationUs: trace.elapsed(selectionStart),
+          reason: 'partial',
+          selected: trace.paths(evidence.targets),
+        });
     } else {
       await evidence.select(known);
     }
@@ -370,6 +391,18 @@ export class SnapshotFacts {
       this.#stats.reused += metrics.reused;
       this.#stats.adopted += metrics.adopted;
     }
+    if (trace && observation)
+      trace.emit({
+        kind: 'facts',
+        ...observation.scope,
+        ...observation.counts,
+        visited: metrics.visited,
+        matched: evidence.matches.size,
+        payloads: rows.length,
+        validationUs,
+        collectionUs: metrics.collectionUs,
+        durationUs: trace.elapsed(started),
+      });
     return new LiveFactSet(snapshot, manifest, validate, rows, function* () {
       yield* evidence.reads.paths;
       yield* inputs.paths;

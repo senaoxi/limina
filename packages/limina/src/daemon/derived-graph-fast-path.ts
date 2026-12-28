@@ -9,6 +9,7 @@ import path from 'pathe';
 import ts from 'typescript';
 import { peekGovernedSourceConfig } from '../core/build-graph/governed-sources';
 import type { GovernedSourceUnit } from '../core/build-graph/types';
+import { traceProgramCreation } from '../core/incremental-program';
 import { extractFileDependencyFacts } from '../core/typescript-semantic/file-dependency-facts';
 import { hasVueCandidatePlugins } from '../core/vue-semantic/declaration-candidate';
 import type { ChangeJournal } from './change-journal';
@@ -828,11 +829,21 @@ export class DerivedGraphFastPath {
         oldOverrides.set(item.filePath, item.previous.text);
       }
       controller.setOverrides(oldOverrides);
-      const initialProgram = descriptor.tsModule.createProgram({
-        host: controller.host,
-        options: descriptor.compilerOptions,
-        rootNames: descriptor.rootNames,
-      });
+      const initialProgram = traceProgramCreation(
+        () => ({
+          category: 'derived-graph',
+          config: descriptor.configPath,
+          role: 'baseline',
+          roots: descriptor.rootNames,
+          pass: 1,
+        }),
+        () =>
+          descriptor.tsModule.createProgram({
+            host: controller.host,
+            options: descriptor.compilerOptions,
+            rootNames: descriptor.rootNames,
+          }),
+      );
       resident = {
         configPath: descriptor.configPath,
         controller,
@@ -869,12 +880,22 @@ export class DerivedGraphFastPath {
       }
       resident.controller.clearUnresolved(changedFilePaths);
       resident.controller.setOverrides(newOverrides);
-      const newProgram = descriptor.tsModule.createProgram({
-        host: resident.controller.host,
-        oldProgram: resident.program,
-        options: descriptor.compilerOptions,
-        rootNames: descriptor.rootNames,
-      });
+      const newProgram = traceProgramCreation(
+        () => ({
+          category: 'derived-graph',
+          config: descriptor.configPath,
+          role: 'incremental',
+          roots: descriptor.rootNames,
+          pass: 1,
+        }),
+        () =>
+          descriptor.tsModule.createProgram({
+            host: resident.controller.host,
+            oldProgram: resident.program,
+            options: descriptor.compilerOptions,
+            rootNames: descriptor.rootNames,
+          }),
+      );
 
       const newSurfaces = new Map<string, EmittedFileSurface>();
       for (const item of inspections) {

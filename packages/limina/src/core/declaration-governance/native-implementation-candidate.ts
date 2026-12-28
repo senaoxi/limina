@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
 import { observeWork, profileContextScope } from '../analysis-profile';
+import { traceProgramCreation } from '../incremental-program';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 import { observedConfigSystem } from '../typescript-semantic/observed-resolution-host';
 import { reserveProgram } from '../typescript-semantic/program-budget';
@@ -66,12 +67,22 @@ export function observeNativeImplementationCandidate(
       observer,
       'native-program-create',
       () =>
-        ts.createProgram({
-          rootNames: input.parsed.fileNames,
-          options: input.parsed.options,
-          projectReferences: input.parsed.projectReferences,
-          host,
-        }),
+        traceProgramCreation(
+          () => ({
+            category: 'implementation-reference',
+            config: input.sourceConfig,
+            role: 'implementation-reference',
+            roots: input.parsed.fileNames,
+            pass: 1,
+          }),
+          () =>
+            ts.createProgram({
+              rootNames: input.parsed.fileNames,
+              options: input.parsed.options,
+              projectReferences: input.parsed.projectReferences,
+              host,
+            }),
+        ),
       scope,
       1,
     );

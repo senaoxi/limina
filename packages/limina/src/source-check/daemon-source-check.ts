@@ -2,6 +2,7 @@ import { isSourceKnipEnabled, type ResolvedLiminaConfig } from '#config/runner';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import { normalizeAbsolutePath } from '#utils/path';
 import { randomUUID } from 'node:crypto';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { currentProfile } from '../application/analysis/observability';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { ValidatedWorkspaceContext } from '../core/workspace/validated-context';
@@ -33,11 +34,14 @@ import {
 } from '../governance/verdict-cache';
 import { reportCommandResult, SourceLogger } from '../logger';
 import {
+  type CallbackWork,
   currentDaemonSession,
+  evaluateGovernanceRule,
   type GovernanceDelivery,
   isKnipPackagesReported,
   readGovernanceData,
-  requestGovernanceRule,
+  type RequestGovernanceRule,
+  withGovernanceRequests,
 } from '../preflight/daemon-bridge';
 import type { CaptureTaskReadView } from '../preflight/task-read-view';
 import { createSourceDiagnosticFinding } from './finding-utilities';
@@ -56,6 +60,7 @@ import {
   evaluateSourceProjectImports,
   precheckKnipDependency,
   recordSourceWork,
+  traceSourceImportFiles,
 } from './phases';
 import {
   addProjectOwnerProblems,
@@ -122,6 +127,7 @@ export async function isRunDaemonSourceCheck(
   }
   const runDaemonSource = async (
     liveTracker: LivePhaseTracker | undefined,
+    requestGovernanceRule: RequestGovernanceRule,
   ): Promise<boolean | undefined> => {
     const readView = capture?.(preflight);
     const canCache = canUseVerdictCache({
@@ -178,7 +184,7 @@ export async function isRunDaemonSourceCheck(
     function evaluate<T>(
       phase: SourcePhase,
       delivery: GovernanceDelivery<T>,
-      run: (data: T) => void | number,
+      run: (data: T, work?: CallbackWork) => void | number,
       warnings?: readonly string[],
     ): number {
       if (delivery.kind === 'skip') {
@@ -188,7 +194,7 @@ export async function isRunDaemonSourceCheck(
       phase.reused = false;
       const before = phase.checks.value;
       const initial = phase.findings.length;
-      const importFiles = run(delivery.payload);
+      const importFiles = evaluateGovernanceRule(delivery, run);
       const checks = phase.checks.value - before;
       const isPassed = phase.findings.length === initial;
       reports.push(() =>
@@ -276,10 +282,11 @@ export async function isRunDaemonSourceCheck(
         if (!scope) return undefined;
         const before = tsconfig.findings.length;
         const cached = previous?.tsconfigGovernance?.[page[index]!];
-        const checks = evaluate(tsconfig, scope, (data) => {
-          if (cached?.digest === scope.dataVersion)
+        const checks = evaluate(tsconfig, scope, (data, work) => {
+          if (cached?.digest === scope.dataVersion) {
+            if (work) work.outcome = 'local-reuse';
             tsconfig.checks.add(cached.checks);
-          else {
+          } else {
             tsconfig.isCacheHit = false;
             addTsconfigScopeFindings({ ...tsconfig, scope: data });
           }
@@ -311,10 +318,11 @@ export async function isRunDaemonSourceCheck(
         if (!delivery) return undefined;
         const before = ownership.findings.length;
         const cached = previous?.ownership[page[index]!.configPath];
-        const count = evaluate(ownership, delivery, (data) => {
-          if (cached?.digest === delivery.dataVersion)
+        const count = evaluate(ownership, delivery, (data, work) => {
+          if (cached?.digest === delivery.dataVersion) {
+            if (work) work.outcome = 'local-reuse';
             ownership.checks.add(cached.checks);
-          else {
+          } else {
             ownership.isCacheHit = false;
             addProjectOwnerProblems({ ...ownership, owners: data });
           }
@@ -485,14 +493,31 @@ export async function isRunDaemonSourceCheck(
           hitCount++;
           files.hit += delivery.summary.counts!.importFiles!;
           imports.checks.add(delivery.summary.checks);
-          if (cached) next.importAuthority[configPath] = cached;
+          if (cached) {
+            traceSourceImportFiles(
+              configPath,
+              cached.files,
+              delivery.requestId,
+            );
+            next.importAuthority[configPath] = cached;
+          }
           continue;
         }
         if (cached) {
           const total = Object.keys(cached.files).length;
           hitCount++;
           files.hit += total;
-          evaluate(imports, delivery, () => {
+          evaluate(imports, delivery, (_, work) => {
+            if (work) {
+              work.outcome = 'local-reuse';
+              work.hitFiles = total;
+              work.dirtyFiles = 0;
+              traceSourceImportFiles(
+                configPath,
+                cached.files,
+                delivery.requestId,
+              );
+            }
             imports.checks.add(cached.checks);
             return total;
           });
@@ -508,7 +533,7 @@ export async function isRunDaemonSourceCheck(
           return undefined;
         transferred++;
         const entries = next.importAuthority;
-        evaluate(imports, delivery, () => {
+        evaluate(imports, delivery, (_, work) => {
           const result = evaluateSourceProjectImports({
             base: projectBase,
             cached: earlier,
@@ -517,8 +542,14 @@ export async function isRunDaemonSourceCheck(
             digest: canCache ? digest : undefined,
             factsDigest: row.factsDigest,
             imports: row.imports,
+            request: delivery.requestId,
             resolverConfigPath: project.resolverConfigPath,
           });
+          if (work) {
+            work.outcome = 'import-files';
+            work.hitFiles = result.hitFiles;
+            work.dirtyFiles = result.dirtyFiles;
+          }
           files.hit += result.hitFiles;
           files.dirty += result.dirtyFiles;
           if (result.cacheEntry)
@@ -785,8 +816,15 @@ export async function isRunDaemonSourceCheck(
   };
 
   try {
-    const result = await runDaemonSource(live);
+    const result = await withGovernanceRequests((request) =>
+      runDaemonSource(live, request),
+    );
     if (result === undefined) {
+      currentIncrementalTrace()?.emit({
+        kind: 'client-fallback',
+        domain: 'source',
+        reason: 'unavailable',
+      });
       live?.reset();
     }
     return result;

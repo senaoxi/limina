@@ -1,5 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { SourceCheckGraph } from '#core/build-graph/runner';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import type { CheckCounter } from '../execution/stats';
 import { hashGovernanceInput } from '../governance/digests';
@@ -23,10 +24,17 @@ export function addTsconfigGovernanceProblems(options: {
   workspaceLookup: WorkspaceLookupIndex;
 }): number {
   const { checks, findings, next, previous } = options;
+  const trace = currentIncrementalTrace();
   let checked = 0;
   for (const scope of collectTsconfigGovernance(options).scopes) {
     const digest = hashGovernanceInput(scope);
     const entry = previous?.[scope.configPath];
+    trace?.emit({
+      kind: 'client-source-project',
+      rule: 'source:tsconfig-scope',
+      config: trace.path(scope.configPath),
+      outcome: entry?.digest === digest ? 'local-reuse' : 'evaluated',
+    });
     if (entry?.digest === digest) {
       next[scope.configPath] = entry;
       checks.add(entry.checks);

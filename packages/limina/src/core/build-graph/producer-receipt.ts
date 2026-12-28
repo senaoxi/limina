@@ -27,6 +27,7 @@ import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import { canProject } from '../analysis-cache/resident-projection';
 import { vueExecutionInputs } from '../analysis-cache/vue-execution-inputs';
 import { observeWork } from '../analysis-profile';
+import { traceProgramCreation } from '../incremental-program';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 import { reserveProgram } from '../typescript-semantic/program-budget';
 import { parseTypeScriptProjectConfig } from '../typescript-semantic/project-references';
@@ -465,12 +466,23 @@ export async function observeProducerOutputMappings(
                 currentProfile(),
                 'producer-output-mapping-program-create',
                 () =>
-                  ts.createProgram({
-                    rootNames: [],
-                    options: parsed.options,
-                    projectReferences: parsed.projectReferences,
-                    host,
-                  }),
+                  traceProgramCreation(
+                    () => ({
+                      category: 'producer-mapping',
+                      config: probe,
+                      sourceConfigs: configs.keys(),
+                      role: 'producer-output-mapping',
+                      roots: [],
+                      pass: 1,
+                    }),
+                    () =>
+                      ts.createProgram({
+                        rootNames: [],
+                        options: parsed.options,
+                        projectReferences: parsed.projectReferences,
+                        host,
+                      }),
+                  ),
                 undefined,
                 1,
               );

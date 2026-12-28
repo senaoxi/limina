@@ -1,5 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { randomUUID } from 'node:crypto';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { LiminaCheckItemUnit } from '../check-reporting/snapshot';
 import type { GraphRuleId } from '../core/facts/subscription';
@@ -16,8 +17,10 @@ import {
 import { haveSameVersions } from '../governance/subscriptions';
 import { GraphLogger, reportCommandResult } from '../logger';
 import {
+  evaluateGovernanceRule,
   type GraphRuleDelivery,
-  requestGovernanceRule,
+  type RequestGovernanceRule,
+  withGovernanceRequests,
 } from '../preflight/daemon-bridge';
 import type { LiminaPreflightManager } from '../preflight/manager';
 import type { CaptureTaskReadView } from '../preflight/task-read-view';
@@ -54,7 +57,21 @@ export async function runDerivedGraphCheck(
   );
   const runDerived = async (
     liveTracker: LivePhaseTracker | undefined,
+    requestGovernanceRule: RequestGovernanceRule,
   ): Promise<boolean | undefined> => {
+    function fallback(
+      reason:
+        | 'unavailable'
+        | 'project-check'
+        | 'inconsistent'
+        | 'access-denied',
+    ): undefined {
+      currentIncrementalTrace()?.emit({
+        kind: 'client-fallback',
+        domain: 'graph',
+        reason,
+      });
+    }
     const checkId = randomUUID();
     const snapshotId = preflight.daemonSnapshotId;
     const request = (subtaskId: GraphRuleId) =>
@@ -68,11 +85,9 @@ export async function runDerivedGraphCheck(
 
     liveTracker?.start('source graph routes');
     const routes = await request('graph:routes');
-    if (
-      !routes ||
-      (routes.kind === 'execute' && routes.payload.requiresProjectCheck)
-    )
-      return undefined;
+    if (!routes) return fallback('unavailable');
+    if (routes.kind === 'execute' && routes.payload.requiresProjectCheck)
+      return fallback('project-check');
     // Once a miss supplies the graph, independent requests can share it.
     // A cached route alone does not seed the session's payload cache.
     liveTracker?.start('project references');
@@ -83,7 +98,7 @@ export async function runDerivedGraphCheck(
       pendingReferences,
       request('graph:reference-completeness'),
     ]);
-    if (!references || !completeness) return undefined;
+    if (!references || !completeness) return fallback('unavailable');
     let graph: DerivedReferenceGraphData | undefined;
     let projects: number | undefined;
     for (const delivery of [routes, references, completeness]) {
@@ -91,17 +106,18 @@ export async function runDerivedGraphCheck(
         !haveSameVersions(delivery.versions, routes.versions) ||
         delivery.dataVersion !== routes.dataVersion
       )
-        return undefined;
+        return fallback('inconsistent');
       if (delivery.kind === 'execute') graph = delivery.payload;
       const count =
         delivery.kind === 'skip'
           ? delivery.summary?.projects
           : delivery.payload?.nodes.length;
       if (count === undefined || (projects !== undefined && projects !== count))
-        return undefined;
+        return fallback('inconsistent');
       projects = count;
     }
-    if (projects === undefined || graph?.requiresProjectCheck) return undefined;
+    if (projects === undefined) return fallback('inconsistent');
+    if (graph?.requiresProjectCheck) return fallback('project-check');
     const readView = capture?.(preflight);
     readView?.assertCurrent();
     const findings: GraphFinding[] = [];
@@ -136,7 +152,7 @@ export async function runDerivedGraphCheck(
         checks.add(delivery.summary.checks);
       } else {
         const before = checks.value;
-        evaluate(delivery.payload);
+        evaluateGovernanceRule(delivery, evaluate);
         const isPassed = findings.length === issuesBefore;
         const count = checks.value - before;
         receipts.push(() =>
@@ -303,7 +319,7 @@ export async function runDerivedGraphCheck(
       )
     ) {
       await Promise.all(receipts.map((report) => report()));
-      return undefined;
+      return fallback('access-denied');
     }
     const reportedWarnings =
       references.kind === 'skip'
@@ -334,7 +350,9 @@ export async function runDerivedGraphCheck(
   };
 
   try {
-    const result = await runDerived(live);
+    const result = await withGovernanceRequests((request) =>
+      runDerived(live, request),
+    );
     if (result === undefined) {
       live?.reset();
     }

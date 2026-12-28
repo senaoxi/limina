@@ -12,6 +12,7 @@ import type * as CheckerRoutes from '#core/tsconfig/actions';
 import type { PackageOwner, WorkspacePackage } from '#core/workspace/actions';
 import { authenticateMutationAuthority } from '#utils/mutation-boundary';
 import type ts from 'typescript';
+import { runWithIncrementalTrace } from '../application/analysis/incremental-trace';
 import type { AnalysisObserver } from '../application/analysis/observability';
 import type {
   CacheFact,
@@ -714,7 +715,11 @@ export function replayDaemonProfileTelemetry(
   for (const metric of telemetry.metrics) {
     target.metric(metric.key, metric.scope, metric.unit, metric.value);
   }
-  for (const decision of telemetry.decisions) {
-    target.decision(decision.layer, decision.fact, decision.subject);
-  }
+  // These observations belong to the producing batch. Replaying profile
+  // telemetry must not credit the CLI with a second cache operation.
+  runWithIncrementalTrace(undefined, () => {
+    for (const decision of telemetry.decisions) {
+      target.decision(decision.layer, decision.fact, decision.subject);
+    }
+  });
 }

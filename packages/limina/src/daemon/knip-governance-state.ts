@@ -8,7 +8,12 @@ import {
 } from '#utils/path';
 import { realpathSync, statSync } from 'node:fs';
 import path from 'pathe';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import type { WorkspaceRegionPathIndex } from '../core/workspace/validated-context';
+import type {
+  KnipTraceInput,
+  KnipTraceReason,
+} from '../profiling/incremental-facts';
 import type { SelectedKnipTarget } from '../source-check/knip/analysis-plan';
 import { assertKnipCacheDependencyFile } from '../source-check/knip/cache-dependencies';
 import {
@@ -112,6 +117,11 @@ function collectChangedStampedFiles(
   return changed;
 }
 
+function stampState(value: string | undefined) {
+  if (value === undefined) return 'untracked';
+  return value === 'missing' ? 'missing' : 'stamped';
+}
+
 export class KnipGovernanceTracker {
   #rootKnipDigest: string | undefined;
   #dependencyStamps: ReadonlyMap<string, string> | undefined;
@@ -119,6 +129,32 @@ export class KnipGovernanceTracker {
   #lastSyncedStamps: ReadonlyMap<string, string> | undefined;
   readonly #packages = new Map<string, KnipPackageGovernanceRecord>();
   readonly #configOwners = new Map<string, string>();
+  // A batch can invalidate a package before the next command selects it.
+  // Retain only the cause, without extending either record or trace lifetime.
+  #pendingReasons?: WeakMap<KnipPackageGovernanceRecord, KnipTraceReason>;
+
+  #notePending(
+    packageDirectory: string,
+    record: KnipPackageGovernanceRecord,
+    reason: KnipTraceReason = 'incomplete',
+    input?: KnipTraceInput,
+  ): void {
+    const trace = currentIncrementalTrace();
+    if (!trace) {
+      this.#pendingReasons?.delete(record);
+      return;
+    }
+    (this.#pendingReasons ??= new WeakMap()).set(record, reason);
+    if (reason !== 'new-package')
+      trace.emit({
+        kind: 'knip-package',
+        packageDirectory: trace.path(packageDirectory),
+        action: 'invalidated',
+        reason,
+        ...(input && { input: { ...input, path: trace.path(input.path) } }),
+        clearKnipCache: record.clearKnipCache,
+      });
+  }
 
   #refreshConfigOwners(
     sourceConfigPaths: Iterable<string>,
@@ -149,6 +185,7 @@ export class KnipGovernanceTracker {
   }
 
   #applyFileChanges(options: {
+    readonly via: 'batch' | 'journal' | 'stamp';
     readonly currentStamps?: ReadonlyMap<string, string>;
     readonly directories: readonly string[];
     readonly files: readonly string[];
@@ -156,18 +193,33 @@ export class KnipGovernanceTracker {
     readonly rootKnipPath: string;
   }): boolean {
     const { directories, files, pathIndex, rootKnipPath } = options;
+    const trace = currentIncrementalTrace();
     for (const rawFile of files) {
       const file = normalizeAbsolutePath(rawFile);
       if (file === rootKnipPath) {
-        this.resetAll();
+        this.resetAll(undefined, 'root-config');
         return true;
       }
       if (isIgnoredKnipPath(file)) continue;
+      const input: KnipTraceInput | undefined =
+        trace &&
+        (options.via === 'stamp'
+          ? {
+              via: 'stamp',
+              path: file,
+              before: stampState(this.#lastSyncedStamps?.get(file)),
+              after: stampState(options.currentStamps?.get(file)),
+            }
+          : { via: options.via, path: file });
       const owner = pathIndex.findPackageForPath(file);
       if (owner === null) {
         const formerOwner = this.#configOwners.get(file);
         if (formerOwner !== undefined) {
-          this.invalidatePackage(formerOwner, { clearCache: true });
+          this.invalidatePackage(formerOwner, {
+            clearCache: true,
+            reason: 'config',
+            input,
+          });
         }
         continue;
       }
@@ -176,37 +228,67 @@ export class KnipGovernanceTracker {
         file ===
         normalizeAbsolutePath(path.join(packageDirectory, 'package.json'));
       const isTrackedConfig = this.#configOwners.has(file);
+      const shouldClearCache =
+        isPackageManifest ||
+        isTrackedConfig ||
+        (options.currentStamps !== undefined &&
+          canMatchKnipCache(
+            this.#lastSyncedStamps?.get(file),
+            options.currentStamps.get(file),
+          ));
       this.invalidatePackage(packageDirectory, {
-        clearCache:
-          isPackageManifest ||
-          isTrackedConfig ||
-          (options.currentStamps !== undefined &&
-            canMatchKnipCache(
-              this.#lastSyncedStamps?.get(file),
-              options.currentStamps.get(file),
-            )),
+        clearCache: shouldClearCache,
+        input,
+        reason: isPackageManifest
+          ? 'manifest'
+          : isTrackedConfig
+            ? 'config'
+            : shouldClearCache
+              ? 'stamp-collision'
+              : 'file',
       });
     }
     for (const rawDirectory of directories) {
       const directory = normalizeAbsolutePath(rawDirectory);
       if (isIgnoredKnipPath(directory)) continue;
+      const input =
+        trace && options.via !== 'stamp'
+          ? { via: options.via, path: directory }
+          : undefined;
       const owner = pathIndex.findPackageForPath(directory);
       if (owner !== null) {
-        this.invalidatePackage(owner.directory, { clearCache: false });
+        this.invalidatePackage(owner.directory, {
+          clearCache: false,
+          reason: 'directory',
+          input,
+        });
       }
       for (const packageDirectory of this.#packages.keys()) {
         if (
           packageDirectory === directory ||
           isPathInsideDirectory(packageDirectory, directory)
         ) {
-          this.invalidatePackage(packageDirectory, { clearCache: false });
+          this.invalidatePackage(packageDirectory, {
+            clearCache: false,
+            reason: 'directory',
+            input,
+          });
         }
       }
     }
     return false;
   }
 
-  resetAll(journalVersion?: number): void {
+  resetAll(journalVersion?: number, reason: KnipTraceReason = 'reset'): void {
+    const trace = currentIncrementalTrace();
+    if (trace)
+      for (const directory of this.#packages.keys())
+        trace.emit({
+          kind: 'knip-package',
+          packageDirectory: trace.path(directory),
+          action: 'dropped',
+          reason,
+        });
     this.#packages.clear();
     this.#dependencyStamps = undefined;
     this.#configOwners.clear();
@@ -219,20 +301,27 @@ export class KnipGovernanceTracker {
 
   invalidatePackage(
     packageDirectory: string,
-    options: { readonly clearCache: boolean },
+    options: {
+      readonly clearCache: boolean;
+      readonly reason?: KnipTraceReason;
+      readonly input?: KnipTraceInput | undefined;
+    },
   ): void {
     const normalized = normalizeAbsolutePath(packageDirectory);
     const existing = this.#packages.get(normalized);
     if (existing === undefined) {
-      this.#packages.set(normalized, {
+      const record = {
         checks: 0,
         clearKnipCache: true,
         completed: false,
-      });
+      };
+      this.#packages.set(normalized, record);
+      this.#notePending(normalized, record, options.reason, options.input);
       return;
     }
     existing.completed = false;
     if (options.clearCache) existing.clearKnipCache = true;
+    this.#notePending(normalized, existing, options.reason, options.input);
   }
 
   applyProjectBatchImpact(options: {
@@ -262,7 +351,10 @@ export class KnipGovernanceTracker {
       (this.#rootKnipDigest !== undefined &&
         this.#rootKnipDigest !== currentRootKnipDigest)
     ) {
-      this.resetAll(journalVersion);
+      this.resetAll(
+        journalVersion,
+        overflow ? 'journal-overflow' : 'root-config',
+      );
       this.#rootKnipDigest = currentRootKnipDigest;
       this.#refreshConfigOwners(sourceConfigPaths, pathIndex);
       return;
@@ -271,16 +363,25 @@ export class KnipGovernanceTracker {
     for (const configPath of classified.invalidated) {
       const ownerDirectory = this.#resolveConfigOwner(configPath, pathIndex);
       if (ownerDirectory !== undefined) {
-        this.invalidatePackage(ownerDirectory, { clearCache: true });
+        this.invalidatePackage(ownerDirectory, {
+          clearCache: true,
+          reason: 'project-invalidated',
+          input: { via: 'project', path: configPath },
+        });
       }
     }
     for (const configPath of classified.incremental) {
       const ownerDirectory = this.#resolveConfigOwner(configPath, pathIndex);
       if (ownerDirectory !== undefined) {
-        this.invalidatePackage(ownerDirectory, { clearCache: false });
+        this.invalidatePackage(ownerDirectory, {
+          clearCache: false,
+          reason: 'project-incremental',
+          input: { via: 'project', path: configPath },
+        });
       }
     }
     const didReset = this.#applyFileChanges({
+      via: 'batch',
       directories,
       files: changedFiles,
       pathIndex,
@@ -320,13 +421,16 @@ export class KnipGovernanceTracker {
       (this.#rootKnipDigest !== undefined &&
         this.#rootKnipDigest !== currentRootKnipDigest)
     ) {
-      this.resetAll(journal.version);
+      this.resetAll(
+        journal.version,
+        isDegraded ? 'watch-degraded' : 'root-config',
+      );
       this.#rootKnipDigest = currentRootKnipDigest;
     } else {
       this.#rootKnipDigest = currentRootKnipDigest;
       const batch = journal.batchSince(this.#journalVersion);
       if (batch.overflow) {
-        this.resetAll(batch.version);
+        this.resetAll(batch.version, 'journal-overflow');
         this.#rootKnipDigest = currentRootKnipDigest;
       } else {
         const changedStampedFiles =
@@ -336,6 +440,7 @@ export class KnipGovernanceTracker {
             ? collectChangedStampedFiles(previousStamps, currentStamps)
             : undefined;
         const didReset = this.#applyFileChanges({
+          via: 'journal',
           directories: batch.directories,
           files: batch.files,
           pathIndex,
@@ -350,6 +455,7 @@ export class KnipGovernanceTracker {
           changedStampedFiles.length > 0
         ) {
           const didStampReset = this.#applyFileChanges({
+            via: 'stamp',
             currentStamps,
             directories: [],
             files: changedStampedFiles,
@@ -365,20 +471,28 @@ export class KnipGovernanceTracker {
     }
 
     for (const packageDirectory of this.#packages.keys()) {
-      if (!packageFingerprints.has(packageDirectory)) {
-        this.#packages.delete(packageDirectory);
-      }
+      if (packageFingerprints.has(packageDirectory)) continue;
+      this.#packages.delete(packageDirectory);
+      const trace = currentIncrementalTrace();
+      trace?.emit({
+        kind: 'knip-package',
+        packageDirectory: trace.path(packageDirectory),
+        action: 'dropped',
+        reason: 'removed-package',
+      });
     }
     for (const [packageDirectory, fingerprint] of packageFingerprints) {
       const existing = this.#packages.get(packageDirectory);
       if (existing === undefined) {
-        this.#packages.set(packageDirectory, {
+        const record = {
           checks: 0,
           clearKnipCache: true,
           completed: false,
           membersDigest: fingerprint.membersDigest,
           structureDigest: fingerprint.structureDigest,
-        });
+        };
+        this.#packages.set(packageDirectory, record);
+        this.#notePending(packageDirectory, record, 'new-package');
         continue;
       }
       if (
@@ -387,11 +501,13 @@ export class KnipGovernanceTracker {
       ) {
         existing.completed = false;
         existing.clearKnipCache = true;
+        this.#notePending(packageDirectory, existing, 'structure');
       } else if (
         existing.membersDigest !== undefined &&
         existing.membersDigest !== fingerprint.membersDigest
       ) {
         existing.completed = false;
+        this.#notePending(packageDirectory, existing, 'members');
       }
       existing.structureDigest = fingerprint.structureDigest;
       existing.membersDigest = fingerprint.membersDigest;
@@ -410,6 +526,8 @@ export class KnipGovernanceTracker {
     readonly reusedPackages: number;
     readonly totalTargets: number;
   } {
+    const trace = currentIncrementalTrace();
+    const started = trace?.now();
     const dependencyStamps = new Map<string, string>();
     const pendingPackages: PendingKnipWorkspacePackage[] = [];
     let reusedChecks = 0;
@@ -420,11 +538,21 @@ export class KnipGovernanceTracker {
       if (!target.cacheEnabled) {
         // Packages opting out of Knip caching never reuse completion state or
         // Knip's persistent cache. Clear any prior state before rerunning.
-        this.invalidatePackage(packageDirectory, { clearCache: true });
+        this.invalidatePackage(packageDirectory, {
+          clearCache: true,
+          reason: 'target-disabled',
+        });
         pendingPackages.push({
           clearKnipCache: true,
           ownerIdentity: target.target,
           packageDirectory,
+        });
+        trace?.emit({
+          kind: 'knip-package',
+          packageDirectory: trace.path(packageDirectory),
+          action: 'pending',
+          reason: 'target-disabled',
+          clearKnipCache: true,
         });
         continue;
       }
@@ -438,23 +566,54 @@ export class KnipGovernanceTracker {
             dependencyStamps.set(file, stamp);
           }
           if (this.#dependencyStamps?.get(file) !== stamp)
-            this.invalidatePackage(packageDirectory, { clearCache: true });
+            this.invalidatePackage(packageDirectory, {
+              clearCache: true,
+              reason: 'cache-dependency',
+              input: { via: 'cache-dependency', path: file },
+            });
         }
       }
       const record = this.#packages.get(packageDirectory);
       if (options.canCache && record?.completed) {
         reusedPackages++;
         reusedChecks += record.checks;
+        trace?.emit({
+          kind: 'knip-package',
+          packageDirectory: trace.path(packageDirectory),
+          action: 'reused',
+          reason: 'completed',
+          checks: record.checks,
+        });
       } else {
+        const shouldClearKnipCache =
+          !options.canCache || (record?.clearKnipCache ?? true);
         pendingPackages.push({
-          clearKnipCache: !options.canCache || (record?.clearKnipCache ?? true),
+          clearKnipCache: shouldClearKnipCache,
           ownerIdentity: target.target,
           packageDirectory,
+        });
+        trace?.emit({
+          kind: 'knip-package',
+          packageDirectory: trace.path(packageDirectory),
+          action: 'pending',
+          reason: options.canCache
+            ? record
+              ? (this.#pendingReasons?.get(record) ?? 'incomplete')
+              : 'new-package'
+            : 'cache-unavailable',
+          clearKnipCache: shouldClearKnipCache,
         });
       }
     }
 
     this.#dependencyStamps = dependencyStamps;
+    trace?.emit({
+      kind: 'knip-select',
+      pending: pendingPackages.length,
+      reused: reusedPackages,
+      total: options.targets.length,
+      durationUs: trace.elapsed(started),
+    });
     return {
       dependencyStamps,
       pendingPackages,
@@ -482,6 +641,7 @@ export class KnipGovernanceTracker {
         });
       } else {
         record.completed = true;
+        this.#pendingReasons?.delete(record);
         record.clearKnipCache = false;
         record.checks = entry.checks;
       }

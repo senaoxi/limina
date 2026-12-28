@@ -24,6 +24,7 @@ import type {
 } from '../build-graph/types';
 import type { ImportRecord } from '../import-analysis/records';
 import type { ImportAnalysisContext } from '../import-analysis/types';
+import { traceProgramCreation } from '../incremental-program';
 import type { ReferenceGraphFacts } from '../project-dependencies/reference-facts';
 import { observeNativeHostInputs } from '../typescript-semantic/native-host-inputs';
 import { observedResolutionHost } from '../typescript-semantic/observed-resolution-host';
@@ -303,7 +304,16 @@ function collectConsumption(
         'framework-execution-input-program-create',
         () => {
           recordBatchProgram();
-          return ts.createProgram(request);
+          return traceProgramCreation(
+            () => ({
+              category: 'framework',
+              config: input.source.configPath,
+              role: 'execution-inputs',
+              roots: request.rootNames,
+              pass: 1,
+            }),
+            () => ts.createProgram(request),
+          );
         },
         scope,
       ),

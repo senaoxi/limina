@@ -1,3 +1,5 @@
+import type { IncrementalTrace } from '../application/analysis/incremental-trace';
+
 export type WorkspaceChangeKind =
   | 'created'
   | 'updated'
@@ -27,6 +29,9 @@ export class ChangeJournal {
   #unlocatedThrough = 0;
   #evictions = 0;
 
+  // Watch callbacks may arrive between command leases, outside their async contexts.
+  trace?: IncrementalTrace;
+
   get version(): number {
     return this.#version;
   }
@@ -35,6 +40,7 @@ export class ChangeJournal {
     file: string | undefined,
     event: WorkspaceChangeKind,
     isObserved = false,
+    viaExtends?: string,
   ): void {
     // Atomic replacement can report a rename for an existing source.
     const kind =
@@ -46,6 +52,15 @@ export class ChangeJournal {
         : event;
     const version = ++this.#version;
     this.#counts[kind]++;
+    this.trace?.emit({
+      kind: 'journal',
+      version,
+      file: file === undefined ? undefined : this.trace.path(file),
+      event,
+      effective: kind,
+      observed: isObserved,
+      viaExtends: viaExtends && this.trace.path(viaExtends),
+    });
     if (kind === 'unknown' || kind === 'directory') this.#lostThrough = version;
     if (kind === 'unknown' || file === undefined)
       this.#unlocatedThrough = version;

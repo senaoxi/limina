@@ -4,6 +4,7 @@ import {
 } from '#utils/resolved-config-cache';
 import { withSourceConfigTextScope } from '#utils/source-config-text';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { currentIncrementalTrace } from '../../application/analysis/incremental-trace';
 import type { ResolvedConfigProjection } from '../../checker/resolved-config';
 import type { AnalysisCacheMetrics } from './contracts';
 import { EpochInputReplay, EpochInputs } from './epoch-inputs';
@@ -64,7 +65,11 @@ export class InvocationConfigReads {
             current.value,
             current.reads,
           );
-          recordCacheHit(current.layer, 'invocation-memory');
+          recordCacheHit(
+            current.layer,
+            'invocation-memory',
+            currentIncrementalTrace() ? request?.configPath : undefined,
+          );
           return current.value as ReturnType<typeof parse>;
         }
         if (request !== undefined && key !== undefined) {

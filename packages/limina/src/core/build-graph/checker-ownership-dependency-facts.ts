@@ -4,6 +4,7 @@ import { toRelativePath } from '#utils/path';
 import { requestSignal } from '#utils/request-signal';
 import { workflowMode } from '#utils/workflow-mode';
 import { setImmediate } from 'node:timers/promises';
+import { currentIncrementalTrace } from '../../application/analysis/incremental-trace';
 import { currentProfile } from '../../application/analysis/observability';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
 import { activeProjectBatch } from '../analysis-cache/batch-observation';
@@ -39,7 +40,7 @@ import type {
   PromotionInput,
   TypeConfigOwnershipState,
 } from './checker-ownership-types';
-import { coreCollectionRun } from './core-collection-run';
+import { coreCollectionRun, coreWorkId } from './core-collection-run';
 import { createDeclarationContextPolicy } from './declaration-context-policy';
 import type { FileOwnerLookup } from './file-owner-lookup';
 import { sourceProjectToolchain } from './framework-source-authority';
@@ -196,62 +197,77 @@ async function collectAllProjectFacts(
   const schedule = projectSchedule(options, configs, Boolean(handoff));
   const pending = new Map<string, () => ProjectFacts>();
   const ready = new Map<string, ProjectFacts>();
+  const trace = currentIncrementalTrace();
   for (const configPath of schedule.inspection) {
-    const verifiedHandoff =
-      handoff === undefined
-        ? undefined
-        : await verifyLockedProjectHandoff({
-            base: options,
-            caches,
-            configPath,
-            handoff,
-            replay: handoffReplay!,
-          });
-    const state = options.discovery.plan.typeConfigs.get(configPath)!;
-    const work = { caches, state, membership: options.membership };
-    const input = {
-      base: options,
-      caches,
-      configPath,
-      verifiedHandoff: verifiedHandoff?.entry,
-    };
+    const inspectedAt = trace?.now();
+    let decision: 'adopt' | 'handoff' | 'pending' | 'failed' = 'failed';
     try {
-      const current =
-        state.semanticAuthority.kind === 'locked' &&
-        state.semanticAuthorityUnavailable === undefined &&
-        (verifiedHandoff ||
-          (!schedule.dirty.has(configPath) && !batch?.requiresWork(configPath)))
-          ? selectLockedProject(projectOptions(input), verifiedHandoff)
-          : undefined;
-      if (current) {
-        ready.set(
-          configPath,
-          adoptIndependentCoreWork(
+      const verifiedHandoff =
+        handoff === undefined
+          ? undefined
+          : await verifyLockedProjectHandoff({
+              base: options,
+              caches,
+              configPath,
+              handoff,
+              replay: handoffReplay!,
+            });
+      const state = options.discovery.plan.typeConfigs.get(configPath)!;
+      const work = { caches, state, membership: options.membership };
+      const input = {
+        base: options,
+        caches,
+        configPath,
+        verifiedHandoff: verifiedHandoff?.entry,
+      };
+      try {
+        const current =
+          state.semanticAuthority.kind === 'locked' &&
+          state.semanticAuthorityUnavailable === undefined &&
+          (verifiedHandoff ||
+            (!schedule.dirty.has(configPath) &&
+              !batch?.requiresWork(configPath)))
+            ? selectLockedProject(projectOptions(input), verifiedHandoff)
+            : undefined;
+        if (current) {
+          const adopted = adoptIndependentCoreWork(
             { ...work, collect: current },
             verifiedHandoff ? 'handoff' : 'reused',
-          ),
-        );
-      } else {
+          );
+          ready.set(configPath, adopted);
+          if (trace && !adopted.failures?.length)
+            decision = verifiedHandoff ? 'handoff' : 'adopt';
+        } else {
+          decision = 'pending';
+          pending.set(configPath, () =>
+            collectIndependentCoreWork({
+              ...work,
+              collect: () =>
+                collectLockedProjectFacts(
+                  prepareLockedProject(projectOptions(input)),
+                ),
+            }),
+          );
+        }
+      } catch (error) {
+        if (error instanceof AnalysisInputDriftError) throw error;
         pending.set(configPath, () =>
           collectIndependentCoreWork({
             ...work,
-            collect: () =>
-              collectLockedProjectFacts(
-                prepareLockedProject(projectOptions(input)),
-              ),
+            collect: () => {
+              throw error;
+            },
           }),
         );
       }
-    } catch (error) {
-      if (error instanceof AnalysisInputDriftError) throw error;
-      pending.set(configPath, () =>
-        collectIndependentCoreWork({
-          ...work,
-          collect: () => {
-            throw error;
-          },
-        }),
-      );
+    } finally {
+      trace?.emit({
+        kind: 'core-select',
+        config: trace.path(configPath),
+        decision,
+        scheduleDirty: schedule.dirty.has(configPath),
+        durationUs: trace.elapsed(inspectedAt),
+      });
     }
     if (!(batch && ready.has(configPath))) {
       continue;
@@ -271,7 +287,28 @@ async function collectAllProjectFacts(
     requestSignal()?.throwIfAborted();
     const run = pending.get(configPath);
     if (!run) continue;
-    ready.set(configPath, run());
+    if (trace) {
+      const collectedAt = trace.now();
+      let outcome: 'completed' | 'unavailable' | 'failed' | 'drift' = 'failed';
+      try {
+        ready.set(configPath, run());
+        const item = caches.coreCollectionRun?.work.get(
+          coreWorkId(configPath, 'locked'),
+        );
+        if (item?.eligibility === 'unavailable') outcome = 'unavailable';
+        else if (item?.execution === 'completed') outcome = 'completed';
+      } catch (error) {
+        if (error instanceof AnalysisInputDriftError) outcome = 'drift';
+        throw error;
+      } finally {
+        trace.emit({
+          kind: 'core-collect',
+          config: trace.path(configPath),
+          outcome,
+          durationUs: trace.elapsed(collectedAt),
+        });
+      }
+    } else ready.set(configPath, run());
     batch?.collected(configPath);
     if (workflowMode() !== 'active') continue;
     await setImmediate();

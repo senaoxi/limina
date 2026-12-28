@@ -2,6 +2,10 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import {
+  currentIncrementalTrace,
+  type IncrementalTrace,
+} from '../application/analysis/incremental-trace';
+import {
   type AnalysisObserver,
   currentProfile,
 } from '../application/analysis/observability';
@@ -176,7 +180,14 @@ export function withDaemonSession<T>(
 
 type RuleResult = Pick<ReportGovernanceTask, 'status' | 'summary'>;
 
+interface CallbackObservation {
+  readonly trace: IncrementalTrace;
+  readonly pending: Set<string>;
+  readonly request: string;
+}
+
 export type GovernanceDelivery<T> = {
+  readonly requestId: string;
   readonly dataVersion: string;
   readonly versions: readonly GovernanceVersion[];
 } & (
@@ -184,11 +195,80 @@ export type GovernanceDelivery<T> = {
   | {
       readonly kind: 'execute';
       readonly payload: T;
+      readonly observation?: CallbackObservation;
       readonly report: (result: RuleResult) => Promise<boolean>;
     }
 );
 
 export type GraphRuleDelivery = GovernanceDelivery<DerivedReferenceGraphData>;
+
+export interface CallbackWork {
+  outcome: 'evaluated' | 'local-reuse' | 'import-files';
+  hitFiles?: number;
+  dirtyFiles?: number;
+}
+
+export function evaluateGovernanceRule<T, R>(
+  delivery: { readonly payload: T; readonly observation?: CallbackObservation },
+  run: (payload: T, work?: CallbackWork) => R,
+): R {
+  const observation = delivery.observation;
+  if (!observation) return run(delivery.payload);
+  const { trace, request, pending } = observation;
+  pending.delete(request);
+  const work: CallbackWork = { outcome: 'evaluated' };
+  const started = trace.now();
+  try {
+    const result = run(delivery.payload, work);
+    trace.emit({
+      kind: 'client-callback',
+      request,
+      durationUs: trace.elapsed(started),
+      ...work,
+    });
+    return result;
+  } catch (error) {
+    trace.emit({
+      kind: 'client-callback',
+      request,
+      outcome: 'failed',
+      durationUs: trace.elapsed(started),
+    });
+    throw error;
+  }
+}
+
+type RuleRequest = Omit<RequestGovernanceTask, 'requestId' | 'dependencies'>;
+export type RequestGovernanceRule = <T>(
+  options: RuleRequest,
+) => Promise<GovernanceDelivery<T> | undefined>;
+
+interface RequestObservations {
+  readonly trace: IncrementalTrace;
+  pending?: Set<string>;
+}
+
+// A fallback or failed sibling can abandon an entire page of deliveries.
+// Keep pending callbacks local to the check, including late RPC completions.
+export function withGovernanceRequests<T>(
+  run: (request: RequestGovernanceRule) => Promise<T>,
+): Promise<T> {
+  const trace = currentIncrementalTrace();
+  if (!trace) return run(requestGovernanceRule);
+  const pending = new Set<string>();
+  const observations: RequestObservations = { trace, pending };
+  return (async () => {
+    try {
+      return await run(<D>(options: RuleRequest) =>
+        requestGovernanceRule<D>(options, observations),
+      );
+    } finally {
+      observations.pending = undefined;
+      for (const request of pending)
+        trace.emit({ kind: 'client-callback', request, outcome: 'omitted' });
+    }
+  })();
+}
 
 // All reads happen before client-visible work. A plain disconnect can fall
 // back to local governance, while a workspace abort must propagate.
@@ -228,8 +308,9 @@ export async function isKnipPackagesReported(
   }
 }
 
-export async function requestGovernanceRule<T>(
-  options: Omit<RequestGovernanceTask, 'requestId' | 'dependencies'>,
+async function requestGovernanceRule<T>(
+  options: RuleRequest,
+  observations?: RequestObservations,
 ): Promise<GovernanceDelivery<T> | undefined> {
   const session = currentDaemonSession();
   if (!session || session.client.isClosed) return undefined;
@@ -240,6 +321,14 @@ export async function requestGovernanceRule<T>(
   // Only the three Graph rules share an IPC payload. Project rows are read
   // separately by source node, never cached by data kind alone.
   const cached = taskId === 'graph:check' ? session.cachedGraph : undefined;
+  const trace = observations?.trace;
+  trace?.emit({
+    kind: 'client-request',
+    request: requestId,
+    rule: subtaskId,
+    target: target === undefined ? undefined : trace.path(target),
+  });
+  const started = trace?.now();
   let reply;
   try {
     reply = await session.client.requestGovernanceTask({
@@ -251,26 +340,99 @@ export async function requestGovernanceRule<T>(
       profile: session.profile || currentProfile() !== undefined,
     });
   } catch (error) {
+    trace?.emit({
+      kind: 'client-delivery',
+      request: requestId,
+      rpcUs: trace.elapsed(started),
+      delivery:
+        error instanceof DaemonComputeDisconnectedError ? 'fallback' : 'failed',
+      reason:
+        error instanceof DaemonComputeDisconnectedError
+          ? 'disconnected'
+          : undefined,
+    });
+    trace?.emit({
+      kind: 'client-callback',
+      request: requestId,
+      outcome: 'omitted',
+    });
     if (!(error instanceof DaemonComputeDisconnectedError)) throw error;
     error.reportFallback();
     return undefined;
   }
+  const rpcUs = trace?.elapsed(started) ?? 0;
   session.replayProfileTelemetry(currentProfile(), reply.telemetry);
   const { dataVersion, versions } = reply;
-  if (versions.length !== dependencies.length) return undefined;
+  function fallback(reason: 'versions' | 'summary' | 'client-data'): undefined {
+    trace?.emit({
+      kind: 'client-delivery',
+      request: requestId,
+      rpcUs,
+      delivery: 'fallback',
+      reason,
+    });
+    trace?.emit({
+      kind: 'client-callback',
+      request: requestId,
+      outcome: 'omitted',
+    });
+  }
+  if (versions.length !== dependencies.length) return fallback('versions');
   if (reply.kind === 'skip') {
-    return hasRuleSummary(subtaskId, reply.summary)
-      ? { dataVersion, versions, kind: 'skip', summary: reply.summary }
-      : undefined;
+    if (!hasRuleSummary(subtaskId, reply.summary)) return fallback('summary');
+    trace?.emit({
+      kind: 'client-delivery',
+      request: requestId,
+      rpcUs,
+      delivery: 'skip',
+    });
+    trace?.emit({
+      kind: 'client-callback',
+      request: requestId,
+      outcome: 'skip',
+    });
+    return {
+      requestId,
+      dataVersion,
+      versions,
+      kind: 'skip',
+      summary: reply.summary,
+    };
   }
   if (reply.reuseClientData && cached?.dataVersion !== dataVersion)
-    return undefined;
+    return fallback('client-data');
   const payload = reply.reuseClientData ? cached : reply.payload;
   if (taskId === 'graph:check' && payload !== undefined) {
     session.cachedGraph = payload as DerivedReferenceGraphData;
   }
+  let observation: CallbackObservation | undefined;
+  if (trace) {
+    trace.emit({
+      kind: 'client-delivery',
+      request: requestId,
+      rpcUs,
+      delivery: 'execute',
+      payload: reply.reuseClientData
+        ? 'reused'
+        : reply.payload === undefined
+          ? 'none'
+          : 'received',
+    });
+    const pending = observations?.pending;
+    if (pending) {
+      pending.add(requestId);
+      observation = { trace, pending, request: requestId };
+    } else
+      trace.emit({
+        kind: 'client-callback',
+        request: requestId,
+        outcome: 'omitted',
+      });
+  }
   return {
     kind: 'execute',
+    requestId,
+    observation,
     versions,
     dataVersion,
     payload: payload as T,

@@ -2,8 +2,14 @@ import {
   CallerEnvironmentRequired,
   missingCallerEnvironment,
 } from '#utils/request-signal';
+import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { createServer, type Socket } from 'node:net';
+import {
+  currentIncrementalTrace,
+  IncrementalTrace,
+  runWithIncrementalTrace,
+} from '../application/analysis/incremental-trace';
 import { runWithProfile } from '../application/analysis/observability';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
@@ -277,6 +283,16 @@ async function dispatchComputeMessage(options: {
           controller.signal,
         );
         if (response.reset) ownedSnapshots.clear();
+        currentIncrementalTrace()?.emit({
+          kind: 'workspace-bound',
+          version: session.changes.version,
+          generation: session.cache.generation,
+          mode: response.analysis?.mode,
+          reset: response.reset,
+          force: message.request.analysis?.force === true,
+          capabilities:
+            message.request.analysis?.subscriptionCapabilities ?? [],
+        });
         reply({ id: message.id, kind: 'workspace-bound', response });
         break;
       }
@@ -321,6 +337,10 @@ async function dispatchComputeMessage(options: {
       }
       case 'report-knip-packages': {
         const isAccepted = computeService.reportKnipPackages(message.request);
+        currentIncrementalTrace()?.emit({
+          kind: 'knip-report',
+          accepted: isAccepted,
+        });
         reply({
           accepted: isAccepted,
           id: message.id,
@@ -499,74 +519,115 @@ async function serve(socket: Socket) {
         admissionReply.reply({ id: admission.id, kind: 'foreground-required' });
         return;
       }
-      try {
-        admissionReply.profile?.metric(
-          'daemon.ipc.acquire.server.queue',
-          ['invocation'],
-          'us',
-          queueUs,
-        );
-        computeService.admitCommand((files) => {
-          if (socket.writable)
-            send(socket, { kind: 'workspace-changed', files });
-        }, true);
-        admissionReply.reply({ id: admission.id, kind: 'admitted' });
-        for await (const message of input) {
-          const { profile, reply } = prepareReply(socket, message);
-          // A framework that requires the caller environment stops remote
-          // compute. The client still owns the permit while it finishes locally.
-          if (message.kind === 'begin-finish') {
+      // Only successive opt-in leases share idle work. An untraced or
+      // disconnected lease closes the stream and cannot leak a later verdict.
+      const previous = session.changes.trace;
+      const invocation = admission.incremental;
+      const trace = invocation
+        ? (previous ?? new IncrementalTrace(randomUUID(), location.root))
+        : undefined;
+      session.changes.trace = trace;
+      let isEnded = false;
+      await runWithIncrementalTrace(trace, async () => {
+        try {
+          if (invocation)
+            trace?.emit({
+              kind: 'command-admitted',
+              invocation,
+              queueUs,
+              history: previous ? 'continuation' : 'start',
+              version: session.changes.version,
+              generation: session.cache.generation,
+            });
+          admissionReply.profile?.metric(
+            'daemon.ipc.acquire.server.queue',
+            ['invocation'],
+            'us',
+            queueUs,
+          );
+          computeService.admitCommand((files) => {
             if (socket.writable)
-              reply(
-                computeService.beginFinish()
-                  ? { kind: 'finish-approved', id: message.id }
-                  : {
-                      kind: 'failed',
-                      id: message.id,
-                      message: 'Governance has already stopped.',
-                    },
-              );
-            continue;
+              send(socket, { kind: 'workspace-changed', files });
+          }, true);
+          admissionReply.reply({ id: admission.id, kind: 'admitted' });
+          for await (const message of input) {
+            const { profile, reply } = prepareReply(socket, message);
+            // A framework that requires the caller environment stops remote
+            // compute. The client still owns the permit while it finishes locally.
+            if (message.kind === 'begin-finish') {
+              if (socket.writable) {
+                const isApproved = computeService.beginFinish();
+                trace?.emit({
+                  kind: 'command-finish',
+                  version: session.changes.version,
+                  approved: isApproved,
+                });
+                reply(
+                  isApproved
+                    ? { kind: 'finish-approved', id: message.id }
+                    : {
+                        kind: 'failed',
+                        id: message.id,
+                        message: 'Governance has already stopped.',
+                      },
+                );
+              }
+              continue;
+            }
+            if (message.kind === 'end-command') {
+              const isPublished =
+                message.published && !controller.signal.aborted;
+              computeService.endCommand(isPublished, message.exportPaths);
+              if (socket.writable) {
+                if (invocation)
+                  trace?.emit({
+                    kind: 'command-ended',
+                    invocation,
+                    publishRequested: isPublished,
+                    version: session.changes.version,
+                    generation: session.cache.generation,
+                  });
+                reply({
+                  kind: 'command-ended',
+                  id: message.id,
+                  ...(trace && { incremental: trace.drain() }),
+                });
+                isEnded = true;
+              }
+              break;
+            }
+            if (!controller.signal.aborted) {
+              const dispatch = () =>
+                missingCallerEnvironment.run(
+                  hasCallerEnvironment ? undefined : controller,
+                  () =>
+                    dispatchComputeMessage({
+                      controller,
+                      message,
+                      ownedSnapshots,
+                      respond: reply,
+                      socket,
+                    }),
+                );
+              if (profile) await runWithProfile(profile, dispatch);
+              else await dispatch();
+            }
+            if (
+              controller.signal.reason instanceof CallerEnvironmentRequired &&
+              socket.writable &&
+              'id' in message &&
+              message.id
+            )
+              reply({ kind: 'foreground-required', id: message.id });
           }
-          if (message.kind === 'end-command') {
-            computeService.endCommand(
-              message.published && !controller.signal.aborted,
-              message.exportPaths,
-            );
-            if (socket.writable)
-              reply({ kind: 'command-ended', id: message.id });
-            break;
+        } finally {
+          computeService.endCommand(false);
+          if (!isEnded) session.changes.trace = undefined;
+          for (const snapshotId of ownedSnapshots) {
+            computeService.releaseSnapshot(snapshotId, true);
           }
-          if (!controller.signal.aborted) {
-            const dispatch = () =>
-              missingCallerEnvironment.run(
-                hasCallerEnvironment ? undefined : controller,
-                () =>
-                  dispatchComputeMessage({
-                    controller,
-                    message,
-                    ownedSnapshots,
-                    respond: reply,
-                    socket,
-                  }),
-              );
-            if (profile) await runWithProfile(profile, dispatch);
-            else await dispatch();
-          }
-          if (
-            controller.signal.reason instanceof CallerEnvironmentRequired &&
-            socket.writable &&
-            'id' in message &&
-            message.id
-          )
-            reply({ kind: 'foreground-required', id: message.id });
         }
-      } finally {
-        computeService.endCommand(false);
-        for (const snapshotId of ownedSnapshots) {
-          computeService.releaseSnapshot(snapshotId, true);
-        }
-      }
+      });
     });
   } finally {
     socket.off('close', cancel);

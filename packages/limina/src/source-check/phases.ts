@@ -1,5 +1,6 @@
 import { isSourceKnipEnabled, type ResolvedLiminaConfig } from '#config/runner';
 import type { PackageOwner } from '#core/workspace/actions';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { currentProfile } from '../application/analysis/observability';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import type { ExecutionPhaseItemSnapshot } from '../check-reporting/snapshot';
@@ -109,15 +110,30 @@ function runTsconfigGovernancePhase(state: SourceCheckState): void {
 
 function runSourceProjectOwnershipPhase(state: SourceCheckState): void {
   state.checkItems.start('source project ownership');
+  const trace = currentIncrementalTrace();
   const { evidence, previousCache, nextCache } = state.incremental;
   let isCacheHit: boolean;
   if (evidence.mode === 'reuse') {
+    if (trace)
+      for (const { project } of state.sourceProjectEntries)
+        trace.emit({
+          kind: 'client-source-project',
+          rule: 'source:project-ownership',
+          config: trace.path(project.configPath),
+          outcome: 'local-reuse',
+        });
     isCacheHit = evidence.projects > 0;
     state.checks.add(evidence.ownershipChecks);
   } else {
     isCacheHit = evidence.ownership.size > 0;
     for (const [path, { digest, owners }] of evidence.ownership) {
       const cached = previousCache?.ownership[path];
+      trace?.emit({
+        kind: 'client-source-project',
+        rule: 'source:project-ownership',
+        config: trace.path(path),
+        outcome: cached?.digest === digest ? 'local-reuse' : 'evaluated',
+      });
       if (cached?.digest === digest) {
         state.checks.add(cached.checks);
         nextCache.ownership[path] = cached;
@@ -168,6 +184,27 @@ export interface EvaluatedProjectImportsResult {
   readonly passed: boolean;
 }
 
+export function traceSourceImportFiles(
+  configPath: string,
+  files: SourceImportVerdictEntry['files'] | Set<string>,
+  request?: string,
+  dirty?: ReadonlySet<string>,
+): void {
+  const trace = currentIncrementalTrace();
+  if (!trace) return;
+  const config = trace.path(configPath);
+  const paths = files instanceof Set ? files : Object.keys(files);
+  for (const file of paths) {
+    trace.emit({
+      kind: 'client-source-file',
+      config,
+      file: trace.path(file),
+      request,
+      outcome: dirty?.has(file) ? 'dirty' : 'hit',
+    });
+  }
+}
+
 export function evaluateSourceProjectImports(options: {
   readonly base: SourceImportOptions;
   readonly cached: SourceImportVerdictEntry | undefined;
@@ -176,6 +213,7 @@ export function evaluateSourceProjectImports(options: {
   readonly digest: string | undefined;
   readonly factsDigest: string | undefined;
   readonly imports: readonly SourceImportInput[];
+  readonly request?: string;
   readonly resolverConfigPath: string;
 }): EvaluatedProjectImportsResult {
   const { base, cached, checkerNames, digest, factsDigest, imports } = options;
@@ -189,9 +227,10 @@ export function evaluateSourceProjectImports(options: {
     for (const collected of imports) {
       hasEvaluatedImport({ base, checkerName, collected, project });
     }
+    const dirty = new Set(imports.map((input) => input.importRecord.filePath));
+    traceSourceImportFiles(options.configPath, dirty, options.request, dirty);
     return {
-      dirtyFiles: new Set(imports.map((input) => input.importRecord.filePath))
-        .size,
+      dirtyFiles: dirty.size,
       hitFiles: 0,
       passed: startFinding === base.findings.length,
     };
@@ -221,6 +260,7 @@ export function evaluateSourceProjectImports(options: {
     row.checks += base.checks.value - before;
   }
   const dirtyFiles = dirty.size;
+  traceSourceImportFiles(options.configPath, files, options.request, dirty);
   const hitFiles = Object.keys(files).length - dirtyFiles;
   const isPassed = startFinding === base.findings.length;
   return {
@@ -305,7 +345,21 @@ async function runSourceImportAuthorityPhase(
 
   const hasPolicyChecks = state.checks.value !== beforePolicy;
   const { previousCache, nextCache, scope, evidence } = state.incremental;
+  const trace = currentIncrementalTrace();
   if (evidence.mode === 'reuse') {
+    if (trace) {
+      for (const { project } of state.sourceProjectEntries) {
+        const config = project.configPath;
+        trace.emit({
+          kind: 'client-source-project',
+          rule: 'source:import-authority',
+          config: trace.path(config),
+          outcome: 'local-reuse',
+        });
+        const cached = previousCache?.importAuthority[config];
+        if (cached) traceSourceImportFiles(config, cached.files);
+      }
+    }
     state.checks.add(evidence.importChecks);
     recordSourceWork(
       state.options,
@@ -366,6 +420,13 @@ async function runSourceImportAuthorityPhase(
           : undefined
       : undefined;
     if (cached && cached.factsDigest === factsDigest) {
+      trace?.emit({
+        kind: 'client-source-project',
+        rule: 'source:import-authority',
+        config: trace.path(configPath),
+        outcome: 'local-reuse',
+      });
+      traceSourceImportFiles(configPath, cached.files);
       hitCount++;
       hitFiles += Object.keys(cached.files).length;
       state.checks.add(cached.checks);
@@ -383,6 +444,12 @@ async function runSourceImportAuthorityPhase(
       factsDigest,
       imports: batch.imports,
       resolverConfigPath: entry.project.resolverConfigPath,
+    });
+    trace?.emit({
+      kind: 'client-source-project',
+      rule: 'source:import-authority',
+      config: trace.path(configPath),
+      outcome: 'evaluated',
     });
     hitFiles += evaluated.hitFiles;
     dirtyFiles += evaluated.dirtyFiles;

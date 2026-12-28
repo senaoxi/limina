@@ -1,8 +1,10 @@
+import { getConfigInputs } from '#config/input-observation';
 import { loadConfig } from '#config/loader';
 import { assertConfigLoaderStartup } from '#config/loader-identity';
 import type { LiminaCommand, ResolvedLiminaConfig } from '#config/runner';
 import { createRequire } from 'node:module';
 import path from 'pathe';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { currentProfile } from '../application/analysis/observability';
 import {
   createGlobalQueryCommandContext,
@@ -41,17 +43,37 @@ export async function loadCliConfig(
   });
 }
 
-function loadObservedConfig(
+async function loadObservedConfig(
   options: Parameters<typeof loadConfig>[0],
 ): Promise<ResolvedLiminaConfig> {
   const existing = currentInvocation();
-  if (existing) return Promise.resolve(existing.config);
+  if (existing) return existing.config;
   const observer = currentProfile();
-  return observer === undefined
-    ? loadConfig(options)
-    : observeCliPhase('cli.config-load', () =>
-        loadConfig(options, bindCliProfileRoot),
-      );
+  if (!observer) return loadConfig(options);
+  const trace = currentIncrementalTrace();
+  const started = trace?.now();
+  const loaded = observeCliPhase('cli.config-load', () =>
+    loadConfig(options, bindCliProfileRoot),
+  );
+  if (!trace) return loaded;
+  try {
+    const config = await loaded;
+    trace.emit({
+      kind: 'limina-config',
+      outcome: 'loaded',
+      config: trace.path(config.configPath),
+      inputs: trace.paths(getConfigInputs(config)?.keys() ?? []),
+      durationUs: trace.elapsed(started),
+    });
+    return config;
+  } catch (error) {
+    trace.emit({
+      kind: 'limina-config',
+      outcome: 'failed',
+      durationUs: trace.elapsed(started),
+    });
+    throw error;
+  }
 }
 
 export async function loadStandaloneContext(

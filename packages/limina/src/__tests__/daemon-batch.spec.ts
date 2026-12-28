@@ -1,6 +1,11 @@
 import { readAnalysisFileDigest } from '#utils/analysis-input';
+import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { afterEach, expect, it, vi } from 'vitest';
+import {
+  IncrementalTrace,
+  runWithIncrementalTrace,
+} from '../application/analysis/incremental-trace';
 import { observeBatch } from '../core/analysis-cache/batch-observation';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { callerIdentity } from '../daemon/endpoint';
@@ -105,7 +110,7 @@ it('drops a superseded candidate, joins the newest batch and separates post-comm
   const paused = Promise.withResolvers<void>();
   const resume = Promise.withResolvers<void>();
   const paths: string[][] = [];
-  const { start, edit, queue } = scheduler(async (batch, signal) => {
+  const { start, edit, queue, session } = scheduler(async (batch, signal) => {
     paths.push(batch.changes.files.map((file) => file.split('/').at(-1)!));
     if (paths.length === 2) {
       paused.resolve();
@@ -115,7 +120,9 @@ it('drops a superseded candidate, joins the newest batch and separates post-comm
     batch.commit();
     if (paths.length === 3) edit('after.ts');
   });
-  await start();
+  const trace = new IncrementalTrace(randomUUID(), root);
+  session.changes.trace = trace;
+  await runWithIncrementalTrace(trace, start);
   edit('a.ts');
   const first = queue.flush(new AbortController().signal);
   await paused.promise;
@@ -127,6 +134,25 @@ it('drops a superseded candidate, joins the newest batch and separates post-comm
   resume.resolve();
   await first;
   expect(paths).toEqual([[], ['a.ts'], ['a.ts', 'b.ts'], ['after.ts']]);
+  await runWithIncrementalTrace(trace, start);
+  const events = trace.drain().events;
+  expect(
+    events.flatMap(({ event, batch }) =>
+      event.kind === 'batch-end'
+        ? [[batch, event.status, event.consumedThrough]]
+        : [],
+    ),
+  ).toEqual([
+    [1, 'committed', 0],
+    [2, 'preempted', 0],
+    [3, 'committed', 2],
+    [4, 'committed', 3],
+  ]);
+  expect(
+    events.flatMap(({ event }) =>
+      event.kind === 'batch-consumed' ? [event.producer] : [],
+    ),
+  ).toEqual([1, 4]);
   expect(queue.status()).toMatchObject({
     preemptions: 1,
     completed: 3,
@@ -141,6 +167,8 @@ it('returns an unsuperseded error once, waits for an explicit retry and consumes
     if (attempts.length === 2) throw new Error('broken config');
     batch.commit();
   });
+  const trace = new IncrementalTrace(randomUUID(), root);
+  session.changes.trace = trace;
   await start();
   edit('tsconfig.json');
   await expect(queue.flush(new AbortController().signal)).rejects.toThrow(
@@ -158,6 +186,22 @@ it('returns an unsuperseded error once, waits for an explicit retry and consumes
   await queue.flush(new AbortController().signal);
   edit('later.ts');
   await queue.flush(new AbortController().signal);
+  const events = trace.drain().events;
+  expect(
+    events.flatMap(({ event }) =>
+      event.kind === 'batch-end' ? [[event.status, event.consumedThrough]] : [],
+    ),
+  ).toEqual([
+    ['committed', 0],
+    ['failed', 0],
+    ['committed', 3],
+    ['committed', 4],
+  ]);
+  expect(
+    events.flatMap(({ event }) =>
+      event.kind === 'batch-start' ? [event.overflow] : [],
+    ),
+  ).toEqual([false, false, true, false]);
   expect(attempts.map((attempt) => attempt.overflow)).toEqual([
     false,
     false,

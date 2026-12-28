@@ -2,6 +2,7 @@ import type { DirectProjectMembers } from '#core/build-graph/runner';
 import { compareCodeUnits } from '#utils/collections';
 import { isPathInsideDirectory } from '#utils/path';
 import path from 'pathe';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import type { SourceConfigHistory } from '../core/analysis-cache/contracts';
 import type { AncestorInput, CoverageGap, ProofInputs } from './proof-inputs';
 
@@ -107,6 +108,8 @@ export function projectProofMembership(
   previous?: ProofMembership,
   history?: SourceConfigHistory,
 ): ProofInputs {
+  const trace = currentIncrementalTrace();
+  const started = trace?.now();
   const state = updateCounts(projects, previous);
   const old = new Set(previous?.required);
   const gaps = new Set(previous?.gaps);
@@ -128,7 +131,7 @@ export function projectProofMembership(
   const ancestors = Object.values(state.projects)
     .flatMap((row) => (row.ancestor ? [row.ancestor] : []))
     .sort((a, b) => compareCodeUnits(a.configPath, b.configPath));
-  return {
+  const result: ProofInputs = {
     membership: {
       history,
       counts: state.counts,
@@ -147,4 +150,27 @@ export function projectProofMembership(
     coverage: { files: expected.size, gaps: missing.map(describe) },
     ancestors,
   };
+  if (trace) {
+    const isUnchanged = (config: string) =>
+      state.projects[config] === previous?.projects[config];
+    const configs = Object.keys(state.projects);
+    trace.emit({
+      kind: 'proof-membership',
+      durationUs: trace.elapsed(started),
+      previous: previous !== undefined,
+      updated: trace.paths(
+        configs.values().filter((config) => !isUnchanged(config)),
+      ),
+      removed: trace.paths(
+        Object.keys(previous?.projects ?? {})
+          .values()
+          .filter((config) => !Object.hasOwn(state.projects, config)),
+      ),
+      reused: trace.paths(configs.values().filter(isUnchanged)),
+      changed: trace.paths(state.changed, 4096),
+      compared,
+      removedFiles: old.size,
+    });
+  }
+  return result;
 }

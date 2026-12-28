@@ -488,7 +488,7 @@ export class WorkspaceSession {
       for (const dependent of added) dependents.add(dependent);
       for (const dependent of dependents) {
         this.cache.invalidate(dependent, true);
-        this.changes.record(dependent, 'updated', true);
+        this.changes.record(dependent, 'updated', true, file);
       }
     }
     this.#onInvalidate?.(file);
