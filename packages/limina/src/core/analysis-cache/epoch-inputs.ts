@@ -587,6 +587,9 @@ class ReplayReadProfile {
   }
 }
 
+type InputReadObserver = (file: string, canShareLstat: boolean) => void;
+const inputReadObservers = new WeakMap<EpochInputReplay, InputReadObserver>();
+
 /**
 One read-only validation round; never retain across mutation or launch.
 */
@@ -722,6 +725,18 @@ export class EpochInputReplay {
 
   markStableEpoch(epoch: EpochInputs, revision: number): void {
     this.#stableEpochs.set(epoch, revision);
+  }
+
+  async observeBeforeInputRead(
+    observe: InputReadObserver,
+    validate: () => Promise<void>,
+  ): Promise<void> {
+    inputReadObservers.set(this, observe);
+    try {
+      await validate();
+    } finally {
+      inputReadObservers.delete(this);
+    }
   }
 
   runBindings<T>(operation: () => T): T {
@@ -1530,7 +1545,20 @@ export class EpochInputs {
               }
           )[]
         | undefined;
+      const observe = inputReadObservers.get(replay);
       for (const prior of this.#reads.values()) {
+        if (observe) {
+          const { input } = prior;
+          observe(
+            input.path,
+            !input.virtual &&
+              input.replayReader === undefined &&
+              (prior.sourceReceipt === true ||
+                canStampRead(input.descriptor) ||
+                isPhysicalProbe(input) ||
+                RestoredProbe.owns(input)),
+          );
+        }
         if (checks.isVerifiedStable(prior)) {
           replay.readProfile?.record(prior);
           continue;

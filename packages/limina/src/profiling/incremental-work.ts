@@ -28,6 +28,12 @@ export type WorkTraceEvent = { durationUs: number } & (
       outcome: (typeof validationOutcomes)[number];
     }
   | {
+      kind: 'command-inputs';
+      visited: number;
+      listings: number;
+      changes: number;
+    }
+  | {
       kind: 'checkpoint-validation';
       stamps: number;
       visited: number;
@@ -52,6 +58,7 @@ export const workTraceCounts: z.ZodType<WorkTraceCounts> = z.strictObject({
   'runtime-collection': traceCount,
   'epoch-validation': traceCount,
   'checkpoint-validation': traceCount,
+  'command-inputs': traceCount.default(0),
   'workspace-discovery': traceCount,
   'managed-writes': traceCount,
 });
@@ -79,6 +86,13 @@ const events = [
     visited: traceCount,
     hits: traceCount,
     outcome: z.enum(validationOutcomes),
+    durationUs: traceCount,
+  }),
+  z.strictObject({
+    kind: z.literal('command-inputs'),
+    visited: traceCount,
+    listings: traceCount,
+    changes: traceCount,
     durationUs: traceCount,
   }),
   z.strictObject({

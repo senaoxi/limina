@@ -76,6 +76,7 @@ const emptyWorkCounts: WorkTraceCounts = {
   'runtime-collection': 0,
   'epoch-validation': 0,
   'checkpoint-validation': 0,
+  'command-inputs': 0,
   'workspace-discovery': 0,
   'managed-writes': 0,
 };

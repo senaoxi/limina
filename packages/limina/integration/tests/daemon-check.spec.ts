@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
+  appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -8,6 +9,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -301,20 +303,42 @@ it('checks every revision in one server, with fresh config and independent issue
   }
 });
 
-it('uses one known verdict for the check exit code and saved issues until delivery in either direction', async () => {
-  const { root, file, run, status } = fixture();
-  mkdirSync(file('scripts'));
+function linkedVerdictWorkspace() {
+  const { root, file } = verdictWorkspace();
+  const manifestPath = file('packages', 'pkg-a', 'package.json');
+  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  writeFileSync(
+    manifestPath,
+    JSON.stringify({
+      ...manifest,
+      dependencies: { '@verdict/pkg-b': '*' },
+    }),
+  );
+  mkdirSync(file('node_modules', '@verdict'));
+  symlinkSync(
+    file('packages', 'pkg-b'),
+    file('node_modules', '@verdict', 'pkg-b'),
+    'junction',
+  );
+  return { root, file };
+}
+
+function controlledDaemon(root: string, target: string, other?: string) {
   const helper = fileURLToPath(
     new URL('../helpers/controlled-daemon.mjs', import.meta.url),
   );
   const server = fileURLToPath(
     new URL('../../dist/daemon-process.js', import.meta.url),
   );
-  const child = spawn(process.execPath, [helper, root, '', '', server], {
-    cwd: root,
-    env: { ...process.env, ...environment },
-    stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
-  });
+  const child = spawn(
+    process.execPath,
+    [helper, root, '', '', server, target, ...(other ? [other] : [])],
+    {
+      cwd: root,
+      env: { ...process.env, ...environment },
+      stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+    },
+  );
   let stderr = '';
   child.stderr!.on('data', (chunk: Buffer) => {
     stderr += chunk.toString();
@@ -323,7 +347,7 @@ it('uses one known verdict for the check exit code and saved issues until delive
   const stop = async () => {
     // Keep the control pipe open until the server has released its owner record.
     try {
-      await run('daemon', 'stop');
+      await execute(root, ['daemon', 'stop']);
     } catch (error) {
       if (child.exitCode === null && !child.signalCode) child.kill();
       const [code, signal] = await exit;
@@ -337,58 +361,108 @@ it('uses one known verdict for the check exit code and saved issues until delive
   const lines = createInterface({ input: child.stdout! })[
     Symbol.asyncIterator
   ]();
-  const control = async (action: 'probe' | 'release') => {
+  const control = async (action: 'probe' | 'release' | 'other') => {
     child.stdin!.write(`${action}\n`);
     expect((await lines.next()).value).toBe('ready');
   };
-  const check = async (expected: number, ...flags: string[]) => {
-    const result = await runLimina({
-      cwd: root,
-      env: environment,
-      args: ['check', ...flags],
-      fixtureName: 'daemon-known-verdict',
-    });
-    const text = result.stdout + result.stderr;
-    expect(result.code, text).toBe(expected);
-    const report = JSON.parse(
-      await run('check', '--issues', '--format', 'json'),
-    );
-    expect(report.run.result).toBe(expected ? 'failed' : 'passed');
-    if (expected) {
-      expect(text).toContain('LIMINA_PROOF_UNCOVERED_SOURCE_FILE');
-      expect(report.issues).toMatchObject([
-        { code: 'LIMINA_PROOF_UNCOVERED_SOURCE_FILE' },
-      ]);
-    } else {
-      expect(text).not.toContain('LIMINA_PROOF_UNCOVERED_SOURCE_FILE');
-      expect(report.issues).toEqual([]);
+  const ready = Promise.race([once(child, 'message'), exit]);
+  return { control, pid: child.pid, ready, stop };
+}
+
+const uncovered = 'LIMINA_PROOF_UNCOVERED_SOURCE_FILE';
+const unexported = 'LIMINA_SOURCE_PACKAGE_SUBPATH_NOT_EXPORTED';
+it.each([
+  ['check', 'silent', uncovered],
+  ['proof', 'silent', uncovered],
+  ['proof', 'mixed', uncovered],
+  ['graph', 'silent', 'LIMINA_GRAPH_WORKSPACE_IMPORT_UNRESOLVED'],
+  ['source', 'silent', unexported],
+  ['source', 'mixed', unexported],
+] as const)(
+  'uses current inputs for %s before watcher delivery (%s)',
+  async (command, delivery, issue) => {
+    const isImportEdit = command === 'graph' || command === 'source';
+    const { root, file } = isImportEdit ? linkedVerdictWorkspace() : fixture();
+    const target = isImportEdit
+      ? file('packages', 'pkg-a', 'src', 'index.ts')
+      : file('scripts', 'extra.ts');
+    const other =
+      delivery === 'mixed'
+        ? file(isImportEdit ? 'packages/pkg-b/src/local.ts' : 'src/index.ts')
+        : undefined;
+    const good = "export { value_pkg_b } from '@verdict/pkg-b';";
+    const bad = isImportEdit
+      ? good.replace('pkg-b', 'pkg-b/missing')
+      : 'export const extra = 1;';
+    const save = (contents: string) => {
+      writeFileSync(target, contents.padEnd(bad.length));
+      if (isImportEdit) utimesSync(target, 1, 1);
+    };
+    if (isImportEdit) save(good);
+    else mkdirSync(file('scripts'));
+
+    const arguments_ = command === 'check' ? ['check'] : [command, 'check'];
+    const status = async () =>
+      JSON.parse(await execute(root, ['daemon', 'status', '--json']));
+    const check = async (expected: 0 | 1, ...flags: string[]) => {
+      const result = await runLimina({
+        cwd: root,
+        env: environment,
+        args: [...arguments_, ...flags],
+        fixtureName: 'daemon-before-delivery',
+      });
+      const text = result.stdout + result.stderr;
+      expect(result.code, text).toBe(expected);
+      if (expected) expect(text).toContain(issue);
+      else expect(text).not.toContain(issue);
+      if (command !== 'check') return;
+      const report = JSON.parse(
+        await execute(root, ['check', '--issues', '--format', 'json']),
+      );
+      expect(report.run.result).toBe(expected ? 'failed' : 'passed');
+      if (expected) expect(report.issues).toMatchObject([{ code: issue }]);
+      else expect(report.issues).toEqual([]);
+    };
+    const { control, pid, ready, stop } = controlledDaemon(root, target, other);
+    const deliverOtherEdit = async () => {
+      if (!other) return;
+      appendFileSync(other, '\n// unrelated edit\n');
+      await control('other');
+    };
+    try {
+      expect((await ready)[0]).toBe('ready');
+      await check(0);
+      await control('probe');
+      const before = await status();
+      expect(before.pid).toBe(pid);
+      await check(0);
+      expect((await status()).prewarm.attempts).toBe(before.prewarm.attempts);
+
+      save(bad);
+      await deliverOtherEdit();
+      await check(1);
+      await control('release');
+      await control('release');
+      await check(1);
+      if (isImportEdit) save(good);
+      else rmSync(target);
+      await deliverOtherEdit();
+      await check(0);
+      await control('release');
+      await check(0);
+      if (command === 'check') {
+        writeFileSync(target, 'export const extra = 2;');
+        await check(1, '--force');
+      }
+      expect(await status()).toMatchObject({
+        pid,
+        requests: command === 'check' ? 7 : 6,
+      });
+    } finally {
+      await stop();
     }
-  };
-  try {
-    expect((await Promise.race([once(child, 'message'), exit]))[0]).toBe(
-      'ready',
-    );
-    await check(0);
-    await control('probe');
-    const before = await status();
-    expect(before.pid).toBe(child.pid);
-    const extra = file('scripts', 'extra.ts');
-    writeFileSync(extra, 'export const extra = 1;');
-    await check(0);
-    expect((await status()).prewarm.attempts).toBe(before.prewarm.attempts);
-    await control('release');
-    await check(1);
-    rmSync(extra);
-    await check(1);
-    await control('release');
-    await check(0);
-    writeFileSync(extra, 'export const extra = 2;');
-    await check(1, '--force');
-    expect((await status()).pid).toBe(child.pid);
-  } finally {
-    await stop();
-  }
-});
+  },
+);
 
 it('reuses a read-only edit while keeping the physical baseline for the next writer', async () => {
   const { file, run } = fixture();
@@ -708,22 +782,7 @@ it.each([false, true])(
 );
 
 it('discards the old analysis after the Checker changes a managed declaration and still diagnoses its consumers', async () => {
-  const { root, file } = verdictWorkspace();
-  const manifestPath = file('packages', 'pkg-a', 'package.json');
-  const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
-  writeFileSync(
-    manifestPath,
-    JSON.stringify({
-      ...manifest,
-      dependencies: { '@verdict/pkg-b': '*' },
-    }),
-  );
-  mkdirSync(file('node_modules', '@verdict'));
-  symlinkSync(
-    file('packages', 'pkg-b'),
-    file('node_modules', '@verdict', 'pkg-b'),
-    'junction',
-  );
+  const { root, file } = linkedVerdictWorkspace();
   writeFileSync(
     file('packages', 'pkg-a', 'src', 'index.ts'),
     "import { value_pkg_b } from '@verdict/pkg-b'; export const a: number = value_pkg_b;\n",
@@ -858,25 +917,9 @@ it('qualifies policy inputs before rechecking affected projects and import files
 });
 
 it('routes standalone checker build through the shared daemon, ignores soft graph.rules denials, and rejects declaration cycles', async () => {
-  const { root, file } = verdictWorkspace();
+  const { root, file } = linkedVerdictWorkspace();
   const status = async () =>
     JSON.parse(await execute(root, ['daemon', 'status', '--json']));
-  const packageAManifest = JSON.parse(
-    readFileSync(file('packages', 'pkg-a', 'package.json'), 'utf8'),
-  );
-  writeFileSync(
-    file('packages', 'pkg-a', 'package.json'),
-    JSON.stringify({
-      ...packageAManifest,
-      dependencies: { '@verdict/pkg-b': '*' },
-    }),
-  );
-  mkdirSync(file('node_modules', '@verdict'));
-  symlinkSync(
-    file('packages', 'pkg-b'),
-    file('node_modules', '@verdict', 'pkg-b'),
-    'junction',
-  );
   writeFileSync(
     file('packages', 'pkg-a', 'src', 'index.ts'),
     "import { value_pkg_b } from '@verdict/pkg-b'; export const value_pkg_a: number = value_pkg_b;\n",

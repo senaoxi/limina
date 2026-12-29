@@ -16,6 +16,7 @@ import {
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Hash } from 'node:crypto';
 import fs, {
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -50,6 +51,10 @@ import { observeVueToolFile } from '../core/analysis-cache/vue-toolchain-inputs'
 import type { PreparedTsconfigGraph } from '../core/build-graph/types';
 import { observedResolutionHost } from '../core/typescript-semantic/observed-resolution-host';
 import { withVirtualResolutionFiles } from '../core/typescript-semantic/virtual-resolution-host';
+import {
+  areExecutionStampsCurrent,
+  validateWithStamps,
+} from '../daemon/governance-data';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
 const DRIFT_PATTERN = /changed|drift/u;
@@ -355,6 +360,117 @@ it('checks newly observed local inputs even after successful remote validation',
   await expect(scope.assertStable(undefined, replay)).rejects.toThrow(
     AnalysisInputDriftError,
   );
+});
+
+it.runIf(process.platform !== 'win32')(
+  'checks the native target and binding when a symlink precedes a parent traversal',
+  async () => {
+    const { file, retargetView } = fixture();
+    mkdirSync(file('a/nested'));
+    mkdirSync(file('b/nested'));
+    retargetView('a/nested');
+    writeFileSync(file('alias.ts'), VALUE_ONE);
+    writeFileSync(file('a/alias.ts'), VALUE_ONE);
+    linkSync(file('a/alias.ts'), file('b/alias.ts'));
+    const alias = `${file('view')}/../alias.ts`;
+    const inputs = new EpochInputs();
+    inputs.run(() => observeFileText(alias));
+    const replay = new EpochInputReplay();
+    const stamps = await validateWithStamps(inputs.paths, file(), replay, () =>
+      inputs.assertStable(undefined, replay),
+    );
+    expect(areExecutionStampsCurrent(stamps!)).toBe(true);
+    retargetView('b/nested');
+    expect(areExecutionStampsCurrent(stamps!)).toBe(false);
+    await expectDrift(inputs, AnalysisInputDriftError);
+    retargetView('a/nested');
+    writePreservingMtime(file('a/alias.ts'), VALUE_TWO);
+    expect(areExecutionStampsCurrent(stamps!)).toBe(false);
+    await expectDrift(inputs, AnalysisInputDriftError);
+  },
+);
+
+it.runIf(process.platform !== 'win32')(
+  'distinguishes a dangling symlink from a missing leaf after a parent traversal',
+  async () => {
+    const { file, retargetView } = fixture();
+    mkdirSync(file('a/nested'));
+    retargetView('a/nested');
+    const alias = `${file('view')}/../missing.ts`;
+    const inputs = new EpochInputs();
+    inputs.run(() =>
+      readAnalysisInput(alias, () => fs.existsSync(alias), 'file'),
+    );
+    const replay = new EpochInputReplay();
+    const stamps = await validateWithStamps(inputs.paths, file(), replay, () =>
+      inputs.assertStable(undefined, replay),
+    );
+    expect(areExecutionStampsCurrent(stamps!)).toBe(true);
+    symlinkSync(file('absent.ts'), file('a/missing.ts'));
+    expect(areExecutionStampsCurrent(stamps!)).toBe(false);
+    await expectDrift(inputs, AnalysisInputDriftError);
+  },
+);
+
+it.runIf(process.platform !== 'win32')(
+  'checks the spelling of a dangling leaf outside the parent listing guard',
+  async () => {
+    const { file } = fixture();
+    const leaf = file('node_modules/optional.ts');
+    mkdirSync(file('node_modules'), { recursive: true });
+    const checkpoint = async () => {
+      const inputs = new EpochInputs();
+      inputs.run(() =>
+        readAnalysisInput(leaf, () => fs.existsSync(leaf), 'file'),
+      );
+      const replay = new EpochInputReplay();
+      const stamps = await validateWithStamps(
+        inputs.paths,
+        file(),
+        replay,
+        () => inputs.assertStable(undefined, replay),
+      );
+      expect(areExecutionStampsCurrent(stamps!)).toBe(true);
+      return async () => {
+        expect(areExecutionStampsCurrent(stamps!)).toBe(false);
+        await expectDrift(inputs, AnalysisInputDriftError);
+      };
+    };
+    const checkMissing = await checkpoint();
+    symlinkSync(file('unresolved.ts'), leaf);
+    await checkMissing();
+    const checkLink = await checkpoint();
+    rmSync(leaf);
+    symlinkSync(file('different.ts'), leaf);
+    await checkLink();
+    const checkReplacement = await checkpoint();
+    rmSync(leaf);
+    await checkReplacement();
+  },
+);
+
+it('detects writes by an earlier reader before certifying a later input', async () => {
+  const { file } = fixture();
+  const first = file('a/value.ts');
+  const later = file('b/value.ts');
+  const inputs = new EpochInputs();
+  let shouldEdit = false;
+  inputs.run(() => {
+    readAnalysisInput(first, () => {
+      if (shouldEdit) writePreservingMtime(later, VALUE_TWO);
+      return readFileSync(first, 'utf8');
+    });
+    readTypeScriptConfigInput(later, () => ts.sys.readFile(later));
+  });
+  const validate = () => {
+    const replay = new EpochInputReplay();
+    return validateWithStamps(inputs.paths, file(), replay, () =>
+      inputs.assertStable(undefined, replay),
+    );
+  };
+  expect((await validate())?.has(later)).toBe(true);
+  shouldEdit = true;
+  await expect(validate()).rejects.toBeInstanceOf(AnalysisInputDriftError);
 });
 
 it('does not transfer a managed-write exception to a strict scope in the same round', async () => {

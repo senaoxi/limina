@@ -1,4 +1,4 @@
-// Run the built server with an explicit delivery barrier for one file. No
+// Run the built server with an explicit delivery barrier for selected files. No
 // preload flags or test switches are needed in either production process.
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -7,8 +7,8 @@ import process from 'node:process';
 import { createInterface } from 'node:readline';
 import { pathToFileURL } from 'node:url';
 
-const directory = path.join(process.argv[2], 'scripts');
-const target = path.join(directory, 'extra.ts');
+const inputs = process.argv.slice(6);
+const existing = new Set(inputs.filter((file) => fs.existsSync(file)));
 const barrier = {};
 // All three production watcher backends now use Parcel. Install the barrier
 // before the server imports its native CJS wrapper. Native Windows paths can
@@ -17,10 +17,11 @@ const pathKey = (value) => {
   const resolved = path.resolve(value);
   return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
 };
+const held = new Set(inputs.map(pathKey));
 const parcel = createRequire(process.argv[5])('@parcel/watcher');
 const subscribe = parcel.subscribe;
 parcel.subscribe = async (root, callback, options) => {
-  if (pathKey(root) !== pathKey(path.dirname(directory)))
+  if (pathKey(root) !== pathKey(process.argv[2]))
     return subscribe(root, callback, options);
   const subscription = await subscribe(
     root,
@@ -30,16 +31,18 @@ parcel.subscribe = async (root, callback, options) => {
         return;
       }
       const forwarded = events.filter(
-        (event) => pathKey(event.path) !== pathKey(target),
+        (event) => !held.has(pathKey(event.path)),
       );
       if (forwarded.length > 0) callback(null, forwarded);
     },
     options,
   );
-  const release = () =>
+  const release = (file) => {
+    const type = existing.has(file) ? 'update' : 'create';
     callback(null, [
-      { path: target, type: fs.existsSync(target) ? 'create' : 'delete' },
+      { path: file, type: fs.existsSync(file) ? type : 'delete' },
     ]);
+  };
   barrier.native = release;
   return {
     unsubscribe() {
@@ -52,7 +55,8 @@ parcel.subscribe = async (root, callback, options) => {
 const control = createInterface({ input: process.stdin });
 control.on('line', (action) => {
   const deliver = barrier.native;
-  if (action === 'release') deliver?.();
+  if (action === 'release') deliver?.(inputs[0]);
+  else if (action === 'other') deliver?.(inputs[1]);
   process.stdout.write(deliver ? 'ready\n' : 'missing\n');
 });
 

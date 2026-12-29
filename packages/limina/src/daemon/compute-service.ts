@@ -188,6 +188,7 @@ import {
   type SourceKnipRegistry,
   type SourcePreparation,
   statStamp,
+  validateWithStamps,
 } from './governance-data';
 import {
   hasOnlyImplementationEdits,
@@ -2735,8 +2736,6 @@ export class DaemonComputeService {
     ) {
       return false;
     }
-    // Only an existing, read-only answer can cross the notification window.
-    // Constructing a new projection must not stamp old graph data with new bytes.
     if (
       options.readOnly &&
       !options.canPublish &&
@@ -3021,14 +3020,17 @@ export class DaemonComputeService {
           handle.factSets.size === 0 && this.#canUseStampFastPath()
             ? getObservedGraphInputPaths(graph)
             : undefined;
-        const candidateStamps =
-          graphPaths === undefined
-            ? undefined
-            : captureStamps(
-                addObservedParentDirectories(graphPaths, this.#root),
-              );
-        await assertObservedGraphInputsStable(graph, replay);
-        if (candidateStamps !== undefined) {
+        const candidateStamps = await validateWithStamps(
+          graphPaths,
+          this.#root,
+          replay,
+          () => assertObservedGraphInputsStable(graph, replay),
+        );
+        if (
+          candidateStamps !== undefined &&
+          this.#session.changes.version === beforeVersion &&
+          this.#canUseStampFastPath()
+        ) {
           handle.graphValidation = {
             changeVersion: beforeVersion,
             stamps: candidateStamps,
@@ -4419,6 +4421,18 @@ export class DaemonComputeService {
       this.#members = { directories, version: this.#session.changes.version };
   }
 
+  #publishedInputs() {
+    return [
+      ...this.#preparedSnapshotCache.values(),
+      ...this.#latestData
+        .values()
+        .filter(
+          (entry) => entry.watchGeneration === this.#session.watchGeneration,
+        ),
+      ...(this.#hardBoundaryCache ? [this.#hardBoundaryCache] : []),
+    ];
+  }
+
   async #awaitBinding(
     request: BindWorkspaceRequest,
     signal: AbortSignal,
@@ -4450,6 +4464,9 @@ export class DaemonComputeService {
     });
     await this.#refreshWorkspaceMembers(config, signal);
     this.#session.assertAvailable();
+    if (!analysis?.force && this.#canUseStampFastPath()) {
+      this.#session.reconcileInputs(this.#publishedInputs());
+    }
     let activateOutcome: BatchActivateOutcome | undefined;
     if (
       analysis &&
@@ -4497,6 +4514,7 @@ export class DaemonComputeService {
       return activateOutcome;
     }
 
+    this.#session.admitInputs(this.#publishedInputs());
     command.startVersion = this.#session.changes.version;
     command.phase = 'running';
     return activateOutcome;
@@ -4544,6 +4562,7 @@ export class DaemonComputeService {
   endCommand(isPublished: boolean, exportPaths?: readonly string[]): void {
     const command = this.#command;
     this.#command = undefined;
+    this.#session.endCommand();
     this.#prewarm.setCommandActive(false);
     this.#releaseRuleReads();
     if (!isPublished || command?.phase !== 'finishing') {
@@ -6155,26 +6174,46 @@ export class DaemonComputeService {
       request.mode === 'scope' || request.mode === 'selected'
         ? currentProfile()
         : undefined;
-    const replay = new EpochInputReplay({
-      profileReads: profile !== undefined,
-    });
+    const version = this.#session.changes.version;
+    let replay: EpochInputReplay | undefined;
     const responses: ValidateInputsResponse[] = [];
-    for (const entry of batch)
-      responses.push(await this.#validateInputs(entry, replay));
-    if (profile && replay.readProfile) {
-      for (const kind of ['unique', 'duplicate', 'reused'] as const)
-        profile.metric(
-          `daemon.execution.replay.${kind}`,
-          ['invocation'],
-          'items',
-          replay.readProfile[kind],
-        );
+    for (const entry of batch) {
+      replay ??= new EpochInputReplay({ profileReads: profile !== undefined });
+      const response = await this.#validateInputs(entry, replay);
+      responses.push(response);
+      const hasChanged =
+        peers.length > 0 && version !== this.#session.changes.version;
+      if (!hasChanged && response.ok && responses.length < batch.length)
+        continue;
+      if (profile && replay.readProfile) {
+        for (const kind of ['unique', 'duplicate', 'reused'] as const)
+          profile.metric(
+            `daemon.execution.replay.${kind}`,
+            ['invocation'],
+            'items',
+            replay.readProfile[kind],
+          );
+      }
+      if (hasChanged) break;
+      replay = undefined;
     }
     if (handle?.aborted || this.#liveHandles.get(request.snapshotId) !== handle)
       return batch.map(() => ({
         ok: false,
         errorMessage: 'Daemon snapshot is no longer active.',
       }));
+    if (peers.length > 0 && version !== this.#session.changes.version) {
+      const { files } = this.#session.changes.since(version);
+      return batch.map((_, index) => {
+        const response = responses[index];
+        if (response && !response.ok) return response;
+        return {
+          ok: false,
+          driftPath: files[0] ?? this.#root,
+          errorMessage: 'Workspace changed during shared input validation.',
+        };
+      });
+    }
     return responses;
   }
 

@@ -49,6 +49,10 @@ export function boundWorkspaceSelection(
   return inventory && selections.get(inventory);
 }
 
+export function isJavaScriptCandidate(name: string): boolean {
+  return /\.(?:[cm]?js|jsx)$/iu.test(name);
+}
+
 export function isSourceCandidate(name: string): boolean {
   return /\.(?:[cm]?ts|tsx|vue|astro|svelte)$/u.test(name);
 }

@@ -13,6 +13,7 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -24,6 +25,7 @@ import {
 } from '../core/workspace/validated-context';
 import { DaemonComputeService } from '../daemon/compute-service';
 import { DirectoryWatches } from '../daemon/directory-watches';
+import { captureStamps } from '../daemon/governance-data';
 import { WorkspaceSession } from '../daemon/session';
 import { WatchInputs } from '../daemon/watch-inputs';
 import type { WatcherBackend } from '../daemon/watcher-backend';
@@ -139,8 +141,9 @@ async function fixture(
       },
     },
   });
-  const prepare = async () => {
+  const prepare = async (shouldCaptureListing = false) => {
     const context = await collectValidatedWorkspaceContext({
+      ...(shouldCaptureListing && { replay: { current: new Map() } }),
       config,
       rawPackages: [
         { directory: root, manifest: { name: 'root' }, name: 'root' },
@@ -150,8 +153,8 @@ async function fixture(
     const index = new WorkspaceRegionPathIndex(context);
     return () => session.observeRegions(context, index);
   };
-  const refresh = async () => {
-    const install = await prepare();
+  const refresh = async (shouldCaptureListing = false) => {
+    const install = await prepare(shouldCaptureListing);
     await install();
     session.observeSources([source]);
   };
@@ -169,6 +172,153 @@ async function fixture(
     refresh,
   };
 }
+
+it('does not replay an existing JavaScript member when an unrelated name arrives', async () => {
+  const { file, session, sourceDirectory, refresh } = await fixture((at) => {
+    writeFileSync(at('project', 'src', 'tool.js'), 'export {}');
+  });
+  await refresh(true);
+  const changeVersion = session.changes.version;
+  const stamps = captureStamps([sourceDirectory]);
+  writeFileSync(file('project', 'src', 'notes.txt'), 'hello');
+  session.reconcileInputs([{ changeVersion, stamps }]);
+  expect(session.changes.version).toBe(changeVersion);
+  const added = file('project', 'src', 'new.cjs');
+  writeFileSync(added, '');
+  session.reconcileInputs([{ changeVersion, stamps }]);
+  expect(session.changes.since(changeVersion).files).toEqual([added]);
+});
+
+it('invalidates the directory when an admitted listing is unavailable', async () => {
+  const { file, session, sourceDirectory } = await fixture();
+  const changeVersion = session.changes.version;
+  const stamps = captureStamps([sourceDirectory]);
+  writeFileSync(file('project', 'src', 'second.ts'), 'export {}');
+  session.reconcileInputs([{ changeVersion, stamps }]);
+  expect(session.changes.since(changeVersion).files).toEqual([sourceDirectory]);
+});
+
+it('absorbs a late creation only until the admitted file changes again', async () => {
+  const { file, session, sourceDirectory, refresh } = await fixture();
+  await refresh(true);
+  const created = file('project', 'src', 'second.ts');
+  const changeVersion = session.changes.version;
+  const stamps = captureStamps([sourceDirectory]);
+  writeFileSync(created, 'export const n=1');
+  session.reconcileInputs([{ changeVersion, stamps }]);
+  expect(session.changes.since(changeVersion).files).toEqual([created]);
+  const admitted = session.changes.version;
+  emit(created, 'create');
+  emit(created);
+  expect(session.changes.version).toBe(admitted);
+
+  const saved = lstatSync(created);
+  writeFileSync(created, 'export const n=2');
+  utimesSync(created, saved.atime, saved.mtime);
+  emit(created);
+  expect(session.changes.since(admitted).files).toEqual([created]);
+});
+
+it('detects a replaced source link target before delivery and reports a later edit', async () => {
+  const { file, session, refresh } = await fixture((at) => {
+    const target = at('project', 'payload.data');
+    writeFileSync(target, 'export const n=1');
+    symlinkSync(target, at('project', 'src', 'alias.ts'), 'file');
+  });
+  const target = file('project', 'payload.data');
+  const alias = file('project', 'src', 'alias.ts');
+  await refresh(true);
+  session.observeSources([alias]);
+  const changeVersion = session.changes.version;
+  const stamps = captureStamps([alias]);
+  const replacement = file('project', 'replacement');
+  writeFileSync(replacement, 'export const n=2');
+  renameSync(replacement, target);
+  session.reconcileInputs([{ changeVersion, stamps }]);
+  expect(session.batchChanges(changeVersion)).toMatchObject({
+    files: [alias],
+    contentOnly: false,
+  });
+  const admitted = session.changes.version;
+  emit(target);
+  expect(session.changes.version).toBe(admitted);
+  writeFileSync(target, 'export const n=3');
+  emit(target);
+  expect(session.batchChanges(admitted).files).toEqual([alias]);
+});
+
+it('distinguishes a delayed deletion from a replacement at the same name', async () => {
+  const { session, source, refresh } = await fixture();
+  await refresh(true);
+  const changeVersion = session.changes.version;
+  const stamps = captureStamps([source]);
+  rmSync(source);
+  session.reconcileInputs([{ changeVersion, stamps }]);
+  expect(session.changes.since(changeVersion).files).toEqual([source]);
+  const admitted = session.changes.version;
+  emit(source, 'delete');
+  expect(session.changes.version).toBe(admitted);
+  writeFileSync(source, 'export {}');
+  emit(source, 'create');
+  expect(session.changes.since(admitted).files).toEqual([source]);
+});
+
+it('accepts a delayed notification for a newly admitted parent only while the binding matches', async () => {
+  const { file, session } = await fixture();
+  const inherited = file('project', 'base.json');
+  const sourceConfig = file('project', 'tsconfig.json');
+  const changeVersion = session.changes.version;
+  const stamps = captureStamps([sourceConfig]);
+  writeFileSync(sourceConfig, '{"extends":"./base.json"}');
+  writeFileSync(inherited, '{}');
+  session.reconcileInputs([{ changeVersion, stamps }]);
+  session.observePaths([inherited]);
+  await session.flushWatches();
+  const version = session.changes.version;
+  session.admitInputs([
+    { changeVersion: version, stamps: captureStamps([inherited]) },
+  ]);
+  emit(inherited, 'create');
+  expect(session.changes.version).toBe(version);
+  writeFileSync(inherited, '{"compilerOptions":{"strict":true}}');
+  emit(inherited);
+  expect(session.changes.since(version).files).toContain(inherited);
+});
+
+it('matches a pending member arrival without swallowing a later manifest edit', async () => {
+  const { session, project, file } = await fixture();
+  const manifest = file('project', 'package.json');
+  const changeVersion = session.changes.version;
+  session.reconcileWorkspaceMembers(new Set([project]), {
+    version: changeVersion,
+    directories: new Set(),
+  });
+  session.reconcileInputs([]);
+  const version = session.changes.version;
+  expect(version).toBeGreaterThan(changeVersion);
+  emit(manifest, 'create');
+  expect(session.changes.version).toBe(version);
+  writeFileSync(manifest, '{"name":"renamed"}');
+  emit(manifest);
+  expect(session.changes.since(version).files).toEqual([manifest]);
+});
+
+it('expires notification evidence after the admitted command', async () => {
+  const { file, session, refresh } = await fixture();
+  await refresh(true);
+  const config = file('project', 'tsconfig.json');
+  const changeVersion = session.changes.version;
+  const stamps = captureStamps([config]);
+  writeFileSync(config, '{}');
+  session.reconcileInputs([{ changeVersion, stamps }]);
+  expect(session.changes.since(changeVersion).files).toEqual([config]);
+  const admitted = session.changes.version;
+  emit(config);
+  expect(session.changes.version).toBe(admitted);
+  session.endCommand();
+  emit(config);
+  expect(session.changes.since(admitted).files).toEqual([config]);
+});
 
 it('does not discover workspaces or accept unrelated files while binding', async () => {
   const { root, session, file } = await fixture();

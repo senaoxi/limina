@@ -1,10 +1,10 @@
 ---- MODULE DaemonDispatch ----
 EXTENDS Naturals
-CONSTANTS ReplayOnLoss, IgnoreInvalidation, IgnoreWriter,
+CONSTANTS TrustJournal, ReplayOnLoss, IgnoreInvalidation, IgnoreWriter,
           KeepCancelled, IgnoreParent, ReleaseOnEvict, ReleaseAfterPrepare, FactFault
-VARIABLES phase, attempts, generation, captured, disk, baseline, retained,
+VARIABLES phase, attempts, pendingSave, generation, captured, disk, baseline, retained,
           overwritten, cancelled, staleDelta, charged, waiter, pending, cursor, validation
-versions == <<generation,captured,disk,baseline>>
+versions == <<pendingSave,generation,captured,disk,baseline>>
 verdicts == <<retained,overwritten,cancelled,staleDelta,charged>>
 command == <<phase, attempts, versions, verdicts>>
 vars == <<command,waiter,pending,cursor,validation>>
@@ -12,7 +12,7 @@ Obligations == 2
 
 Init == /\ waiter="absent"
         /\ phase="connecting" /\ attempts=0
-        /\ generation=1 /\ captured=0 /\ disk=0 /\ baseline=0
+        /\ pendingSave=FALSE /\ generation=1 /\ captured=0 /\ disk=0 /\ baseline=0
         /\ pending=Obligations /\ cursor=0 /\ validation="reading"
         /\ retained=FALSE /\ overwritten=FALSE /\ cancelled=FALSE
         /\ staleDelta=FALSE /\ charged=FALSE
@@ -20,13 +20,16 @@ Fallback == /\ phase="connecting" /\ phase'="done" /\ attempts'=1
             /\ UNCHANGED <<versions,verdicts>>
 Dispatch == /\ phase="connecting" /\ phase'="sent"
             /\ UNCHANGED <<attempts,versions,verdicts>>
+SaveBeforeBind == /\ phase="sent" /\ pendingSave=FALSE /\ pendingSave'=TRUE
+                  /\ UNCHANGED <<phase,attempts,generation,captured,disk,baseline,verdicts>>
 Begin == /\ phase="sent" /\ phase'="running"
+         /\ pendingSave'=(TrustJournal /\ pendingSave)
          /\ captured'=generation /\ baseline'=disk
          /\ UNCHANGED <<attempts,generation,disk,verdicts>>
 Invalidate == /\ phase \in {"running","staged"} /\ generation=1 /\ generation'=2
-              /\ UNCHANGED <<phase,attempts,captured,disk,baseline,verdicts>>
+              /\ UNCHANGED <<phase,attempts,pendingSave,captured,disk,baseline,verdicts>>
 ExternalWrite == /\ phase \in {"running","staged","delta"} /\ disk=0 /\ disk'=1
-                 /\ UNCHANGED <<phase,attempts,generation,captured,baseline,verdicts>>
+                 /\ UNCHANGED <<phase,attempts,pendingSave,generation,captured,baseline,verdicts>>
 Stage == /\ phase="running" /\ phase'="staged"
          /\ UNCHANGED <<attempts,versions,verdicts>>
 Cancel == /\ phase="staged" /\ ~cancelled /\ cancelled'=TRUE
@@ -73,7 +76,7 @@ Disconnect == /\ phase="responding" /\ phase'="done"
 Reply == /\ phase="responding" /\ phase'="done"
          /\ UNCHANGED <<attempts,versions,verdicts>>
 Stay == phase="done" /\ UNCHANGED vars
-CommandStep == Fallback \/ Dispatch \/ Begin \/ Invalidate \/ ExternalWrite
+CommandStep == Fallback \/ Dispatch \/ SaveBeforeBind \/ Begin \/ Invalidate \/ ExternalWrite
         \/ Stage \/ Cancel \/ Commit \/ Remember \/ Reopen
         \/ Borrow \/ Evict \/ Release \/ PureFallback \/ Disconnect
         \/ Reply \/ Stay
@@ -98,13 +101,14 @@ Next == \/ /\ Step /\ UNCHANGED <<pending,validation>>
 Spec == Init /\ [][Next]_vars
 TypeOK == /\ phase \in {"connecting","sent","running","staged","delta",
                         "responding","reading","evicted","done"}
-          /\ attempts \in 0..2 /\ generation \in 1..2 /\ captured \in 0..1
+          /\ attempts \in 0..2 /\ pendingSave \in BOOLEAN /\ generation \in 1..2 /\ captured \in 0..1
           /\ pending \in 0..Obligations /\ cursor \in 0..2
           /\ validation \in {"reading","validating","consumed","repeated"}
           /\ disk \in 0..1 /\ baseline \in 0..1 /\ retained \in BOOLEAN
           /\ overwritten \in BOOLEAN /\ staleDelta \in BOOLEAN
           /\ cancelled \in BOOLEAN /\ charged \in BOOLEAN
           /\ waiter \in {"absent","queued","cancelled","active"}
+FreshAdmission == captured=0 \/ ~pendingSave
 ExclusiveCommand == waiter="active" => phase="done"
 CompleteFacts == validation \in {"validating","consumed"} => pending=0
 SingleCompletion == validation#"repeated"

@@ -401,7 +401,8 @@ function streamMetrics(
     if (target !== undefined)
       metrics.add(`${name}.${key}`, 'us', value, target);
   };
-  const epochs = new Set<string>();
+  const revisions = new Set<string>();
+  const traversed = new Set<number>();
   // A result can follow runtime work. Join within the producing batch only.
   const retained = new Set<string>();
   for (const { event, batch } of events)
@@ -447,8 +448,6 @@ function streamMetrics(
         continue;
       }
       case 'epoch-validation': {
-        // Replay identity can change between passes over the same revision.
-        // A whole-epoch hit may repeat the call without visiting a single row.
         assert.ok(
           event.hits <= event.visited &&
             event.visited <= event.entries &&
@@ -456,12 +455,21 @@ function streamMetrics(
           'invalid epoch visits',
         );
         const revision = `${event.epoch}:${event.revision}:${event.entries}`;
-        if (epochs.has(revision)) {
+        if (revisions.has(revision)) {
           count('epoch.repeated');
           count('epoch.repeat-visits', event.visited);
           elapsed('epoch.repeat-duration', event.durationUs);
         }
-        epochs.add(revision);
+        revisions.add(revision);
+        if (event.visited > 0) {
+          if (traversed.has(event.epoch)) {
+            count('epoch.revisit.calls');
+            count('epoch.revisit.visited', event.visited);
+            count('epoch.revisit.checks', event.visited - event.hits);
+            elapsed('epoch.revisit.duration', event.durationUs);
+          }
+          traversed.add(event.epoch);
+        }
         count('epoch.calls');
         count('epoch.entries', event.entries);
         count('epoch.visited', event.visited);
@@ -469,6 +477,15 @@ function streamMetrics(
         count('epoch.revalidation.checks', event.visited - event.hits);
         count(`epoch.${event.outcome}`);
         elapsed('epoch.duration', event.durationUs);
+        continue;
+      }
+      case 'command-inputs': {
+        assert.ok(event.listings <= event.visited, 'invalid directory checks');
+        count('admission.inputs.calls');
+        count('admission.inputs.visited', event.visited);
+        count('admission.listings.checks', event.listings);
+        count('admission.changes', event.changes);
+        elapsed('admission.inputs.duration', event.durationUs);
         continue;
       }
       case 'checkpoint-validation': {

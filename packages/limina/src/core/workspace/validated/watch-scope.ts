@@ -7,8 +7,14 @@ import {
 import { readdirSync } from 'node:fs';
 import path from 'pathe';
 import { tsconfigNamePattern } from '../../tsconfig/config-paths';
+import type { DirectoryReplay } from './descriptors/types';
 import type { WorkspaceRegionPathIndex } from './path-index';
-import { findSourceInventory, isSourceCandidate } from './source-inventory';
+import {
+  boundDirectoryListings,
+  findSourceInventory,
+  isJavaScriptCandidate,
+  isSourceCandidate,
+} from './source-inventory';
 import type { ValidatedWorkspaceContext } from './types';
 import { isIgnoredWatchPath, type RegionWatchPlan } from './watch-plan';
 
@@ -41,6 +47,7 @@ export class WorkspaceWatchScope {
   readonly descriptors: Set<string> = new Set<string>();
   readonly roots: Map<string, string> = new Map<string, string>();
   readonly plan: RegionWatchPlan;
+  readonly listings: DirectoryReplay['previous'];
 
   constructor(
     context: ValidatedWorkspaceContext,
@@ -48,6 +55,7 @@ export class WorkspaceWatchScope {
     previous?: WorkspaceWatchScope,
   ) {
     this.#index = index;
+    this.listings = boundDirectoryListings(context.descriptorStamps);
     const active = new Set(
       context.packages.map((package_) => package_.directory),
     );
@@ -216,7 +224,7 @@ export class WorkspaceWatchScope {
       ? isSourceCandidate(name) ||
           // allowJs members can change ancestor reachability without
           // changing the inventory of files requiring Proof coverage.
-          /\.(?:[cm]?js|jsx)$/iu.test(name) ||
+          isJavaScriptCandidate(name) ||
           tsconfigNamePattern.test(name) ||
           name === 'package.json' ||
           (name === 'pnpm-workspace.yaml' && !this.roots.has(directory))

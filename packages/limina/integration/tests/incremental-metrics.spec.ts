@@ -316,18 +316,19 @@ it('exposes offsetting file and query changes inside one project', () => {
   ]);
 });
 
+const epoch = {
+  kind: 'epoch-validation',
+  epoch: 1,
+  revision: 7,
+  replay: 2,
+  entries: 5,
+  visited: 5,
+  hits: 0,
+  outcome: 'stable',
+  durationUs: 10,
+} as const;
+
 it('separates scope hits, repeated visits, and work on a new revision', () => {
-  const epoch = {
-    kind: 'epoch-validation',
-    epoch: 1,
-    revision: 7,
-    replay: 2,
-    entries: 5,
-    visited: 5,
-    hits: 0,
-    outcome: 'stable',
-    durationUs: 10,
-  } as const;
   const runtime = {
     kind: 'runtime-collection',
     config: 'a/tsconfig.json',
@@ -372,6 +373,10 @@ it('separates scope hits, repeated visits, and work on a new revision', () => {
     'local.epoch.repeated': 2,
     'local.epoch.visited': 12,
     'local.epoch.repeat-visits': 2,
+    'local.epoch.revisit.calls': 2,
+    'local.epoch.revisit.visited': 7,
+    'local.epoch.revisit.checks': 6,
+    'local.epoch.revisit.duration': 20,
     'local.epoch.revalidation.checks': 11,
     'local.runtime.collections': 2,
     'local.runtime.hits': 1,
@@ -392,6 +397,93 @@ it('separates scope hits, repeated visits, and work on a new revision', () => {
   step.profile.incremental.local.events.pop();
   expect(() => performanceMetrics(step)).toThrow(
     /inconsistent local work counts/u,
+  );
+});
+
+it('charges command admission independently of later validation and rejects dropped observations', () => {
+  const event = {
+    kind: 'command-inputs',
+    visited: 9,
+    listings: 2,
+    changes: 1,
+    durationUs: 7,
+  } as const;
+  const step = sample([event]);
+  const values = performanceMetrics(step).filter(({ key }) =>
+    key.includes('admission.'),
+  );
+  expect(
+    Object.fromEntries(values.map(({ key, value }) => [key, value])),
+  ).toMatchObject({
+    'local.admission.inputs.calls': 1,
+    'local.admission.inputs.visited': 9,
+    'local.admission.listings.checks': 2,
+    'local.admission.changes': 1,
+    'local.admission.inputs.duration': 7,
+  });
+  expect(values.filter(isCostMetric).map(({ key }) => key)).not.toContain(
+    'local.admission.changes',
+  );
+  step.profile.incremental.local.events.pop();
+  expect(() => performanceMetrics(step)).toThrow(
+    /inconsistent local work counts/u,
+  );
+});
+
+it('reports a revision-only change and charges extra traversals even when totals cancel', () => {
+  const route = {
+    mode: 'disk',
+    suite: 'runtime-graph',
+    lane: 'graph',
+    step: 'console-log',
+  } as const;
+  const measure = (...events: IncrementalEvent[]) =>
+    profileMetrics(sample(events).profile).filter(({ key }) =>
+      key.includes('.epoch.'),
+    );
+  const pass = { ...epoch, replay: 3, durationUs: 500_000 };
+  const before = measure(epoch, { ...pass, revision: 8 });
+  const after = measure(epoch, pass);
+  const gate = new PerformanceGate();
+  const result = gate.judge(route, [{ before, after }]);
+  expect(result.changes).toEqual([]);
+  expect(result.sameRevisionChanges).toMatchObject([
+    { key: 'local.epoch.repeat-duration', delta: 500_000 },
+    { key: 'local.epoch.repeat-visits', samples: [[0, 5]] },
+    { key: 'local.epoch.repeated', delta: 1 },
+  ]);
+  const key = 'local.epoch.repeat-visits';
+  const explicit = new PerformanceGate({
+    version: 1,
+    rules: [{ key, unit: 'count', absolute: 0, relative: 0 }],
+  });
+  expect(explicit.judge(route, [{ before, after }]).changes).toMatchObject([
+    { key, delta: 5, direction: 'increase' },
+  ]);
+  explicit.checkRules();
+
+  const partial = {
+    ...pass,
+    revision: 8,
+    visited: 2,
+    hits: 1,
+    outcome: 'failed',
+  } as const;
+  const moved = gate.judge(route, [
+    {
+      before: measure(epoch, { ...partial, epoch: 4 }),
+      after: measure(epoch, partial),
+    },
+  ]);
+  expect(moved.changes).toMatchObject([
+    { key: 'local.epoch.revisit.calls', delta: 1 },
+    { key: 'local.epoch.revisit.checks', delta: 1 },
+    { key: 'local.epoch.revisit.duration', delta: 500_000 },
+    { key: 'local.epoch.revisit.visited', delta: 2 },
+  ]);
+  const hit = { ...epoch, visited: 0, outcome: 'reused' } as const;
+  expect(measure(hit, pass, hit).some((m) => m.key.includes('.revisit.'))).toBe(
+    false,
   );
 });
 

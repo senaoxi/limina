@@ -7,12 +7,23 @@ import {
   isPathInsideDirectory,
   normalizeAbsolutePath,
 } from '#utils/path';
+import { readReplayLstat } from '#utils/physical-file-identity';
 import { createHash } from 'node:crypto';
-import { type BigIntStats, lstatSync, readdirSync, statSync } from 'node:fs';
+import {
+  type BigIntStats,
+  lstatSync,
+  readdirSync,
+  readlinkSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
 import path from 'pathe';
 import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { effectiveConfigVersion } from '../config/analysis-version';
-import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
+import {
+  type EpochInputReplay,
+  EpochInputs,
+} from '../core/analysis-cache/epoch-inputs';
 import type { SourceImportMove } from '../core/analysis-cache/source-impact';
 import { prepareSourceProjectEntries } from '../core/facts/source-projects';
 import type { WorkspaceDependencyDeclaration } from '../core/packages/authority';
@@ -207,9 +218,17 @@ export function fileStamp(stat: BigIntStats): string {
   return `f:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 }
 
-export function statStamp(filePath: string, previous?: string): string {
+function liveLstat(file: string): BigIntStats | undefined {
+  return lstatSync(file, { bigint: true, throwIfNoEntry: false });
+}
+
+export function statStamp(
+  filePath: string,
+  previous?: string,
+  readLstat: typeof liveLstat = liveLstat,
+): string {
   try {
-    const stat = lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+    const stat = readLstat(filePath);
     if (stat === undefined) return 'missing';
     if (stat.isDirectory()) {
       const prefix = `d:${stat.dev}:${stat.ino}|${stat.mtimeNs}:${stat.ctimeNs}|`;
@@ -218,8 +237,11 @@ export function statStamp(filePath: string, previous?: string): string {
         : `${prefix}${directoryEntriesDigest(filePath)}`;
     }
     if (stat.isSymbolicLink()) {
-      const real = statSync(filePath, { bigint: true });
-      return `l:${stat.dev}:${stat.ino}:${stat.mtimeNs}:${real.dev}:${real.ino}:${real.size}:${real.mtimeNs}:${real.ctimeNs}`;
+      const identity = `l:${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}`;
+      const real = statSync(filePath, { bigint: true, throwIfNoEntry: false });
+      return real
+        ? `${identity}:${real.dev}:${real.ino}:${real.size}:${real.mtimeNs}:${real.ctimeNs}`
+        : `${identity}:dangling:${readlinkSync(filePath)}`;
     }
     return stat.isFile() && previous?.startsWith('b:')
       ? `b:${stat.dev}:${stat.ino}`
@@ -242,6 +264,81 @@ export function captureStamps(
       normalized,
       statStamp(normalized, prior?.startsWith('d:') ? prior : undefined),
     );
+  }
+  return stamps;
+}
+
+// Native traversal through a symlink followed by ".." can reach a different
+// target than lexical normalization. Hard links can also share a file stamp.
+function aliasStamp(file: string): string | undefined {
+  let stat: BigIntStats | undefined;
+  try {
+    stat = liveLstat(file);
+    if (stat === undefined) return 'a:missing';
+    const target = realpathSync.native(file);
+    const stamp = statStamp(file, undefined, () => stat);
+    if (stamp === 'missing') return undefined;
+    if (stamp.startsWith('d:')) {
+      const [id, , digest] = stamp.split('|', 3);
+      return `a:${JSON.stringify([target, id, digest])}`;
+    }
+    return `a:${JSON.stringify([target, stamp])}`;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    // A dangling symlink is a different binding than a missing leaf.
+    return stat === undefined && (code === 'ENOENT' || code === 'ENOTDIR')
+      ? 'a:missing'
+      : undefined;
+  }
+}
+
+const validationStamps = new WeakMap<EpochInputReplay, Map<string, string>>();
+
+export async function validateWithStamps(
+  files: ReadonlySet<string> | undefined,
+  root: string,
+  replay: EpochInputReplay,
+  validate: () => Promise<void>,
+): Promise<Map<string, string> | undefined> {
+  if (files === undefined) {
+    await validate();
+    return undefined;
+  }
+  const inputs = new Set<string>();
+  const aliases = new Set<string>();
+  for (const raw of files) {
+    const file = normalizeAbsolutePath(raw);
+    inputs.add(file);
+    if (raw !== file) aliases.add(raw);
+  }
+  const parents = addObservedParentDirectories(inputs, root).difference(inputs);
+  const stamps = captureStamps(parents);
+  for (const raw of aliases) {
+    const binding = aliasStamp(raw);
+    if (binding === undefined) {
+      await validate();
+      return undefined;
+    }
+    stamps.set(raw, binding);
+    const file = normalizeAbsolutePath(raw);
+    if (inputs.delete(file)) stamps.set(file, statStamp(file));
+  }
+  let observed = validationStamps.get(replay);
+  if (observed === undefined) {
+    observed = new Map();
+    validationStamps.set(replay, observed);
+  }
+  await replay.observeBeforeInputRead((file, canShareLstat) => {
+    if (!inputs.has(file) || observed.has(file)) return;
+    observed.set(
+      file,
+      statStamp(file, undefined, canShareLstat ? readReplayLstat : liveLstat),
+    );
+  }, validate);
+  for (const file of inputs) {
+    const stamp = observed.get(file);
+    if (stamp === undefined) return undefined;
+    stamps.set(file, stamp);
   }
   return stamps;
 }
@@ -322,6 +419,11 @@ function areEntriesCurrent(
         return false;
       }
       continue;
+    }
+    if (expected.startsWith('a:')) {
+      if (aliasStamp(file) === expected) continue;
+      onStale?.(file);
+      return false;
     }
     const current = statStamp(file, expected);
     if (current === expected) continue;

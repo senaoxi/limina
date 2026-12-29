@@ -7,6 +7,7 @@ import {
   traceRequest,
 } from './incremental-fields';
 import { incrementalReport } from './incremental-report';
+import { workTraceCounts } from './incremental-work';
 
 const nonnegativeInteger = traceCount;
 const optionalInteger = nonnegativeInteger.optional();
@@ -323,7 +324,17 @@ const analysisProfileSchema = z.object({
 });
 
 export function analysisProfileJsonSchema(): object {
-  return z.toJSONSchema(analysisProfileSchema, { reused: 'ref' });
+  return z.toJSONSchema(analysisProfileSchema, {
+    reused: 'ref',
+    override({ zodSchema, jsonSchema }) {
+      // Older v2 profiles omit admission counts. Input mode on the whole
+      // report would admit unknown fields on unrelated objects.
+      if (Object.is(zodSchema, workTraceCounts))
+        jsonSchema.required = z.toJSONSchema(workTraceCounts, {
+          io: 'input',
+        }).required;
+    },
+  });
 }
 
 export function encodeAnalysisProfile(profile: AnalysisProfile): string {

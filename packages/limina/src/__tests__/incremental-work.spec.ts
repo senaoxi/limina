@@ -62,6 +62,19 @@ it('distinguishes truncated work, a fresh empty interval and a legacy trace', as
   const next = incrementalReport.parse(trace.report());
   const { workCounts, ...legacy } = next.local;
   expect(workCounts?.['epoch-validation']).toBe(0);
+  const priorCounts = {
+    'runtime-collection': 0,
+    'epoch-validation': 0,
+    'checkpoint-validation': 0,
+    'workspace-discovery': 0,
+    'managed-writes': 0,
+  };
+  expect(
+    incrementalReport.parse({
+      ...next,
+      local: { ...legacy, workCounts: priorCounts },
+    }).local.workCounts,
+  ).toEqual({ ...priorCounts, 'command-inputs': 0 });
   expect(
     incrementalReport.parse({ ...next, local: legacy }).local.workCounts,
   ).toBeUndefined();

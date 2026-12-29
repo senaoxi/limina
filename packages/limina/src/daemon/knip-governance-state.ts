@@ -90,9 +90,12 @@ function canMatchKnipCache(
   before: string | undefined,
   after: string | undefined,
 ): boolean {
+  // A dangling link ends in arbitrary target text, with no size or mtime
+  // to rule out a collision when the link is repaired or redirected.
+  if (before?.includes(':dangling:') || after?.includes(':dangling:'))
+    return true;
   if (!before || !after || !/^[fl]:/u.test(before) || !/^[fl]:/u.test(after))
     return false;
-  // Both file and link stamps end with the target's size, mtime and ctime.
   const [size, time] = before.split(':').slice(-3);
   const [nextSize, nextTime] = after.split(':').slice(-3);
   if (size !== nextSize) return false;

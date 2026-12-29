@@ -11,6 +11,11 @@ import {
   WorkspaceWatchScope,
 } from '../core/workspace/validated-context';
 import { ChangeJournal, type WorkspaceChangeKind } from './change-journal';
+import {
+  checkCommandInputs,
+  type CommandNotifications,
+  type PublishedInputs,
+} from './command-inputs';
 import { DirectoryWatches, type WatchEvent } from './directory-watches';
 import { SourceLinks } from './source-links';
 import { type SourceIdentity, WatchInputs } from './watch-inputs';
@@ -81,7 +86,6 @@ function ordinaryIdentity(
     : observation;
 }
 
-// The journal is authoritative for ordinary reads of a covered generation.
 // Publication, mutation and new receipts independently qualify their inputs.
 export class WorkspaceSession {
   readonly #watches = new DirectoryWatches({
@@ -101,6 +105,7 @@ export class WorkspaceSession {
   #draft?: WatchInputs;
   #draftVersion?: number;
   #installedVersion?: number;
+  #notifications?: CommandNotifications;
   #root?: string;
   #clientInputs = new Set<string>();
   readonly #latest = new Map<string, SourceObservation | undefined>();
@@ -251,7 +256,8 @@ export class WorkspaceSession {
     for (const target of targets.union(members)) {
       const change =
         kind === 'directory' && !members.has(target) ? 'updated' : kind;
-      this.recordChange(target, change);
+      if (!this.#notifications?.matches(target))
+        this.recordChange(target, change);
     }
   }
 
@@ -313,6 +319,7 @@ export class WorkspaceSession {
     this.#draft = undefined;
     this.#draftVersion = undefined;
     this.#installedVersion = undefined;
+    this.#notifications = undefined;
     this.#current = new WatchInputs(this.#watches);
     this.#root = undefined;
     this.#clientInputs.clear();
@@ -371,6 +378,39 @@ export class WorkspaceSession {
         this.#recordDirectory(directory);
     }
     return true;
+  }
+
+  reconcileInputs(entries: readonly PublishedInputs[]): void {
+    const scope = this.#current.scope;
+    if (!scope || this.#installedVersion === undefined || this.isDegraded)
+      return;
+    const version = Math.max(
+      this.#installedVersion,
+      ...entries.map((entry) => entry.changeVersion),
+    );
+    const changes = this.batchChanges(version);
+    if (changes.overflow) return;
+    // A failed batch retains its pending files. A repair of the same name
+    // can beat the next notification, so refresh the pending source bytes.
+    for (const file of changes.files) {
+      if (this.#latest.get(file)?.hash !== undefined) this.recordChange(file);
+    }
+    this.#notifications = checkCommandInputs(
+      scope,
+      entries,
+      changes,
+      (file, kind) => {
+        this.recordChange(file, kind);
+      },
+    );
+  }
+
+  admitInputs(entries: readonly PublishedInputs[]): void {
+    this.#notifications?.admit(entries, this.changes.version);
+  }
+
+  endCommand(): void {
+    this.#notifications = undefined;
   }
 
   get watchGeneration(): symbol {

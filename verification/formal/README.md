@@ -22,7 +22,7 @@ The output path itself must **not** exist. Use `--suite admission` or `cache` fo
 | [EpochValidation](models/epoch/EpochValidation.model.json)               | Can internal analysis return an epoch replaced during validation? The current profile checks the final identity guard and the mutation recovers the historical counterexample.                                              |
 | [ManagedAdmission](models/admission/ManagedAdmission.model.json)         | Can an old graph, wrong scope, lost compilation receipt or stale input authorize a protected effect? The launch validation profile also checks when a completed replay may become the read-only baseline.                   |
 | [AnalysisPublication](models/publication/AnalysisPublication.model.json) | Can an analysis retry run a command twice, or can a retired writer publish after the final await? Saved qualification is supplied by the caller.                                                                            |
-| [DaemonDispatch](models/daemon/DaemonDispatch.model.json)                | Can a lost reply replay a dispatched command, a late continuation retain an invalidated generation, or an old writer supersede another publication?                                                                         |
+| [DaemonDispatch](models/daemon/DaemonDispatch.model.json)                | Can binding miss a save, a lost reply replay a command, a late continuation retain an invalidated generation, or an old writer supersede another publication?                                                               |
 | [CacheReopen](models/cache/CacheReopen.model.json)                       | Can cooperating writers replace newer bytes, rollback delete an active block, or a reader accept unqualified facts? Includes scoped restore, leased block reclamation and pre-analysis refresh of a decoded disk candidate. |
 | [ReferenceProjection](models/projection/ReferenceProjection.model.json)  | Does a serialized small graph cover independently required leaves, bind targets and preserve exact checker rules? No compiler or path-resolution oracle.                                                                    |
 | [OwnershipFreeze](models/ownership/OwnershipFreeze.model.json)           | Does ownership return with current source work and a workspace source boundary, and preserve frozen source and companion authority through execution coloring?                                                              |
@@ -39,6 +39,7 @@ To isolate a failed governance observation, compare each control with its mutati
 
 | Control                         | Guard removed by the mutation                                                                                | Expected violation       |
 | ------------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------ |
+| `daemon/governed.cfg`           | `mutation-trust-journal.cfg` binds an old generation while the save notification is queued                   | `FreshAdmission`         |
 | `daemon/governed.cfg`           | `mutation-clear-new.cfg` acknowledges the latest edit instead of the captured version                        | `PreserveLaterEdits`     |
 | `daemon/governed.cfg`           | `mutation-incomplete-facts.cfg` starts validation before all pages arrive                                    | `CompleteFacts`          |
 | `daemon/governed.cfg`           | `mutation-repeat-completion.cfg` accepts a second validation of the same fact set                            | `SingleCompletion`       |
@@ -52,6 +53,14 @@ To isolate a failed governance observation, compare each control with its mutati
 | `publication/cache-current.cfg` | `mutation-retry-receipt.cfg` repeats effects after losing an optional reply                                  | `NoEffectReplay`         |
 | `receipt/handoff-current.cfg`   | `mutation-producer-only.cfg` accepts a failed build or copied receipt                                        | `IssuedProducer`         |
 | `receipt/handoff-current.cfg`   | `mutation-skip-mirrors.cfg` or `mutation-skip-output.cfg` skips mirror publication or declaration validation | `CurrentMirrors`         |
+
+To reproduce the missed save, compare `daemon/governed.cfg` with the following mutation.
+
+```sh
+node verification/formal/run.mjs --suite daemon --profile daemon/mutation-trust-journal.cfg --out "$RUN/pending-save"
+```
+
+After `Dispatch`, `SaveBeforeBind` sets `pendingSave`. The first wrong transition is `Begin`. The mutant starts a command with that save still pending and violates `FreshAdmission`. The governed model reconciles the save, takes that state as the baseline and still permits a later invalidation. The [CLI witness](../../packages/limina/integration/tests/daemon-check.spec.ts) holds back native delivery through an error and a repair. Its [session controls](../../packages/limina/src/__tests__/daemon-watch.spec.ts) send another edit under the same name. The model assumes one completed save and does not establish atomicity during writes.
 
 To see the duplicate completion trace, run the following command in the same checkout as the replay.
 

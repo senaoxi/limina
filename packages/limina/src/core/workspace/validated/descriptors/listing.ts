@@ -6,7 +6,7 @@ import { currentProfile } from '../../../../application/analysis/observability';
 import { skippedDiscoveryDirectories } from '../../../discovery-patterns';
 import { descriptorStamp } from '../descriptor-stamp';
 import { isMissingFsError } from '../shared';
-import { isSourceCandidate } from '../source-inventory';
+import { isJavaScriptCandidate, isSourceCandidate } from '../source-inventory';
 import type { DirectoryListing, DirectoryReplay } from './types';
 
 async function readDirectoryOrNull(
@@ -35,7 +35,7 @@ function isKnownDirentKind(entry: Dirent): boolean {
   );
 }
 
-async function readListing(directory: string) {
+async function readListing(directory: string, watchFiles?: string[]) {
   const entries = await readDirectoryOrNull(directory);
   if (entries === null) return null;
   const markers = new Set<string>();
@@ -50,7 +50,10 @@ async function readListing(directory: string) {
         ? entry
         : await lstat(path.join(directory, name));
     if (kind.isSymbolicLink()) {
-      if (!isBoundaryDescriptorName(name)) continue;
+      if (!isBoundaryDescriptorName(name)) {
+        watchFiles?.push(name);
+        continue;
+      }
       // The target can change kind without touching the containing directory.
       isReusable = false;
       const file = path.join(directory, name);
@@ -64,6 +67,7 @@ async function readListing(directory: string) {
       if (isBoundaryDescriptorName(name)) markers.add(name);
       if (tsconfigNamePattern.test(name)) configs.push(name);
       if (isSourceCandidate(name)) sources.push(path.join(directory, name));
+      else if (watchFiles && isJavaScriptCandidate(name)) watchFiles.push(name);
     }
   }
   children.sort((left, right) => left.localeCompare(right));
@@ -94,7 +98,8 @@ export async function readDirectoryListing(
     'items',
     1,
   );
-  const result = await readListing(directory);
+  const watchFiles: string[] | undefined = replay ? [] : undefined;
+  const result = await readListing(directory, watchFiles);
   if (!result) return null;
   if (
     replay &&
@@ -102,7 +107,11 @@ export async function readDirectoryListing(
     result.isReusable &&
     stamp === descriptorStamp(directory)
   ) {
-    replay.current.set(directory, { stamp, listing: result.listing });
+    replay.current.set(directory, {
+      stamp,
+      listing: result.listing,
+      ...(watchFiles?.length && { watchFiles }),
+    });
   }
   return { listing: result.listing, reused: false };
 }

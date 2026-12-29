@@ -16,6 +16,7 @@ export interface DirectoryListing {
 }
 
 interface StampedListing {
+  readonly watchFiles?: readonly string[];
   readonly stamp: string;
   readonly listing: DirectoryListing;
 }

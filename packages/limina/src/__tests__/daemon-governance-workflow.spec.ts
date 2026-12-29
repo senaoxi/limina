@@ -11,7 +11,7 @@ import { workflowMode } from '#utils/workflow-mode';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import {
+import fs, {
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -25,11 +25,20 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { mkdir } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import path from 'pathe';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+  vi,
+} from 'vitest';
 import {
   DaemonGovernanceCollector,
   runWithDaemonGovernanceCollector,
@@ -3358,7 +3367,7 @@ export default {
       expect(openFactsSpy).toHaveBeenCalledTimes(0);
     });
 
-    it('traces a retired negative Knip probe without inventing a deletion', async () => {
+    async function knipStampFixture() {
       const manifest = { name: '@ws/app' };
       const workspace = createWorkspace({
         'package.json': JSON.stringify(manifest),
@@ -3384,6 +3393,60 @@ export default {
         pathIndex: new WorkspaceRegionPathIndex(context),
         sourceConfigPaths: [],
       };
+      return { options, tracker, workspace };
+    }
+
+    it('invalidates Knip when a dangling link with a colon in its target is redirected or repaired', async () => {
+      const { options, tracker, workspace } = await knipStampFixture();
+      const file = workspace.file('alias.ts');
+      const redirect = (name: string) => {
+        const target = workspace.file(name);
+        symlinkSync(
+          process.platform === 'win32' ? target : `${target}:absent`,
+          file,
+          'junction',
+        );
+      };
+      const sync = () =>
+        tracker.syncBeforeQuery({
+          ...options,
+          currentStamps: new Map([[file, statStamp(file)]]),
+        });
+      const complete = () =>
+        tracker.commitReport({
+          cacheRefreshed: [workspace.root],
+          completed: [{ packageDirectory: workspace.root, checks: 1 }],
+        });
+      redirect('first');
+      sync();
+      complete();
+      const trace = new IncrementalTrace(randomUUID(), workspace.root);
+      runWithIncrementalTrace(trace, () => {
+        sync();
+        expect(trace.drain().events).toEqual([]);
+        rmSync(file);
+        redirect('second');
+        sync();
+        complete();
+        rmSync(file);
+        workspace.write('alias.ts', 'export const alias = true;');
+        sync();
+      });
+      const invalidation = {
+        kind: 'knip-package',
+        packageDirectory: '.',
+        action: 'invalidated',
+        clearKnipCache: true,
+        input: { via: 'stamp', path: 'alias.ts' },
+      };
+      expect(trace.drain().events.map((row) => row.event)).toMatchObject([
+        invalidation,
+        invalidation,
+      ]);
+    });
+
+    it('traces a retired negative Knip probe without inventing a deletion', async () => {
+      const { options, tracker, workspace } = await knipStampFixture();
       const file = workspace.file('absent.d.ts');
       const missing = statStamp(file);
       expect(missing).toBe('missing');
@@ -4536,7 +4599,7 @@ export default {
       },
     );
 
-    it('reuses validateInputs stamp checkpoints for repeated scope checks and falls through to report drift', async () => {
+    async function validationWorkspace() {
       const workspace = createWorkspace({
         'limina.config.mjs': 'export default {};\n',
         'package.json': JSON.stringify({
@@ -4565,7 +4628,7 @@ export default {
         source: { knip: false },
       });
       const payload = transferConfig(config)!;
-      const { service } = startService(workspace.root);
+      const { service, session } = startService(workspace.root);
       const signal = new AbortController().signal;
       await service.bindWorkspace(
         { config: payload, configHash: 'val-h1', rootDir: workspace.root },
@@ -4584,14 +4647,83 @@ export default {
       );
       const tsconfigPath = workspace.file('tsconfig.json');
       const sourcePath = workspace.file('src/index.ts');
-      const [opened] = await service.validateInputs({
+      const selection = {
         configs: [tsconfigPath],
         executedConfigs: [tsconfigPath],
-        mode: 'scope',
-        paths: [],
+        mode: 'scope' as const,
+        paths: [tsconfigPath],
         snapshotId: prepared.snapshotId,
+      };
+      return {
+        prepared,
+        selection,
+        service,
+        session,
+        sourcePath,
+        tsconfigPath,
+        workspace,
+      };
+    }
+
+    it.each(['delivered change', 'failed peer'] as const)(
+      'does not qualify a later peer with evidence from before a %s',
+      async (boundary) => {
+        const { selection, service, session, sourcePath, workspace } =
+          await validationWorkspace();
+        const record = manualChanges(session);
+        let hasSaved = false;
+        const atBoundary = {
+          ...selection,
+          get configs() {
+            if (!hasSaved) {
+              hasSaved = true;
+              writeFileSync(sourcePath, 'export const value: number = 2;\n');
+              if (boundary === 'delivered change') record(sourcePath);
+            }
+            return boundary === 'failed peer'
+              ? [workspace.file('missing.json')]
+              : selection.configs;
+          },
+        };
+        const [first, middle, last] = await service.validateInputs(selection, [
+          atBoundary,
+          selection,
+        ]);
+        expect(first?.ok).toBe(boundary === 'failed peer');
+        const [fresh] = await service.validateInputs(selection);
+        expect(fresh).toMatchObject({ ok: false, driftPath: sourcePath });
+        expect(middle?.ok).toBe(false);
+        expect(last).toMatchObject({ ok: false, driftPath: sourcePath });
+      },
+    );
+
+    it('reuses validateInputs stamp checkpoints for repeated scope checks and falls through to report drift', async () => {
+      const {
+        prepared,
+        selection,
+        service,
+        sourcePath,
+        tsconfigPath,
+        workspace,
+      } = await validationWorkspace();
+      const lstats = vi.spyOn(fs, 'lstatSync');
+      const stats = vi.spyOn(fs, 'statSync');
+      syncBuiltinESMExports();
+      onTestFinished(() => {
+        stats.mockRestore();
+        lstats.mockRestore();
+        syncBuiltinESMExports();
       });
+      const configReads = () =>
+        lstats.mock.calls.filter(([file]) => file === tsconfigPath).length +
+        stats.mock.calls.filter(([file]) => file === tsconfigPath).length;
+      const [opened, peer] = await service.validateInputs(selection, [
+        selection,
+      ]);
+      expect(peer?.ok).toBe(true);
+      expect(peer?.scopeId).not.toBe(opened?.scopeId);
       expect(opened?.ok).toBe(true);
+      expect(configReads()).toBe(1);
       const scopeId = opened!.scopeId!;
 
       const observer = new AnalysisObserver('validate', performance.now());
@@ -4602,6 +4734,7 @@ export default {
           snapshotId: prepared.snapshotId,
         }),
       );
+      expect(configReads()).toBe(2);
       const [repeatWithExcept] = await runWithProfile(observer, () =>
         service.validateInputs({
           except: [sourcePath],
@@ -4620,16 +4753,19 @@ export default {
         ),
       ).toBe(2);
 
+      const beforeGraph = configReads();
       const [graphFirst] = await service.validateInputs({
         mode: 'graph',
         snapshotId: prepared.snapshotId,
       });
+      expect(configReads() - beforeGraph).toBe(1);
       const [graphSecond] = await service.validateInputs({
         mode: 'graph',
         snapshotId: prepared.snapshotId,
       });
       expect(graphFirst?.ok).toBe(true);
       expect(graphSecond?.ok).toBe(true);
+      expect(configReads() - beforeGraph).toBe(2);
 
       writeFileSync(sourcePath, 'export const value: string = "drifted";\n');
       const future = new Date(Date.now() + 10_000);
@@ -4641,6 +4777,23 @@ export default {
       });
       expect(driftedSelected?.ok).toBe(false);
       expect(driftedSelected?.driftPath).toBe(sourcePath);
+
+      const validateExcept = (file: string) =>
+        service.validateInputs({
+          except: [file],
+          mode: 'selected',
+          scopeId,
+          snapshotId: prepared.snapshotId,
+        });
+      const [managed] = await validateExcept(sourcePath);
+      expect(managed?.ok).toBe(true);
+      const [differentSpelling] = await validateExcept(
+        `${workspace.file('src')}/../src/index.ts`,
+      );
+      expect(differentSpelling).toMatchObject({
+        ok: false,
+        driftPath: sourcePath,
+      });
 
       const [driftedGraph] = await service.validateInputs({
         mode: 'graph',

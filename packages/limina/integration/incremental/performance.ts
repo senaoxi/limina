@@ -140,7 +140,7 @@ export class PerformanceGate {
     this.#rules = policy === undefined ? [] : budget.parse(policy).rules;
   }
 
-  #limit(route: Route, metric: PerformanceMetric, isScreen: boolean) {
+  #override(route: Route, metric: PerformanceMetric) {
     const matches = this.#rules.filter(
       (rule) =>
         rule.key === metric.key &&
@@ -158,7 +158,7 @@ export class PerformanceGate {
       `overlapping performance budgets for ${metric.key}`,
     );
     const rule = matches[0];
-    if (!rule) return standard(metric, isScreen);
+    if (!rule) return null;
     assert.equal(
       rule.unit,
       metric.unit,
@@ -175,6 +175,7 @@ export class PerformanceGate {
   ) {
     const { metrics, pairs } = series(samples);
     const changes = [];
+    const sameRevisionChanges = [];
     let compared = 0;
     for (const [id, metric] of metrics) {
       if (!isCostMetric(metric)) continue;
@@ -184,23 +185,30 @@ export class PerformanceGate {
         assert.ok(isActivityMetric(metric), `missing measurement ${id}`);
         return 0;
       };
-      const limit = this.#limit(route, metric, isScreen);
+      const override = this.#override(route, metric);
+      const isRevisionObservation =
+        !override &&
+        /^(?:local|daemon)\.epoch\.(?:repeated|repeat-visits|repeat-duration)$/u.test(
+          metric.key,
+        );
       const difference = compare(
         pairs.map((p) => read(p.before)),
         pairs.map((p) => read(p.after)),
-        limit,
+        override ?? standard(metric, isScreen),
       );
-      compared++;
-      if (difference)
-        changes.push({
-          key: metric.key,
-          target: metric.target,
-          file: metric.file,
-          query: metric.query,
-          resolutionMode: metric.resolutionMode,
-          unit: metric.unit,
-          ...difference,
-        });
+      if (!isRevisionObservation) compared++;
+      if (!difference) continue;
+      const change = {
+        key: metric.key,
+        target: metric.target,
+        file: metric.file,
+        query: metric.query,
+        resolutionMode: metric.resolutionMode,
+        unit: metric.unit,
+        ...difference,
+      };
+      if (isRevisionObservation) sameRevisionChanges.push(change);
+      else changes.push(change);
     }
     return {
       ...route,
@@ -208,6 +216,7 @@ export class PerformanceGate {
       metrics: metrics.size,
       compared,
       changes,
+      sameRevisionChanges,
     };
   }
 

@@ -151,7 +151,7 @@ This reanalyzes the inputs. If changing an external rules file didn't update a r
 
 ::: details Which changes affect reuse?
 
-Persistent analysis works without a lockfile. An independent run rediscovers configs and aggregators. The daemon uses its latest complete analysis and acts on delivered changes. Manifest identity, modification and change times, and package boundaries can invalidate the associated projects. Limina also tracks local type directories and the manifests and links of installed type packages. Where the impact can be determined, ordinary TypeScript projects can reanalyze just the affected entries. A checker can still load the unchanged files they use.
+Persistent analysis works without a lockfile. An independent run rediscovers configs and aggregators. Before reuse, the daemon checks recorded inputs and directory membership alongside delivered changes. Manifest identity, modification and change times, and package boundaries can invalidate the associated projects. Limina also tracks local type directories and the manifests and links of installed type packages. Where the impact can be determined, ordinary TypeScript projects can reanalyze just the affected entries. A checker can still load the unchanged files they use.
 
 For previously observed source whose path still refers to the same file, Limina can reuse the content identity when the modification time is no later than the last saved analysis. Edits that preserve or roll back timestamps may escape that content check. That's when `--force` is useful.
 
