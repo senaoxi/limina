@@ -29,7 +29,10 @@ import { packageLocation } from './package-inputs';
 import { peekVueExecutionInputs } from './vue-execution-inputs';
 import { decodeVueModuleResult } from './vue-module-result';
 
+const lockedRowIdentities = new WeakMap<object, symbol>();
+
 interface ProjectDefinition {
+  lockedRow?: symbol;
   readonly environment: string;
   readonly roots: ReadonlyMap<string, string>;
   readonly native: boolean;
@@ -659,6 +662,21 @@ export class ProjectBatch {
 
   requiresWork(config: string): boolean {
     return this.#actions.get(config) !== 'reused';
+  }
+
+  bindLockedRow(config: string, row: object): void {
+    const definition = this.#definitions.get(config);
+    if (!definition) return;
+    let identity = lockedRowIdentities.get(row);
+    if (!identity) {
+      identity = Symbol();
+      lockedRowIdentities.set(row, identity);
+    }
+    definition.lockedRow = identity;
+  }
+
+  lockedRow(config: string): symbol | undefined {
+    return this.#definitions.get(config)?.lockedRow;
   }
 
   classifiedConfigs(): {

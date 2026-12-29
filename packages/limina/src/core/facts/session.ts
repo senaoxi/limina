@@ -138,6 +138,10 @@ export class CoreFactSession {
     }
   }
 
+  hasGovernedRuntime(unit: GovernedSourceUnit): boolean {
+    return this.#governedRuntime.has(unit);
+  }
+
   getGovernedRuntime(
     unit: GovernedSourceUnit,
   ): ProjectDependencyCollection | undefined {

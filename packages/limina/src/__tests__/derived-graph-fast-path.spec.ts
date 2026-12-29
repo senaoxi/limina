@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import {
   mkdirSync,
   mkdtempSync,
@@ -18,6 +19,7 @@ import { setTimeout as delay, setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { IncrementalTrace } from '../application/analysis/incremental-trace';
 import { effectiveConfigVersion } from '../config/analysis-version';
 import { receiveConfig } from '../config/transfer';
 import { CoreFactSession } from '../core/facts/session';
@@ -32,7 +34,10 @@ import {
   graphRule,
   graphSuccess,
 } from './helpers/daemon-governance';
-import { createFixturePathResolver } from './helpers/path';
+import {
+  createFixturePathResolver,
+  toPortableRelativePath,
+} from './helpers/path';
 
 const roots: string[] = [];
 const cleanups: (() => void)[] = [];
@@ -322,6 +327,95 @@ describe('derived-graph fast path and P0 prewarm', () => {
     recordChange(source);
     expect(await requiresProjectCheck('repaired')).toBe(false);
     expect(runtime).not.toHaveBeenCalled();
+  });
+
+  it('reuses the runtime graph check for an unaffected project with an unresolved external import', async () => {
+    process.env.LIMINA_DAEMON_PREWARM = 'true';
+    process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '0';
+    const fixture = await createFastPathFixture();
+    const { file, recordChange, root, service, signal } = fixture;
+    const source = file('packages', 'b', 'src', 'index.ts');
+    const external = "export * from 'unresolved-external';\n";
+    writeFileSync(
+      file('packages', 'a', 'src', 'elision.ts'),
+      'export type MarkerType = number;\n',
+    );
+    writeFileSync(source, external);
+    writeFileSync(
+      file('packages', 'b', 'src', 'globals.d.ts'),
+      'declare const require: { resolve(specifier: string): string };\n',
+    );
+
+    const trace = new IncrementalTrace(randomUUID(), root);
+    fixture.session.changes.trace = trace;
+    await service.bindWorkspace(
+      {
+        config: fixture.configBuffer,
+        configHash: fixture.configHash,
+        rootDir: root,
+        analysis: {
+          force: false,
+          profile: false,
+          subscriptionCapabilities: ['graph:check'],
+        },
+      },
+      signal,
+    );
+    const graph = async (id: string, requiresProjectCheck: boolean) => {
+      await waitForIdle(service);
+      const { events, omitted } = trace.drain();
+      expect(omitted).toBe(0);
+      const reply = await service.requestGovernanceTask(graphRule(id), signal);
+      expect(reply).toMatchObject({
+        kind: 'execute',
+        payload: { requiresProjectCheck },
+      });
+      const projects = new Map<string, string>();
+      const collected: string[] = [];
+      for (const { event } of events) {
+        if (event.kind === 'project-result')
+          projects.set(event.config, event.action);
+        if (event.kind === 'runtime-collection' && !event.hit)
+          collected.push(event.config);
+      }
+      return { projects, collected };
+    };
+
+    const project = (name: string) =>
+      toPortableRelativePath(root, file('packages', name, 'tsconfig.json'));
+    expect((await graph('cold', false)).collected).toContain(project('b'));
+    const local = file('packages', 'a', 'src', 'local.ts');
+    writeFileSync(
+      local,
+      `${readFileSync(local, 'utf8')}export const added = 1;\n`,
+    );
+    recordChange(local);
+    const next = await graph('unrelated', false);
+    expect(next.projects.get(project('a'))).toBe('incremental');
+    expect(next.projects.get(project('b'))).toBe('reused');
+    expect(next.collected).not.toContain(project('b'));
+
+    writeFileSync(source, `${external}export * from '@fastpath/a/missing';\n`);
+    recordChange(source);
+    await graph('missing', true);
+    writeFileSync(source, external);
+    recordChange(source);
+    await graph('repaired', false);
+
+    writeFileSync(
+      source,
+      `${external}export const target = require.resolve('./helper.js');\n`,
+    );
+    recordChange(source);
+    await graph('runtime-only', false);
+    writeFileSync(
+      local,
+      `${readFileSync(local, 'utf8')}export const last = 2;\n`,
+    );
+    recordChange(local);
+    const guarded = await graph('unrelated-with-runtime-query', false);
+    expect(guarded.projects.get(project('b'))).toBe('reused');
+    expect(guarded.collected).toContain(project('b'));
   });
 
   it('skips graph/proof SnapshotFacts and publishes the derived graph only after source facts commit', async () => {

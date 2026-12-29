@@ -43,6 +43,7 @@ const base = 'shared/base.json';
 const child = 'shared/child.json';
 const injected = 'shared/injected.json';
 const consumer = 'packages/a/src/index.ts';
+const consumerConfig = 'packages/a/tsconfig.json';
 const provider = 'packages/b/src/index.ts';
 const other = 'packages/c/src/index.ts';
 const consumerManifest = 'packages/a/package.json';
@@ -57,10 +58,10 @@ const baseOptions = {
   lib: ['ES5'],
   skipLibCheck: true,
 };
-const sharedProject = json({
+const sharedProject = {
   extends: '../../shared/child.json',
   include: ['src/**/*.ts'],
-});
+};
 const project = {
   extends: '../../shared/base.json',
   include: ['src/**/*.ts'],
@@ -81,11 +82,11 @@ const initial = {
     ...manifest('a'),
     dependencies: { '@lab/b': 'workspace:*' },
   }),
-  'packages/a/tsconfig.json': sharedProject,
+  [consumerConfig]: json(sharedProject),
   [consumer]:
     "import { value } from '@lab/b';\nexport const result = value + 1;\n",
   [providerManifest]: json(manifest('b')),
-  'packages/b/tsconfig.json': sharedProject,
+  'packages/b/tsconfig.json': json(sharedProject),
   [provider]: 'export const value = 1;\n',
   'packages/c/package.json': json(manifest('c')),
   [otherConfig]: json(project),
@@ -101,12 +102,15 @@ const second = 'packages/c/src/second.ts';
 const third = 'packages/c/src/third.ts';
 const addedSource = 'export const other = 2;\n';
 const sourceAdded = { [second]: addedSource };
+const importFailureAndRepair = [
+  step('bad-import', { [consumer]: badImport }),
+  step('import-repaired', { [consumer]: initial[consumer] }),
+];
 const sourceSteps = [
   ...warmup,
   step('body', body),
   step('dependency-body', dependencyBody),
-  step('bad-import', { [consumer]: badImport }),
-  step('import-repaired', { [consumer]: initial[consumer] }),
+  ...importFailureAndRepair,
   step('source-added', sourceAdded),
   step('source-renamed', { [second]: null, [third]: addedSource }),
   step('source-deleted', { [third]: null }),
@@ -568,6 +572,13 @@ const function_ = [
   '}',
   '',
 ].join('\n');
+const logAdded = step('console-log', {
+  [other]: function_.replace(
+    '  return',
+    "  console.log('observed');\n  return",
+  ),
+});
+const logRemoved = step('log-removed', { [other]: function_ });
 const identity: Workload = {
   initial,
   links,
@@ -580,13 +591,28 @@ const identity: Workload = {
     step('same-policy', { [config]: initial[config] }),
     step('different-bytes', body),
     step('function-created', { [other]: function_ }),
-    step('console-log', {
-      [other]: function_.replace(
-        '  return',
-        "  console.log('observed');\n  return",
-      ),
+    logAdded,
+    logRemoved,
+    step('recovery-hot'),
+  ],
+};
+
+const runtime: Workload = {
+  initial: {
+    ...initial,
+    [consumerConfig]: json({
+      ...sharedProject,
+      compilerOptions: { noUncheckedSideEffectImports: false },
     }),
-    step('log-removed', { [other]: function_ }),
+    'packages/a/src/probe.ts': "import 'node:fs';\n",
+    [other]: function_,
+  },
+  links,
+  steps: [
+    ...warmup,
+    logAdded,
+    ...importFailureAndRepair,
+    logRemoved,
     step('recovery-hot'),
   ],
 };
@@ -650,7 +676,6 @@ const burst: Workload = {
   ],
 };
 
-const consumerConfig = 'packages/a/tsconfig.json';
 const route = 'shared/route.json';
 const override = 'shared/override.json';
 const mapped = (name: string) =>
@@ -774,6 +799,7 @@ export const workloads: Readonly<Record<string, Workload>> = {
   malformed,
   solution,
   identity,
+  runtime,
   declaration,
   burst,
   batch,

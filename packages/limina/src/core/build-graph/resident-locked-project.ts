@@ -1,4 +1,5 @@
 import { residentAnalysis } from '#utils/resident-analysis';
+import { activeProjectBatch } from '../analysis-cache/batch-observation';
 import type { DiscoveryRecord } from '../analysis-cache/contracts';
 import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { detachResidentData } from '../analysis-cache/resident-data';
@@ -48,6 +49,11 @@ interface ProjectRows {
   collection: ReferenceGraphFacts;
   indexes: NonNullable<ReturnType<typeof activeReferencePurposeIndexes>>;
   projection?: LockedProjection;
+}
+
+function bindGraphRow(options: LockedProjectOptions, row: ProjectRows): void {
+  if (options.caches.subscriptionPlan?.products.includes('graph'))
+    activeProjectBatch()?.bindLockedRow(options.project.configPath, row);
 }
 
 function bindReferences(row: ProjectRows): void {
@@ -132,6 +138,7 @@ function captureProject(
       )
         primeReferenceInputs(owned.data.indexes.declarationReference);
       resident.retain(key, owned.data, owned.bytes, [], 'projection');
+      bindGraphRow(options, owned.data);
     };
     if (state.nativeKey === undefined) {
       captureFrameworkReferences(request, collection, reads, (evidence) =>
@@ -205,6 +212,7 @@ export function currentLockedProject(options: LockedProjectOptions):
   }
   bindResidentReferenceIndexes(restored.collection, row.indexes);
   inheritFrameworkDigest(row.collection, restored.collection);
+  bindGraphRow(options, row);
   return {
     request,
     handoffKey: row.state.handoffKey,

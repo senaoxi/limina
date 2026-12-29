@@ -120,7 +120,10 @@ import {
   sourcePageSize,
   validateSubscription,
 } from '../governance/subscriptions';
-import { requiresGraphProjectCheck } from '../graph-check/runtime-dependency-governance';
+import {
+  type GraphRuntimeChecks,
+  requiresGraphProjectCheck,
+} from '../graph-check/runtime-dependency-governance';
 import { LiminaPreflightManager } from '../preflight';
 import type { StagedDetachedPublication } from '../preflight/analysis-cache-store';
 import { AnalysisToolDriftError } from '../preflight/analysis-cache-tools';
@@ -186,6 +189,11 @@ import {
   type SourcePreparation,
   statStamp,
 } from './governance-data';
+import {
+  hasOnlyImplementationEdits,
+  prepareGraphRuntimeChecks,
+  type RuntimeCheckProofs,
+} from './graph-runtime-checks';
 import {
   changedKnipDependency,
   type KnipGovernanceReport,
@@ -332,6 +340,7 @@ interface CachedAnalysisSnapshot {
 }
 
 interface CachedPreparedSnapshot extends CachedAnalysisSnapshot {
+  runtimeChecks?: RuntimeCheckProofs;
   readonly responseTemplate: CachedPrepareResponseTemplate;
   readonly snapshot: BuildSnapshot;
 }
@@ -1002,6 +1011,7 @@ function buildDerivedReferenceGraphData(options: {
   readonly facts: LiminaPreflightManager['providers']['facts'];
   readonly graph: PreparedTsconfigGraph;
   readonly graphRoute: PrepareResponse['graphRoute'];
+  readonly runtimeChecks?: GraphRuntimeChecks;
   readonly workspaceLookup: WorkspaceLookupIndex;
 }): DerivedReferenceGraphData {
   const { config, graph, graphRoute, workspaceLookup } = options;
@@ -1017,6 +1027,7 @@ function buildDerivedReferenceGraphData(options: {
         graph.dependencyAnalysis,
         options.facts,
         workspaceLookup,
+        options.runtimeChecks,
       );
       const sourcePath = normalizeAbsolutePath(unit.configPath);
       nodeCheckers.set(sourcePath, checkerName);
@@ -1606,7 +1617,8 @@ export class DaemonComputeService {
     snapshot: ComputedSnapshot,
     configBuffer: Buffer,
     signal: AbortSignal,
-    previousStamps?: ReadonlyMap<string, string>,
+    batch: ProjectBatch,
+    changes: BatchAttempt['changes'],
   ): Promise<{ stamps?: Map<string, string>; publish?(): void }> {
     const configHash = this.#boundConfigHash;
     if (
@@ -1623,6 +1635,7 @@ export class DaemonComputeService {
               ?.inputs,
           )
         : undefined;
+    const previous = this.#preparedSnapshotCache.get(snapshot.graph.purpose);
     const baseline: CachedAnalysisSnapshot = {
       batch: true,
       changeVersion: snapshot.changeVersion,
@@ -1634,7 +1647,7 @@ export class DaemonComputeService {
         snapshot,
         this.#root,
         producerBaseline?.inputs.keys(),
-        previousStamps,
+        changes.contentOnly ? previous?.stamps : undefined,
       ),
       storeRevision: readPhysicalRevision(snapshot.storePath),
     };
@@ -1665,6 +1678,21 @@ export class DaemonComputeService {
       collectDerivedObservedPaths(snapshot, this.#root),
       this.#latestData.get('derived-reference-graph')?.stamps,
     );
+    const runtimeChecks = this.#session.isDegraded
+      ? undefined
+      : prepareGraphRuntimeChecks(
+          snapshot,
+          batch,
+          isPreparedSnapshot(previous) &&
+            previous.runtimeChecks &&
+            hasOnlyImplementationEdits(changes) &&
+            previous.batch &&
+            previous.changeVersion === this.#prewarm.status().consumedThrough &&
+            previous.configHash === configHash &&
+            previous.storeRevision === entry.storeRevision
+            ? previous.runtimeChecks
+            : undefined,
+        );
     const pubCollector = currentDaemonGovernanceCollector();
     const derivedStartUs = pubCollector?.now();
     const derived = await withRawSourceConfigCache(() =>
@@ -1674,6 +1702,7 @@ export class DaemonComputeService {
           facts: snapshot.preflight.providers.facts,
           graph: snapshot.graph,
           graphRoute: snapshot.graphRoute,
+          runtimeChecks,
           workspaceLookup,
         }),
       ),
@@ -1682,6 +1711,7 @@ export class DaemonComputeService {
       derivedStartUs === undefined
         ? 0
         : Math.max(0, pubCollector!.now() - derivedStartUs);
+    entry.runtimeChecks = runtimeChecks?.approved;
     const ownersStartUs = pubCollector?.now();
     const owners = buildRegionFileOwnersData(
       snapshot.config.rootDir,
@@ -2105,9 +2135,8 @@ export class DaemonComputeService {
             snapshot,
             binding.configBuffer,
             signal,
-            attempt.changes.contentOnly
-              ? this.#preparedSnapshotCache.get(snapshot.graph.purpose)?.stamps
-              : undefined,
+            batch,
+            attempt.changes,
           );
           const controller = snapshot.preflight.getAnalysisCache();
           // A build, or a hit on detached Source facts, has no reason to
@@ -2189,9 +2218,12 @@ export class DaemonComputeService {
             publish?.();
             if (command?.phase === 'waiting' && command === this.#command)
               command.firstGraphBatch = firstGraphBatch;
-            for (const entry of this.#preparedSnapshotCache.values())
+            for (const entry of this.#preparedSnapshotCache.values()) {
               entry.sourceCheckpoint =
                 entry.snapshot === snapshot ? checkpoint : undefined;
+              if (entry.snapshot !== snapshot && isPreparedSnapshot(entry))
+                entry.runtimeChecks = undefined;
+            }
             if (this.#command?.phase === 'waiting')
               this.#command.batchTelemetry = probe
                 ? mergeProfileTelemetry(snapshot.telemetry, probe)

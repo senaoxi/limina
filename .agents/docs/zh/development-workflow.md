@@ -77,6 +77,7 @@ pnpm run test:incremental --mode disk --output ../disk
 | 套件                                             | 核对内容                                                                      |
 | ------------------------------------------------ | ----------------------------------------------------------------------------- |
 | `main`、`identity`、`declaration`                | 对照未修改时的结果，分别观察修改函数体、原样重写、增加日志和修改声明。        |
+| `runtime`                                        | 修改 C，统计 A 的运行时依赖收集次数。破坏并修复 A 的工作区导入，再次修改 C。  |
 | `imports`、`chain`、`routing`                    | 追踪查询复用、实际解析目标、多个 `extends` 的优先级、图边变化和传播停止位置。 |
 | `extends`、`preset`、`solution`                  | 检查嵌套缺失候选、包内预设、solution 成员关系、目标移除和恢复。               |
 | `ownership`、`membership`、`arrival`、`manifest` | 检查根文件归属转移、工作区选择、包边界、导出和依赖声明。                      |
@@ -127,6 +128,8 @@ pnpm run test:incremental challenge ../paired/disk/1/after
 在 `pair` 上指定 `--mode daemon --prewarm-ms 500` 可启用后台预热，防抖时间为 100 ms，每步最后一次编辑后请求等待 500 ms。传入 0 仍会开启预热，随后立即启动命令。与默认实验分开采集。核对实际的 `batch-start.trigger` 和 `batch-consumed.producer`，等待过一段时间无法证明预热命中。配置变更可能让进程在下一次回包前退出。保留这份不完整的记录，并用连续的前台历史检查该变更。后台失败和前台重试各有工作量。Proof 可能没有后台批次。
 
 [指标命令](../../../packages/limina/integration/incremental/performance-metrics.ts)从原始记录还原绝对值，未变的工作量也会列出。可按场景、步骤、命令、指标名和目标查看。项目候选范围与实际工作量需分开看。同一项目还可按文件、查询哈希和解析模式核对脏文件和模块查询。回调命中已有凭据时可以不调用 TypeScript。`command.wall` 从启动计到进程关闭。发生编辑的步骤还会从最后一次写入或移除开始，分别计到首次输出、首个任务结果（如有）和进程关闭，实际启动前等待只计一次。编辑步骤缺少保存时间时，即使对照双方都缺失，性能分析也会拒绝这组记录。启动信息可能早于有用结果。详细输出回放中，记录列出任务时必须采集首个结果的时间。没有任务的提前退出可以缺少这个时间点。排队时间、并行任务和子进程运行区间的并集需分开看。磁盘缓存大小按退出后普通文件的长度统计。读写量另查快照操作计数。IPC 主统计不含计时帧和最后一次取回追踪数据的通信。分别查看这些开销，以及请求和回包的大小。
+
+在 `runtime` 场景中，对照总量检查 `daemon.runtime.retained.collections`、`daemon.runtime.retained.file-slots` 和 `daemon.runtime.retained.direct-evidence`。若 `epoch.repeat-visits` 增加，核对同一步的 `epoch.calls`、`epoch.visited` 和 `epoch.revalidation.checks`。只有输入批次、修订号和条目数都相同，才会计为重复访问。即使键已存在，[再次登记输入](../../../packages/limina/src/core/analysis-cache/epoch-inputs.ts)也会推进修订号。省去这次登记后，原有的一轮校验可能被归为重复。保留预算判定，另行报告实际访问量和重验次数是否增长。
 
 [预算](../../../packages/limina/integration/incremental/performance.ts)独立约束每项成本，也按具体目标核对。额外工作次数的容差为零。字节数默认容差为 1 KiB 和 5%，结束时的内存为 16 MiB 和 20%，耗时为 50 ms 和 20%（初筛时为 250 ms 和 50%）。必须同时超过两个限值。覆盖范围、复用次数和重叠时间用作解释。只有完整记录中未发生的操作才能按零次处理。用 `--budget FILE` 精确替换限值，例如 `{"version":1,"rules":[{"key":"command.wall","unit":"us","suite":"imports-source","step":"repair","mode":"daemon","absolute":75000,"relative":0.2}]}`。还可指定 `lane`、`target`、`file`、`query` 和 `resolutionMode`，取值见 `metrics` 的输出。字段未知、单位错误、规则未命中或相互重叠都会使比较失败。
 

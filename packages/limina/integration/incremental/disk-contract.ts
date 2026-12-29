@@ -18,6 +18,10 @@ import { type CheckedStep, events } from './trace-contract';
 // A read-only Graph process recreates its view, including a second Program
 // per importer for reference checks. Failed routes stop before that pass.
 function diskGraph(suite: string, id: string) {
+  if (suite === 'runtime-graph')
+    return id === 'bad-import'
+      ? { projects: initial, calls: 2 }
+      : { projects: [a, a, b, c], calls: 4 };
   if (suite === 'chain-graph') {
     if (id === 'cycle') return { projects: initial, calls: 3 };
     if (id !== 'cut-edge' && id !== 'unlinked-change')
@@ -99,7 +103,9 @@ function diskCompilation(suite: string, step: CheckedStep['step']) {
   if (lane === 'graph') return diskGraph(suite, id);
   switch (id) {
     case 'baseline': {
-      return { projects: initial, calls: suite.startsWith('chain-') ? 2 : 1 };
+      const hasTwoRequests =
+        suite.startsWith('chain-') || suite.startsWith('runtime-');
+      return { projects: initial, calls: hasTwoRequests ? 2 : 1 };
     }
     case 'source-after-graph':
     case 'check-after-graph':

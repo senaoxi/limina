@@ -12,6 +12,14 @@ import { getResolvedWorkspacePackage } from '../governance/import-resolution';
 import type { ExpectedReferenceCollectionContext } from './reference-types';
 import { isAddWorkspaceConsumptionProblem } from './workspace-import-findings';
 
+export interface GraphRuntimeChecks {
+  reuse(unit: GovernedSourceUnit): boolean;
+  remember(
+    unit: GovernedSourceUnit,
+    runtime: ProjectDependencyCollection,
+  ): void;
+}
+
 // A reference edge cannot represent an empty project, an unresolved package
 // request, or a target outside the source graph. Keep the full project check
 // responsible for deciding which of those observations produce diagnostics.
@@ -20,6 +28,7 @@ export function requiresGraphProjectCheck(
   analysis: DependencyAnalysisResult | undefined,
   facts: CoreFactSession,
   workspaceLookup: WorkspaceLookupIndex,
+  checks?: GraphRuntimeChecks,
 ): boolean {
   if (
     (unit.ownedFileNames.length === 0 &&
@@ -34,6 +43,8 @@ export function requiresGraphProjectCheck(
       unit.primaryCheckerName,
     )
   )
+    return false;
+  if (checks && !facts.hasGovernedRuntime(unit) && checks.reuse(unit))
     return false;
   const runtime = facts.getGovernedRuntime(unit);
   if (!runtime || runtime.failures.length > 0) return true;
@@ -61,6 +72,7 @@ export function requiresGraphProjectCheck(
     )
       return true;
   }
+  checks?.remember(unit, runtime);
   return false;
 }
 
