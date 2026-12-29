@@ -31,6 +31,10 @@ import { promisify } from 'node:util';
 import path from 'pathe';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  DaemonGovernanceCollector,
+  runWithDaemonGovernanceCollector,
+} from '../application/analysis/daemon-governance-profile';
+import {
   IncrementalTrace,
   runWithIncrementalTrace,
 } from '../application/analysis/incremental-trace';
@@ -1456,6 +1460,32 @@ export default {
       };
       return { ...pair, a, b, open };
     }
+
+    it('profiles distinct Source projects across overlapping pages and repeated reads', async () => {
+      const { service, signal, open, a, b, workspace } = await sourcePair();
+      const collector = new DaemonGovernanceCollector(workspace.root);
+      await runWithDaemonGovernanceCollector(collector, async () => {
+        const { page } = await open('profile-pages');
+        await service.readGovernanceData(page, signal);
+        await service.readGovernanceData({ ...page, targets: [a, b] }, signal);
+        await service.readGovernanceData(page, signal);
+        publishCommand(service);
+      });
+      const facts = collector
+        .snapshot()
+        .dataStructures.find((entry) => entry.kind === 'source-project-facts');
+      expect(facts).toMatchObject({
+        status: 'initial',
+        sliceDiff: { added: 2, retained: 0, total: 2 },
+        factCollection: {
+          total: 2,
+          visited: 2,
+          collected: 2,
+          reused: 0,
+          adopted: 0,
+        },
+      });
+    });
 
     it('collects only requested Source nodes, preserves complete project boundaries and rejects stale reads', async () => {
       const { service, signal, open, a, b } = await sourcePair();

@@ -32,6 +32,7 @@ import type {
   SerializedGraphProjectFacts,
   SerializedSourceProjectFacts,
 } from './compute-snapshot';
+import type { SourceFactDecisions } from './fact-manifest';
 import {
   GovernanceContext,
   type GovernanceProject,
@@ -404,7 +405,10 @@ export class GovernanceEvidence {
 
   // Do not deserialize or count a prewarmed row until all incoming changes
   // have stopped propagating. Only freshly collected facts break cycles.
-  adopt(known: ReadonlyMap<string, string>): void {
+  adopt(
+    known: ReadonlyMap<string, string>,
+    decisions?: SourceFactDecisions,
+  ): void {
     this.reads.append(this.#shared);
     for (const inputs of this.#projectReads.values()) this.reads.append(inputs);
     const candidate = this.#candidate;
@@ -423,7 +427,10 @@ export class GovernanceEvidence {
         this.work.set(path, deserialize(bytes) as ProjectFacts);
       }
       this.#signatures.set(path, row);
-      if (bytes && !this.#isBackground) this.adopted++;
+      if (bytes && !this.#isBackground) {
+        this.adopted++;
+        decisions?.set(path, 'adopted');
+      }
       if (this.#observation)
         this.#observeProject(
           path,

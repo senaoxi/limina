@@ -9,6 +9,7 @@ import { expect, it, vi } from 'vitest';
 import {
   ClientGovernanceCollector,
   createBoundedList,
+  DaemonGovernanceCollector,
   type DaemonGovernanceProfile,
   runWithClientGovernanceCollector,
 } from '../application/analysis/daemon-governance-profile';
@@ -272,6 +273,7 @@ async function openComputeClient() {
     client,
     peer,
     wire,
+    socket,
     close() {
       client.close();
       peer.destroy();
@@ -280,6 +282,29 @@ async function openComputeClient() {
     },
   };
 }
+
+it('preserves the closing reply when its optional governance profile cannot be encoded', async () => {
+  const { wire, close, socket } = await openComputeClient();
+  try {
+    const profile = new DaemonGovernanceCollector(process.cwd()).snapshot();
+    const uncloneable = { ...profile, callback: () => true };
+    const serverTiming = { workUs: 42, decodeUs: 3 };
+    const response = {
+      kind: 'command-ended' as const,
+      id: 'closing',
+      serverTiming,
+      daemonProfile: uncloneable,
+    };
+    send(socket, response);
+    expect((await wire.next()).value).toEqual({
+      kind: 'command-ended',
+      id: 'closing',
+      serverTiming,
+    });
+  } finally {
+    close();
+  }
+});
 
 it('pairs independent project verdicts by request ID and keeps paged reads separate from receipts', async () => {
   const { client, peer, wire, close } = await openComputeClient();

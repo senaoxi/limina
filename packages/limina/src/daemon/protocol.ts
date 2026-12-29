@@ -480,21 +480,36 @@ function decodeFrame(frame: Buffer): Message {
   return message;
 }
 
+function encodeFrame(message: Message): Buffer {
+  const payload = serialize(projectSnapshot(message));
+  if (payload.byteLength > maxFrameBytes)
+    throw new Error('Daemon message too large.');
+  return payload;
+}
+
 export function send(
   socket: Socket,
   message: Message,
   timing?: Omit<ResponseTiming, 'encodeUs'>,
 ): void {
   const start = performance.now();
-  const payload = serialize(projectSnapshot(message));
+  let payload: Buffer;
+  if (message.kind === 'command-ended' && message.daemonProfile !== undefined) {
+    try {
+      payload = encodeFrame(message);
+    } catch {
+      const closing = { ...message };
+      delete closing.daemonProfile;
+      payload = encodeFrame(closing);
+    }
+  } else {
+    payload = encodeFrame(message);
+  }
   const durationUs = Math.round((performance.now() - start) * 1000);
   measurements.set(message, {
     bytes: payload.length + 4,
     durationUs,
   });
-  if (payload.byteLength > maxFrameBytes) {
-    throw new Error('Daemon message too large.');
-  }
   const header = Buffer.allocUnsafe(4);
   header.writeUInt32BE(payload.byteLength);
   socket.cork();

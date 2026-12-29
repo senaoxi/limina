@@ -6,7 +6,6 @@ import type {
   LiminaCheckTaskDaemonSummary,
 } from '../check-reporting/snapshot';
 import type { RecordedDaemonCheckTelemetry } from '../execution/run-recorder';
-import { currentExecutionTaskId } from '../execution/task-context';
 import type { TaskId } from '../execution/tasks';
 import type { DaemonPrepareComputeSummary } from './compute-snapshot';
 import type { DaemonBindAnalysisSummary, Message } from './protocol';
@@ -50,11 +49,10 @@ export interface DaemonRpcTelemetryEvent {
   readonly bytes: number;
   readonly codecUs: number;
   readonly computeSummary?: DaemonPrepareComputeSummary;
-  readonly endedAtMs: number;
+  readonly interval: Interval;
   readonly replyKind?: Message['kind'];
   readonly requestKind: Message['kind'];
   readonly serverWorkUs: number;
-  readonly startedAtMs: number;
   readonly taskId?: TaskId;
 }
 
@@ -65,7 +63,6 @@ export interface DaemonTelemetryCollectorInit {
 }
 
 export class DaemonTelemetryCollector {
-  readonly #originMs = performance.now();
   readonly #spawned: boolean;
   readonly #spawnDurationMs: number | undefined;
   readonly #connectDurationMs: number;
@@ -105,14 +102,6 @@ export class DaemonTelemetryCollector {
   }
 
   recordRpc(event: DaemonRpcTelemetryEvent): void {
-    const startUs = Math.max(
-      0,
-      Math.round((event.startedAtMs - this.#originMs) * 1000),
-    );
-    const endUs = Math.max(
-      startUs,
-      Math.round((event.endedAtMs - this.#originMs) * 1000),
-    );
     const bytes = Math.max(0, Math.round(event.bytes));
     const codecUs = Math.max(0, Math.round(event.codecUs));
     const workUs = Math.max(0, Math.round(event.serverWorkUs));
@@ -124,7 +113,7 @@ export class DaemonTelemetryCollector {
     // behind another command is attributed to queueDurationMs instead.
     if (event.requestKind !== 'acquire') {
       this.#runBucket.workUs += workUs;
-      this.#runBucket.intervals.push([startUs, endUs]);
+      this.#runBucket.intervals.push(event.interval);
     }
 
     if (event.requestKind === 'prepare-consumer' && workUs > 0) {
@@ -149,7 +138,7 @@ export class DaemonTelemetryCollector {
       }
     }
 
-    const taskId = event.taskId ?? currentExecutionTaskId();
+    const taskId = event.taskId;
     if (taskId === undefined) return;
     let bucket = this.#taskBuckets.get(taskId);
     if (bucket === undefined) {
@@ -160,7 +149,7 @@ export class DaemonTelemetryCollector {
     bucket.bytes += bytes;
     bucket.codecUs += codecUs;
     bucket.workUs += workUs;
-    bucket.intervals.push([startUs, endUs]);
+    bucket.intervals.push(event.interval);
     if (
       event.replyKind !== 'governance-task-skip' &&
       event.replyKind !== 'governance-task-execute'

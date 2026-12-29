@@ -4,6 +4,10 @@ import {
   missingCallerEnvironment,
 } from '#utils/request-signal';
 import {
+  currentDaemonGovernanceCollector,
+  MAX_PROFILE_CAPTURED_ITEMS,
+} from '../application/analysis/daemon-governance-profile';
+import {
   currentIncrementalTrace,
   runWithIncrementalTrace,
 } from '../application/analysis/incremental-trace';
@@ -123,6 +127,15 @@ export class BatchScheduler {
   #failedThrough?: number;
   #preemptions = 0;
   #lastBatch?: BatchSummary;
+  #lastBackground?: BatchSummary;
+  #background?: {
+    stream: string;
+    batches: number;
+    durationUs: number;
+    overflow: boolean;
+    files: Set<string>;
+    directories: Set<string>;
+  };
   #producer?: { stream: string; attempt: number };
   readonly #stats = {
     aborts: 0,
@@ -227,6 +240,7 @@ export class BatchScheduler {
     const attempt = ++this.#stats.attempts;
     const trace = currentIncrementalTrace();
     const began = trace?.now();
+    const isBackground = this.#waiters === 0;
     trace?.emit({
       kind: 'batch-start',
       from: this.#stats.consumedThrough,
@@ -238,7 +252,7 @@ export class BatchScheduler {
       contentOnly: changes.contentOnly,
       baseline: this.#baseline,
       capabilities: binding.capabilities,
-      trigger: this.#waiters > 0 ? 'foreground' : 'background',
+      trigger: isBackground ? 'background' : 'foreground',
     });
     try {
       const mismatch = this.#options.checkRuntime?.();
@@ -326,6 +340,7 @@ export class BatchScheduler {
         durationMs: this.#stats.lastRunMs,
         preemptions: this.#preemptions,
       };
+      const durationUs = trace?.elapsed(began) ?? 0;
       trace?.emit({
         kind: 'batch-end',
         version,
@@ -334,9 +349,13 @@ export class BatchScheduler {
         preemptions: this.#preemptions,
         status: this.#lastBatch.status,
         summary,
-        durationUs: trace.elapsed(began),
+        durationUs,
       });
-      if (active.committed) this.#preemptions = 0;
+      if (active.committed) {
+        if (isBackground && !this.#stopping)
+          this.#recordBackground(this.#lastBatch, changes, durationUs);
+        this.#preemptions = 0;
+      }
       this.#active = undefined;
       if (
         active.preemptedAt !== undefined &&
@@ -350,6 +369,59 @@ export class BatchScheduler {
         this.#start(binding);
       else this.#schedule();
     }
+  }
+
+  #recordBackground(
+    batch: BatchSummary,
+    changes: BatchAttempt['changes'],
+    durationUs: number,
+  ): void {
+    const previous = this.#lastBackground;
+    this.#lastBackground = batch;
+    const trace = currentIncrementalTrace();
+    if (
+      !trace ||
+      trace.truncated ||
+      (previous && this.#background?.stream !== trace.id)
+    ) {
+      this.#background = undefined;
+      return;
+    }
+    this.#background ??= {
+      stream: trace.id,
+      batches: 0,
+      durationUs: 0,
+      overflow: false,
+      files: new Set<string>(),
+      directories: new Set<string>(),
+    };
+    const history = this.#background;
+    history.batches++;
+    history.durationUs += durationUs;
+    history.overflow ||= changes.overflow;
+    for (const file of changes.files) history.files.add(file);
+    const directories = changes.directories ?? [];
+    for (const directory of directories) history.directories.add(directory);
+    if (
+      history.files.size > MAX_PROFILE_CAPTURED_ITEMS ||
+      history.directories.size > MAX_PROFILE_CAPTURED_ITEMS
+    )
+      this.#background = undefined;
+  }
+
+  reportBackground(action: 'retain' | 'consume'): void {
+    const last = this.#lastBackground;
+    if (!last) return;
+    const trace = currentIncrementalTrace();
+    if (!trace || trace.truncated || this.#background?.stream !== trace.id)
+      this.#background = undefined;
+    currentDaemonGovernanceCollector()?.recordPriorBackground(
+      this.#background,
+      last,
+    );
+    if (action === 'retain') return;
+    this.#lastBackground = undefined;
+    this.#background = undefined;
   }
 
   async activate(
@@ -491,6 +563,8 @@ export class BatchScheduler {
     this.#first = undefined;
     this.#failedThrough = undefined;
     this.#producer = undefined;
+    this.#lastBackground = undefined;
+    this.#background = undefined;
     if (!shouldKeepChanges)
       this.#stats.consumedThrough = this.#session.changes.version;
   }
@@ -526,6 +600,8 @@ export class BatchScheduler {
 
   close(): void {
     this.#stopping = true;
+    this.#lastBackground = undefined;
+    this.#background = undefined;
     this.#binding = undefined;
     this.#clearTimer();
     this.#cancel(false);

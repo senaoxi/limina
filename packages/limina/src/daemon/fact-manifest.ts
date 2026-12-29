@@ -17,6 +17,8 @@ export interface FactBinding {
   readonly generation: number;
 }
 
+export type SourceFactDecisions = Map<string, 'collected' | 'adopted'>;
+
 export interface FactMetrics {
   readonly visited: number;
   readonly collected: number;

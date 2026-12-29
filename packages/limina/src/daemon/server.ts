@@ -6,6 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { createServer, type Socket } from 'node:net';
 import {
+  createGovernanceObserver,
   DaemonGovernanceCollector,
   runWithDaemonGovernanceCollector,
 } from '../application/analysis/daemon-governance-profile';
@@ -532,7 +533,9 @@ async function serve(socket: Socket) {
         ? (previous ?? new IncrementalTrace(randomUUID(), location.root))
         : undefined;
       const governanceProfile = shouldCollectGovernanceProfile
-        ? new DaemonGovernanceCollector(location.root)
+        ? createGovernanceObserver(
+            () => new DaemonGovernanceCollector(location.root),
+          )
         : undefined;
       session.changes.trace = trace;
       let isEnded = false;
@@ -596,15 +599,14 @@ async function serve(socket: Socket) {
                       version: session.changes.version,
                       generation: session.cache.generation,
                     });
+                  const daemonProfile = governanceProfile?.snapshot();
                   reply({
                     kind: 'command-ended',
                     id: message.id,
                     ...(trace && {
                       incremental: trace.drain(session.cache.retainedBytes),
                     }),
-                    ...(governanceProfile && {
-                      daemonProfile: governanceProfile.snapshot(),
-                    }),
+                    ...(daemonProfile && { daemonProfile }),
                   });
                   isEnded = true;
                 }

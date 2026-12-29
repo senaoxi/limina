@@ -10,12 +10,15 @@ import {
   computeSliceKeyDiff,
   createBoundedList,
   createBoundedUniqueStrings,
+  currentClientGovernanceCollector,
   DaemonGovernanceCollector,
   type DaemonGovernanceProfile,
   type DaemonGovernanceReportView,
   MAX_PROFILE_CAPTURED_ITEMS,
 } from '../application/analysis/daemon-governance-profile';
 import { AnalysisObserver } from '../application/analysis/observability';
+import { createLiminaCli } from '../cli/factory';
+import { beginCliProfiling, executeProfiledCommand } from '../cli/profiling';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { emitAnalysisProfile } from '../profiling/report';
 import { daemonProfileLines } from '../profiling/report-daemon';
@@ -37,6 +40,36 @@ function createBaseProfile(
   }
   return snapshot;
 }
+
+it('discards a failed governance observer without replacing or retrying the command', async () => {
+  const argv = ['node', 'limina', 'check', '--profile'];
+  const cli = createLiminaCli();
+  cli.parse(argv, { run: false });
+  const profiling = beginCliProfiling(argv, import.meta.url)!;
+  const failure = new Error('command failed');
+  const subscriptions = vi
+    .spyOn(ClientGovernanceCollector.prototype, 'setSubscriptions')
+    .mockImplementation(() => {
+      throw new Error('observer failed');
+    });
+  const execute = vi.fn(async () => {
+    currentClientGovernanceCollector()?.setSubscriptions(['graph:check'], []);
+    throw failure;
+  });
+  try {
+    await expect(
+      executeProfiledCommand({ cli, execute, profiling, isHelp: false }),
+    ).rejects.toBe(failure);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(subscriptions).toHaveBeenCalledOnce();
+    expect(
+      profiling.active?.observer.daemonGovernance?.snapshot(),
+    ).toBeUndefined();
+  } finally {
+    profiling.active?.finishRss();
+    subscriptions.mockRestore();
+  }
+});
 
 it('preserves pre-truncation totals at 256-item cap, sanitizes external paths, and renders default vs verbose omission counts', () => {
   const root = path.resolve('/workspace-root');
@@ -138,36 +171,16 @@ it('detects deleted slice keys when remaining slices are retained and preserves 
   expect(classifySliceStatus(unchangedDiff, true)).toBe('unchanged');
 
   const collector = new DaemonGovernanceCollector(path.resolve('/repo'));
-  collector.recordDataStructure({
-    kind: 'source-project-facts',
-    status: 'initial',
-    execution: 'computed',
-    durationUs: 500_000,
-    sliceDiff: { added: 15, removed: 0, modified: 0, retained: 0, total: 15 },
-    factCollection: {
-      visited: 15,
-      collected: 0,
-      relocated: 0,
-      reused: 15,
-      validationUs: 80_000,
-      collectionUs: 20_000,
-    },
+  const targets = Array.from({ length: 15 }, (_, index) => String(index));
+  for (const target of targets)
+    collector.recordSourceFact(target, 'adopted', 'added');
+  collector.recordSourceFactRead(targets, 500_000, {
+    validationUs: 80_000,
+    collectionUs: 20_000,
   });
-  // Second pass (includeImports: true) re-reads a 1-project subset.
-  collector.recordDataStructure({
-    kind: 'source-project-facts',
-    status: 'reused',
-    execution: 'reused',
-    durationUs: 5000,
-    sliceDiff: { added: 0, removed: 0, modified: 0, retained: 1, total: 1 },
-    factCollection: {
-      visited: 1,
-      collected: 0,
-      relocated: 0,
-      reused: 1,
-      validationUs: 1000,
-      collectionUs: 0,
-    },
+  collector.recordSourceFactRead(['0'], 5000, {
+    validationUs: 1000,
+    collectionUs: 0,
   });
   const facts = collector
     .snapshot()
@@ -176,7 +189,102 @@ it('detects deleted slice keys when remaining slices are retained and preserves 
     status: 'initial',
     durationUs: 505_000,
     sliceDiff: { added: 15, removed: 0, modified: 0, total: 15 },
-    factCollection: { visited: 15, collected: 0, relocated: 0, reused: 15 },
+    factCollection: {
+      total: 15,
+      visited: 15,
+      collected: 0,
+      relocated: 0,
+      reused: 15,
+      adopted: 15,
+      validationUs: 81_000,
+      collectionUs: 20_000,
+    },
+  });
+});
+
+it('keeps checkpoint reuse relative to the whole directory when payload pages revisit affected targets', () => {
+  const root = path.resolve('/repo');
+  const collector = new DaemonGovernanceCollector(root);
+  const targets = ['a', 'b', 'c', 'd'];
+  collector.recordSourceFactCheckpoint(
+    targets,
+    new Set(['b']),
+    new Map([['b', []]]),
+    1200,
+  );
+  expect(collector.snapshot().dataStructures[0]?.factCollection).toEqual({
+    total: 4,
+    visited: 1,
+    affected: 1,
+    relocated: 1,
+    adopted: 0,
+    reused: 3,
+    collected: 0,
+    validationUs: 0,
+    collectionUs: 0,
+  });
+  collector.recordSourceFactRead(['b', 'c'], 0);
+  collector.recordSourceFactRead(['b'], 0);
+  const daemonProfile = collector.snapshot();
+  expect(daemonProfile.dataStructures[0]).toMatchObject({
+    status: 'updated',
+    sharedCheckpointUs: 1200,
+    durationUs: 0,
+    sliceDiff: { modified: 1, retained: 3, total: 4 },
+    factCollection: {
+      total: 4,
+      visited: 2,
+      affected: 1,
+      relocated: 1,
+      reused: 3,
+    },
+  });
+  const lines = daemonProfileLines(
+    createBaseProfile(root),
+    {
+      subscriptions: {
+        capabilities: ['source:check'],
+        coreProducts: [],
+        byDomain: {},
+      },
+      daemonProfileStatus: 'received',
+      daemonProfile,
+      domains: [],
+    },
+    false,
+    undefined,
+  );
+  expect(lines.map((line) => line.message).join('\n')).toContain(
+    '1 relocated, 3 reused / 4 projects; 0 adopted, 2 visited, 1 affected',
+  );
+  expect(
+    lines.some((line) =>
+      line.message.includes('shared with source-checkpoint'),
+    ),
+  ).toBe(true);
+});
+
+it('keeps disjoint reused reads and collected rows with matching digests distinct', () => {
+  const collector = new DaemonGovernanceCollector(path.resolve('/repo'));
+  collector.recordSourceFactRead(['a'], 10);
+  collector.recordSourceFact('b', 'collected', 'retained');
+  collector.recordSourceFactRead(['b'], 20, {
+    validationUs: 3,
+    collectionUs: 15,
+  });
+  collector.recordSourceFactRead(['a', 'b', 'c'], 5);
+  expect(collector.snapshot().dataStructures[0]).toMatchObject({
+    status: 'unchanged',
+    durationUs: 35,
+    sliceDiff: { retained: 3, total: 3 },
+    factCollection: {
+      visited: 3,
+      total: 3,
+      collected: 1,
+      reused: 2,
+      validationUs: 3,
+      collectionUs: 15,
+    },
   });
 });
 
@@ -511,7 +619,7 @@ it('renders orthogonal prewarm+foreground, unsubscribed sub-slices, reset-withou
     expect(missingOutput).toContain(
       'Daemon closing profile summary unavailable',
     );
-    expect(missingOutput).toContain('1. Subscribed data structures');
+    expect(missingOutput).toContain('1. Regions');
     expect(missingOutput).toContain(
       'Unavailable (daemon closing profile summary not received)',
     );

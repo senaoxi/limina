@@ -25,7 +25,12 @@ import { sourcePageSize } from '../governance/subscriptions';
 import { collectGraphProjects } from '../graph-check/project-inputs';
 import type { ComputedSnapshot } from './compute-service';
 import type { GovernanceFactsResponse } from './compute-snapshot';
-import type { FactManifest, FactMetrics, FactRequest } from './fact-manifest';
+import type {
+  FactManifest,
+  FactMetrics,
+  FactRequest,
+  SourceFactDecisions,
+} from './fact-manifest';
 import { GovernanceEvidence, type ProjectFacts } from './governance-evidence';
 import type { WorkspaceSession } from './session';
 
@@ -165,6 +170,7 @@ export class SnapshotFacts {
     isBackground = false,
     source?: SourceProjectInputs & {
       readonly targetPaths: ReadonlySet<string>;
+      readonly decisions?: SourceFactDecisions;
     },
   ): Promise<LiveFactSet> {
     signal.throwIfAborted();
@@ -348,7 +354,11 @@ export class SnapshotFacts {
       }
     }
     signal.throwIfAborted();
-    evidence.adopt(known);
+    evidence.adopt(known, source?.decisions);
+    if (source?.decisions) {
+      for (const path of evidence.targets)
+        source.decisions.set(path, 'collected');
+    }
     const validate: Validate = async (
       except,
       replay = new EpochInputReplay(),

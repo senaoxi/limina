@@ -275,18 +275,25 @@ function planInputs(
 }
 
 class PlanEvidence {
-  readonly #inputs: ReturnType<typeof planInputs>;
+  readonly #inputs?: ReturnType<typeof planInputs>;
+  readonly #onFile?: (reason: ProjectPlanReason, file: string) => void;
   readonly reasons = new Set<ProjectPlanReason>();
   lookup?: { candidates: number; checked: number };
   readonly paths: { reason: ProjectPlanReason; path: string }[] = [];
 
-  constructor(inputs: ReturnType<typeof planInputs>) {
+  constructor(
+    inputs?: ReturnType<typeof planInputs>,
+    onFile?: (reason: ProjectPlanReason, file: string) => void,
+  ) {
     this.#inputs = inputs;
+    this.#onFile = onFile;
   }
 
   add(reason: ProjectPlanReason, path?: string): void {
     this.reasons.add(reason);
     if (path === undefined) return;
+    this.#onFile?.(reason, path);
+    if (!this.#inputs) return;
     if (this.paths.length < 256)
       this.paths.push({ reason, path: this.#inputs.display(path) });
     else this.#inputs.trace.truncate();
@@ -465,6 +472,11 @@ export class ProjectBatch {
       directories.some((prefix) => file.startsWith(prefix));
     const keys = this.#changes.files.map(this.#key);
     const changed = new Set(keys);
+    // Journal spelling takes precedence over the compiler's case-folded keys.
+    const displayPaths =
+      collector &&
+      new Map(keys.map((key, index) => [key, this.#changes.files[index]!]));
+
     const inputs = trace && planInputs(trace, this.#changes, keys);
     const probes = this.#changes.contentOnly
       ? new Set<string>()
@@ -476,6 +488,13 @@ export class ProjectBatch {
       const roots = new Map<string, string>();
       for (const file of project.fileNames) {
         const path = this.#key(file);
+        if (
+          displayPaths &&
+          previous &&
+          !previous.owners.has(path) &&
+          !displayPaths.has(path)
+        )
+          displayPaths.set(path, file);
         roots.set(
           path,
           project.packageRootByFileName.get(file) ?? project.packageRootDir,
@@ -504,6 +523,12 @@ export class ProjectBatch {
         native: authority.family === 'typescript',
       });
     }
+    collector?.recordRegionInventory(
+      this.#definitions.size,
+      this.#owners.size,
+      previous?.projects.size,
+      previous?.owners.size,
+    );
     if (previous) {
       for (const config of previous.projects.keys())
         if (!this.#definitions.has(config)) {
@@ -530,11 +555,19 @@ export class ProjectBatch {
           continue;
         probes.add(file);
         inputs?.ownerChange(file, owners, current);
+        collector?.recordRegionChange(
+          displayPaths?.get(file) ?? file,
+          current ? 'reassigned' : 'removed',
+        );
       }
       for (const file of this.#owners.keys())
         if (!previous.owners.has(file)) {
           probes.add(file);
           inputs?.ownerChange(file, undefined, this.#owners.get(file));
+          collector?.recordRegionChange(
+            displayPaths?.get(file) ?? file,
+            'added',
+          );
         }
     }
     if (inputs)
@@ -548,29 +581,35 @@ export class ProjectBatch {
     const invalidated: string[] = [];
     for (const [config, definition] of this.#definitions) {
       const prior = previous?.projects.get(config);
-      const evidence = inputs && new PlanEvidence(inputs);
-      const planReasons =
-        collector && !evidence ? new Set<ProjectPlanReason>() : undefined;
-      const addReason = (reason: ProjectPlanReason, file?: string) => {
-        evidence?.add(reason, file);
-        planReasons?.add(reason);
-      };
+      const evidence =
+        (inputs || collector) &&
+        new PlanEvidence(
+          inputs,
+          collector &&
+            ((reason, file) =>
+              collector.recordConfigTrigger(
+                config,
+                reason,
+                displayPaths?.get(file) ?? file,
+              )),
+        );
       let shouldInvalidate =
         !prior ||
         this.#changes.overflow ||
         prior.environment !== definition.environment;
-      if (shouldInvalidate && (evidence || planReasons)) {
-        if (!prior) addReason(previous ? 'added' : 'initial');
-        if (this.#changes.overflow) addReason('overflow');
+      if (shouldInvalidate && evidence) {
+        if (!prior) evidence.add(previous ? 'added' : 'initial');
+        if (this.#changes.overflow) evidence.add('overflow');
         if (prior && prior.environment !== definition.environment) {
-          addReason('environment');
+          evidence.add('environment');
           const project =
             discovery.frozenProjectsByConfigPath.get(config)!.project;
           const source = this.#key(config);
-          if (changed.has(source)) addReason('config', source);
+          if (changed.has(source)) evidence.add('config', source);
           for (const { filePath } of project.configClosure) {
             const key = this.#key(filePath);
-            if (key !== source && changed.has(key)) addReason('extends', key);
+            if (key !== source && changed.has(key))
+              evidence.add('extends', key);
           }
         }
       }
@@ -579,21 +618,21 @@ export class ProjectBatch {
       if (prior && !shouldInvalidate) {
         const roots = definition.roots;
         isDirty = roots.size !== prior.roots.size;
-        if (evidence || planReasons)
+        if (evidence)
           for (const file of prior.roots.keys())
-            if (!roots.has(file)) addReason('root-removed', file);
+            if (!roots.has(file)) evidence?.add('root-removed', file);
         for (const [file, scope] of roots) {
           const priorScope = prior.roots.get(file);
           if (priorScope === undefined || changed.has(file)) {
             isDirty = true;
-            addReason(
+            evidence?.add(
               priorScope === undefined ? 'root-added' : 'root-changed',
               file,
             );
           }
           if (priorScope === undefined || priorScope === scope) continue;
           shouldInvalidate = true;
-          addReason('root-scope', file);
+          evidence?.add('root-scope', file);
         }
         for (const file of changed) {
           if (
@@ -603,14 +642,14 @@ export class ProjectBatch {
           )
             continue;
           shouldInvalidate = true;
-          addReason('prior-read', file);
+          evidence?.add('prior-read', file);
         }
         if (
           !prior.complete &&
           (isDirty || changed.size > 0 || probes.size > 0)
         ) {
           shouldInvalidate = true;
-          addReason('incomplete');
+          evidence?.add('incomplete');
         }
         if (directories.length > 0) {
           const matched = isInsideDirectory(this.#key(config))
@@ -619,12 +658,11 @@ export class ProjectBatch {
               prior.reads.values().find(isInsideDirectory));
           if (matched !== undefined) {
             shouldInvalidate = true;
-            addReason('directory', matched);
+            evidence?.add('directory', matched);
           }
         }
         if (!shouldInvalidate) {
           hasLookup = this.#hasLookupChange(prior.paths, probes, evidence);
-          if (hasLookup) planReasons?.add('lookup');
         }
       }
       // A lookup hit schedules the consumer. For complete Native projects the
@@ -640,7 +678,7 @@ export class ProjectBatch {
       this.#plannedActions.set(config, action);
       if (collector) {
         collector.recordProjectBatchPlan(config, action, [
-          ...(evidence?.reasons ?? planReasons ?? []),
+          ...(evidence?.reasons ?? []),
         ]);
       }
       if (trace && evidence)

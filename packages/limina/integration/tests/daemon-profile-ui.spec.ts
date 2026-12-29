@@ -56,7 +56,7 @@ async function waitForPrewarmCommit(
   throw new Error('Timed out waiting for background prewarm batch to commit.');
 }
 
-it('renders the 5-section daemon Flow UI on warm check, preserves graph export stdout and 7 Core facts, and keeps LIMINA_PROFILE=1 silent', async () => {
+it('renders the four-stage daemon Flow UI on warm check, preserves graph export stdout and 7 Core facts, and keeps LIMINA_PROFILE=1 silent', async () => {
   const { root, file } = fixture();
   const outCold = file('.limina', 'profiles', 'cold');
   const outWarm = file('.limina', 'profiles', 'warm');
@@ -65,8 +65,8 @@ it('renders the 5-section daemon Flow UI on warm check, preserves graph export s
     LIMINA_DAEMON_PREWARM: 'false',
   });
   expect(cold.code, cold.stdout + cold.stderr).toBe(0);
-  expect(cold.stderr).toContain('1. Subscribed data structures');
-  expect(cold.stderr).toContain('5. Client governance breakdown');
+  expect(cold.stderr).toContain('1. Regions');
+  expect(cold.stderr).toContain('4. Governance rules');
 
   const warm = await runCli(root, ['check', '--profile-output', outWarm], {
     LIMINA_DAEMON_PREWARM: 'false',
@@ -76,15 +76,14 @@ it('renders the 5-section daemon Flow UI on warm check, preserves graph export s
   expect(warm.stderr).not.toContain('Project inventory not-started');
   expect(warm.stderr).not.toContain('Complete graph preparation not observed');
   expect(warm.stderr).toContain('bind warm (batch requested & consumed)');
-  expect(warm.stderr).toContain('1. Subscribed data structures');
-  expect(warm.stderr).toContain('2. Processed changed files');
+  expect(warm.stderr).toContain('1. Regions');
   expect(warm.stderr).toContain(
     '0 pending journal changes at bind (reused active daemon snapshot)',
   );
-  expect(warm.stderr).toContain('3. Source config parsing & semantic work');
-  expect(warm.stderr).toContain('4. Governance data structures');
+  expect(warm.stderr).toContain('2. Source config parsing & semantic work');
+  expect(warm.stderr).toContain('3. Governance data structures');
   expect(warm.stderr).toContain('derived-reference-graph · reused');
-  expect(warm.stderr).toContain('5. Client governance breakdown');
+  expect(warm.stderr).toContain('4. Governance rules');
   expect(warm.stderr).toContain('graph:routes · cache: daemon hit');
   expect(warm.stderr).toContain('proof:source-coverage · cache: daemon hit');
   expect(warm.stderr).toContain('source:import-authority · cache: daemon hit');
@@ -126,14 +125,12 @@ it('renders the 5-section daemon Flow UI on warm check, preserves graph export s
     expect(coreFactsLine).toContain(product);
   }
 
-  // LIMINA_PROFILE=1 stays completely silent on stderr and writes schema v2 JSON.
   const silent = await runCli(root, ['check'], {
     LIMINA_PROFILE: '1',
     LIMINA_DAEMON_PREWARM: 'false',
   });
   expect(silent.code, silent.stdout + silent.stderr).toBe(0);
-  expect(silent.stderr).not.toContain('Limina Analysis Profile');
-  expect(silent.stderr).not.toContain('1. Subscribed data structures');
+  expect(silent.stderr).toBe('');
 });
 
 it('preserves prior background prewarm attribution across an interleaved standalone proof check', async () => {
@@ -400,4 +397,77 @@ it('reports dedicated Knip package selection and execution separately from memo 
   expect(edited.stderr).toContain(
     'source:knip · packages: 1/2 reused, 1 executed',
   );
+});
+
+it('links changed inputs to configuration cache decisions, file work and subscribed slices without tracing', async () => {
+  const { root, file } = verdictWorkspace(['alpha', 'beta', 'untouched']);
+  const check = async () => {
+    const result = await runCli(root, ['check', '--profile'], {
+      LIMINA_DAEMON_PREWARM: 'false',
+    });
+    expect(result.code, result.stdout + result.stderr).toBe(0);
+    return result.stderr;
+  };
+  await check();
+  const warm = await check();
+  for (const name of ['alpha', 'beta', 'untouched']) {
+    expect(warm).toContain(`packages/${name}/tsconfig.json · snapshot reused`);
+  }
+  writeFileSync(
+    file('packages', 'alpha', 'src', 'local.ts'),
+    'export const local = 2;\n',
+  );
+  writeFileSync(
+    file('packages', 'beta', 'src', 'new.ts'),
+    'export const extra = 3;\n',
+  );
+  const edited = await check();
+  expect(edited).toContain(
+    'packages/alpha/tsconfig.json · config cache hit · full (lookup, root-changed)',
+  );
+  expect(edited).toContain(
+    'packages/beta/tsconfig.json · config cache miss · incremental (root-added)',
+  );
+  expect(edited).toContain('root-query-changed');
+  expect(edited).toContain(
+    'packages/untouched/tsconfig.json · config cache hit · project reused',
+  );
+  expect(edited).toContain('root-changed · packages/alpha/src/local.ts');
+  expect(edited).toContain('root-added · packages/beta/src/new.ts');
+  expect(edited).toContain('packages/beta/src/new.ts · added');
+  expect(edited).toContain(
+    'packages/beta/src/local.ts · runtime dependency preparation',
+  );
+  expect(edited).toContain('source-tsconfig-scope · updated');
+  expect(edited).toContain('source-import-policy · unchanged');
+  expect(edited).toContain('source:tsconfig-scope · cache: partial');
+  expect(edited).not.toMatch(/(?:[4-9]|\d{2,})\/3 projects/u);
+});
+
+it('keeps compiler diagnostics on the command error and out of the daemon profile', async () => {
+  const { root, file } = fixture();
+  const config = file('tsconfig.json');
+  const base = file('invalid-profile-base.json');
+  writeFileSync(
+    base,
+    JSON.stringify({ compilerOptions: { module: 'INVALID_PROFILE_MODULE' } }),
+  );
+  writeFileSync(
+    config,
+    JSON.stringify({
+      extends: './invalid-profile-base.json',
+      include: ['src/**/*.ts'],
+    }),
+  );
+  for (const command of ['graph', 'proof']) {
+    const result = await runCli(root, [command, 'check', '--profile'], {
+      LIMINA_DAEMON_PREWARM: 'false',
+    });
+    expect(result.code, result.stdout + result.stderr).toBe(1);
+    const [error, report] = result.stderr.split('Limina Analysis Profile', 2);
+    expect(error).toContain('invalid-profile-base.json');
+    expect(report).toContain('1. Regions');
+    expect(report).not.toContain('INVALID_PROFILE_MODULE');
+    expect(report).not.toContain('TS6046');
+  }
 });

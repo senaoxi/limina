@@ -192,7 +192,10 @@ interface CallbackObservation {
 }
 
 interface CallbackProfileContext {
-  readonly collector: ClientGovernanceCollector;
+  readonly collector: Pick<
+    ClientGovernanceCollector,
+    'now' | 'recordRuleOutcome'
+  >;
   readonly domain: GovernanceDomainName;
   readonly rule: string;
   readonly target?: string;

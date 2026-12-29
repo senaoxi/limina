@@ -3,6 +3,8 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import {
   ClientGovernanceCollector,
+  createGovernanceObserver,
+  type GovernanceObserver,
   runWithClientGovernanceCollector,
 } from '../application/analysis/daemon-governance-profile';
 import {
@@ -29,7 +31,7 @@ const RSS_SAMPLE_INTERVAL_MS = 50;
 class CliAnalysisObserver extends AnalysisObserver {
   namespace?: LiminaArtifactNamespace;
   incremental?: IncrementalTrace;
-  daemonGovernance?: ClientGovernanceCollector;
+  daemonGovernance?: GovernanceObserver<ClientGovernanceCollector>;
 }
 
 export interface CliProfiling {
@@ -246,8 +248,10 @@ function createCliProfileState(options: {
     if (options.incremental)
       observer.incremental = new IncrementalTrace(observer.invocationId, cwd);
     if (options.stderr !== 'silent') {
-      observer.daemonGovernance = new ClientGovernanceCollector();
-      observer.daemonGovernance.setRoot(cwd);
+      observer.daemonGovernance = createGovernanceObserver(
+        () => new ClientGovernanceCollector(),
+      );
+      observer.daemonGovernance?.setRoot(cwd);
     }
     recordRuntime(observer, options.profiling.entry);
     return {

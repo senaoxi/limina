@@ -505,7 +505,7 @@ export async function dispatch(options: {
       aborted: { reason: cause.reason, files: cause.files },
     };
   } finally {
-    governanceCollector?.recordRunTelemetry(telemetryCollector.snapshot());
+    governanceCollector?.recordRunTelemetry(telemetryCollector);
     try {
       if (isAdmitted && !client.isClosed)
         await client.endCommand(

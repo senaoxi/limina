@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { currentClientGovernanceCollector } from '../application/analysis/daemon-governance-profile';
 import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import { currentProfile } from '../application/analysis/observability';
+import type { Interval } from '../application/analysis/observability-types';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import type { LiminaCheckIssue } from '../check-reporting/snapshot';
 import type { GovernanceCommand } from '../cli/invocation';
@@ -182,38 +183,33 @@ export class DaemonComputeClient {
     const profile = observer && profileRequest(observer, outgoing, queuedAt);
     const telemetry = this.#telemetry;
     const governanceCollector = currentClientGovernanceCollector();
-    const taskId =
-      telemetry === undefined && governanceCollector === undefined
-        ? undefined
-        : currentExecutionTaskId();
-    const startedAtMs = telemetry === undefined ? 0 : performance.now();
-    const rpcStartUs =
-      governanceCollector === undefined ? 0 : governanceCollector.now();
+    const shouldMeasure =
+      telemetry !== undefined || governanceCollector !== undefined;
+    const taskId = shouldMeasure ? currentExecutionTaskId() : undefined;
+    const startUs = shouldMeasure ? Math.round(performance.now() * 1000) : 0;
     const recordTelemetry = (reply?: Message) => {
-      const requestFrame =
-        telemetry !== undefined || governanceCollector !== undefined
-          ? frameMeasurement(outgoing)
-          : undefined;
+      if (!shouldMeasure) return;
+      const interval: Interval = [
+        startUs,
+        Math.round(performance.now() * 1000),
+      ];
+      const requestFrame = frameMeasurement(outgoing);
       const replyFrame =
-        reply !== undefined &&
-        (telemetry !== undefined || governanceCollector !== undefined)
-          ? frameMeasurement(reply)
-          : undefined;
+        reply === undefined ? undefined : frameMeasurement(reply);
       const serverTiming = reply?.serverTiming;
+      const serverWorkUs = serverTiming?.workUs ?? 0;
       const bytes = (requestFrame?.bytes ?? 0) + (replyFrame?.bytes ?? 0);
       if (governanceCollector !== undefined && message.kind !== 'end-command') {
-        const rpcEndUs = governanceCollector.now();
         governanceCollector.recordRpc({
           id: message.id,
           taskId,
           kind: message.kind,
-          interval: [rpcStartUs, Math.max(rpcStartUs, rpcEndUs)],
-          serverWorkUs: serverTiming?.workUs ?? 0,
+          interval,
+          serverWorkUs,
           bytes,
         });
       }
       if (telemetry === undefined) return;
-      const endedAtMs = performance.now();
       const computeSummary =
         reply?.kind === 'prepared' ? reply.response.computeSummary : undefined;
       telemetry.recordRpc({
@@ -223,11 +219,10 @@ export class DaemonComputeClient {
           (serverTiming?.decodeUs ?? 0) +
           (replyFrame?.durationUs ?? 0),
         computeSummary,
-        endedAtMs,
+        interval,
         replyKind: reply?.kind,
         requestKind: message.kind,
-        serverWorkUs: serverTiming?.workUs ?? 0,
-        startedAtMs,
+        serverWorkUs,
         taskId,
       });
     };

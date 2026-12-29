@@ -22,6 +22,15 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
+  ClientGovernanceCollector,
+  DaemonGovernanceCollector,
+  runWithDaemonGovernanceCollector,
+} from '../application/analysis/daemon-governance-profile';
+import {
+  IncrementalTrace,
+  runWithIncrementalTrace,
+} from '../application/analysis/incremental-trace';
+import {
   AnalysisObserver,
   runWithProfile,
 } from '../application/analysis/observability';
@@ -553,6 +562,103 @@ async function waitForIdle(service: DaemonComputeService): Promise<void> {
   }
 }
 
+it('keeps committed idle batches across trace drains until consumption, without joining separate streams', async () => {
+  process.env.LIMINA_DAEMON_PREWARM = 'true';
+  process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '0';
+  const fixture = await createServiceFixture();
+  const { configBuffer, configHash, file, root, service, session } = fixture;
+  writeFileSync(file('src', 'other.ts'), 'export const other = 0;\n');
+
+  const bind = async (command: 'proof' | 'graph', stream: string) => {
+    const previous = session.changes.trace;
+    const trace =
+      previous?.id === stream ? previous : new IncrementalTrace(stream, root);
+    session.changes.trace = trace;
+    const local = new IncrementalTrace(command, root);
+    trace.emit({
+      kind: 'command-admitted',
+      history: trace === previous ? 'continuation' : 'start',
+      invocation: local.id,
+      queueUs: 0,
+      version: session.changes.version,
+      generation: session.cache.generation,
+    });
+    const daemon = new DaemonGovernanceCollector(root);
+    await runWithDaemonGovernanceCollector(daemon, () =>
+      runWithIncrementalTrace(trace, async () => {
+        if (command === 'graph') await bindGraph(fixture);
+        else
+          await service.bindWorkspace(
+            { config: configBuffer, configHash, rootDir: root },
+            new AbortController().signal,
+          );
+      }),
+    );
+    local.receiveDaemon(trace.drain());
+    const client = new ClientGovernanceCollector();
+    client.receiveDaemonProfile(daemon.snapshot());
+    return client.snapshot(local.report()).daemonProfile?.batch;
+  };
+  const edit = async (name: string, value: number) => {
+    const source = file('src', name);
+    writeFileSync(source, `export const value = ${value};\n`);
+    session.recordChange(source);
+    await waitForIdle(service);
+  };
+
+  await bind('graph', 'first');
+  await edit('index.ts', 2);
+  expect(await bind('proof', 'first')).toMatchObject({
+    batchConsumed: false,
+    priorBackground: { kind: 'observed-in-trace', batches: 1 },
+  });
+  await edit('other.ts', 3);
+  expect(await bind('graph', 'first')).toMatchObject({
+    batchConsumed: true,
+    priorBackground: {
+      kind: 'observed-in-trace',
+      batches: 2,
+      files: { total: 2, items: ['src/index.ts', 'src/other.ts'] },
+    },
+  });
+  expect((await bind('graph', 'first'))?.priorBackground.kind).toBe('none');
+
+  await edit('index.ts', 4);
+  expect((await bind('proof', 'second'))?.priorBackground.kind).toBe(
+    'unobserved',
+  );
+  await edit('other.ts', 5);
+  expect((await bind('graph', 'second'))?.priorBackground.kind).toBe(
+    'unobserved',
+  );
+
+  await edit('index.ts', 6);
+  session.changes.trace!.truncate();
+  expect((await bind('proof', 'second'))?.priorBackground.kind).toBe(
+    'unobserved',
+  );
+  await edit('other.ts', 7);
+  expect((await bind('graph', 'second'))?.priorBackground.kind).toBe(
+    'unobserved',
+  );
+
+  await edit('index.ts', 8);
+  await service.bindWorkspace(
+    {
+      config: configBuffer,
+      configHash,
+      rootDir: root,
+      analysis: {
+        force: true,
+        profile: false,
+        subscriptionCapabilities: ['graph:check'],
+      },
+    },
+    new AbortController().signal,
+  );
+  expect((await bind('graph', 'second'))?.priorBackground.kind).toBe('none');
+});
+
 it('prewarms read-only facts by default and releases every preflight', async () => {
   delete process.env.LIMINA_DAEMON_PREWARM;
   process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '30';
@@ -635,6 +741,38 @@ async function prepareGraph(
   service.releaseSnapshot(response.snapshotId);
   return response;
 }
+
+it('preserves deferred preparation errors for the task without copying their text into the daemon profile', async () => {
+  const fixture = await createServiceFixture();
+  const { configBuffer, configHash, file, root, service } = fixture;
+  writeFileSync(file('tsconfig.json'), '{"extends":"./private-parent.json"}');
+  const collector = new DaemonGovernanceCollector(root);
+  service.admitCommand(vi.fn(), true);
+  try {
+    await runWithDaemonGovernanceCollector(collector, () =>
+      service.bindWorkspace(
+        {
+          config: configBuffer,
+          configHash,
+          rootDir: root,
+          deferPreparationFailure: true,
+          analysis: {
+            force: false,
+            profile: true,
+            subscriptionCapabilities: ['graph:check'],
+          },
+        },
+        new AbortController().signal,
+      ),
+    );
+    await expect(prepareGraph(fixture)).rejects.toThrow(/private-parent.json/u);
+    const profile = collector.snapshot();
+    expect(profile.batch.deferredFailure).toBeDefined();
+    expect(JSON.stringify(profile)).not.toContain('private-parent.json');
+  } finally {
+    service.endCommand(false);
+  }
+});
 
 it('rechecks membership when a direct prepare has no CLI binding or watch event', async () => {
   const fixture = await createServiceFixture({ chain: true });

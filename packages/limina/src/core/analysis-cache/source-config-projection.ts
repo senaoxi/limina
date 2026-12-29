@@ -1,5 +1,6 @@
 import type { ResolvedConfigCacheRequest } from '#utils/resolved-config-cache';
 import { createHash } from 'node:crypto';
+import { currentDaemonGovernanceCollector } from '../../application/analysis/daemon-governance-profile';
 import {
   captureResolvedConfig,
   type ResolvedConfigProjection,
@@ -258,11 +259,20 @@ export class SourceConfigProjectionCache {
       this.#revoked.has(file) ||
       !this.#hasSameScope(file) ||
       !hasSameSourceConfigSemantics(prior.authority, target.authority)
-    )
+    ) {
+      currentDaemonGovernanceCollector()?.recordConfigMiss(
+        file,
+        'authority-unavailable',
+      );
       return undefined;
+    }
     const key = analysisHash(request.key);
     const record = prior.projections[key];
     if (record === undefined) {
+      currentDaemonGovernanceCollector()?.recordConfigMiss(
+        file,
+        'projection-absent',
+      );
       recordCacheMiss('resolved-config-projection', 'projection-absent', {
         file,
         absent: true,
@@ -271,6 +281,12 @@ export class SourceConfigProjectionCache {
     }
     const restored = this.#restoreRecord(file, key, target.authority, record);
     if (restored === undefined || restored === 'root-query-changed') {
+      currentDaemonGovernanceCollector()?.recordConfigMiss(
+        file,
+        restored === 'root-query-changed'
+          ? restored
+          : 'projection-input-changed',
+      );
       if (restored === undefined) this.#invalidate(file);
       recordCacheMiss(
         'resolved-config-projection',

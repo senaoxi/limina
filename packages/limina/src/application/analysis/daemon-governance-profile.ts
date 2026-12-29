@@ -67,7 +67,7 @@ export interface DaemonBatchChangesProfile {
   readonly cacheEnabled: boolean;
   readonly forced: boolean;
   readonly reset: boolean;
-  readonly deferredFailure?: string;
+  readonly deferredFailure?: 'workspace-validation' | 'batch-preparation';
   readonly priorBackground:
     | { readonly kind: 'none' }
     | {
@@ -94,7 +94,44 @@ export interface DaemonBatchChangesProfile {
   };
 }
 
+interface RegionChange {
+  readonly file: string;
+  readonly action: 'added' | 'removed' | 'reassigned';
+}
+
+export type ConfigEvidence =
+  | {
+      readonly config: string;
+      readonly kind: 'trigger';
+      readonly reason: string;
+      readonly file: string;
+    }
+  | {
+      readonly config: string;
+      readonly kind: 'preparation';
+      readonly file: string;
+      readonly phase: 'runtime' | 'reference';
+      readonly cached: boolean;
+      readonly durationUs: number;
+    };
+
+interface ConfigResolution {
+  readonly config: string;
+  readonly hit?: 'projection' | 'memory';
+  readonly miss?: string;
+  readonly reused?: 'snapshot' | 'project' | 'checkpoint' | 'membership';
+}
+
 export interface DaemonSourceConfigsProfile {
+  readonly regions?: {
+    readonly previousFiles?: number;
+    readonly currentFiles: number;
+    readonly previousConfigs?: number;
+    readonly currentConfigs: number;
+    readonly changes: BoundedList<RegionChange>;
+  };
+  readonly resolutions?: BoundedList<ConfigResolution>;
+  readonly evidence?: BoundedList<ConfigEvidence>;
   readonly liveParses: BoundedList<LiveConfigParseSummary>;
   readonly liveParseTotalUs: number;
   readonly projectionHits: number;
@@ -127,6 +164,7 @@ export interface GovernanceDataStructureProfile {
   readonly sliceDiff?: SliceKeyDiff;
   readonly subSlices?: readonly GovernanceDataStructureSubSlice[];
   readonly directoryVersionAdvanced?: boolean;
+  readonly sharedCheckpointUs?: number;
   readonly retiredMemos?: number;
   readonly knipSelection?: {
     readonly pending: number;
@@ -135,6 +173,9 @@ export interface GovernanceDataStructureProfile {
     readonly durationUs: number;
   };
   readonly factCollection?: {
+    readonly total: number;
+    readonly affected: number;
+    readonly adopted: number;
     readonly visited: number;
     readonly collected: number;
     readonly relocated: number;
@@ -142,7 +183,7 @@ export interface GovernanceDataStructureProfile {
     readonly validationUs: number;
     readonly collectionUs: number;
   };
-  readonly failureReason?: string;
+  readonly failureReason?: 'proof-coverage-failed' | 'projection-failed';
 }
 
 export interface DaemonGovernanceProfile {
@@ -328,18 +369,58 @@ interface MutableBatchProject {
   readonly reasons: Set<string>;
 }
 
+type Collector = ClientGovernanceCollector | DaemonGovernanceCollector;
+
+export type GovernanceObserver<T extends Collector> = Omit<
+  T,
+  'path' | 'snapshot'
+> & {
+  readonly snapshot: T['snapshot'] | (() => undefined);
+};
+
+export function createGovernanceObserver<T extends Collector>(
+  create: () => T,
+): GovernanceObserver<T> | undefined {
+  try {
+    const collector = create();
+    const state = { hasFailed: false };
+    const names = Object.getOwnPropertyNames(Object.getPrototypeOf(collector));
+    for (const name of names) {
+      if (name === 'constructor' || name === 'path') continue;
+      const method = Reflect.get(collector, name) as (
+        ...parameters: unknown[]
+      ) => unknown;
+      Object.defineProperty(collector, name, {
+        value(...parameters: unknown[]) {
+          if (!state.hasFailed) {
+            try {
+              return method.apply(collector, parameters);
+            } catch {
+              state.hasFailed = true;
+            }
+          }
+          return name === 'now' ? 0 : undefined;
+        },
+      });
+    }
+    return collector;
+  } catch {
+    return undefined;
+  }
+}
+
 const daemonCollectorStore = new AsyncLocalStorage<
-  DaemonGovernanceCollector | undefined
+  GovernanceObserver<DaemonGovernanceCollector> | undefined
 >();
 
 export function currentDaemonGovernanceCollector():
-  | DaemonGovernanceCollector
+  | GovernanceObserver<DaemonGovernanceCollector>
   | undefined {
   return daemonCollectorStore.getStore();
 }
 
 export function runWithDaemonGovernanceCollector<T>(
-  collector: DaemonGovernanceCollector | undefined,
+  collector: GovernanceObserver<DaemonGovernanceCollector> | undefined,
   operation: () => T,
 ): T {
   return !collector && !daemonCollectorStore.getStore()
@@ -348,17 +429,17 @@ export function runWithDaemonGovernanceCollector<T>(
 }
 
 const clientCollectorStore = new AsyncLocalStorage<
-  ClientGovernanceCollector | undefined
+  GovernanceObserver<ClientGovernanceCollector> | undefined
 >();
 
 export function currentClientGovernanceCollector():
-  | ClientGovernanceCollector
+  | GovernanceObserver<ClientGovernanceCollector>
   | undefined {
   return clientCollectorStore.getStore();
 }
 
 export function runWithClientGovernanceCollector<T>(
-  collector: ClientGovernanceCollector | undefined,
+  collector: GovernanceObserver<ClientGovernanceCollector> | undefined,
   operation: () => T,
 ): T {
   return !collector && !clientCollectorStore.getStore()
@@ -375,7 +456,7 @@ export class DaemonGovernanceCollector {
   #cacheEnabled = true;
   #forced = false;
   #reset = false;
-  #deferredFailure?: string;
+  #deferredFailure?: DaemonBatchChangesProfile['deferredFailure'];
   #priorBackground: DaemonBatchChangesProfile['priorBackground'] = {
     kind: 'none',
   };
@@ -392,6 +473,15 @@ export class DaemonGovernanceCollector {
   readonly #parseIntervalsByConfig = new Map<string, Interval[]>();
   readonly #semanticIntervalsByConfig = new Map<string, Interval[]>();
   #projectionHits = 0;
+  readonly #resolutions = new Map<string, ConfigResolution>();
+  readonly #configEvidence: ConfigEvidence[] = [];
+  #evidenceCount = 0;
+  #regions?: Omit<
+    NonNullable<DaemonSourceConfigsProfile['regions']>,
+    'changes'
+  >;
+  readonly #regionChanges: RegionChange[] = [];
+  #regionChangeCount = 0;
 
   #projectMode: 'batch' | 'unbatched' | 'reused-snapshot' | 'none' = 'none';
   #projectReusedCount = 0;
@@ -400,10 +490,75 @@ export class DaemonGovernanceCollector {
   readonly #sharedWork: SharedSourceWorkSummary[] = [];
   #proofMembership?: ProofMembershipProfile;
 
+  readonly #sourceFacts = new Map<
+    string,
+    {
+      action: 'collected' | 'adopted' | 'reused' | 'affected' | 'relocated';
+      slice: 'added' | 'modified' | 'retained';
+    }
+  >();
+  readonly #sourceVisits = new Set<string>();
+  #sourceDurationUs = 0;
+  #sourceValidationUs = 0;
+  #sourceCollectionUs = 0;
+  #checkpointUs?: number;
+  #hasSourceRead = false;
+
   readonly #dataStructures = new Map<string, GovernanceDataStructureProfile>();
 
   constructor(rootDirectory: string) {
     this.#inventory.setRoot(rootDirectory);
+  }
+
+  #reuse(config: string, reused: ConfigResolution['reused']): void {
+    this.#resolutions.set(config, {
+      ...this.#resolutions.get(config),
+      config,
+      reused,
+    });
+  }
+
+  #sourceFactSummary(): GovernanceDataStructureProfile {
+    const total = this.#sourceFacts.size;
+    const diff = { added: 0, removed: 0, modified: 0, retained: 0, total };
+    const counts = {
+      collected: 0,
+      adopted: 0,
+      reused: 0,
+      affected: 0,
+      relocated: 0,
+    };
+    for (const { action, slice } of this.#sourceFacts.values()) {
+      diff[slice]++;
+      counts[action]++;
+      if (action === 'adopted') counts.reused++;
+      else if (action === 'relocated') counts.affected++;
+    }
+    const wasComputed =
+      this.#checkpointUs !== undefined ||
+      counts.collected > 0 ||
+      diff.added > 0 ||
+      diff.modified > 0;
+    return {
+      kind: 'source-project-facts',
+      status: wasComputed
+        ? classifySliceStatus(
+            diff,
+            this.#checkpointUs !== undefined || diff.added !== total,
+          )
+        : 'reused',
+      execution: wasComputed ? 'computed' : 'reused',
+      durationUs: this.#sourceDurationUs,
+      sharedCheckpointUs: this.#checkpointUs,
+      sliceDiff: diff,
+      factCollection: {
+        ...counts,
+        total,
+        visited: this.#sourceVisits.size,
+        validationUs: this.#sourceValidationUs,
+        collectionUs: this.#sourceCollectionUs,
+      },
+    };
   }
 
   now(): number {
@@ -421,12 +576,9 @@ export class DaemonGovernanceCollector {
     readonly cacheEnabled: boolean;
     readonly forced: boolean;
     readonly reset: boolean;
-    readonly deferredFailure?: string;
-    readonly priorBackgroundUnobserved?: {
-      readonly lastBatchFiles?: number;
-      readonly lastBatchDurationMs?: number;
-    };
+    readonly deferredFailure?: DaemonBatchChangesProfile['deferredFailure'];
     readonly totalProjects?: number;
+    readonly snapshotConfigs?: Iterable<string>;
     readonly reusedProjects?: number;
   }): void {
     this.#bindMode = info.bindMode;
@@ -436,12 +588,6 @@ export class DaemonGovernanceCollector {
     this.#forced = info.forced;
     this.#reset = info.reset;
     this.#deferredFailure = info.deferredFailure;
-    if (info.priorBackgroundUnobserved !== undefined) {
-      this.#priorBackground = {
-        kind: 'unobserved',
-        ...info.priorBackgroundUnobserved,
-      };
-    }
     if (
       this.#projectMode !== 'none' ||
       !info.batchConsumed ||
@@ -452,15 +598,55 @@ export class DaemonGovernanceCollector {
       return;
     }
     this.#projectMode = 'reused-snapshot';
+    const snapshotConfigs = info.snapshotConfigs ?? [];
+    for (const config of snapshotConfigs)
+      this.#reuse(this.path(config), 'snapshot');
     this.#projectReusedCount = info.reusedProjects;
     this.#projectTotalCount = info.totalProjects ?? info.reusedProjects;
   }
 
-  recordReusedSnapshotProjects(totalProjects: number): void {
-    if (this.#projectMode !== 'none' || totalProjects <= 0) return;
+  recordReusedSnapshotProjects(projects: Iterable<string>): void {
+    if (this.#projectMode !== 'none' && this.#projectMode !== 'reused-snapshot')
+      return;
+    const configs = new Set(projects);
+    const totalProjects = configs.size;
+    if (totalProjects === 0) return;
+    for (const config of configs) this.#reuse(this.path(config), 'snapshot');
     this.#projectMode = 'reused-snapshot';
     this.#projectReusedCount = totalProjects;
     this.#projectTotalCount = totalProjects;
+  }
+
+  recordPriorBackground(
+    history:
+      | {
+          readonly batches: number;
+          readonly durationUs: number;
+          readonly overflow: boolean;
+          readonly files: ReadonlySet<string>;
+          readonly directories: ReadonlySet<string>;
+        }
+      | undefined,
+    last: { readonly files: number; readonly durationMs: number },
+  ): void {
+    this.#priorBackground = history
+      ? {
+          kind: 'observed-in-trace',
+          batches: history.batches,
+          durationUs: history.durationUs,
+          overflow: history.overflow,
+          files: createBoundedUniqueStrings(
+            history.files.values().map((file) => this.path(file)),
+          ),
+          directories: createBoundedUniqueStrings(
+            history.directories.values().map((file) => this.path(file)),
+          ),
+        }
+      : {
+          kind: 'unobserved',
+          lastBatchFiles: last.files,
+          lastBatchDurationMs: last.durationMs,
+        };
   }
 
   recordForegroundBatch(info: {
@@ -512,8 +698,81 @@ export class DaemonGovernanceCollector {
     this.#parseIntervalsByConfig.set(safePath, list);
   }
 
-  recordConfigProjectionHit(): void {
-    this.#projectionHits += 1;
+  recordConfigHit(file: string, hit: 'memory' | 'projection'): void {
+    if (hit === 'projection') this.#projectionHits += 1;
+    const config = this.path(file);
+    const previous = this.#resolutions.get(config);
+    this.#resolutions.set(config, {
+      ...previous,
+      config,
+      hit: previous?.hit ?? hit,
+    });
+  }
+
+  recordConfigMiss(
+    file: string,
+    miss:
+      | 'root-query-changed'
+      | 'projection-input-changed'
+      | 'projection-absent'
+      | 'authority-unavailable',
+  ): void {
+    const config = this.path(file);
+    this.#resolutions.set(config, {
+      ...this.#resolutions.get(config),
+      config,
+      miss,
+    });
+  }
+
+  recordRegionInventory(
+    currentConfigs: number,
+    currentFiles: number,
+    previousConfigs?: number,
+    previousFiles?: number,
+  ): void {
+    this.#regions = {
+      currentConfigs,
+      currentFiles,
+      previousConfigs,
+      previousFiles,
+    };
+    this.#regionChangeCount = 0;
+    this.#regionChanges.length = 0;
+  }
+
+  recordRegionChange(file: string, action: RegionChange['action']): void {
+    if (++this.#regionChangeCount <= MAX_PROFILE_CAPTURED_ITEMS)
+      this.#regionChanges.push({ file: this.path(file), action });
+  }
+
+  recordConfigTrigger(config: string, reason: string, file: string): void {
+    if (++this.#evidenceCount <= MAX_PROFILE_CAPTURED_ITEMS)
+      this.#configEvidence.push({
+        kind: 'trigger',
+        config: this.path(config),
+        reason,
+        file: this.path(file),
+      });
+  }
+
+  recordFilePreparation(
+    config: string,
+    file: string,
+    isRuntime: boolean,
+    isCached: boolean,
+    startUs: number,
+  ): void {
+    if (++this.#evidenceCount > MAX_PROFILE_CAPTURED_ITEMS) return;
+    const durationUs = Math.max(0, this.now() - startUs);
+    this.#configEvidence.push({
+      kind: 'preparation',
+      config: this.path(config),
+      file: this.path(file),
+      phase: isRuntime ? 'runtime' : 'reference',
+      cached: isCached,
+      durationUs,
+    });
   }
 
   recordProjectSemanticInterval(configPath: string, interval: Interval): void {
@@ -568,6 +827,7 @@ export class DaemonGovernanceCollector {
       const safePath = this.path(configPath);
       if (action !== 'removed') total += 1;
       if (action === 'reused') {
+        this.#reuse(safePath, 'project');
         reused += 1;
         continue;
       }
@@ -584,14 +844,29 @@ export class DaemonGovernanceCollector {
   }
 
   recordSharedSourceCheckpoint(info: {
+    readonly allConfigs?: Iterable<string>;
+    readonly changedFiles?: Iterable<string>;
+    readonly ownersForFile?: (file: string) => ReadonlySet<string> | undefined;
     readonly affectedConfigs: Iterable<string>;
     readonly durationUs: number;
     readonly reusedCount: number;
     readonly totalCount: number;
   }): void {
-    const safePaths = Array.from(info.affectedConfigs, (config) =>
-      this.path(config),
-    );
+    const affected = new Set(info.affectedConfigs);
+    if (info.changedFiles && info.ownersForFile) {
+      for (const file of info.changedFiles) {
+        const owners = info.ownersForFile(file);
+        if (!owners) continue;
+        for (const owner of owners)
+          if (affected.has(owner))
+            this.recordConfigTrigger(owner, 'content', file);
+      }
+    }
+    const allConfigs = info.allConfigs ?? [];
+    for (const config of allConfigs) {
+      if (!affected.has(config)) this.#reuse(this.path(config), 'checkpoint');
+    }
+    const safePaths = Array.from(affected, (config) => this.path(config));
     this.#sharedWork.push({
       kind: 'source-checkpoint',
       configs: createBoundedUniqueStrings(safePaths),
@@ -602,6 +877,7 @@ export class DaemonGovernanceCollector {
   }
 
   recordProofMembership(info: {
+    readonly reusedConfigs?: Iterable<string>;
     readonly durationUs: number;
     readonly updated: Iterable<string>;
     readonly reusedCount: number;
@@ -609,6 +885,11 @@ export class DaemonGovernanceCollector {
     readonly comparedFiles: number;
     readonly removedFiles: number;
   }): void {
+    if (this.#projectMode === 'none' && this.#sharedWork.length === 0) {
+      const reusedConfigs = info.reusedConfigs ?? [];
+      for (const config of reusedConfigs)
+        this.#reuse(this.path(config), 'membership');
+    }
     const updated = Array.from(info.updated, (config) => this.path(config));
     const removed = Array.from(info.removed, (config) => this.path(config));
     this.#proofMembership = {
@@ -621,14 +902,55 @@ export class DaemonGovernanceCollector {
     };
   }
 
+  recordSourceFact(
+    target: string,
+    action: 'collected' | 'adopted' | 'reused',
+    slice: 'added' | 'modified' | 'retained',
+  ): void {
+    this.#sourceFacts.set(target, { action, slice });
+  }
+
+  recordSourceFactCheckpoint(
+    targets: Iterable<string>,
+    affected: ReadonlySet<string>,
+    relocated: ReadonlyMap<string, unknown>,
+    durationUs: number,
+  ): void {
+    this.#checkpointUs = (this.#checkpointUs ?? 0) + durationUs;
+    for (const target of targets) {
+      const hasMoved = relocated.has(target);
+      const hasChanged = affected.has(target);
+      if (hasChanged) this.#sourceVisits.add(target);
+      this.#sourceFacts.set(target, {
+        action: hasMoved ? 'relocated' : hasChanged ? 'affected' : 'reused',
+        slice: hasMoved ? 'modified' : 'retained',
+      });
+    }
+  }
+
+  recordSourceFactRead(
+    targets: Iterable<string>,
+    durationUs: number,
+    metrics?: { validationUs: number; collectionUs: number },
+  ): void {
+    this.#hasSourceRead = true;
+    this.#sourceDurationUs += durationUs;
+    this.#sourceValidationUs += metrics?.validationUs ?? 0;
+    this.#sourceCollectionUs += metrics?.collectionUs ?? 0;
+    for (const target of targets) {
+      this.#sourceVisits.add(target);
+      if (!this.#sourceFacts.has(target))
+        this.recordSourceFact(target, 'reused', 'retained');
+    }
+  }
+
   recordDataStructure(record: GovernanceDataStructureProfile): void {
     const existing = this.#dataStructures.get(record.kind);
     if (existing === undefined) {
       this.#dataStructures.set(record.kind, record);
       return;
     }
-    // Keep computed/failed evidence over an earlier or later reused lookup,
-    // and accumulate additive metrics such as source-project-facts or Knip selection.
+    // Keep computed/failed evidence over an earlier or later reused lookup.
     if (existing.execution === 'reused' && record.execution !== 'reused') {
       this.#dataStructures.set(record.kind, {
         ...record,
@@ -641,99 +963,6 @@ export class DaemonGovernanceCollector {
       this.#dataStructures.set(record.kind, {
         ...existing,
         knipSelection: record.knipSelection,
-      });
-      return;
-    }
-    if (
-      record.factCollection !== undefined &&
-      existing.factCollection !== undefined
-    ) {
-      // A second read pass (e.g. includeImports: true after the full-project
-      // probe pass) re-reads a subset of already-validated targets; preserve
-      // the primary pass's status, slice diff, and project counts instead of
-      // double-counting targets or downgrading `initial` to `updated`.
-      if (
-        record.execution === 'reused' &&
-        record.factCollection.collected === 0 &&
-        record.factCollection.relocated === 0
-      ) {
-        this.#dataStructures.set(record.kind, {
-          ...existing,
-          durationUs: existing.durationUs + record.durationUs,
-          factCollection: {
-            ...existing.factCollection,
-            validationUs:
-              existing.factCollection.validationUs +
-              record.factCollection.validationUs,
-            collectionUs:
-              existing.factCollection.collectionUs +
-              record.factCollection.collectionUs,
-          },
-        });
-        return;
-      }
-      const mergedDiff =
-        record.sliceDiff && existing.sliceDiff
-          ? {
-              added: existing.sliceDiff.added + record.sliceDiff.added,
-              removed: existing.sliceDiff.removed + record.sliceDiff.removed,
-              modified: existing.sliceDiff.modified + record.sliceDiff.modified,
-              retained: existing.sliceDiff.retained + record.sliceDiff.retained,
-              total: Math.max(existing.sliceDiff.total, record.sliceDiff.total),
-            }
-          : (record.sliceDiff ?? existing.sliceDiff);
-      const mergedFacts = {
-        visited: Math.max(
-          existing.factCollection.visited,
-          record.factCollection.visited,
-        ),
-        collected:
-          existing.factCollection.collected + record.factCollection.collected,
-        relocated:
-          existing.factCollection.relocated + record.factCollection.relocated,
-        reused: Math.max(
-          0,
-          Math.max(
-            existing.factCollection.visited,
-            record.factCollection.visited,
-          ) -
-            (existing.factCollection.collected +
-              record.factCollection.collected) -
-            (existing.factCollection.relocated +
-              record.factCollection.relocated),
-        ),
-        validationUs:
-          existing.factCollection.validationUs +
-          record.factCollection.validationUs,
-        collectionUs:
-          existing.factCollection.collectionUs +
-          record.factCollection.collectionUs,
-      };
-      const isComputed =
-        existing.execution === 'computed' || record.execution === 'computed';
-      const status =
-        existing.status === 'failed' || record.status === 'failed'
-          ? 'failed'
-          : isComputed
-            ? existing.status === 'initial' &&
-              (mergedDiff?.removed ?? 0) === 0 &&
-              (mergedDiff?.modified ?? 0) === 0
-              ? 'initial'
-              : mergedDiff
-                ? mergedDiff.added > 0 ||
-                  mergedDiff.removed > 0 ||
-                  mergedDiff.modified > 0
-                  ? 'updated'
-                  : 'unchanged'
-                : record.status
-            : 'reused';
-      this.#dataStructures.set(record.kind, {
-        ...existing,
-        status,
-        execution: isComputed ? 'computed' : existing.execution,
-        durationUs: existing.durationUs + record.durationUs,
-        ...(mergedDiff !== undefined && { sliceDiff: mergedDiff }),
-        factCollection: mergedFacts,
       });
       return;
     }
@@ -822,6 +1051,22 @@ export class DaemonGovernanceCollector {
         liveParses: createBoundedList(liveParseSummaries),
         liveParseTotalUs: intervalUnionUs(this.#allParseIntervals),
         projectionHits: this.#projectionHits,
+        resolutions: createBoundedList(this.#resolutions.values()),
+        evidence: {
+          items: this.#configEvidence,
+          total: this.#evidenceCount,
+          omitted: this.#evidenceCount - this.#configEvidence.length,
+        },
+        ...(this.#regions && {
+          regions: {
+            ...this.#regions,
+            changes: {
+              items: this.#regionChanges,
+              total: this.#regionChangeCount,
+              omitted: this.#regionChangeCount - this.#regionChanges.length,
+            },
+          },
+        }),
         batchProjects: {
           mode: this.#projectMode,
           reusedCount: this.#projectReusedCount,
@@ -833,7 +1078,12 @@ export class DaemonGovernanceCollector {
           proofMembership: this.#proofMembership,
         }),
       },
-      dataStructures: this.#dataStructures.values().toArray(),
+      dataStructures: [
+        ...this.#dataStructures.values(),
+        ...(this.#hasSourceRead || this.#checkpointUs !== undefined
+          ? [this.#sourceFactSummary()]
+          : []),
+      ],
     };
   }
 }
@@ -938,83 +1188,6 @@ const DOMAIN_TASK_ID: Record<
   source: 'source:check',
   proof: 'proof:check',
 };
-
-function mergeObservedBackgroundPrewarm(
-  daemonProfile: DaemonGovernanceProfile,
-  incremental: IncrementalReport | undefined,
-): DaemonGovernanceProfile {
-  if (
-    daemonProfile.batch.priorBackground.kind !== 'unobserved' ||
-    incremental?.daemonStatus !== 'received' ||
-    incremental.daemon === undefined ||
-    incremental.daemon.omitted > 0
-  ) {
-    return daemonProfile;
-  }
-  const events = incremental.daemon.events;
-  const admitted = events.find(
-    (row) => row.event.kind === 'command-admitted',
-  )?.event;
-  if (
-    admitted?.kind !== 'command-admitted' ||
-    admitted.history !== 'continuation'
-  ) {
-    return daemonProfile;
-  }
-  const bgBatchIds = new Set<number>();
-  let durationUs = 0;
-  let committedBatches = 0;
-  const committedIds = new Set<number>();
-  for (const row of events) {
-    if (
-      row.event.kind === 'batch-start' &&
-      row.event.trigger === 'background'
-    ) {
-      if (row.batch !== undefined) bgBatchIds.add(row.batch);
-    } else if (
-      row.event.kind === 'batch-end' &&
-      row.event.status === 'committed' &&
-      row.batch !== undefined &&
-      bgBatchIds.has(row.batch)
-    ) {
-      committedIds.add(row.batch);
-      committedBatches += 1;
-      durationUs += row.event.durationUs;
-    }
-  }
-  if (committedBatches === 0) return daemonProfile;
-  const bgFiles = new Set<string>();
-  const bgDirectories = new Set<string>();
-  let isOverflow = false;
-  for (const row of events) {
-    if (
-      row.event.kind !== 'batch-start' ||
-      row.batch === undefined ||
-      !committedIds.has(row.batch)
-    ) {
-      continue;
-    }
-    isOverflow ||= row.event.overflow;
-    for (const file of row.event.files) bgFiles.add(file);
-    for (const directory of row.event.directories) {
-      bgDirectories.add(directory);
-    }
-  }
-  return {
-    ...daemonProfile,
-    batch: {
-      ...daemonProfile.batch,
-      priorBackground: {
-        kind: 'observed-in-trace',
-        batches: committedBatches,
-        overflow: isOverflow,
-        durationUs,
-        files: createBoundedUniqueStrings(bgFiles),
-        directories: createBoundedUniqueStrings(bgDirectories),
-      },
-    },
-  };
-}
 
 export class ClientGovernanceCollector {
   readonly #origin = performance.now();
@@ -1135,13 +1308,15 @@ export class ClientGovernanceCollector {
     this.#daemonProfileStatus = 'fallback';
   }
 
-  recordRunTelemetry(telemetry: RecordedDaemonCheckTelemetry): void {
-    this.#runTelemetry = telemetry;
+  recordRunTelemetry(telemetry: {
+    snapshot(): RecordedDaemonCheckTelemetry;
+  }): void {
+    this.#runTelemetry = telemetry.snapshot();
   }
 
   recordRpc(record: ClientRpcRecord): void {
     this.#rpcs.set(record.id, record);
-    switch (record.taskId) {
+    switch (record.taskId?.replace(/^step:\d+:task:/u, '')) {
       case 'graph:check': {
         this.#ensureDomain('graph').allRpcIds.add(record.id);
         break;
@@ -1379,10 +1554,20 @@ export class ClientGovernanceCollector {
       });
     }
 
-    const daemonProfile =
-      this.#daemonProfile === undefined
-        ? undefined
-        : mergeObservedBackgroundPrewarm(this.#daemonProfile, incremental);
+    let daemonProfile = this.#daemonProfile;
+    if (
+      daemonProfile?.batch.priorBackground.kind === 'observed-in-trace' &&
+      (incremental?.daemonStatus !== 'received' ||
+        incremental.daemon?.omitted !== 0)
+    ) {
+      daemonProfile = {
+        ...daemonProfile,
+        batch: {
+          ...daemonProfile.batch,
+          priorBackground: { kind: 'unobserved' },
+        },
+      };
+    }
 
     return {
       subscriptions: {

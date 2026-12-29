@@ -2,6 +2,10 @@ import { once } from 'node:events';
 import { createConnection, createServer, type Socket } from 'node:net';
 import { expect, it } from 'vitest';
 import {
+  ClientGovernanceCollector,
+  runWithClientGovernanceCollector,
+} from '../application/analysis/daemon-governance-profile';
+import {
   AnalysisObserver,
   runWithProfile,
 } from '../application/analysis/observability';
@@ -163,6 +167,54 @@ it('joins out-of-order batches to request timings without exposing validation pa
     close();
   }
 });
+
+it.each([
+  ['graph:check', 'graph'],
+  ['step:0:task:source:check', 'source'],
+  ['step:12:task:proof:check', 'proof'],
+] as const)(
+  'reconciles profiled RPCs with task %s to the microsecond',
+  async (id, domain) => {
+    const telemetry = new DaemonTelemetryCollector({
+      connectDurationMs: 0,
+      spawned: false,
+    });
+    const collector = new ClientGovernanceCollector();
+    const observer = new AnalysisObserver('limina check', performance.now());
+    const { close, validate, peer, next } = await openChannel(telemetry);
+    const task = taskId(id);
+    try {
+      const pending = runWithProfile(observer, () =>
+        runWithClientGovernanceCollector(collector, () =>
+          withExecutionTaskContext(task, validate),
+        ),
+      );
+      const request = await next();
+      prepareReply(peer, request).reply({
+        kind: 'validate-inputs-result',
+        id: request.id,
+        responses: [{ ok: true }],
+      });
+      await pending;
+      observer.stop(true);
+      const summary = telemetry.snapshot().tasks.get(task)!;
+      expect(summary.calls).toBe(1);
+      expect(collector.snapshot().domains).toMatchObject([
+        {
+          domain,
+          rpc: {
+            calls: summary.calls,
+            bytes: summary.bytes,
+            serverWorkUs: Math.round(summary.workDurationMs * 1000),
+            estimatedOverheadUs: Math.round(summary.ipcDurationMs * 1000),
+          },
+        },
+      ]);
+    } finally {
+      close();
+    }
+  },
+);
 
 it('distinguishes an unprofiled exchange, foreground fallback and cancellation before a reply', async () => {
   const { abort, close, validate, peer, next } = await openChannel();
@@ -442,14 +494,12 @@ it('excludes queue waiting and unions overlapping RPC intervals', () => {
     spawned: false,
   });
   const task = taskId('step:1:task:source:check');
-  const start = performance.now() + 10;
   telemetry.recordQueue(25);
   telemetry.recordRpc({
     bytes: 10,
     codecUs: 0,
     requestKind: 'acquire',
-    startedAtMs: start,
-    endedAtMs: start + 25,
+    interval: [0, 25_000],
     serverWorkUs: 0,
   });
   for (const [offset, duration, work] of [
@@ -460,8 +510,7 @@ it('excludes queue waiting and unions overlapping RPC intervals', () => {
       bytes: 10,
       codecUs: 0,
       requestKind: 'request-governance-task',
-      startedAtMs: start + offset,
-      endedAtMs: start + offset + duration,
+      interval: [offset * 1000, (offset + duration) * 1000],
       serverWorkUs: work,
       taskId: task,
     });

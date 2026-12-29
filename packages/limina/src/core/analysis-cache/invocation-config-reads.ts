@@ -61,6 +61,11 @@ export class InvocationConfigReads {
         const current = key === undefined ? undefined : parsed.get(key);
         if (current !== undefined) {
           current.reads.publish();
+          if (request)
+            currentDaemonGovernanceCollector()?.recordConfigHit(
+              request.configPath,
+              'memory',
+            );
           current.hasCapturedProjection ||= this.#capture(
             request,
             current.value,
@@ -83,7 +88,10 @@ export class InvocationConfigReads {
               layer: 'resolved-config-projection',
             });
             this.#metrics.resolvedConfigProjectionHits++;
-            currentDaemonGovernanceCollector()?.recordConfigProjectionHit();
+            currentDaemonGovernanceCollector()?.recordConfigHit(
+              request.configPath,
+              'projection',
+            );
             return restored.value as ReturnType<typeof parse>;
           }
         }

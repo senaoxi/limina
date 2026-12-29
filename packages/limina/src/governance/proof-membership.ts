@@ -166,6 +166,7 @@ export function projectProofMembership(
       collector.recordProofMembership({
         durationUs: Math.max(0, collector.now() - startUs),
         updated: updatedConfigs,
+        reusedConfigs,
         reusedCount: reusedConfigs.length,
         removed: removedConfigs,
         comparedFiles: compared,

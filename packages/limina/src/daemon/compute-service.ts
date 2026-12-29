@@ -1307,7 +1307,6 @@ export class DaemonComputeService {
   #boundConfigBuffer: Buffer | undefined;
   #configResets = 0;
   #lastCommandBatchVersion = 0;
-  #lastConsumedBatchVersion = 0;
 
   constructor(options: {
     root: string;
@@ -1952,7 +1951,18 @@ export class DaemonComputeService {
                 files: attempt.changes.files,
                 directories: attempt.changes.directories,
               });
+              const { projects, owners } = this.#projects!;
+              const { key } = nativeCompilerPathPolicy();
+              govCollector.recordRegionInventory(
+                projects.size,
+                owners.size,
+                projects.size,
+                owners.size,
+              );
               govCollector.recordSharedSourceCheckpoint({
+                changedFiles: attempt.changes.files,
+                ownersForFile: (file) => owners.get(key(file)),
+                allConfigs: projects.keys(),
                 affectedConfigs: update.affected,
                 durationUs: deltaUs,
                 reusedCount: summary.reused,
@@ -1967,6 +1977,7 @@ export class DaemonComputeService {
                 status: 'unchanged',
                 execution: 'computed',
                 durationUs: 0,
+                sharedCheckpointUs: deltaUs,
                 sliceDiff: {
                   added: 0,
                   removed: 0,
@@ -1976,29 +1987,12 @@ export class DaemonComputeService {
                 },
                 directoryVersionAdvanced: true,
               });
-              const factTotal = directory.byTarget.size;
-              const modifiedFacts = update.moves.size;
-              govCollector.recordDataStructure({
-                kind: 'source-project-facts',
-                status: modifiedFacts > 0 ? 'updated' : 'unchanged',
-                execution: 'computed',
-                durationUs: deltaUs,
-                sliceDiff: {
-                  added: 0,
-                  removed: 0,
-                  modified: modifiedFacts,
-                  retained: Math.max(0, factTotal - modifiedFacts),
-                  total: factTotal,
-                },
-                factCollection: {
-                  visited: update.affected.size,
-                  collected: 0,
-                  relocated: modifiedFacts,
-                  reused: Math.max(0, factTotal - update.affected.size),
-                  validationUs: 0,
-                  collectionUs: deltaUs,
-                },
-              });
+              govCollector.recordSourceFactCheckpoint(
+                directory.byTarget.keys(),
+                update.affected,
+                update.moves,
+                deltaUs,
+              );
             }
             trace?.emit({
               kind: 'source-checkpoint',
@@ -3588,7 +3582,7 @@ export class DaemonComputeService {
             proofStartUs === undefined
               ? 0
               : Math.max(0, govCollector.now() - proofStartUs),
-          failureReason: error instanceof Error ? error.message : String(error),
+          failureReason: 'proof-coverage-failed',
         });
         throw error;
       } finally {
@@ -4024,7 +4018,7 @@ export class DaemonComputeService {
           ensureStartUs === undefined
             ? 0
             : Math.max(0, govCollector.now() - ensureStartUs),
-        failureReason: error instanceof Error ? error.message : String(error),
+        failureReason: 'projection-failed',
       });
       if (command?.phase === 'aborted' || command !== this.#command)
         throw error;
@@ -4128,20 +4122,7 @@ export class DaemonComputeService {
       missing: trace.paths(missing.values()),
     });
     if (missing.size === 0) {
-      govCollector?.recordDataStructure({
-        kind: 'source-project-facts',
-        status: 'reused',
-        execution: 'reused',
-        durationUs: 0,
-        factCollection: {
-          visited: targets.length,
-          collected: 0,
-          relocated: 0,
-          reused: targets.length,
-          validationUs: 0,
-          collectionUs: 0,
-        },
-      });
+      govCollector?.recordSourceFactRead(targets, 0);
       return {
         visited: targets.length,
         collected: 0,
@@ -4153,11 +4134,14 @@ export class DaemonComputeService {
     }
     if (!preparation) throw new Error('Missing source fact preparation.');
     const command = this.#command;
+    const decisions =
+      govCollector && new Map<string, 'collected' | 'adopted'>();
     const { rows, metrics, observed } = await withRequestSignal(signal, () =>
       withCheckFileDigests(() =>
         withRawSourceConfigCache(() =>
           this.#session.cache.run(() =>
             collectSourceRows({
+              decisions,
               preparation,
               signal,
               targetPaths: new Set(missing.keys()),
@@ -4191,9 +4175,6 @@ export class DaemonComputeService {
     for (const file of addObservedParentDirectories(observed, this.#root)) {
       if (!entry.stamps.has(file)) entry.stamps.set(file, statStamp(file));
     }
-    let factAdded = 0;
-    let factModified = 0;
-    let factRetained = 0;
     for (const [path, target] of missing) {
       const row = rows.get(path)!;
       const previous = this.#sourceProjectFactsCache.get(path);
@@ -4208,9 +4189,17 @@ export class DaemonComputeService {
         previous.packageVersion === packageVersion
           ? previous.commitId
           : ++this.#lastCommitId;
-      if (previous === undefined) factAdded += 1;
-      else if (commitId === previous.commitId) factRetained += 1;
-      else factModified += 1;
+      if (govCollector) {
+        govCollector.recordSourceFact(
+          target,
+          decisions!.get(path) ?? 'reused',
+          previous === undefined
+            ? 'added'
+            : commitId === previous.commitId
+              ? 'retained'
+              : 'modified',
+        );
+      }
       this.#sourceProjectFactsCache.set(path, {
         ...row,
         commitId,
@@ -4241,33 +4230,7 @@ export class DaemonComputeService {
     read.validatedAt = undefined;
     if (govCollector !== undefined && rowsStartUs !== undefined) {
       const durationUs = Math.max(0, govCollector.now() - rowsStartUs);
-      const hasBaseline = factRetained > 0 || factModified > 0;
-      const sliceDiff = {
-        added: factAdded,
-        removed: 0,
-        modified: factModified,
-        retained: factRetained + Math.max(0, targets.length - missing.size),
-        total: directory.byTarget.size,
-      };
-      const status =
-        factAdded === 0 && factModified === 0 && metrics.collected === 0
-          ? 'reused'
-          : classifySliceStatus(sliceDiff, hasBaseline);
-      govCollector.recordDataStructure({
-        kind: 'source-project-facts',
-        status,
-        execution: status === 'reused' ? 'reused' : 'computed',
-        durationUs,
-        sliceDiff,
-        factCollection: {
-          visited: metrics.visited,
-          collected: metrics.collected,
-          relocated: 0,
-          reused: metrics.reused + metrics.adopted,
-          validationUs: metrics.validationUs,
-          collectionUs: metrics.collectionUs,
-        },
-      });
+      govCollector.recordSourceFactRead(targets, durationUs, metrics);
     }
     return metrics;
   }
@@ -4514,6 +4477,9 @@ export class DaemonComputeService {
       await this.#prewarm.suspend(signal);
     }
     signal.throwIfAborted();
+    this.#prewarm.reportBackground(
+      activateOutcome === undefined ? 'retain' : 'consume',
+    );
     const command = this.#command;
     if (command?.phase !== 'waiting') {
       return activateOutcome;
@@ -4654,7 +4620,6 @@ export class DaemonComputeService {
     this.#missedChange = undefined;
     this.#boundConfigBuffer = undefined;
     this.#proofBaseline = undefined;
-    this.#lastConsumedBatchVersion = 0;
     this.#sourceQueries = undefined;
     this.#runtimeQueries = undefined;
     this.#clearSnapshotCaches();
@@ -4786,28 +4751,12 @@ export class DaemonComputeService {
         this.#boundConfigBuffer = buffer;
       }
       this.#monitor?.refreshConfigClosure();
-      const preBindLastBatch = this.#prewarm.status().lastBatch;
-      const preBindConsumedVersion = this.#lastConsumedBatchVersion;
       const activateOutcome = await this.#awaitBinding(request, signal);
       const analysis = this.#summarizeBindAnalysis({
         activateOutcome,
         isForced: false,
         isNewBind: false,
       });
-      const latestBatch =
-        activateOutcome?.lastBatch ?? this.#prewarm.status().lastBatch;
-      if (
-        activateOutcome !== undefined &&
-        latestBatch?.status === 'committed'
-      ) {
-        this.#lastConsumedBatchVersion = Math.max(
-          this.#lastConsumedBatchVersion,
-          latestBatch.version,
-        );
-      }
-      const hasPriorBackground =
-        preBindLastBatch?.status === 'committed' &&
-        preBindLastBatch.version > preBindConsumedVersion;
       currentDaemonGovernanceCollector()?.recordBind({
         bindMode: analysis.mode,
         batchAnalysisRequested: request.analysis !== undefined,
@@ -4816,17 +4765,11 @@ export class DaemonComputeService {
         forced: false,
         reset: false,
         ...(this.#command?.failure && {
-          deferredFailure:
-            this.#command.failure.error instanceof Error
-              ? this.#command.failure.error.message
-              : String(this.#command.failure.error),
+          deferredFailure: this.#command.failure.workspace
+            ? 'workspace-validation'
+            : 'batch-preparation',
         }),
-        ...(hasPriorBackground && {
-          priorBackgroundUnobserved: {
-            lastBatchFiles: preBindLastBatch.files,
-            lastBatchDurationMs: preBindLastBatch.durationMs,
-          },
-        }),
+        snapshotConfigs: this.#projects?.projects.keys(),
         totalProjects: analysis.totalProjects,
         reusedProjects: analysis.reusedProjects,
       });
@@ -4840,7 +4783,6 @@ export class DaemonComputeService {
       };
     }
     const isReset = this.#boundConfigHash !== undefined;
-    this.#lastConsumedBatchVersion = 0;
     await this.#prewarm.reset();
     signal.throwIfAborted();
     for (const snapshotId of this.#liveHandles.keys()) {
@@ -4927,14 +4869,6 @@ export class DaemonComputeService {
       isForced: request.analysis?.force === true,
       isNewBind: true,
     });
-    const latestBatch =
-      activateOutcome?.lastBatch ?? this.#prewarm.status().lastBatch;
-    if (activateOutcome !== undefined && latestBatch?.status === 'committed') {
-      this.#lastConsumedBatchVersion = Math.max(
-        this.#lastConsumedBatchVersion,
-        latestBatch.version,
-      );
-    }
     currentDaemonGovernanceCollector()?.recordBind({
       bindMode: analysis.mode,
       batchAnalysisRequested: request.analysis !== undefined,
@@ -4943,10 +4877,9 @@ export class DaemonComputeService {
       forced: request.analysis?.force === true,
       reset: isReset,
       ...(this.#command?.failure && {
-        deferredFailure:
-          this.#command.failure.error instanceof Error
-            ? this.#command.failure.error.message
-            : String(this.#command.failure.error),
+        deferredFailure: this.#command.failure.workspace
+          ? 'workspace-validation'
+          : 'batch-preparation',
       }),
       totalProjects: analysis.totalProjects,
       reusedProjects: analysis.reusedProjects,
@@ -5722,13 +5655,10 @@ export class DaemonComputeService {
       }
       if (candidate) {
         signal.throwIfAborted();
-        const candidateProjects = new Set(
+        currentDaemonGovernanceCollector()?.recordReusedSnapshotProjects(
           candidate.snapshot.graph.governedSources
             .values()
             .flatMap((units) => units.keys()),
-        ).size;
-        currentDaemonGovernanceCollector()?.recordReusedSnapshotProjects(
-          candidateProjects,
         );
         if (
           candidate.batch &&

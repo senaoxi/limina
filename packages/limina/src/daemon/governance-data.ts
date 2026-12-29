@@ -59,7 +59,7 @@ import type { SourceProjectEntry } from '../source-check/source-types';
 import { collectTsconfigGovernance } from '../source-check/tsconfig-governance-collection';
 import type { ComputedSnapshot } from './compute-service';
 import type { PrepareResponse } from './compute-snapshot';
-import type { FactMetrics } from './fact-manifest';
+import type { FactMetrics, SourceFactDecisions } from './fact-manifest';
 import { snapshotWorkspaceDigest } from './governance-context';
 import type {
   SourceImportPolicyData,
@@ -628,6 +628,7 @@ export async function buildSourceDirectory(options: {
 // Only the selected paths are collected. The original entry set still defines
 // the workspace boundary, including projects with no requested payload.
 export async function collectSourceRows(options: {
+  readonly decisions?: SourceFactDecisions;
   readonly preparation: SourcePreparation;
   readonly targetPaths: ReadonlySet<string>;
   readonly cache: ReadonlyMap<string, CachedSourceProjectFacts>;
@@ -658,7 +659,7 @@ export async function collectSourceRows(options: {
     },
     signal,
     false,
-    { entries, inputs, targetPaths },
+    { entries, inputs, targetPaths, decisions: options.decisions },
   );
   const rows = new Map<string, CachedSourceProjectFacts>();
   const reuse = (path: string, digest: string) => {

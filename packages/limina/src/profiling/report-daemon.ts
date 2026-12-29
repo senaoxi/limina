@@ -49,7 +49,9 @@ function info(message: string, depth = 0): ProfileLine {
 }
 
 function duration(us: number | null): string {
-  return us === null ? 'unavailable' : formatElapsedTime(us / 1000);
+  if (us === null) return 'unavailable';
+  if (us < 1000) return us === 0 ? '0ms' : `${us}µs`;
+  return formatElapsedTime(us / 1000);
 }
 
 function formatMs(ms: number): string {
@@ -268,6 +270,7 @@ function renderLeaseLine(view: DaemonGovernanceReportView): string {
       parts.push(`spawn ${formatMs(run.spawnDurationMs)}`);
     }
     parts.push(
+      `connect ${formatMs(run.connectDurationMs)}`,
       `queue ${formatMs(run.queueDurationMs)}`,
       `bind ${formatMs(run.bindDurationMs)}`,
       `all-command RPC ${formatCalls(run.ipcCalls)}, ${formatBytes(run.ipcBytes)} (work ${formatMs(run.workDurationMs)}, est. IPC/overhead ${formatMs(run.ipcDurationMs)}; incl. prepare/materialize/checker)`,
@@ -280,7 +283,7 @@ function renderSubscriptionsSection(
   view: DaemonGovernanceReportView,
   isVerbose: boolean,
 ): ProfileLine[] {
-  const rows: ProfileLine[] = [info('1. Subscribed data structures', 0)];
+  const rows: ProfileLine[] = [];
   const { capabilities, coreProducts, byDomain } = view.subscriptions;
   rows.push(
     info(
@@ -335,7 +338,7 @@ function renderPriorBackground(
     const detail = hints.length > 0 ? `; ${hints.join(', ')}` : '';
     rows.push(
       info(
-        `Prior background prewarm${suffix}: unobserved (committed before profiling${detail}; use continuous --trace-incremental to capture full background history)`,
+        `Prior background prewarm${suffix}: unobserved (incomplete trace history${detail}; keep --trace-incremental enabled across commands)`,
         1,
       ),
     );
@@ -413,7 +416,7 @@ function renderChangesSection(
   view: DaemonGovernanceReportView,
   isVerbose: boolean,
 ): ProfileLine[] {
-  const rows: ProfileLine[] = [info('2. Processed changed files', 0)];
+  const rows: ProfileLine[] = [info('1. Regions & changed files', 0)];
   const daemonProfile = view.daemonProfile;
   if (daemonProfile === undefined) {
     rows.push(
@@ -422,6 +425,44 @@ function renderChangesSection(
     return rows;
   }
   const { batch } = daemonProfile;
+  const regions = daemonProfile.sourceConfigs.regions;
+  if (regions) {
+    const {
+      currentFiles,
+      previousFiles,
+      currentConfigs,
+      previousConfigs,
+      changes,
+    } = regions;
+    const isBaseline =
+      previousFiles === undefined || previousConfigs === undefined;
+    const status = isBaseline
+      ? 'initial'
+      : currentConfigs !== previousConfigs || changes.total > 0
+        ? 'changed'
+        : 'unchanged';
+    const files =
+      isBaseline || previousFiles === currentFiles
+        ? String(currentFiles)
+        : `${previousFiles} → ${currentFiles}`;
+    const projects =
+      isBaseline || previousConfigs === currentConfigs
+        ? String(currentConfigs)
+        : `${previousConfigs} → ${currentConfigs}`;
+    rows.push(
+      info(
+        `Region membership · ${status} · ${projects} projects · ${files} files`,
+        1,
+      ),
+    );
+    pushBoundedList(
+      rows,
+      changes,
+      2,
+      isVerbose || !isBaseline,
+      (item) => `${item.file} · ${item.action}`,
+    );
+  }
   if (batch.deferredFailure !== undefined) {
     rows.push({
       status: 'warn',
@@ -451,9 +492,8 @@ function renderChangesSection(
     !batch.reset
   ) {
     rows.push(
-      info('Foreground batches: 0 · Prior background prewarm: none', 1),
       info(
-        '0 pending journal changes at bind (reused active daemon snapshot)',
+        'Region membership · unchanged · 0 pending journal changes at bind (reused active daemon snapshot)',
         1,
       ),
     );
@@ -493,7 +533,7 @@ function renderSourceConfigsSection(
   isVerbose: boolean,
 ): ProfileLine[] {
   const rows: ProfileLine[] = [
-    info('3. Source config parsing & semantic work', 0),
+    info('2. Source config parsing & semantic work', 0),
   ];
   const daemonProfile = view.daemonProfile;
   if (daemonProfile === undefined) {
@@ -505,6 +545,27 @@ function renderSourceConfigsSection(
   const { sourceConfigs, batch } = daemonProfile;
   const { liveParses, liveParseTotalUs, projectionHits, batchProjects } =
     sourceConfigs;
+  const shouldShowAll = isVerbose || !batch.foreground.isBaseline;
+  const resolutions = new Map(
+    sourceConfigs.resolutions?.items.map((entry) => [entry.config, entry]),
+  );
+  const evidence = Map.groupBy(
+    sourceConfigs.evidence?.items ?? [],
+    (entry) => entry.config,
+  );
+  const details = (config: string) => {
+    const observations = evidence.get(config) ?? [];
+    for (const item of observations) {
+      rows.push(
+        info(
+          item.kind === 'trigger'
+            ? `Trigger · ${item.reason} · ${item.file}`
+            : `${item.file} · ${item.phase} dependency preparation · ${item.cached ? 'cache hit' : 'cache miss'} · ${duration(item.durationUs)}`,
+          3,
+        ),
+      );
+    }
+  };
   const projectionNote =
     projectionHits > 0
       ? ` (${projectionHits} config ${plural(projectionHits, 'projection', 'projections')} reused)`
@@ -518,7 +579,7 @@ function renderSourceConfigsSection(
         1,
       ),
     );
-    pushBoundedList(rows, liveParses, 2, isVerbose, (entry) => {
+    pushBoundedList(rows, liveParses, 2, shouldShowAll, (entry) => {
       const outcome =
         entry.failed === 0
           ? entry.parses > 1
@@ -529,7 +590,8 @@ function renderSourceConfigsSection(
               ? `failed (${entry.parses}×)`
               : 'failed'
             : `${entry.parses - entry.failed} parsed, ${entry.failed} failed`;
-      return `${entry.config} · ${entry.role} · ${outcome} · ${duration(entry.durationUs)}`;
+      const miss = resolutions.get(entry.config)?.miss;
+      return `${entry.config} · ${entry.role} · ${outcome} · ${duration(entry.durationUs)}${miss ? ` · config cache miss (${miss})` : ''}`;
     });
   }
 
@@ -558,17 +620,63 @@ function renderSourceConfigsSection(
         1,
       ),
     );
-    pushBoundedList(rows, batchProjects.affected, 2, isVerbose, (entry) => {
+    const affected = batchProjects.affected;
+    const visible = shouldShowAll
+      ? affected.items
+      : affected.items.slice(0, DEFAULT_LIST_LIMIT);
+    for (const entry of visible) {
+      const resolution = resolutions.get(entry.config);
+      const cache = resolution?.miss
+        ? 'config cache miss'
+        : resolution?.hit
+          ? 'config cache hit'
+          : entry.action === 'removed'
+            ? 'removed'
+            : entry.parseUs
+              ? 'config parsed'
+              : 'no config parse observed';
       const reasons =
         entry.reasons.length > 0 ? ` (${entry.reasons.join(', ')})` : '';
-      return `${entry.config} · ${entry.action}${reasons} · ${duration(entry.totalUs)} (parse ${duration(entry.parseUs)} · semantic union ${duration(entry.semanticUs)})`;
-    });
+      const work =
+        entry.action === 'removed'
+          ? ''
+          : ` · ${entry.action}${reasons} · ${duration(entry.totalUs)} (parse ${duration(entry.parseUs)} · semantic union ${duration(entry.semanticUs)})`;
+      rows.push(info(`${entry.config} · ${cache}${work}`, 2));
+      details(entry.config);
+    }
+    if (visible.length < affected.total)
+      rows.push(
+        info(
+          `+${affected.total - visible.length} affected configs not shown`,
+          2,
+        ),
+      );
   } else if (
     sourceConfigs.sharedWork.length === 0 &&
     sourceConfigs.proofMembership === undefined
   ) {
     rows.push(info('Batch project work: none in this command', 1));
   }
+
+  for (const item of resolutions.values()) {
+    if (!item.reused) continue;
+    const label = `${item.reused} reused`;
+    const cache = item.miss
+      ? `config cache miss (${item.miss}) · `
+      : item.hit
+        ? 'config cache hit · '
+        : '';
+    rows.push(info(`${item.config} · ${cache}${label}`, 2));
+    details(item.config);
+  }
+  if (sourceConfigs.resolutions?.omitted)
+    rows.push(
+      info(`+${sourceConfigs.resolutions.omitted} config decisions omitted`, 1),
+    );
+  if (sourceConfigs.evidence?.omitted)
+    rows.push(
+      info(`+${sourceConfigs.evidence.omitted} file observations omitted`, 1),
+    );
 
   for (const shared of sourceConfigs.sharedWork) {
     rows.push(
@@ -577,14 +685,17 @@ function renderSourceConfigsSection(
         1,
       ),
     );
-    pushBoundedList(
-      rows,
-      shared.configs,
-      2,
-      isVerbose,
-      (config) =>
-        `${config} · incremental (${shared.kind} · timing shared above)`,
-    );
+    for (const config of shared.configs.items) {
+      rows.push(
+        info(
+          `${config} · incremental (${shared.kind} · timing shared above)`,
+          2,
+        ),
+      );
+      details(config);
+    }
+    if (shared.configs.omitted)
+      rows.push(info(`+${shared.configs.omitted} affected configs omitted`, 2));
   }
 
   if (sourceConfigs.proofMembership !== undefined) {
@@ -664,20 +775,21 @@ function formatDataStructureLine(
 
   if (ds.factCollection !== undefined) {
     const fc = ds.factCollection;
-    if (ds.status === 'reused') {
-      notes.push(`(${fc.reused}/${fc.visited} projects)`);
-    } else {
-      notes.push(
-        `(${fc.collected} collected, ${fc.relocated} relocated, ${fc.reused} reused / ${fc.visited} projects; validate ${duration(fc.validationUs)}, collect ${duration(fc.collectionUs)})`,
-      );
-    }
+    notes.push(
+      `(${fc.collected} collected, ${fc.relocated} relocated, ${fc.reused} reused / ${fc.total} projects; ${fc.adopted} adopted, ${fc.visited} visited, ${fc.affected} affected; validate ${duration(fc.validationUs)}, collect ${duration(fc.collectionUs)})`,
+    );
   }
 
   const segments: string[] = [
     ds.kind,
     notes.length > 0 ? `${ds.status} ${notes.join(' ')}` : ds.status,
   ];
-  if (ds.execution !== 'reused' || ds.durationUs > 0) {
+  if (ds.sharedCheckpointUs !== undefined) {
+    segments.push(
+      `${duration(ds.sharedCheckpointUs)} shared with source-checkpoint`,
+    );
+    if (ds.durationUs > 0) segments.push(`read ${duration(ds.durationUs)}`);
+  } else if (ds.execution !== 'reused' || ds.durationUs > 0) {
     segments.push(duration(ds.durationUs));
   }
   if (ds.knipSelection !== undefined) {
@@ -700,7 +812,10 @@ function renderDataStructuresSection(
   view: DaemonGovernanceReportView,
   isVerbose: boolean,
 ): ProfileLine[] {
-  const rows: ProfileLine[] = [info('4. Governance data structures', 0)];
+  const rows: ProfileLine[] = [
+    info('3. Governance data structures', 0),
+    ...renderSubscriptionsSection(view, isVerbose),
+  ];
   const daemonProfile = view.daemonProfile;
   if (daemonProfile === undefined) {
     rows.push(
@@ -718,19 +833,52 @@ function renderDataStructuresSection(
     if (kinds === undefined) continue;
     for (const kind of kinds) subscribedAll.add(kind);
   }
+  const accounted = new Set<string>();
   for (const ds of daemonProfile.dataStructures) {
+    accounted.add(ds.kind);
+    const slices = ds.subSlices ?? [];
+    for (const sub of slices) accounted.add(sub.kind);
     rows.push(formatDataStructureLine(ds, subscribedAll));
-    if (isVerbose && ds.subSlices !== undefined && ds.subSlices.length > 0) {
+    if (
+      (isVerbose || !daemonProfile.batch.foreground.isBaseline) &&
+      ds.subSlices?.length
+    ) {
       for (const sub of ds.subSlices) {
         const subNote = subscribedAll.has(sub.kind) ? '' : ' (not subscribed)';
+        const changed = sub.diff.added + sub.diff.removed + sub.diff.modified;
+        const status =
+          ds.status === 'initial'
+            ? 'initial'
+            : changed > 0
+              ? 'updated'
+              : 'unchanged';
         rows.push(
           info(
-            `${sub.kind}${subNote} · ${sub.diff.added} added, ${sub.diff.removed} removed, ${sub.diff.modified} modified, ${sub.diff.retained} retained`,
+            `${sub.kind}${subNote} · ${status} · ${duration(ds.durationUs)} shared with ${ds.kind} · ${sub.diff.added} added, ${sub.diff.removed} removed, ${sub.diff.modified} modified, ${sub.diff.retained} retained`,
             2,
           ),
         );
       }
     }
+  }
+  const manifest = daemonProfile.dataStructures.find(
+    (ds) => ds.kind === 'source-projects-manifest',
+  );
+  const canInherit =
+    manifest?.status === 'reused' || manifest?.status === 'unchanged';
+  const source = new Set(view.subscriptions.byDomain.source);
+  source.delete('source-project-facts');
+  source.delete('source-knip-plan');
+  for (const kind of subscribedAll) {
+    if (accounted.has(kind)) continue;
+    rows.push(
+      info(
+        canInherit && source.has(kind)
+          ? `${kind} · ${manifest.status} with source-projects-manifest`
+          : `${kind} · no separate version observed`,
+        2,
+      ),
+    );
   }
   return rows;
 }
@@ -792,15 +940,12 @@ function renderClientGovernanceSection(
   });
   if (ordered.length === 0) {
     return [
-      info('5. Client governance breakdown', 0),
+      info('4. Governance rules', 0),
       info('No client governance rules executed in this command', 1),
     ];
   }
   const rows: ProfileLine[] = [
-    info(
-      '5. Client governance breakdown (each domain reconciles with task.daemon)',
-      0,
-    ),
+    info('4. Governance rules · RPC and local evaluation', 0),
   ];
   for (const domain of ordered) {
     const domainClient = hasDomainClientEval(domain)
@@ -840,7 +985,7 @@ function renderClientGovernanceSection(
         ),
       );
       if (
-        isVerbose &&
+        (isVerbose || !view.daemonProfile?.batch.foreground.isBaseline) &&
         rule.evaluatedTargets !== undefined &&
         rule.evaluatedTargets.total > 0
       ) {
@@ -937,11 +1082,17 @@ export function daemonProfileLines(
 
   rows.push(...incrementalTraceLines(profile));
 
-  for (const failure of describeFailedStages(
+  const hasDaemonFailure =
+    view.daemonProfile?.batch.deferredFailure !== undefined ||
+    view.daemonProfile?.dataStructures.some(
+      (entry) => entry.status === 'failed',
+    );
+  const stages = describeFailedStages(
     profile,
     failures,
-    failureDetail,
-  )) {
+    hasDaemonFailure ? undefined : failureDetail,
+  );
+  for (const failure of stages) {
     rows.push(
       {
         status: 'fail',
@@ -971,7 +1122,6 @@ export function daemonProfileLines(
       `Observed inline profile overhead ${duration(invocation.profileOverhead.inlineObservedUnionUs)} (timed profile.* spans only)`,
       1,
     ),
-    ...renderSubscriptionsSection(view, isVerbose),
     ...renderChangesSection(view, isVerbose),
     ...renderSourceConfigsSection(view, isVerbose),
     ...renderDataStructuresSection(view, isVerbose),

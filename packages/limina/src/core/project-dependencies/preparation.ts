@@ -1,5 +1,6 @@
 import { normalizeAbsolutePath } from '#utils/path';
 import { residentAnalysis } from '#utils/resident-analysis';
+import { currentDaemonGovernanceCollector } from '../../application/analysis/daemon-governance-profile';
 import type { DeclarationClosure } from '../typescript-semantic/declaration-closure';
 import {
   cloneProjectDependencyPreparation,
@@ -246,17 +247,30 @@ function prepareProjectFile(
     stage: 'generated-dependency-preparation',
   });
   const base = { base: options, cacheKey, failureStart, observationStart };
+  const collector = currentDaemonGovernanceCollector();
+  const startUs = collector?.now();
   const cached = getCachedPreparation(base);
   const work = options.request.runtimeWork;
   if (work) {
     if (cached === undefined) work.preparationMisses++;
     else work.preparationHits++;
   }
-  if (cached !== undefined) return cached;
-  return prepareUncachedProjectFile({
-    base: options,
-    finish: createPreparationFinisher(base),
-  });
+  const result =
+    cached ??
+    prepareUncachedProjectFile({
+      base: options,
+      finish: createPreparationFinisher(base),
+    });
+  if (collector && startUs !== undefined) {
+    collector.recordFilePreparation(
+      options.request.context.configPath,
+      options.fileName,
+      options.request.purpose === 'runtime-source',
+      cached !== undefined,
+      startUs,
+    );
+  }
+  return result;
 }
 
 export function prewarmSvelteProjectFiles(

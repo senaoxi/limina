@@ -260,6 +260,10 @@ export class IncrementalTrace {
     return createHash('sha256').update(value).digest('hex').slice(0, 16);
   }
 
+  get truncated(): boolean {
+    return this.#omitted > 0;
+  }
+
   truncate(count = 1): void {
     this.#omitted += count;
   }
