@@ -2086,7 +2086,9 @@ export class DaemonComputeService {
     const batchStartUs = batchCollector?.now();
     const hasPreviousProjects = this.#projects !== undefined;
     const batch = new ProjectBatch(this.#projects, attempt.changes);
-    const watches = this.#session.beginBatch(attempt.changes.overflow);
+    // A failed computation must not retire the committed inotify stream.
+    // Install candidate coverage only before the independent input replay.
+    const watches = this.#session.beginBatch(attempt.changes.overflow, true);
     const directoryReplay: DirectoryReplay = {
       previous: attempt.changes.overflow ? undefined : this.#directoryListings,
       coveredDirectory: this.#session.listingReuse(attempt.changes),
@@ -2121,6 +2123,8 @@ export class DaemonComputeService {
           });
           held = snapshot.preflight;
           this.#retainPreflight(held);
+          signal.throwIfAborted();
+          await watches.prepare();
           signal.throwIfAborted();
           const previous =
             currentIncrementalTrace() &&

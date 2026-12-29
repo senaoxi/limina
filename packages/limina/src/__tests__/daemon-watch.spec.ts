@@ -8,6 +8,7 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -26,6 +27,7 @@ import { DirectoryWatches } from '../daemon/directory-watches';
 import { WorkspaceSession } from '../daemon/session';
 import { WatchInputs } from '../daemon/watch-inputs';
 import type { WatcherBackend } from '../daemon/watcher-backend';
+import * as fileDigest from '../utils/file-digest';
 import { coverageRule } from './helpers/daemon-governance';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
@@ -286,6 +288,66 @@ it('reuses the region for a delivered leaf and reopens for unobserved inotify de
   emit(deep, 'create');
   expect(session.changes.since(next).files).toEqual([deep]);
 });
+
+it('preserves live coverage until a computed draft prepares its subscriptions', async () => {
+  const { project, session, prepare, file, source, sourceDirectory } =
+    await fixture();
+  const original = stream(project);
+  mkdirSync(file('incoming', 'deep'), { recursive: true });
+  const destination = file('project', 'src', 'incoming');
+  renameSync(file('incoming'), destination);
+  const install = await prepare();
+  registering.mockClear();
+  const rejected = session.beginBatch(false, true);
+  await install();
+  expect(registering).not.toHaveBeenCalled();
+  expect(stream(project)).toBe(original);
+  rejected.discard();
+  expect(session.changes.version).toBe(0);
+  expect(session.membershipDirectories()).not.toContain(destination);
+  writeFileSync(source, 'export const value = 2;');
+  emit(path.join(sourceDirectory, 'index.ts'), 'update', original);
+  expect(session.changes.since(0).files).toEqual([source]);
+
+  const accepted = session.beginBatch(false, true);
+  await (
+    await prepare()
+  )();
+  expect(() => accepted.commit()).toThrow('Analysis input changed');
+  await accepted.prepare();
+  expect(stream(project) === original).toBe(process.platform !== 'linux');
+  accepted.commit();
+  const version = session.changes.version;
+  const added = file('project', 'src', 'incoming', 'deep', 'added.ts');
+  emit(added, 'create');
+  expect(session.changes.since(version).files).toEqual([added]);
+});
+
+it.each(['before', 'after'])(
+  'rejects an unreported directory edit %s deferred registration',
+  async (timing) => {
+    const { session, prepare, refresh, file } = await fixture();
+    const folder = file('project', 'src', 'future');
+    const added = file('project', 'src', 'future', 'added.ts');
+    mkdirSync(folder);
+    const install = await prepare();
+    const draft = session.beginBatch(false, true);
+    await install();
+    if (timing === 'before') writeFileSync(added, 'export {};');
+    await draft.prepare();
+    if (timing === 'after') writeFileSync(added, 'export {};');
+    const admit = vi.fn();
+    expect(() => draft.commit(admit)).toThrow('Analysis input changed');
+    expect(admit).not.toHaveBeenCalled();
+    draft.discard();
+    expect(session.membershipDirectories()).not.toContain(folder);
+    await refresh();
+    expect(session.membershipDirectories()).toContain(folder);
+    const version = session.changes.version;
+    emit(added);
+    expect(session.changes.since(version).files).toEqual([added]);
+  },
+);
 
 it('releases moved descendants and rejects late events after a same-name replacement', async () => {
   const { file, session, sourceDirectory, refresh } = await fixture();
@@ -874,6 +936,63 @@ it('filters identical saves without hiding replacements, declaration edits or a 
     contentOnly: false,
   });
 });
+
+it.each(['content', 'binding', 'later binding'])(
+  'qualifies source observations across a %s change around hashing',
+  async (change) => {
+    const { file, session, source, prepare } = await fixture();
+    const version = session.changes.version;
+    const digest = fileDigest.digestFile;
+    const final = 'export const value = 2;';
+    writeFileSync(source, 'export const value = 1;');
+    const read = vi
+      .spyOn(fileDigest, 'digestFile')
+      .mockImplementation((input) => {
+        const result = digest(input);
+        if (input === source) {
+          read.mockRestore();
+          if (change === 'binding') {
+            const replacement = file('replacement.ts');
+            writeFileSync(replacement, final);
+            renameSync(replacement, source);
+          } else writeFileSync(source, final);
+        }
+        return result;
+      });
+    try {
+      emit(source);
+    } finally {
+      read.mockRestore();
+    }
+    expect(readFileSync(source, 'utf8')).toBe(final);
+    expect(session.batchChanges(version).contentOnly).toBe(
+      change !== 'binding',
+    );
+    expect(session.hasCurrentSourceChanges([source])).toBe(false);
+
+    if (change === 'binding') emit(source);
+    else if (change === 'later binding') {
+      const replacement = file('replacement.ts');
+      writeFileSync(replacement, final);
+      renameSync(replacement, source);
+    }
+    const install = await prepare();
+    const batch = session.beginBatch(false, true);
+    await install();
+    session.observeSources([source]);
+    await batch.prepare();
+    batch.commit();
+    expect(session.matchesOrdinarySource(source)).toBe(
+      change !== 'later binding',
+    );
+    const committed = session.changes.version;
+    writeFileSync(source, 'export const value = 3;');
+    emit(source);
+    expect(session.batchChanges(committed).contentOnly).toBe(
+      change !== 'later binding',
+    );
+  },
+);
 
 it('switches extends roles only on commit and promotes a newly created parent of a missing target', async () => {
   const { file, root, session, prepare } = await fixture();

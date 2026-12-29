@@ -211,6 +211,8 @@ Daemon 把完整图写入单个产物目录后，[准备快照](../../../package
 
 [Core](../../../packages/limina/src/core/workspace/validated/watch-scope.ts)将已验证的目录清单与包边界、输出索引相交，保留空目录和排除包下单独激活的后代。排除 `.` 后，精确输入仍可通过 `rootDir` 定位。[输入角色](../../../packages/limina/src/daemon/watch-inputs.ts)区分本地描述文件、根级 `knip.json`、本地 `extends` 依赖、实际命中和未命中的解析候选，包括按需解析的资源文件。目标缺失时，在最近的允许祖先目录上只匹配首个缺失名称。精确查找不授予源码成员资格。对逻辑路径和物理路径都排除输出目录、`.git`、`.limina`、`.tsbuild` 和 `node_modules`。通过链接引用的工作区基配置可登记本地真实文件。过滤无关名称及普通源码身份和内容均未改变的保存。
 
+普通源码写入可能打断内容哈希读取，但文件的物理绑定仍未改变。单独保留绑定证据，不用不稳定的摘要取得源码复用资格。完整语义路径重新采集稳定的源码身份，并在准入前独立回放读取。被替换、删除或无法证明的绑定仍是结构变更。[监听测试](../../../packages/limina/src/__tests__/daemon-watch.spec.ts)覆盖哈希期间保持绑定的写入及替换。
+
 [监听计划](../../../packages/limina/src/core/workspace/validated/watch-plan.ts)从治理树的虚拟根深度优先遍历。每条分支遇到首个激活包时，记录其物理目录，停止向下遍历，继续处理兄弟分支。先完成区域验证，再为这些目录并行注册 [Parcel 订阅](../../../packages/limina/src/daemon/region-watches.ts)。仓库外的软链目标可以独立成根。若 A 激活、A/B 被排除、A/B/C 又激活，三者共用 A 的递归订阅。B 中的普通源码事件在进入变更日志前丢弃，C 的源码和显式跟踪的边界文件仍可使分析失效。源码检查点只使用验证过的成员目录。
 
 [原生后端](../../../packages/limina/src/daemon/watcher-backend.ts)在各层排除 `node_modules`、`.git`、`.limina`、`.tsbuild`，并排除声明输出目录的逻辑路径和物理路径。按字面转义 `dist[beta]` 等目录名。订阅树内的精确输入复用所在树，树外输入按父目录合并，只允许指定的直接子项名称通过。根级 `knip.json` 也遵循这个规则。区域根和排除项的有序指纹 `planKey` 不变且覆盖健康时，直接复用整组区域订阅，独立更新输入角色和树外订阅。状态中的 `regionSubscriptions` 和 `anchorSubscriptions` 统计应用层订阅。被排除的包仍可能占用内核监听资源并产生原生事件。
@@ -230,6 +232,8 @@ Daemon 把完整图写入单个产物目录后，[准备快照](../../../package
 [变更日志](../../../packages/limina/src/daemon/change-journal.ts)为每条路径保留最近一次观测，最多保留 4,096 条路径。每个候选从自己的版本开始读取变更。未知事件或历史淘汰可能造成缺口，此时不能靠这段历史缩小工作范围。请求完成时保留其间发生的新变更。
 
 [批次调度](../../../packages/limina/src/daemon/prewarm.ts)在首次合格且订阅语义分析的 `bind-workspace` 后立即启动。后续变更按静默 100 毫秒或首个有效变更后 500 毫秒收批，以先到者为准。`LIMINA_DAEMON_PREWARM_DEBOUNCE_MS` 接受非负有限数值，只覆盖静默时间。`LIMINA_DAEMON_PREWARM=false` 关闭后台计时，首次绑定和前台分析请求仍会立即处理待办变更。接纳命令时暂停空闲后台调度，前台读取或准备在修改 `WorkspaceSession` 之前会先中止并等待仍在运行中的后台批次，避免前后台区域订阅并发冲突。兼容的前台请求加入正在进行的解析，取消等待只解除当前请求。强制分析、关闭缓存和配置身份不完整时沿用原有复用限制。Checker 执行、Knip、问题记录和磁盘发布留在前台。Svelte 生产者计划仍须交接给消费者。预热命中显示已提交批次的耗时，当前命令的绑定耗时另计。纯内容批次复查目录身份和时间戳后可复用目录清单摘要。结构变更重新采集摘要。
+
+语义批次先暂存区域计划、精确输入角色和目录身份，保留已提交的订阅。候选计算成功后才准备替换订阅，再独立复核图和输入，最后同步准入整个批次。因此，无效新成员不会在计算失败时提前退役 inotify 流，已有监听覆盖得以保留。订阅尚未准备的候选不能提交。准入时仍复核目录戳和链接绑定；若准备订阅后丢弃候选造成真实监听缺口，仍按缺口失效。[监听回归测试](../../../packages/limina/src/__tests__/daemon-watch.spec.ts)覆盖回滚、成功替换，以及延迟注册前后未上报的目录修改。[arrival CLI 历史](../../../packages/limina/integration/tests/incremental.spec.ts)保留严格的失败和未变项目复用断言。
 
 [配置依赖](../../../packages/limina/src/core/tsconfig/user-graph.ts)记录编译器在整条 `extends` 链中查找失败的文件。尚不存在的精确路径，优先级可能高于已有的 `.json` 文件。[嵌套和多父配置测试](../../../packages/limina/src/__tests__/tsconfig-extends-probes.spec.ts)覆盖候选出现和退出。探测结果可使所属配置失效，不会赋予候选文件源码成员身份。
 

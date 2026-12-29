@@ -15,6 +15,9 @@ import { DirectoryWatches, type WatchEvent } from './directory-watches';
 import { type SourceIdentity, WatchInputs } from './watch-inputs';
 
 type Invalidate = (file: string | undefined) => void;
+type SourceObservation =
+  | SourceIdentity
+  | { readonly binding: string; hash?: never };
 
 function isRootAvailable(logical: string): boolean {
   try {
@@ -25,7 +28,7 @@ function isRootAvailable(logical: string): boolean {
   }
 }
 
-function ordinaryIdentity(file: string): SourceIdentity | undefined {
+function ordinaryObservation(file: string): SourceObservation | undefined {
   if (
     !/\.(?:tsx?|mts|cts|vue|astro|svelte)$/u.test(file) ||
     /\.d\.(?:ts|mts|cts)$/u.test(file)
@@ -37,28 +40,44 @@ function ordinaryIdentity(file: string): SourceIdentity | undefined {
       return undefined;
     const { hash } = digestFile(file);
     const after = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+    const binding = [
+      before.dev,
+      before.ino,
+      before.birthtimeNs,
+      before.mode,
+      before.uid,
+      before.gid,
+    ].join('/');
     if (
-      !after ||
+      !after?.isFile() ||
+      after.nlink !== 1n ||
       after.dev !== before.dev ||
       after.ino !== before.ino ||
-      after.mtimeNs !== before.mtimeNs ||
-      after.ctimeNs !== before.ctimeNs
+      after.birthtimeNs !== before.birthtimeNs ||
+      after.mode !== before.mode ||
+      after.uid !== before.uid ||
+      after.gid !== before.gid
     )
       return undefined;
-    return {
-      binding: [
-        before.dev,
-        before.ino,
-        before.birthtimeNs,
-        before.mode,
-        before.uid,
-        before.gid,
-      ].join('/'),
-      hash,
-    };
+    // A concurrent write can race the digest without changing source ownership.
+    // Keep that binding, but never use the unstable bytes as content evidence.
+    return after.mtimeNs === before.mtimeNs && after.ctimeNs === before.ctimeNs
+      ? { binding, hash }
+      : { binding };
   } catch {
     return undefined;
   }
+}
+
+function ordinaryIdentity(
+  file: string,
+  expectedBinding?: string,
+): SourceIdentity | undefined {
+  const observation = ordinaryObservation(file);
+  return observation?.hash === undefined ||
+    (expectedBinding !== undefined && observation.binding !== expectedBinding)
+    ? undefined
+    : observation;
 }
 
 // The journal is authoritative for ordinary reads of a covered generation.
@@ -80,7 +99,7 @@ export class WorkspaceSession {
   #installedVersion?: number;
   #root?: string;
   #clientInputs = new Set<string>();
-  readonly #latest = new Map<string, SourceIdentity | undefined>();
+  readonly #latest = new Map<string, SourceObservation | undefined>();
   readonly #missing = new Map<string, NodeJS.Timeout>();
   #lastStructuralChange = 0;
   #closed = false;
@@ -372,7 +391,11 @@ export class WorkspaceSession {
     await this.flushWatches();
   }
 
-  beginBatch(shouldRefresh = false): {
+  beginBatch(
+    shouldRefresh = false,
+    shouldDeferSubscriptions = false,
+  ): {
+    prepare(): Promise<void>;
     commit(admit?: () => void): void;
     discard(): void;
   } {
@@ -381,6 +404,7 @@ export class WorkspaceSession {
     const draft = new WatchInputs(
       this.#watches,
       shouldRefresh || this.#unknown,
+      shouldDeferSubscriptions,
     );
     this.#draft = draft;
     this.#draftVersion = this.changes.version;
@@ -399,6 +423,14 @@ export class WorkspaceSession {
       throw error;
     }
     return {
+      prepare: async () => {
+        try {
+          await draft.prepare(() => this.#draft === draft && !this.#closed);
+        } catch (error) {
+          if (this.#draft !== draft) throw error;
+          this.#failRegistration(error);
+        }
+      },
       commit: (admit) => {
         if (!admit && this.#draft !== draft) return;
         if (
@@ -505,8 +537,12 @@ export class WorkspaceSession {
         !this.#writing.observed.has(file)
       ) {
         const prior = this.#latest.has(file) ? this.#latest.get(file) : known;
-        const next = kind === 'deleted' ? undefined : ordinaryIdentity(file);
-        if (next && next.binding === prior?.binding && next.hash === prior.hash)
+        const next = kind === 'deleted' ? undefined : ordinaryObservation(file);
+        if (
+          next?.hash !== undefined &&
+          next.binding === prior?.binding &&
+          next.hash === prior.hash
+        )
           return;
         isContentOnly =
           next !== undefined &&
@@ -538,7 +574,7 @@ export class WorkspaceSession {
   hasCurrentSourceChanges(files: readonly string[]): boolean {
     return files.every((file) => {
       const expected = this.#latest.get(file);
-      if (!expected) return false;
+      if (expected?.hash === undefined) return false;
       const current = ordinaryIdentity(file);
       return (
         current?.binding === expected.binding && current.hash === expected.hash
@@ -552,7 +588,8 @@ export class WorkspaceSession {
     this.#installedVersion = this.changes.version;
     for (const file of files) {
       const latest = this.#latest.get(file);
-      if (latest) this.#current.identities.set(file, latest);
+      if (latest?.hash !== undefined)
+        this.#current.identities.set(file, latest);
       this.#latest.delete(file);
     }
   }
@@ -663,12 +700,16 @@ export class WorkspaceSession {
     for (const file of files) {
       if (plan.observed.has(file) || plan.ignores(file)) continue;
       plan.sources.add(file);
+      const latest = this.#latest.get(file);
       const identity =
         plan.shouldRefresh ||
         (this.#detached.size > 0 && this.#detached.has(path.dirname(file)))
           ? ordinaryIdentity(file)
           : this.#latest.has(file)
-            ? this.#latest.get(file)
+            ? latest &&
+              (latest.hash === undefined
+                ? ordinaryIdentity(file, latest.binding)
+                : latest)
             : (previous.get(file) ?? ordinaryIdentity(file));
       if (identity) identities.set(file, identity);
     }

@@ -35,6 +35,8 @@ export class WatchInputs {
   #lookupKey?: (file: string) => string;
   readonly #anchorNames = new Map<string, Set<string>>();
   readonly #pending = new Set<string>();
+  #deferSubscriptions: boolean;
+  #pendingRegions?: () => Promise<void>;
   readonly generation: symbol = Symbol();
   readonly trees: WatchBindings = { regions: new Map(), anchors: new Map() };
   readonly required: Set<string> = new Set<string>();
@@ -49,9 +51,14 @@ export class WatchInputs {
   scope?: WorkspaceWatchScope;
   readonly shouldRefresh: boolean;
 
-  constructor(watches: DirectoryWatches, shouldRefresh = false) {
+  constructor(
+    watches: DirectoryWatches,
+    shouldRefresh = false,
+    shouldDeferSubscriptions = false,
+  ) {
     this.#watches = watches;
     this.shouldRefresh = shouldRefresh;
+    this.#deferSubscriptions = shouldDeferSubscriptions;
   }
 
   #subscribe(directory: string, stamp?: string): void {
@@ -176,32 +183,38 @@ export class WatchInputs {
       }
       this.#subscribe(directory, stamp);
     }
-    if (
-      scope.plan.planKey === previous.scope?.plan.planKey &&
-      !this.shouldRefresh &&
-      reopen.size === 0 &&
-      previous.trees.regions.size === scope.plan.roots.length &&
-      this.#watches.canReuse(previous.trees.regions)
-    ) {
-      this.trees.regions = previous.trees.regions;
-    } else {
-      await Promise.all(
-        scope.plan.roots.map(async ({ rootDir: root, ignores }) => {
-          const tree = await this.#watches.open(
-            {
-              root,
-              kind: 'region',
-              names: new Set(ignores),
-              shouldReopen: reopen.has(root),
-            },
-            isActive,
-          );
-          this.trees.regions.set(root, tree);
-        }),
-      );
-    }
-    if (!isActive())
-      throw new AnalysisInputDriftError(scope.roots.keys().next().value ?? '');
+    const installRegions = async () => {
+      if (
+        scope.plan.planKey === previous.scope?.plan.planKey &&
+        !this.shouldRefresh &&
+        reopen.size === 0 &&
+        previous.trees.regions.size === scope.plan.roots.length &&
+        this.#watches.canReuse(previous.trees.regions)
+      ) {
+        this.trees.regions = previous.trees.regions;
+      } else {
+        await Promise.all(
+          scope.plan.roots.map(async ({ rootDir: root, ignores }) => {
+            const tree = await this.#watches.open(
+              {
+                root,
+                kind: 'region',
+                names: new Set(ignores),
+                shouldReopen: reopen.has(root),
+              },
+              isActive,
+            );
+            this.trees.regions.set(root, tree);
+          }),
+        );
+      }
+      if (!isActive())
+        throw new AnalysisInputDriftError(
+          scope.roots.keys().next().value ?? '',
+        );
+    };
+    if (this.#deferSubscriptions) this.#pendingRegions = installRegions;
+    else await installRegions();
     for (const [physical, logical] of scope.roots) {
       // A re-entering package can lose an unowned ancestor. Keep those
       // identities for moves only, without admitting their files or adding
@@ -250,7 +263,19 @@ export class WatchInputs {
     return this.#pending.size > 0;
   }
 
+  async prepare(isActive: () => boolean): Promise<void> {
+    if (!isActive())
+      throw new AnalysisInputDriftError(
+        this.required.values().next().value ?? '',
+      );
+    await this.#pendingRegions?.();
+    this.#pendingRegions = undefined;
+    this.#deferSubscriptions = false;
+    await this.flush(isActive);
+  }
+
   async flush(isActive: () => boolean): Promise<void> {
+    if (this.#deferSubscriptions) return;
     for (const directory of this.#pending) {
       // Even a cut's descriptor is covered by the top-level stream.
       if (!this.scope?.plan.rootFor(directory)) {
@@ -269,6 +294,10 @@ export class WatchInputs {
   }
 
   verify(): void {
+    if (this.#deferSubscriptions || this.#pendingRegions)
+      throw new AnalysisInputDriftError(
+        this.required.values().next().value ?? '',
+      );
     const pending = this.#pending.values().next().value;
     if (pending) throw new AnalysisInputDriftError(pending);
     for (const [logical, physical] of this.linkedRoots)
