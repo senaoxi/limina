@@ -190,6 +190,14 @@ export class WorkspaceRegionPathIndex {
     return classification;
   }
 
+  // Owned roots have already passed source package admission in this index.
+  // A graph restored from a mirror can be the first reader in this generation.
+  sourceAlias(file: string): WorkspacePathClassification | undefined {
+    const location =
+      this.#classificationCache.get(file) ?? this.classifyPath(file);
+    return location.canonicalPath === file ? undefined : location;
+  }
+
   packageScopeForFile(file: string): string | undefined {
     const location = this.classifyPath(file);
     return location.package === null

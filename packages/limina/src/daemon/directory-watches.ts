@@ -17,6 +17,7 @@ import {
 export type WatchEvent = 'create' | 'update' | 'delete';
 
 interface WatchEvents {
+  tracksSource?(file: string): boolean;
   change(directory: string, name: string, event: WatchEvent): void;
   lost(directory: string): void;
   unknown(): void;
@@ -59,7 +60,14 @@ export class DirectoryWatches {
           return;
         }
         const directory = normalizedParentDirectory(file);
-        if (!this.has(directory) && !this.has(file)) return;
+        // A failed batch never admits a new directory. Its exact recovery
+        // name can still arrive on the enclosing Region's existing stream.
+        if (
+          !this.has(directory) &&
+          !this.has(file) &&
+          !events.tracksSource?.(file)
+        )
+          return;
         events.change(directory, path.basename(file), type);
       },
       (root) => {

@@ -1,4 +1,10 @@
-import { normalizeAbsolutePath, normalizedParentDirectory } from '#utils/path';
+import {
+  isPathInsideDirectory,
+  normalizeAbsolutePath,
+  normalizedBaseName,
+  normalizedParentDirectory,
+} from '#utils/path';
+import { readdirSync } from 'node:fs';
 import path from 'pathe';
 import { tsconfigNamePattern } from '../../tsconfig/config-paths';
 import type { WorkspaceRegionPathIndex } from './path-index';
@@ -11,6 +17,14 @@ export interface RegionDirectory {
   readonly stamp: string | undefined;
 }
 
+export interface WorkspaceSourceLink {
+  readonly file: string;
+  readonly spelling: string;
+  readonly target: string;
+  readonly manifest: string;
+  readonly root: string;
+}
+
 // The island walk already visited empty directories and stopped at package
 // cuts. Project only those listings onto the final output and ownership trie.
 // Never infer a parent subscription from two unrelated activations.
@@ -18,6 +32,7 @@ export class WorkspaceWatchScope {
   readonly #excluded = new Set<string>();
   readonly #aliases = new Map<string, string>();
   readonly #index: WorkspaceRegionPathIndex;
+  readonly #arrivals = new Map<string, Set<string>>();
 
   readonly directories: Map<string, RegionDirectory> = new Map<
     string,
@@ -30,6 +45,7 @@ export class WorkspaceWatchScope {
   constructor(
     context: ValidatedWorkspaceContext,
     index: WorkspaceRegionPathIndex,
+    previous?: WorkspaceWatchScope,
   ) {
     this.#index = index;
     const active = new Set(
@@ -53,6 +69,7 @@ export class WorkspaceWatchScope {
       if (!island)
         throw new Error('Missing validated workspace directory inventory.');
       this.roots.set(canonicalDirectory, root);
+      const prior = this.#arrivals.size;
       for (const logical of island.sourceDirectories) {
         const directory =
           root === canonicalDirectory
@@ -67,6 +84,17 @@ export class WorkspaceWatchScope {
           logical,
           stamp: island.descriptorStamps.get(logical),
         });
+        if (
+          previous &&
+          previous.directories.get(directory)?.logical !== logical
+        )
+          this.#arrivals.set(logical, new Set());
+      }
+      if (prior !== this.#arrivals.size) {
+        for (const file of island.sourceCandidates)
+          this.#arrivals
+            .get(normalizedParentDirectory(file))
+            ?.add(normalizedBaseName(file));
       }
     }
     this.plan = index.buildWatchPlan(
@@ -132,6 +160,54 @@ export class WorkspaceWatchScope {
 
   directory(path: string): string | undefined {
     return this.directories.has(path) ? path : this.#aliases.get(path);
+  }
+
+  // A Linux directory can acquire a new file in the same timestamp tick as
+  // discovery. Replay only the regular source names of arriving directories.
+  changedArrival(): string | undefined {
+    for (const [logical, expected] of this.#arrivals) {
+      const directory = this.directory(logical)!;
+      const entries = readdirSync(directory, { withFileTypes: true });
+      let count = 0;
+      for (const entry of entries) {
+        if (!entry.isFile() || !isSourceCandidate(entry.name)) continue;
+        if (!expected.has(entry.name)) return logical;
+        count++;
+      }
+      if (count !== expected.size) return logical;
+    }
+    this.#arrivals.clear();
+    return undefined;
+  }
+
+  sourceScope(physical: string): string | undefined {
+    return this.classifyEvent(physical, physical) === 'member'
+      ? this.#index.packageScopes.forFile(physical)
+      : undefined;
+  }
+
+  // Remove the package-root translation already handled by the Region stream.
+  // Only a remaining difference needs a per-source reverse mapping.
+  sourceLink(
+    file: string,
+    index: WorkspaceRegionPathIndex = this.#index,
+  ): WorkspaceSourceLink | undefined {
+    const location = index.sourceAlias(file);
+    if (!location?.package || location.output) return undefined;
+    const owner = location.package.directory;
+    const physical = this.#aliases.get(owner);
+    const spelling =
+      physical && isPathInsideDirectory(file, owner)
+        ? path.join(physical, path.relative(owner, file))
+        : file;
+    const target = location.canonicalPath;
+    if (spelling === target) return undefined;
+    const manifest = this.sourceScope(spelling);
+    if (!manifest || manifest !== this.sourceScope(target)) return undefined;
+    const root = this.directory(path.dirname(manifest));
+    return !root || !isPathInsideDirectory(spelling, root)
+      ? undefined
+      : { file, spelling, target, manifest, root };
   }
 
   acceptsChild(parent: string, name: string): boolean {

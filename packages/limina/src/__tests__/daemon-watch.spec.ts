@@ -491,6 +491,282 @@ it('observes new JavaScript project members for ancestor checks', async () => {
   );
 });
 
+it('routes a physical edit to every owned spelling without changing config roles or adding streams', async () => {
+  const { file, session, source, sourceDirectory } = await fixture();
+  const direct = file('project', 'src', 'alias.ts');
+  const view = file('project', 'view');
+  const nested = file('project', 'view', 'index.ts');
+  const via = file('project', 'relay');
+  symlinkSync(source, via, 'file');
+  symlinkSync(via, direct, 'file');
+  symlinkSync(sourceDirectory, view, 'junction');
+  registering.mockClear();
+  session.observeSources([source, direct, nested]);
+  await session.flushWatches();
+  expect(registering).not.toHaveBeenCalled();
+  expect(session.matchesOrdinarySource(nested)).toBe(false);
+  expect(session.matchesOrdinarySource(source)).toBe(true);
+  const start = session.changes.version;
+  writeFileSync(source, 'export const edit = true');
+  emit(source);
+  const changes = session.batchChanges(start);
+  expect(new Set(changes.files)).toEqual(new Set([source, direct, nested]));
+  expect(changes.contentOnly).toBe(false);
+  const edited = session.changes.version;
+  emit(source);
+  expect(session.changes.version).toBe(edited);
+
+  // The final inode and text are unchanged, only an intermediate link moved.
+  const version = session.changes.version;
+  rmSync(via);
+  symlinkSync(nested, via, 'file');
+  emit(via, 'create');
+  expect(session.batchChanges(version)).toMatchObject({
+    files: [direct],
+    contentOnly: false,
+  });
+});
+
+it.skipIf(process.platform === 'win32')(
+  'resolves an absolute link through its directory link before applying the next parent step',
+  async () => {
+    const { session, file, project, source } = await fixture();
+    const relay = file('project', 'relay');
+    const leaf = file('project', 'src', 'inner');
+    const alias = file('project', 'alias.ts');
+    mkdirSync(leaf);
+    symlinkSync(leaf, relay, 'dir');
+    // Preserve the literal ".." in the POSIX link payload. Joining the
+    // segments would remove the relay and select the decoy in the parent.
+    symlinkSync(`${relay}/../index.ts`, alias, 'file');
+    const decoy = file('project', 'index.ts');
+    writeFileSync(decoy, 'export const decoy = true');
+    session.observeSources([alias]);
+    const before = session.changes.version;
+    emit(decoy, 'update', stream(project));
+    expect(session.batchChanges(before).files).toEqual([decoy]);
+    const changed = session.changes.version;
+    writeFileSync(source, 'export const current = true');
+    emit(source);
+    expect(new Set(session.batchChanges(changed).files)).toEqual(
+      new Set([source, alias]),
+    );
+  },
+);
+
+it('keeps an exact recovery name across failed drafts, then retires the previous binding', async () => {
+  const { file, session, sourceDirectory, prepare, project } = await fixture();
+  const original = file('project', 'src', 'payload');
+  const view = file('project', 'view');
+  const logical = file('project', 'view', 'payload');
+  const next = file('project', 'next');
+  const replacement = file('project', 'next', 'payload');
+  writeFileSync(original, 'export {}');
+  symlinkSync(sourceDirectory, view, 'junction');
+  session.observeSources([logical]);
+  const start = session.changes.version;
+  rmSync(view);
+  symlinkSync(next, view, 'junction');
+  emit(view, 'create');
+  expect(session.batchChanges(start)).toMatchObject({
+    files: [logical],
+    contentOnly: false,
+  });
+  const missing = session.changes.version;
+  emit(view, 'create');
+  expect(session.changes.version).toBe(missing);
+  mkdirSync(next);
+  emit(next, 'create');
+  expect(session.batchChanges(missing).files).toContain(logical);
+  const install = await prepare();
+  const draft = session.beginBatch();
+  await install();
+  draft.discard();
+  const empty = session.changes.version;
+  expect(session.watchedDirectories()).not.toContain(next);
+  emit(file('project', 'next', 'unrelated.ts'), 'create', stream(project));
+  expect(session.changes.version).toBe(empty);
+  writeFileSync(replacement, 'export const restored = true');
+  emit(replacement, 'create', stream(project));
+  expect(session.batchChanges(empty)).toMatchObject({
+    files: [logical],
+    contentOnly: false,
+  });
+
+  const rebind = await prepare();
+  const accepted = session.beginBatch();
+  await rebind();
+  session.observeSources([logical]);
+  accepted.commit();
+  const version = session.changes.version;
+  writeFileSync(original, 'export const stale = true');
+  emit(original);
+  expect(session.changes.version).toBe(version);
+  writeFileSync(replacement, 'export const fresh = true');
+  emit(replacement);
+  expect(session.batchChanges(version).files).toEqual([logical]);
+});
+
+it('routes an admitted endpoint without subscribing to an ignored link in between', async () => {
+  const { file, session, source, project } = await fixture();
+  const via = file('project', 'node_modules', 'relay');
+  const alias = file('project', 'src', 'alias.ts');
+  mkdirSync(file('project', 'node_modules'));
+  symlinkSync(source, via, 'file');
+  symlinkSync(via, alias, 'file');
+  registering.mockClear();
+  session.observeSources([source, alias]);
+  await session.flushWatches();
+  expect(registering).not.toHaveBeenCalled();
+  const start = session.changes.version;
+  emit(via, 'update', stream(project));
+  expect(session.changes.version).toBe(start);
+  writeFileSync(source, 'export const changed = true');
+  emit(source);
+  expect(new Set(session.batchChanges(start).files)).toEqual(
+    new Set([source, alias]),
+  );
+});
+
+it('rechecks the exact source binding on a differently cased recovery event', async () => {
+  const { file, session } = await fixture();
+  const alias = file('project', 'src', 'alias.ts');
+  const target = file('project', 'payload.data');
+  const other = file('project', 'PAYLOAD.DATA');
+  writeFileSync(target, 'export {}');
+  symlinkSync(target, alias, 'file');
+  session.observeSources([alias]);
+  rmSync(target);
+  emit(target, 'delete');
+  const missing = session.changes.version;
+  writeFileSync(other, 'export const restored = true');
+  emit(other, 'create');
+  // Query the volume itself. Case-sensitive APFS and Linux can legitimately
+  // contain two distinct files, only one of which repairs the source link.
+  if (!lstatSync(target, { throwIfNoEntry: false })) {
+    expect(session.changes.version).toBe(missing);
+    writeFileSync(target, 'export const current = true');
+    emit(target, 'create');
+  }
+  expect(session.batchChanges(missing)).toMatchObject({
+    files: [alias],
+    contentOnly: false,
+  });
+});
+
+it.each(['package.json', 'pnpm-workspace.yaml'])(
+  'stops source recovery at a newly arrived %s boundary',
+  async (marker) => {
+    const { file, session, source, project } = await fixture();
+    const alias = file('project', 'src', 'alias.ts');
+    const directory = file('project', 'arriving');
+    const target = file('project', 'arriving', 'payload.data');
+    symlinkSync(source, alias, 'file');
+    session.observeSources([alias]);
+    rmSync(alias);
+    symlinkSync(target, alias, 'file');
+    emit(alias, 'create');
+    mkdirSync(directory);
+    writeFileSync(file('project', 'arriving', marker), '{}');
+    emit(directory, 'create');
+    const cut = session.changes.version;
+    writeFileSync(target, 'export {}');
+    emit(target, 'create', stream(project));
+    expect(session.changes.version).toBe(cut);
+  },
+);
+
+it('rejects an unreported source link replacement before the candidate commits', async () => {
+  const { file, source, session, prepare } = await fixture();
+  const via = file('project', 'relay');
+  const alias = file('project', 'alias.ts');
+  symlinkSync(source, via, 'file');
+  symlinkSync(source, alias, 'file');
+  const install = await prepare();
+  const batch = session.beginBatch(false, true);
+  await install();
+  session.observeSources([source, alias]);
+  await batch.prepare();
+  rmSync(alias);
+  symlinkSync(via, alias, 'file');
+  const publish = vi.fn();
+  expect(() => batch.commit(publish)).toThrow('Analysis input changed');
+  batch.discard();
+  expect(publish).not.toHaveBeenCalled();
+  const version = session.changes.version;
+  writeFileSync(source, 'export const edited = true');
+  emit(source);
+  expect(session.batchChanges(version).files).toEqual([source]);
+});
+
+it('keeps recovery inside the original active package and drops obsolete names after a second retarget', async () => {
+  const { file, project, session, prepare, sourceDirectory } = await fixture(
+    (at) => {
+      mkdirSync(at('project', 'foreign'));
+      writeFileSync(
+        at('project', 'foreign', 'package.json'),
+        '{"name":"foreign"}',
+      );
+      writeFileSync(
+        at('project', 'tsconfig.json'),
+        JSON.stringify({
+          liminaOptions: { outputs: { outDir: './out' } },
+          files: ['view/index.ts'],
+        }),
+      );
+    },
+  );
+  const view = file('project', 'view');
+  const logical = file('project', 'view', 'index.ts');
+  symlinkSync(sourceDirectory, view, 'junction');
+  session.observeSources([logical]);
+  const send = stream(project);
+  const retarget = (target: string) => {
+    rmSync(view);
+    symlinkSync(target, view, 'junction');
+    emit(view, 'create', send);
+  };
+  registering.mockClear();
+  for (const path of [
+    file('elsewhere'),
+    file('project', 'foreign'),
+    file('project', 'out'),
+    file('project', 'node_modules'),
+  ]) {
+    mkdirSync(path, { recursive: true });
+    const version = session.changes.version;
+    retarget(path);
+    expect(session.batchChanges(version).files).toContain(logical);
+    const invalid = session.changes.version;
+    const child = createFixturePathResolver(path)('index.ts');
+    writeFileSync(child, 'export {}');
+    emit(child, 'create', send);
+    expect(session.changes.version).toBe(invalid);
+  }
+  expect(registering).not.toHaveBeenCalled();
+  const first = file('project', 'first');
+  const second = file('project', 'second');
+  retarget(first);
+  retarget(second);
+  const version = session.changes.version;
+  mkdirSync(first);
+  emit(first, 'create');
+  expect(session.batchChanges(version).files).not.toContain(logical);
+  // A standalone refresh knows the Regions, but has no new ownership graph.
+  await (
+    await prepare()
+  )();
+  const refreshed = session.changes.version;
+  mkdirSync(second);
+  emit(second, 'create');
+  expect(session.batchChanges(refreshed).files).toContain(logical);
+  const old = stream(project);
+  session.resetForConfigChange();
+  const reset = session.changes.version;
+  emit(file('project', 'second', 'index.ts'), 'create', old);
+  expect(session.changes.version).toBe(reset);
+});
+
 it('qualifies only edited bindings on a Proof-only read and rejects an atomic replacement', async () => {
   const { file, session, source, sourceDirectory } = await fixture();
   session.observeSources([]);
@@ -1405,6 +1681,23 @@ it('keeps a linked activation outside an active root on its own physical branch'
   expect(session.changes.since(version).files).toEqual([
     file('shared', 'src', 'changed.ts'),
   ]);
+  const source = file('shared', 'src', 'real.ts');
+  const alias = file('shared', 'src', 'alias.ts');
+  const physical = toPortablePath(path.join(external, 'src', 'real.ts'));
+  writeFileSync(source, 'export {}');
+  symlinkSync(physical, alias, 'file');
+  session.observeSources([source, alias]);
+  expect(session.matchesOrdinarySource(source)).toBe(true);
+  const before = session.changes.version;
+  writeFileSync(physical, 'export const value = 1;');
+  emit(physical);
+  expect(new Set(session.batchChanges(before).files)).toEqual(
+    new Set([source, alias]),
+  );
+  expect(session.status().watch).toMatchObject({
+    regionSubscriptions: 2,
+    anchorSubscriptions: 0,
+  });
 });
 
 it('prunes literal outputs and nested installs before native events enter the session', async () => {

@@ -12,6 +12,7 @@ import {
 } from '../core/workspace/validated-context';
 import { ChangeJournal, type WorkspaceChangeKind } from './change-journal';
 import { DirectoryWatches, type WatchEvent } from './directory-watches';
+import { SourceLinks } from './source-links';
 import { type SourceIdentity, WatchInputs } from './watch-inputs';
 
 type Invalidate = (file: string | undefined) => void;
@@ -84,6 +85,9 @@ function ordinaryIdentity(
 // Publication, mutation and new receipts independently qualify their inputs.
 export class WorkspaceSession {
   readonly #watches = new DirectoryWatches({
+    tracksSource: (file): boolean =>
+      this.#current.sourceLinks?.watches(file) === true ||
+      this.#draft?.sourceLinks?.watches(file) === true,
     change: (directory, name, event) => this.#notify(directory, name, event),
     lost: (directory) => this.#lost(directory),
     unknown: () => {
@@ -101,6 +105,7 @@ export class WorkspaceSession {
   #clientInputs = new Set<string>();
   readonly #latest = new Map<string, SourceObservation | undefined>();
   readonly #missing = new Map<string, NodeJS.Timeout>();
+  #sourceRetry?: NodeJS.Timeout;
   #lastStructuralChange = 0;
   #closed = false;
   #unknown = false;
@@ -133,6 +138,8 @@ export class WorkspaceSession {
       this.#watches.release(child);
     }
     this.#detached.add(scope?.directories.get(directory)?.logical ?? directory);
+    for (const file of this.#sourceChanges(directory)) this.recordChange(file);
+    this.#recoverSources();
     const roots = scope?.roots ?? [];
     for (const [root, logical] of roots) {
       if (root === directory || root.startsWith(prefix))
@@ -166,10 +173,37 @@ export class WorkspaceSession {
     this.#onInvalidate?.(file);
   }
 
+  #sourceChanges(name: string): Set<string> {
+    const changed = new Set(this.#current.sourceLinks?.changed(name));
+    if (changed.size > 0) this.#recoverSources();
+    const draft = this.#draft?.sourceLinks?.changed(name) ?? [];
+    for (const file of draft) changed.add(file);
+    return changed;
+  }
+
+  #recoverSources(delay = 50): void {
+    if (process.platform !== 'linux' || this.#closed || this.#sourceRetry)
+      return;
+    const links = this.#current.sourceLinks;
+    if (!links?.uncovered(this.isDegraded).size) return;
+    this.#sourceRetry = setTimeout(() => {
+      this.#sourceRetry = undefined;
+      if (this.#closed || links !== this.#current.sourceLinks) return;
+      for (const name of links.uncovered(this.isDegraded))
+        for (const file of links.changed(name)) this.recordChange(file);
+      this.#recoverSources(Math.min(delay * 2, 2000));
+    }, delay).unref();
+  }
+
+  #stopSourceRetry(): void {
+    clearTimeout(this.#sourceRetry);
+    this.#sourceRetry = undefined;
+  }
+
   #notify(directory: string, name: string, event: WatchEvent): void {
     const file = path.join(directory, name);
     if (isIgnoredWatchPath(file)) return;
-    const targets = new Set<string>();
+    const targets = this.#sourceChanges(file);
     const members = new Set<string>();
     const lost = new Set<string>();
     for (const plan of [this.#current, this.#draft]) {
@@ -185,12 +219,14 @@ export class WorkspaceSession {
         if (physical) lost.add(physical);
         else targets.add(target);
       }
+      if (plan.sourceLinks?.has(logical)) continue;
       if (parent && role === 'member') members.add(logical);
       else if (plan.contains(file)) targets.add(file);
     }
     for (const root of lost) this.#lost(root);
     if (this.#watches.has(file)) {
       if (!this.#watches.isCurrent(file)) this.#lost(file);
+      for (const target of targets) this.recordChange(target);
       return;
     }
     if (members.size === 0 && targets.size === 0) return;
@@ -273,6 +309,7 @@ export class WorkspaceSession {
     else this.#watches.close();
     for (const timer of this.#missing.values()) clearTimeout(timer);
     this.#missing.clear();
+    this.#stopSourceRetry();
     this.#draft = undefined;
     this.#draftVersion = undefined;
     this.#installedVersion = undefined;
@@ -356,7 +393,11 @@ export class WorkspaceSession {
     if (draft) {
       try {
         await draft.install(
-          new WorkspaceWatchScope(context, index),
+          new WorkspaceWatchScope(
+            context,
+            index,
+            process.platform === 'linux' ? this.#current.scope : undefined,
+          ),
           this.#current,
           () => this.#draft === draft,
         );
@@ -371,6 +412,11 @@ export class WorkspaceSession {
     const batch = this.beginBatch();
     try {
       await this.observeRegions(context, index);
+      const plan = this.#writing;
+      if (this.#current.sourceLinks && plan.scope) {
+        plan.sourceLinks = new SourceLinks(plan.scope);
+        plan.sourceLinks.retain(this.#current.sourceLinks, plan.sources);
+      }
       batch.commit();
     } finally {
       batch.discard();
@@ -448,6 +494,8 @@ export class WorkspaceSession {
         this.#latest.clear();
         this.#detached.clear();
         this.#unknown = false;
+        this.#stopSourceRetry();
+        this.#recoverSources();
         finish();
       },
       discard: finish,
@@ -534,6 +582,7 @@ export class WorkspaceSession {
         known &&
         kind !== 'unknown' &&
         kind !== 'directory' &&
+        !this.#writing.sourceLinks?.has(file) &&
         !this.#writing.observed.has(file)
       ) {
         const prior = this.#latest.has(file) ? this.#latest.get(file) : known;
@@ -576,9 +625,15 @@ export class WorkspaceSession {
       const expected = this.#latest.get(file);
       if (expected?.hash === undefined) return false;
       const current = ordinaryIdentity(file);
-      return (
-        current?.binding === expected.binding && current.hash === expected.hash
-      );
+      if (
+        current?.binding === expected.binding &&
+        current.hash === expected.hash
+      )
+        return true;
+      // A second write can share the first write's timestamps. Once a
+      // replay disproves the bytes, only the binding may reach a retry.
+      this.#latest.set(file, { binding: expected.binding });
+      return false;
     });
   }
 
@@ -691,15 +746,28 @@ export class WorkspaceSession {
     return this.#writing.scope?.plan.membershipDirectories ?? [];
   }
 
-  observeSources(files: Iterable<string>): void {
+  observeSources(
+    files: Iterable<string>,
+    index?: WorkspaceRegionPathIndex,
+    version: number = this.changes.version,
+  ): void {
     if (this.#closed) return;
     const plan = this.#writing;
     const previous = this.#current.identities;
     const identities = new Map<string, SourceIdentity>();
-    plan.sources.clear();
+    const sources = new Set<string>();
     for (const file of files) {
-      if (plan.observed.has(file) || plan.ignores(file)) continue;
-      plan.sources.add(file);
+      if (plan.ignores(file)) continue;
+      sources.add(file);
+    }
+    const links = plan.scope && new SourceLinks(plan.scope);
+    links?.collect(sources, index);
+    for (const file of sources) {
+      if (plan.observed.has(file)) {
+        sources.delete(file);
+        continue;
+      }
+      if (links?.has(file)) continue;
       const latest = this.#latest.get(file);
       const identity =
         plan.shouldRefresh ||
@@ -713,8 +781,17 @@ export class WorkspaceSession {
             : (previous.get(file) ?? ordinaryIdentity(file));
       if (identity) identities.set(file, identity);
     }
+    if (!this.#draft && (links?.size || plan.sourceLinks)) {
+      links?.verify();
+      if (version !== this.changes.version)
+        throw new AnalysisInputDriftError(this.#root!);
+    }
+    plan.sources = sources;
+    plan.sourceLinks = links?.size ? links : undefined;
     plan.identities = identities;
-    if (!this.#draft) this.#latest.clear();
+    if (this.#draft) return;
+    this.#latest.clear();
+    this.#stopSourceRetry();
   }
 
   get isDegraded(): boolean {

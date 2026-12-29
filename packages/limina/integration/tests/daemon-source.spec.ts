@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { analysisBlockPath } from '../../src/__tests__/helpers/analysis-snapshot';
 import type { AnalysisSnapshotIndex } from '../../src/core/analysis-cache/snapshot-shards';
 import {
@@ -24,6 +24,85 @@ import {
   verdictWorkspace,
 } from '../helpers/daemon-workspace';
 import { runLimina } from '../helpers/run-limina';
+
+it('rechecks the TS interpretation of an edited TSX root through its unimported alias', async () => {
+  const workspace = fixture();
+  const { file, status } = workspace;
+  const run = governanceRun(workspace, true);
+  const target = file('src', 'view.tsx');
+  const alias = file('src', 'index.ts');
+  rmSync(alias);
+  symlinkSync(target, alias, 'file');
+  writeFileSync(file('limina.config.mjs'), 'export default {};');
+  writeFileSync(
+    file('tsconfig.json'),
+    JSON.stringify({
+      files: [],
+      references: [
+        { path: './tsconfig.view.json' },
+        { path: './tsconfig.alias.json' },
+      ],
+    }),
+  );
+  for (const [name, input] of [
+    ['view', 'src/view.tsx'],
+    ['alias', 'src/index.ts'],
+  ] as const) {
+    writeFileSync(
+      file(`tsconfig.${name}.json`),
+      JSON.stringify({
+        compilerOptions: {
+          module: 'NodeNext',
+          jsx: 'preserve',
+          types: [],
+          lib: ['es2015'],
+          composite: true,
+          outDir: `./.tsbuild/${name}`,
+        },
+        files: [input],
+      }),
+    );
+  }
+  // The call is text inside a JSX element, but an expression following a
+  // type assertion in the .ts project. Both projects read the same bytes.
+  const write = (body: string) =>
+    writeFileSync(
+      target,
+      [
+        'type span = unknown;',
+        'declare global { namespace JSX { interface IntrinsicElements { span: unknown } } }',
+        `export const view = <span>${body} /*</span> // */`,
+      ].join('\n'),
+    );
+  write('42');
+  await run('seed', 'source');
+  const edit = async (body: string) => {
+    const before = await status();
+    expect(before.prewarm.enabled).toBe(false);
+    write(body);
+    await vi.waitFor(
+      async () =>
+        expect((await status()).journal.version).toBeGreaterThan(
+          before.journal.version,
+        ),
+      { timeout: 10_000, interval: 100 },
+    );
+  };
+  await edit("import('fixture-runtime')");
+  const issue = {
+    code: 'LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED',
+    evidence: [
+      expect.objectContaining({
+        lines: expect.arrayContaining([
+          expect.stringContaining('src/index.ts:3 (kind: dynamic)'),
+        ]),
+      }),
+    ],
+  };
+  await run('added', 'source', issue);
+  await edit('42');
+  await run('removed', 'source');
+});
 
 it.each([false, true])(
   'keeps current import locations through body edits and expands a changed request (daemon %s)',

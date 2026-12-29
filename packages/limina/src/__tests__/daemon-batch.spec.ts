@@ -210,6 +210,37 @@ it('returns an unsuperseded error once, waits for an explicit retry and consumes
   ]);
 });
 
+it('retries the same pending root on each new background observation and never consumes a failed version', async () => {
+  vi.stubEnv('LIMINA_DAEMON_PREWARM', 'true');
+  vi.stubEnv('LIMINA_DAEMON_PREWARM_DEBOUNCE_MS', '20');
+  const versions: number[] = [];
+  const { start, edit, queue } = scheduler(async (batch) => {
+    versions.push(batch.changes.version);
+    if (batch.changes.version === 1 || batch.changes.version === 2)
+      throw new Error('Target still missing');
+    batch.commit();
+  });
+  await start();
+  for (const version of [1, 2]) {
+    edit('src/alias.ts');
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(queue.status()).toMatchObject({
+      failed: version,
+      consumedThrough: 0,
+      pending: true,
+      scheduled: false,
+    });
+  }
+  edit('src/alias.ts');
+  await vi.advanceTimersByTimeAsync(20);
+  expect(versions).toEqual([0, 1, 2, 3]);
+  expect(queue.status()).toMatchObject({
+    completed: 2,
+    consumedThrough: 3,
+    pending: false,
+  });
+});
+
 it('isolates new framework reads while preserving aliases inside a batch', () => {
   const committed = new EpochInputs();
   const first = fileURLToPath(import.meta.url);

@@ -10,6 +10,7 @@ import {
 } from '../core/workspace/validated-context';
 import type { DirectoryWatches } from './directory-watches';
 import type { WatchBindings } from './region-watches';
+import type { SourceLinks } from './source-links';
 
 export interface SourceIdentity {
   readonly binding: string;
@@ -41,7 +42,8 @@ export class WatchInputs {
   readonly trees: WatchBindings = { regions: new Map(), anchors: new Map() };
   readonly required: Set<string> = new Set<string>();
   readonly observed: Set<string> = new Set<string>();
-  readonly sources: Set<string> = new Set<string>();
+  sources: Set<string> = new Set<string>();
+  sourceLinks?: SourceLinks;
   identities: Map<string, SourceIdentity> = new Map<string, SourceIdentity>();
   readonly extendedDependents: Map<string, Set<string>> = new Map<
     string,
@@ -302,8 +304,11 @@ export class WatchInputs {
     if (pending) throw new AnalysisInputDriftError(pending);
     for (const [logical, physical] of this.linkedRoots)
       this.#watches.checkRoot(logical, physical);
+    this.sourceLinks?.verify();
     for (const [directory, stamp] of this.#opening)
       this.#watches.check(directory, stamp);
+    const changed = this.scope?.changedArrival();
+    if (changed) throw new AnalysisInputDriftError(changed);
     this.#opening.clear();
   }
 

@@ -2402,8 +2402,9 @@ export class DaemonComputeService {
                   if (options.prewarm)
                     await setImmediate(undefined, { signal });
                   signal.throwIfAborted();
+                  const pathIndex = await preflight.ensureWorkspacePathIndex();
                   await this.#ensureHardBoundaryAdmitted(config, signal, {
-                    pathIndex: await preflight.ensureWorkspacePathIndex(),
+                    pathIndex,
                     workspaceContext,
                   });
                   if (options.prewarm) this.#workspaceAdmitted = true;
@@ -2434,9 +2435,10 @@ export class DaemonComputeService {
 
                   // Observe owned source files and local tsconfig extends closures so edits invalidate immediately.
                   const observedSourceFiles: string[] = [];
+                  const sourceConfigs: string[] = [];
                   for (const units of graph.governedSources.values()) {
                     for (const unit of units.values()) {
-                      observedSourceFiles.push(unit.configPath);
+                      sourceConfigs.push(unit.configPath);
                       for (const file of unit.ownedFileNames) {
                         observedSourceFiles.push(file);
                       }
@@ -2451,8 +2453,8 @@ export class DaemonComputeService {
                       }
                     }
                   }
+                  this.#session.observePaths(sourceConfigs);
                   await this.#session.flushWatches();
-                  this.#session.observeSources(observedSourceFiles);
 
                   const [
                     workspacePackages,
@@ -2477,6 +2479,12 @@ export class DaemonComputeService {
                     finishPhase?.('routes');
                   }
 
+                  signal.throwIfAborted();
+                  this.#session.observeSources(
+                    observedSourceFiles,
+                    pathIndex,
+                    changeVersion,
+                  );
                   const storePath = preflight.getAnalysisCache()?.storePath;
                   const snapshot = {
                     capabilities: subscriptionPlan.capabilities,

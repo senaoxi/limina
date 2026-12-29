@@ -5,6 +5,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  renameSync,
   rmSync,
   statSync,
   symlinkSync,
@@ -15,7 +16,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { createFixturePathResolver } from '../../src/__tests__/helpers/path';
 import { endpoint, newToken, readOwner } from '../../src/daemon/endpoint';
 import { type Message, messages, send } from '../../src/daemon/protocol';
@@ -475,6 +476,110 @@ it.each([
       subscriptionCapabilities: ['checker:build'],
     });
     expect(output.stdout).toContain('limina check compile passed');
+  },
+);
+
+it.each(['file', 'directory'] as const)(
+  'retries a broken %s link after a new directory and then its last missing file arrive',
+  async (kind) => {
+    const { file, run, status } = fixture();
+    const isFile = kind === 'file';
+    const link = isFile ? file('src', 'index.ts') : file('src');
+    const old = file(isFile ? 'payload.data' : 'previous');
+    const type = isFile ? 'file' : 'junction';
+    const parent = isFile ? file('next') : file('next', 'sub', 'inner');
+    const target = isFile
+      ? file('next', 'payload.data')
+      : file('next', 'sub', 'inner', 'index.ts');
+    renameSync(link, old);
+    symlinkSync(old, link, type);
+    writeFileSync(
+      file('tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: { module: 'NodeNext', types: [], lib: ['es5'] },
+        files: ['src/index.ts'],
+      }),
+    );
+    // A physical .ts in the directory fixture is not owned under that
+    // spelling. Run Source alone there so Proof can keep its own semantics.
+    if (isFile) await run('check', '--trace-incremental');
+    else await run('source', 'check', '--trace-incremental');
+    const first = await status();
+    const manifest = file('.limina', 'manifest.json');
+    const before = isFile ? statSync(manifest).mtimeMs : undefined;
+    const until = async (
+      previousVersion: number,
+      expected: 'committed' | 'failed',
+    ) =>
+      vi.waitFor(
+        async () => {
+          const current = await status();
+          expect(current.pid).toBe(first.pid);
+          expect(current.journal.version).toBeGreaterThan(previousVersion);
+          expect(current.prewarm.active).toBe(false);
+          expect(current.lastBatch).toMatchObject({
+            status: expected,
+            version: current.journal.version,
+          });
+          expect(current.prewarm.consumedThrough).toBe(
+            expected === 'failed'
+              ? first.prewarm.consumedThrough
+              : current.journal.version,
+          );
+          return current.journal.version as number;
+        },
+        { timeout: 15_000, interval: 100 },
+      );
+
+    rmSync(link);
+    symlinkSync(isFile ? target : parent, link, type);
+    const broken = await until(first.journal.version, 'failed');
+    if (isFile) mkdirSync(parent);
+    else {
+      // Inotify can cover the arriving tree root but miss its descendants.
+      mkdirSync(file('.limina', 'incoming', 'sub', 'inner'), {
+        recursive: true,
+      });
+      renameSync(file('.limina', 'incoming'), file('next'));
+    }
+    const empty = await until(broken, 'failed');
+    writeFileSync(target, 'export const restored = true;');
+    const restored = await until(empty, 'committed');
+    if (isFile) expect(statSync(manifest).mtimeMs).toBe(before);
+    expect(readFileSync(file('calls'), 'utf8').trim()).toBe(
+      isFile ? 'check' : 'source',
+    );
+
+    const output = file('.limina', 'profiles', 'recovery');
+    await run(
+      'source',
+      'check',
+      '--trace-incremental',
+      '--profile-output',
+      output,
+    );
+    const profile = await readAnalysisProfile(output);
+    const trace = profile.incremental!.daemon!;
+    expect(trace.omitted).toBe(0);
+    const start = trace.events.find(
+      ({ event }) => event.kind === 'batch-start' && event.version === restored,
+    );
+    expect(start?.event).toMatchObject({
+      trigger: 'background',
+      files: expect.arrayContaining(['src/index.ts']),
+      contentOnly: false,
+    });
+    const end = trace.events.find(
+      ({ batch, event }) =>
+        batch === start!.batch && event.kind === 'batch-end',
+    );
+    expect(end?.event).toMatchObject({
+      status: 'committed',
+      consumedThrough: restored,
+    });
+    expect(end!.seq).toBeLessThan(
+      trace.events.find(({ event }) => event.kind === 'command-admitted')!.seq,
+    );
   },
 );
 

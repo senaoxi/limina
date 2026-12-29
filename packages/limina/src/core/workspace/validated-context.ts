@@ -22,4 +22,7 @@ export type {
   WorkspaceTsconfigOutputRootRead,
 } from './validated/types';
 export { ignoredWatchNames, isIgnoredWatchPath } from './validated/watch-plan';
-export { WorkspaceWatchScope } from './validated/watch-scope';
+export {
+  WorkspaceWatchScope,
+  type WorkspaceSourceLink,
+} from './validated/watch-scope';
