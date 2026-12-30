@@ -22,6 +22,7 @@ import {
   createLiminaArtifactNamespace,
   resolveArtifactNamespacePath,
 } from '../domain/artifacts/namespace';
+import { projectProofMembership } from '../governance/proof-membership';
 import { computeSourceImportPolicyDigests } from '../governance/source-inputs';
 import {
   canUseVerdictCache,
@@ -576,4 +577,76 @@ it('checks the baseline again if an independent writer replaces the file during 
   expect(readVerdictCache({ ...scope }, 'graph')).toEqual(
     graphVerdict('first'),
   );
+});
+
+it('reuses unchanged proof membership references without rewriting disk cache while persisting edits', async () => {
+  const { root, file } = createWorkspace();
+  const config = await loadConfig({ command: 'check', cwd: root });
+  const namespace = createLiminaArtifactNamespace({
+    generation: 1,
+    rootDir: root,
+  });
+  const sourceA = file('src', 'a.ts');
+  const sourceB = file('src', 'b.ts');
+  const tsconfigPath = file('tsconfig.json');
+  const expected = new Set([sourceA, sourceB]);
+  const describeGap = (filePath: string) => ({
+    file: filePath,
+  });
+  const projects = [
+    {
+      checker: 'tsc' as const,
+      configPath: tsconfigPath,
+      entries: [tsconfigPath],
+      family: 'typescript' as const,
+      files: [sourceA, sourceB],
+    },
+  ];
+
+  const initial = projectProofMembership(expected, projects, describeGap);
+  const scope1 = { config, enabled: true, namespace };
+  const initialRevision = await writeVerdictCache(scope1, 'proof', {
+    membership: initial.membership,
+    ancestors: { [tsconfigPath]: 'a-1' },
+  });
+  expect(initialRevision).toBeDefined();
+
+  const scope2 = { config, enabled: true, namespace };
+  const cached = readVerdictCache<ProofVerdictCacheData>(scope2, 'proof')!;
+  const unchanged = projectProofMembership(
+    expected,
+    projects,
+    describeGap,
+    cached.membership,
+  );
+  expect(unchanged.membership).toBe(cached.membership);
+  expect(unchanged.changes).toEqual({ compared: 0, configs: 0, removed: 0 });
+  const skippedRevision = await writeVerdictCache(scope2, 'proof', {
+    membership: unchanged.membership,
+    ancestors: cached.ancestors,
+  });
+  expect(skippedRevision).toBeUndefined();
+
+  // Modifying any top-level property or dropping a file must bypass the no-op fast path and publish.
+  const narrowed = projectProofMembership(
+    expected,
+    [{ ...projects[0]!, files: [sourceA] }],
+    describeGap,
+    cached.membership,
+  );
+  expect(narrowed.membership).not.toBe(cached.membership);
+  expect(narrowed.membership.counts).toEqual({ [sourceA]: 1 });
+  expect(narrowed.membership.gaps).toEqual([sourceB]);
+  const updatedRevision = await writeVerdictCache(scope2, 'proof', {
+    membership: narrowed.membership,
+    ancestors: cached.ancestors,
+  });
+  expect(updatedRevision).toBeDefined();
+  expect(updatedRevision).not.toBe(initialRevision);
+  expect(
+    readVerdictCache<ProofVerdictCacheData>(
+      { config, enabled: true, namespace },
+      'proof',
+    )?.membership?.gaps,
+  ).toEqual([sourceB]);
 });

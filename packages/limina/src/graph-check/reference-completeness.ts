@@ -14,7 +14,10 @@ import {
   getGeneratedCheckerNamespace,
   isSameGeneratedCheckerNamespace,
 } from './generated-project-paths';
-import { addMissingReferencesForProject } from './missing-reference-findings';
+import {
+  addMissingReferencesForProject,
+  createDeclarationDependencyEdgeIndex,
+} from './missing-reference-findings';
 import type {
   ExpectedReferencesByProjectPath,
   ReferenceExpectation,
@@ -159,13 +162,18 @@ function addMissingReferenceProblems(options: {
   projectCheckerNamesByPath: ReadonlyMap<string, string>;
   projects: ProjectInfo[];
 }): void {
-  for (const project of getDtsProjects(
-    options.projects,
-    options.config.rootDir,
-  )) {
+  const dtsProjects = getDtsProjects(options.projects, options.config.rootDir);
+  if (dtsProjects.length === 0) {
+    return;
+  }
+  const declarationEdgeKeys = createDeclarationDependencyEdgeIndex(
+    options.generatedGraph,
+  );
+  for (const project of dtsProjects) {
     addMissingReferencesForProject({
       checks: options.checks,
       config: options.config,
+      declarationEdgeKeys,
       expectedReferences: getExpectedReferences(
         options.expectedReferencesByProjectPath,
         project.configPath,

@@ -211,12 +211,17 @@ function collectComponent(
 ): string[] {
   const component: string[] = [];
   const queue = [start];
-  while (queue.length > 0) {
-    const current = queue.shift()!;
+  let head = 0;
+  while (head < queue.length) {
+    const current = queue[head++]!;
     if (visited.has(current)) continue;
     visited.add(current);
     component.push(current);
-    queue.push(...adjacency.get(current)!);
+    for (const neighbor of adjacency.get(current)!) {
+      if (!visited.has(neighbor)) {
+        queue.push(neighbor);
+      }
+    }
   }
   return component.sort(compareCodeUnits);
 }

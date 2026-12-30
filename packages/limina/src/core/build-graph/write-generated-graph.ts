@@ -240,15 +240,21 @@ export async function writeGeneratedGraphConfigs(options: {
       }),
     ),
   );
+  const libraryProjectionWrites: Promise<void>[] = [];
   for (const projects of options.state.projectsByChecker.values())
     for (const project of projects) {
       const receipts = project.libraryProjections ?? [];
       for (const receipt of receipts)
         for (const [filePath, content] of libraryProjectionFiles(receipt))
-          await writeGeneratedContent({
-            context: options.state.writeContext,
-            filePath,
-            content,
-          });
+          libraryProjectionWrites.push(
+            writeGeneratedContent({
+              context: options.state.writeContext,
+              filePath,
+              content,
+            }),
+          );
     }
+  if (libraryProjectionWrites.length > 0) {
+    await Promise.all(libraryProjectionWrites);
+  }
 }

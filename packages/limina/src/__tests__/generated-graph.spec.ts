@@ -14,7 +14,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import { readFrameworkInferenceAmbiguities } from '../core/build-graph/core-collection-run';
 import type { SupplementalResolutionRequest } from '../core/import-analysis/supplemental-resolution';
-import { createManagedOutputDeclarationLookup } from '../core/import-graph/managed-output-provider';
+import {
+  createManagedOutputDeclarationLookup,
+  managedOutputLookupIdentity,
+} from '../core/import-graph/managed-output-provider';
 import { createProjectDependencyCaches } from '../core/project-dependencies/runner';
 import { summarizeCompilationObligation } from '../domain/analysis/native-obligation';
 import { resolveGeneratedGraphCheckers } from './helpers/checker-resolution';
@@ -1298,6 +1301,76 @@ describe('prepareGeneratedTsconfigGraph', () => {
       expect(mappedSourcePath).toBe(toPortablePath(sourceFilePath));
     },
   );
+
+  it('resolves nested managed outDirs, rejects conflicting matches, and computes stable lazy lookup identity', () => {
+    const rootDirectory = path.join(process.cwd(), 'virtual-nested-managed');
+    const sharedSource = path.join(rootDirectory, 'src', 'nested', 'mod.ts');
+    const otherSource = path.join(rootDirectory, 'other', 'mod.ts');
+    const nestedDeclaration = path.join(
+      rootDirectory,
+      'dist',
+      'nested',
+      'mod.d.ts',
+    );
+
+    const agreeing = createManagedOutputDeclarationLookup([
+      {
+        checkerName: 'vue-tsc',
+        extensions: ['.ts', '.vue'],
+        outputOptions: {
+          outDir: path.join(rootDirectory, 'dist'),
+          rootDir: path.join(rootDirectory, 'src'),
+        },
+        ownedFileNames: [sharedSource],
+        sourceConfigPath: path.join(rootDirectory, 'tsconfig.json'),
+      },
+      {
+        checkerName: 'tsc',
+        extensions: ['.ts'],
+        outputOptions: {
+          outDir: path.join(rootDirectory, 'dist', 'nested'),
+          rootDir: path.join(rootDirectory, 'src', 'nested'),
+        },
+        ownedFileNames: [sharedSource],
+        sourceConfigPath: path.join(rootDirectory, 'tsconfig.json'),
+      },
+    ]);
+    const resolved = agreeing.resolve(nestedDeclaration, 'tsc');
+    expect(resolved?.checkerNames).toEqual(['tsc', 'vue-tsc']);
+    expect(toPortablePath(resolved!.mappedSourceFilePath)).toBe(
+      toPortablePath(sharedSource),
+    );
+    expect(managedOutputLookupIdentity(agreeing)).toBe(
+      managedOutputLookupIdentity(agreeing),
+    );
+
+    const conflicting = createManagedOutputDeclarationLookup([
+      {
+        checkerName: 'tsc',
+        extensions: ['.ts'],
+        outputOptions: {
+          outDir: path.join(rootDirectory, 'dist'),
+          rootDir: path.join(rootDirectory, 'src'),
+        },
+        ownedFileNames: [sharedSource],
+        sourceConfigPath: path.join(rootDirectory, 'tsconfig.json'),
+      },
+      {
+        checkerName: 'tsgo',
+        extensions: ['.ts'],
+        outputOptions: {
+          outDir: path.join(rootDirectory, 'dist', 'nested'),
+          rootDir: path.join(rootDirectory, 'other'),
+        },
+        ownedFileNames: [otherSource],
+        sourceConfigPath: path.join(rootDirectory, 'other', 'tsconfig.json'),
+      },
+    ]);
+    expect(conflicting.resolve(nestedDeclaration, 'tsc')).toBeNull();
+    expect(managedOutputLookupIdentity(conflicting)).not.toBe(
+      managedOutputLookupIdentity(agreeing),
+    );
+  });
 
   it('omits an excluded overlap package from generated graph preparation', async () => {
     await withFixture(

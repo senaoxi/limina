@@ -376,6 +376,7 @@ export function analyzeAndCompleteGeneratedGraph(options: {
       : allGovernedSources,
     options.state.dependencyEdges,
   );
+  const candidateConfigPaths = new Set(analysis.candidate.configPaths);
   for (const [configPath, ownership] of options.state.checkerOwnershipPlan
     .typeConfigs) {
     if (
@@ -384,7 +385,7 @@ export function analyzeAndCompleteGeneratedGraph(options: {
       !isBuildCapablePreset(ownership.finalOwner)
     )
       continue;
-    if (!analysis.candidate.configPaths.includes(configPath))
+    if (!candidateConfigPaths.has(configPath))
       options.state.problems.push(
         `Selected source config is missing from the build candidate: ${configPath}`,
       );

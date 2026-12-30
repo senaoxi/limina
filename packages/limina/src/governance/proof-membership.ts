@@ -53,6 +53,17 @@ function hasSameItems(a: readonly string[], b: readonly string[]): boolean {
   );
 }
 
+function isSameOrderedSet(
+  items: readonly string[],
+  set: ReadonlySet<string>,
+): boolean {
+  let index = 0;
+  for (const item of set) {
+    if (items[index++] !== item) return false;
+  }
+  return index === items.length;
+}
+
 // Update a private draft. The previous state can still be in use by an
 // overlapping reader and must remain valid if this attempt is cancelled.
 function updateCounts(
@@ -62,6 +73,8 @@ function updateCounts(
   let draft: Record<string, number> | undefined;
   const changed = new Set<string>();
   const next: Record<string, MembershipRow> = {};
+  let changedConfigs = 0;
+  let removedConfigs = 0;
   function adjust(row: MembershipRow, delta: 1 | -1) {
     if (row.entries.length === 0) return;
     draft ??= { ...previous?.counts };
@@ -80,6 +93,7 @@ function updateCounts(
       next[configPath] = old;
       continue;
     }
+    changedConfigs++;
     const ancestor =
       files.length === 0
         ? undefined
@@ -96,10 +110,23 @@ function updateCounts(
     if (old) adjust(old, -1);
     adjust(row, 1);
   }
-  const prior = Object.entries(previous?.projects ?? {});
-  for (const [config, old] of prior)
-    if (!Object.hasOwn(next, config)) adjust(old, -1);
-  return { counts: draft ?? previous?.counts ?? {}, projects: next, changed };
+  if (previous !== undefined) {
+    for (const [config, old] of Object.entries(previous.projects)) {
+      if (Object.hasOwn(next, config)) continue;
+      removedConfigs++;
+      adjust(old, -1);
+    }
+  }
+  const counts = draft ?? previous?.counts ?? {};
+  const areProjectsUnchanged =
+    previous !== undefined && changedConfigs === 0 && removedConfigs === 0;
+  return {
+    counts,
+    projects: areProjectsUnchanged ? previous.projects : next,
+    changed,
+    changedConfigs,
+    areProjectsUnchanged,
+  };
 }
 
 export function projectProofMembership(
@@ -114,41 +141,72 @@ export function projectProofMembership(
   const started = trace?.now();
   const startUs = collector?.now();
   const state = updateCounts(projects, previous);
-  const old = new Set(previous?.required);
-  const gaps = new Set(previous?.gaps);
   let compared = 0;
-  for (const file of expected) {
-    const count = state.counts[file];
-    if (
-      old.delete(file) &&
-      (!state.changed.has(file) ||
-        (count === undefined) === (previous?.counts[file] === undefined))
-    )
-      continue;
-    compared++;
-    if (count === undefined) gaps.add(file);
-    else gaps.delete(file);
+  let removed = 0;
+  let missing: readonly string[];
+  let required: readonly string[];
+  if (
+    previous !== undefined &&
+    state.changed.size === 0 &&
+    previous.required.length === expected.size &&
+    isSameOrderedSet(previous.required, expected)
+  ) {
+    missing = previous.gaps;
+    required = previous.required;
+  } else {
+    const old = new Set(previous?.required);
+    const gaps = new Set(previous?.gaps);
+    for (const file of expected) {
+      const count = state.counts[file];
+      if (
+        old.delete(file) &&
+        (!state.changed.has(file) ||
+          (count === undefined) === (previous?.counts[file] === undefined))
+      )
+        continue;
+      compared++;
+      if (count === undefined) gaps.add(file);
+      else gaps.delete(file);
+    }
+    for (const file of old) gaps.delete(file);
+    removed = old.size;
+    missing =
+      previous !== undefined && compared === 0 && removed === 0
+        ? previous.gaps
+        : [...gaps].sort(compareCodeUnits);
+    required =
+      previous !== undefined &&
+      compared === 0 &&
+      removed === 0 &&
+      previous.required.length === expected.size &&
+      isSameOrderedSet(previous.required, expected)
+        ? previous.required
+        : [...expected];
   }
-  for (const file of old) gaps.delete(file);
-  const missing = [...gaps].sort(compareCodeUnits);
+  const membership: ProofMembership =
+    previous !== undefined &&
+    state.areProjectsUnchanged &&
+    state.counts === previous.counts &&
+    required === previous.required &&
+    missing === previous.gaps &&
+    previous.history === history
+      ? previous
+      : {
+          history,
+          counts: state.counts,
+          projects: state.projects,
+          required,
+          gaps: missing,
+        };
   const ancestors = Object.values(state.projects)
     .flatMap((row) => (row.ancestor ? [row.ancestor] : []))
     .sort((a, b) => compareCodeUnits(a.configPath, b.configPath));
   const result: ProofInputs = {
-    membership: {
-      history,
-      counts: state.counts,
-      projects: state.projects,
-      required: [...expected],
-      gaps: missing,
-    },
+    membership,
     changes: {
       compared,
-      removed: old.size,
-      configs: projects.filter(
-        (p) =>
-          state.projects[p.configPath] !== previous?.projects[p.configPath],
-      ).length,
+      removed,
+      configs: state.changedConfigs,
     },
     coverage: { files: expected.size, gaps: missing.map(describe) },
     ancestors,
@@ -170,7 +228,7 @@ export function projectProofMembership(
         reusedCount: reusedConfigs.length,
         removed: removedConfigs,
         comparedFiles: compared,
-        removedFiles: old.size,
+        removedFiles: removed,
       });
     }
     trace?.emit({
@@ -182,7 +240,7 @@ export function projectProofMembership(
       reused: trace.paths(reusedConfigs),
       changed: trace.paths(state.changed, 4096),
       compared,
-      removedFiles: old.size,
+      removedFiles: removed,
     });
   }
   return result;

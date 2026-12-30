@@ -475,15 +475,39 @@ export function readVerdictCache<TData>(
   return data;
 }
 
+function isShallowIdenticalRecord(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (!isRecord(left) || !isRecord(right)) return false;
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  for (const key of leftKeys) {
+    if (!Object.hasOwn(right, key) || !Object.is(left[key], right[key])) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export async function writeVerdictCache<TData>(
   scope: VerdictCacheScope,
   domain: VerdictFile,
   data: TData,
 ): Promise<string | undefined> {
-  if (!scope.enabled || !isReusableVerdict(domain, data)) return undefined;
+  if (!scope.enabled) return undefined;
   const observed = observations.get(scope)?.[domain];
   const baseline = observed ? observed.revision : 'missing';
-  if (baseline === undefined || isDeepStrictEqual(observed?.data, data))
+  if (baseline === undefined) return undefined;
+  if (
+    observed?.data !== undefined &&
+    isShallowIdenticalRecord(observed.data, data)
+  ) {
+    return undefined;
+  }
+  if (
+    !isReusableVerdict(domain, data) ||
+    isDeepStrictEqual(observed?.data, data)
+  )
     return undefined;
   const configVersion = verdictConfigVersion(scope.config, domain);
   if (configVersion === undefined) return undefined;

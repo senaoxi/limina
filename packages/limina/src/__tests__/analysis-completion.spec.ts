@@ -184,6 +184,40 @@ describe('Core scheduling and candidate admission', () => {
       }).state,
     ).toBe('unavailable');
   });
+  it('distinguishes missing locked phases from incomplete baseline entries per config', () => {
+    const multi = analysis();
+    multi.candidate = {
+      configPaths: ['A', 'B'],
+      references: [],
+      schedules: [],
+    };
+    const core = summarizeCoreCollection({
+      closed: true,
+      entries: [
+        { ...item, id: 'a-base', configPath: 'A', phase: 'baseline' },
+        {
+          ...item,
+          id: 'b-base',
+          configPath: 'B',
+          phase: 'baseline',
+          execution: 'failed',
+          reason: 'baseline parse error',
+        },
+        { ...item, id: 'b-lock', configPath: 'B', phase: 'locked' },
+      ],
+      executionFailureIds: ['b-base'],
+    });
+    const admission = candidateAdmission(multi, {
+      core,
+      governance,
+      graphTransaction: transaction,
+    });
+    expect(admission.state).toBe('unavailable');
+    expect(admission.reasons).toContain(
+      'A: locked collection was not scheduled.',
+    );
+    expect(admission.reasons).toContain('B: baseline parse error (baseline)');
+  });
   it('keeps completed Core immutable when the post-collection transaction fails', () => {
     const caches = createProjectDependencyCaches();
     recordCoreWork(caches, item);

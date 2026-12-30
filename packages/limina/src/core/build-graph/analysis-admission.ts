@@ -89,27 +89,54 @@ function workGaps(
   configs: ReadonlySet<string>,
   outcome: Prerequisites,
 ): string[] {
-  const gaps = [...configs].flatMap((config) =>
-    configWorkGaps(config, outcome),
-  );
+  const entriesByConfig = new Map<
+    string,
+    Prerequisites['core']['entries'][number][]
+  >();
+  for (const entry of outcome.core.entries) {
+    const group = entriesByConfig.get(entry.configPath);
+    if (group === undefined) {
+      entriesByConfig.set(entry.configPath, [entry]);
+    } else {
+      group.push(entry);
+    }
+  }
+  const gaps: string[] = [];
+  for (const config of configs) {
+    gaps.push(...configWorkGaps(config, entriesByConfig.get(config)));
+  }
   if (outcome.governance.state === 'unavailable')
     gaps.push('Applicable governance evidence is unavailable.');
   gaps.push(...outcome.graphTransaction.failures);
   return gaps;
 }
 
-function configWorkGaps(config: string, outcome: Prerequisites): string[] {
-  const locked = outcome.core.entries.find(
-    (entry) => entry.configPath === config && entry.phase === 'locked',
-  );
-  return locked === undefined
-    ? [`${config}: locked collection was not scheduled.`]
-    : outcome.core.entries
-        .filter((entry) => entry.configPath === config && !isCompleted(entry))
-        .map(
-          (entry) =>
-            `${config}: ${entry.reason ?? entry.execution} (${entry.phase})`,
-        );
+function configWorkGaps(
+  config: string,
+  entries: readonly Prerequisites['core']['entries'][number][] | undefined,
+): string[] {
+  if (entries === undefined) {
+    return [`${config}: locked collection was not scheduled.`];
+  }
+  let hasLocked = false;
+  for (const entry of entries) {
+    if (entry.phase === 'locked') {
+      hasLocked = true;
+      break;
+    }
+  }
+  if (!hasLocked) {
+    return [`${config}: locked collection was not scheduled.`];
+  }
+  const gaps: string[] = [];
+  for (const entry of entries) {
+    if (!isCompleted(entry)) {
+      gaps.push(
+        `${config}: ${entry.reason ?? entry.execution} (${entry.phase})`,
+      );
+    }
+  }
+  return gaps;
 }
 
 function isCompleted(entry: Prerequisites['core']['entries'][number]): boolean {

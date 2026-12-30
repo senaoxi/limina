@@ -60,6 +60,7 @@ function resolveExpectedTarget(options: {
   importRecord: ImportRecord;
   project: ProjectInfo;
   projectDependency: ProjectDependency;
+  uniqueResolverTargets: ReadonlyMap<string, string | null>;
 }): {
   resolution: GraphImportResolution;
   targetProjectPath: string;
@@ -102,7 +103,11 @@ function mappedNativeTarget(
   return getPreferredGeneratedTargetProjectPath({
     generatedGraph: options.context.generatedGraph,
     importingProjectPath: options.project.configPath,
-    targetProjectPath: projectedNativeTarget(options.context, target),
+    targetProjectPath: projectedNativeTarget(
+      options.context,
+      target,
+      options.uniqueResolverTargets,
+    ),
   });
 }
 
@@ -110,25 +115,33 @@ function nativeEvidence(dependency: ProjectDependency) {
   return dependency.nativeFact?.nativeEvidence;
 }
 
+function indexUniqueResolverTargets(
+  projects: readonly ProjectInfo[],
+): Map<string, string | null> {
+  const byResolverConfigPath = new Map<string, string | null>();
+  for (const project of projects) {
+    const existing = byResolverConfigPath.get(project.resolverConfigPath);
+    if (existing === undefined) {
+      byResolverConfigPath.set(project.resolverConfigPath, project.configPath);
+    } else if (existing !== null) {
+      byResolverConfigPath.set(project.resolverConfigPath, null);
+    }
+  }
+  return byResolverConfigPath;
+}
+
 function projectedNativeTarget(
   context: ExpectedReferenceCollectionContext,
   target: string,
+  uniqueResolverTargets: ReadonlyMap<string, string | null>,
 ): string {
   const graph = context.generatedGraph;
   const owner = graph.ownershipPlan.typeConfigs.get(target)?.finalOwner;
-  return owner === undefined
-    ? parsedNativeTarget(context.projects, target)
-    : generatedNativeTarget(graph.sourceToDts.get(owner), target);
-}
-
-function parsedNativeTarget(
-  projects: readonly ProjectInfo[],
-  target: string,
-): string {
-  const candidates = projects.filter(
-    (project) => project.resolverConfigPath === target,
-  );
-  return candidates.length === 1 ? candidates[0]!.configPath : target;
+  if (owner !== undefined) {
+    return generatedNativeTarget(graph.sourceToDts.get(owner), target);
+  }
+  const uniqueTarget = uniqueResolverTargets.get(target);
+  return uniqueTarget ?? target;
 }
 
 function generatedNativeTarget(
@@ -144,6 +157,7 @@ function collectResolvedExpectedReference(options: {
   importRecord: ImportRecord;
   project: ProjectInfo;
   projectDependency: ProjectDependency;
+  uniqueResolverTargets: ReadonlyMap<string, string | null>;
 }): void {
   const target = resolveExpectedTarget(options);
   if (!target) {
@@ -163,30 +177,31 @@ function collectExpectedDependencies(
   context: ExpectedReferenceCollectionContext,
   project: ProjectInfo,
   collection: ProjectDependencyCollection,
+  uniqueResolverTargets: ReadonlyMap<string, string | null>,
 ): void {
-  const eligible = new Set(
-    effectiveReferenceInputs(collection).map((dependency) =>
-      createImportRecordIdentity(dependency.importRecord),
-    ),
-  );
+  const eligible = new Set<string>();
+  for (const dependency of effectiveReferenceInputs(collection)) {
+    eligible.add(createImportRecordIdentity(dependency.importRecord));
+  }
   for (const projectDependency of collection.dependencies) {
+    const { importRecord } = projectDependency;
     recordNativeCoverageGovernance({
       context,
       project,
-      filePath: projectDependency.importRecord.filePath,
-      importRecord: projectDependency.importRecord,
+      filePath: importRecord.filePath,
+      importRecord,
       projectDependency,
     });
+    const isEligible = eligible.has(createImportRecordIdentity(importRecord));
     collectResolvedExpectedReference({
       context,
       project,
-      filePath: projectDependency.importRecord.filePath,
-      importRecord: projectDependency.importRecord,
-      projectDependency: eligible.has(
-        createImportRecordIdentity(projectDependency.importRecord),
-      )
+      filePath: importRecord.filePath,
+      importRecord,
+      projectDependency: isEligible
         ? projectDependency
         : { ...projectDependency, referenceRequirement: null },
+      uniqueResolverTargets,
     });
   }
 }
@@ -224,6 +239,7 @@ export async function collectExpectedReferences(
       result: { expected: context.expectedReferencesByProjectPath },
     };
   }
+  const uniqueResolverTargets = indexUniqueResolverTargets(context.projects);
   let failure: { error: unknown } | undefined;
   const consumeProject = (
     project: ProjectInfo,
@@ -243,7 +259,12 @@ export async function collectExpectedReferences(
     const beforeCount = context.findings.length;
     try {
       recordRuntimeDependencyGovernance(context, project, runtime);
-      collectExpectedDependencies(context, project, declaration);
+      collectExpectedDependencies(
+        context,
+        project,
+        declaration,
+        uniqueResolverTargets,
+      );
       findingsByProjectPath.set(
         project.configPath,
         context.findings.slice(beforeCount),

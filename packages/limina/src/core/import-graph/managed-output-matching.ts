@@ -6,6 +6,7 @@ import type {
   NormalizedManagedOutputProjectContext,
 } from './managed-output-types';
 
+const isWindows = process.platform === 'win32';
 const declarationSuffixes = ['.d.mts', '.d.cts', '.d.ts'] as const;
 const preferredSourceExtensionOrder = [
   '.ts',
@@ -18,10 +19,23 @@ const preferredSourceExtensionOrder = [
   '.jsx',
 ] as const;
 
+interface PrecomputedContextExtensions {
+  readonly exactSourceExtensions: readonly string[];
+  readonly orderedBySuffix: ReadonlyMap<string, readonly string[]>;
+}
+
+const contextExtensionCache = new WeakMap<
+  NormalizedManagedOutputProjectContext,
+  PrecomputedContextExtensions
+>();
+
 export function getDeclarationSuffix(filePath: string): string | null {
-  return (
-    declarationSuffixes.find((suffix) => filePath.endsWith(suffix)) ?? null
-  );
+  for (const suffix of declarationSuffixes) {
+    if (filePath.endsWith(suffix)) {
+      return suffix;
+    }
+  }
+  return null;
 }
 
 function isDeclarationFamilyExtension(extension: string): boolean {
@@ -76,14 +90,8 @@ function appendAvailableExtensions(options: {
 
 function createSourceExtensionOrder(
   declarationSuffix: string,
-  extensions: readonly string[],
-): string[] {
-  const extensionSet = new Set(
-    extensions
-      .map(normalizeExtension)
-      .filter((extension): extension is string => extension !== null)
-      .filter((extension) => !isDeclarationFamilyExtension(extension)),
-  );
+  extensionSet: ReadonlySet<string>,
+): readonly string[] {
   const orderedExtensions: string[] = [];
   const candidateGroups: readonly Iterable<string>[] = [
     getDeclarationPreferredExtensions(declarationSuffix),
@@ -102,19 +110,44 @@ function createSourceExtensionOrder(
   return orderedExtensions;
 }
 
-function replaceDeclarationSuffix(
-  declarationFilePath: string,
-  declarationSuffix: string,
-  sourceExtension: string,
-): string {
-  const sourceBase = declarationFilePath.slice(0, -declarationSuffix.length);
-  return `${sourceBase}${sourceExtension}`;
+function precomputeContextExtensions(
+  extensions: readonly string[],
+): PrecomputedContextExtensions {
+  const extensionSet = new Set<string>();
+  for (const raw of extensions) {
+    const normalized = normalizeExtension(raw);
+    if (normalized !== null && !isDeclarationFamilyExtension(normalized)) {
+      extensionSet.add(normalized);
+    }
+  }
+  const orderedBySuffix = new Map<string, readonly string[]>();
+  for (const suffix of declarationSuffixes) {
+    orderedBySuffix.set(
+      suffix,
+      createSourceExtensionOrder(suffix, extensionSet),
+    );
+  }
+  return {
+    exactSourceExtensions: [...extensionSet],
+    orderedBySuffix,
+  };
+}
+
+function getPrecomputedContextExtensions(
+  context: NormalizedManagedOutputProjectContext,
+): PrecomputedContextExtensions {
+  let precomputed = contextExtensionCache.get(context);
+  if (precomputed === undefined) {
+    precomputed = precomputeContextExtensions(context.extensions);
+    contextExtensionCache.set(context, precomputed);
+  }
+  return precomputed;
 }
 
 export function normalizeManagedOutputContext(
   context: ManagedOutputProjectContext,
 ): NormalizedManagedOutputProjectContext {
-  return {
+  const normalized: NormalizedManagedOutputProjectContext = {
     checkerName: context.checkerName,
     extensions: context.extensions
       .map(normalizeExtension)
@@ -126,102 +159,109 @@ export function normalizeManagedOutputContext(
     ownedFileNames: new Set(context.ownedFileNames.map(normalizeAbsolutePath)),
     sourceConfigPath: normalizeAbsolutePath(context.sourceConfigPath),
   };
+  contextExtensionCache.set(
+    normalized,
+    precomputeContextExtensions(normalized.extensions),
+  );
+  return normalized;
+}
+
+function mapDeclarationPathToSourceRoot(
+  outDirectory: string,
+  rootDirectory: string,
+  declarationFilePath: string,
+): string {
+  if (!isWindows && declarationFilePath.codePointAt(0) === 47) {
+    if (outDirectory === '/') {
+      const relativeDeclarationPath = declarationFilePath.slice(1);
+      return rootDirectory === '/'
+        ? `/${relativeDeclarationPath}`
+        : `${rootDirectory}/${relativeDeclarationPath}`;
+    }
+    if (
+      declarationFilePath.length > outDirectory.length &&
+      declarationFilePath.codePointAt(outDirectory.length) === 47 &&
+      declarationFilePath.startsWith(outDirectory)
+    ) {
+      const relativeDeclarationPath = declarationFilePath.slice(
+        outDirectory.length + 1,
+      );
+      return rootDirectory === '/'
+        ? `/${relativeDeclarationPath}`
+        : `${rootDirectory}/${relativeDeclarationPath}`;
+    }
+  }
+  const relativeDeclarationPath = path.relative(
+    outDirectory,
+    declarationFilePath,
+  );
+  return normalizeAbsolutePath(
+    path.resolve(rootDirectory, relativeDeclarationPath),
+  );
 }
 
 function isExactSourcePath(
   sourceBasePath: string,
-  extensions: readonly string[],
+  exactSourceExtensions: readonly string[],
 ): boolean {
-  return extensions.some(
-    (extension) =>
-      !isDeclarationFamilyExtension(extension) &&
-      sourceBasePath.endsWith(extension),
-  );
+  for (const extension of exactSourceExtensions) {
+    if (sourceBasePath.endsWith(extension)) {
+      return true;
+    }
+  }
+  return false;
 }
 
-function createExtensionCandidatePaths(options: {
-  context: NormalizedManagedOutputProjectContext;
-  declarationSuffix: string;
-  mappedDeclarationPath: string;
-}): string[] {
-  return createSourceExtensionOrder(
-    options.declarationSuffix,
-    options.context.extensions,
-  ).map((extension) =>
-    normalizeAbsolutePath(
-      replaceDeclarationSuffix(
-        options.mappedDeclarationPath,
-        options.declarationSuffix,
-        extension,
-      ),
-    ),
+export function resolveManagedOutputContextMatchInside(
+  context: NormalizedManagedOutputProjectContext,
+  declarationFilePath: string,
+  declarationSuffix: string,
+): ManagedOutputMatch | 'ambiguous' | null {
+  const mappedDeclarationPath = mapDeclarationPathToSourceRoot(
+    context.outputOptions.outDir,
+    context.outputOptions.rootDir,
+    declarationFilePath,
   );
-}
-
-function createSourceCandidatePaths(options: {
-  context: NormalizedManagedOutputProjectContext;
-  declarationSuffix: string;
-  mappedDeclarationPath: string;
-}): string[] {
-  const sourceBasePath = options.mappedDeclarationPath.slice(
+  const sourceBasePath = mappedDeclarationPath.slice(
     0,
-    -options.declarationSuffix.length,
+    -declarationSuffix.length,
   );
-  const exactSourcePaths = isExactSourcePath(
-    sourceBasePath,
-    options.context.extensions,
-  )
-    ? [sourceBasePath]
-    : [];
+  const { exactSourceExtensions, orderedBySuffix } =
+    getPrecomputedContextExtensions(context);
+  const owned = context.ownedFileNames;
 
-  return [...exactSourcePaths, ...createExtensionCandidatePaths(options)];
-}
+  let matchedPath: string | undefined;
+  if (
+    isExactSourcePath(sourceBasePath, exactSourceExtensions) &&
+    owned.has(sourceBasePath)
+  ) {
+    matchedPath = sourceBasePath;
+  }
 
-function collectMatchedSourcePaths(options: {
-  context: NormalizedManagedOutputProjectContext;
-  declarationFilePath: string;
-  declarationSuffix: string;
-}): string[] {
-  const relativeDeclarationPath = path.relative(
-    options.context.outputOptions.outDir,
-    options.declarationFilePath,
-  );
-  const mappedDeclarationPath = normalizeAbsolutePath(
-    path.resolve(
-      options.context.outputOptions.rootDir,
-      relativeDeclarationPath,
-    ),
-  );
+  const orderedExtensions = orderedBySuffix.get(declarationSuffix);
+  if (orderedExtensions !== undefined) {
+    for (const extension of orderedExtensions) {
+      const candidate = `${sourceBasePath}${extension}`;
+      if (!owned.has(candidate)) {
+        continue;
+      }
+      if (matchedPath === undefined) {
+        matchedPath = candidate;
+      } else if (matchedPath !== candidate) {
+        return 'ambiguous';
+      }
+    }
+  }
 
-  return createSourceCandidatePaths({
-    context: options.context,
-    declarationSuffix: options.declarationSuffix,
-    mappedDeclarationPath,
-  }).filter((sourceFilePath) =>
-    options.context.ownedFileNames.has(sourceFilePath),
-  );
-}
-
-function createContextMatch(options: {
-  context: NormalizedManagedOutputProjectContext;
-  declarationFilePath: string;
-  matchedSourceFilePaths: readonly string[];
-}): ManagedOutputMatch | 'ambiguous' | null {
-  const uniquePaths = [...new Set(options.matchedSourceFilePaths)];
-
-  if (uniquePaths.length === 0) {
+  if (matchedPath === undefined) {
     return null;
   }
 
-  if (uniquePaths.length > 1) {
-    return 'ambiguous';
-  }
-
   return {
-    checkerName: options.context.checkerName,
-    declarationFilePath: options.declarationFilePath,
-    mappedSourceFilePath: uniquePaths[0]!,
-    sourceConfigPath: options.context.sourceConfigPath,
+    checkerName: context.checkerName,
+    declarationFilePath,
+    mappedSourceFilePath: matchedPath,
+    sourceConfigPath: context.sourceConfigPath,
   };
 }
 
@@ -230,19 +270,14 @@ export function resolveManagedOutputContextMatch(
   declarationFilePath: string,
   declarationSuffix: string,
 ): ManagedOutputMatch | 'ambiguous' | null {
-  if (
-    !isPathInsideDirectory(declarationFilePath, context.outputOptions.outDir)
-  ) {
-    return null;
-  }
-
-  return createContextMatch({
-    context,
+  return isPathInsideDirectory(
     declarationFilePath,
-    matchedSourceFilePaths: collectMatchedSourcePaths({
-      context,
-      declarationFilePath,
-      declarationSuffix,
-    }),
-  });
+    context.outputOptions.outDir,
+  )
+    ? resolveManagedOutputContextMatchInside(
+        context,
+        declarationFilePath,
+        declarationSuffix,
+      )
+    : null;
 }

@@ -99,13 +99,23 @@ export function evaluateCoverage(
     'calls',
     evaluated,
   );
+  const digest =
+    allowed.length === input.gaps.length
+      ? hashGovernanceInput([input.files, allowed])
+      : undefined;
+  if (
+    cached !== undefined &&
+    cached.policy === policy &&
+    cached.digest === digest &&
+    cached.allowed.length === allowed.length &&
+    cached.allowed.every((item, index) => item === allowed[index])
+  ) {
+    return cached;
+  }
   return {
     policy,
     allowed,
-    digest:
-      allowed.length === input.gaps.length
-        ? hashGovernanceInput([input.files, allowed])
-        : undefined,
+    digest,
   };
 }
 
@@ -169,5 +179,8 @@ export function evaluateAncestors(
     'calls',
     checked,
   );
-  return { entries: next, isCacheHit: inputs.length > 0 && checked === 0 };
+  const isCacheHit = inputs.length > 0 && checked === 0;
+  return isCacheHit && Object.keys(cached).length === inputs.length
+    ? { entries: cached, isCacheHit: true }
+    : { entries: next, isCacheHit };
 }
