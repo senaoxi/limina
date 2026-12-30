@@ -30,7 +30,7 @@ export const RELEASE_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
     kind: 'fixture',
     producers: [
       'packages/limina/src/package-check/release/consistency/findings.ts#addContentHashFinding',
-      'packages/limina/src/package-check/release/workspace/published.ts#verifyWorkspacePackagePublished',
+      'packages/limina/src/package-check/release/workspace/dependencies.ts#visitWorkspacePackageDependencies',
     ],
     task: 'release:check',
     tests: [
@@ -77,7 +77,7 @@ export const RELEASE_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
       'packages/limina/src/package-check/release/consistency/findings.ts#addRegistryFinding',
       'packages/limina/src/package-check/release/registry/metadata.ts#fetchRegistryPackageMetadata',
       'packages/limina/src/package-check/release/registry/tarball.ts#fetchRegistryTarball',
-      'packages/limina/src/package-check/release/workspace/published.ts#verifyWorkspacePackagePublished',
+      'packages/limina/src/package-check/release/workspace/dependencies.ts#visitWorkspacePackageDependencies',
     ],
     task: 'release:check',
     tests: [

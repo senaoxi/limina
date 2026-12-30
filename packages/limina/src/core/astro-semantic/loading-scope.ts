@@ -247,7 +247,7 @@ export function createAstroLoadingScope(options: {
 
   const isAllowedNonDeclaration = (normalized: string): boolean => {
     if (!isAstroExternal || roots.has(normalized)) return true;
-    // Prevent astro/client.d.ts's `typeof import('./components/Image.astro')`
+    // Prevent astro/client.d.ts dynamic type references to Image.astro
     // from dragging internal node_modules/astro/components/*.astro into every
     // Astro project's compiler transform pipeline.
     return !isPathInsideDirectory(

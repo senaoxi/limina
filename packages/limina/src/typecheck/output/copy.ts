@@ -156,11 +156,16 @@ async function publishMissingEntries(options: {
   const concurrency = Math.min(publicationConcurrency, options.entries.length);
   let nextIndex = 0;
   let failure: { error: unknown; index: number } | undefined;
+  const recordFailure = (error: unknown, index: number) => {
+    if (failure === undefined || index < failure.index) {
+      failure = { error, index };
+    }
+  };
 
   async function runWorker(): Promise<void> {
-    while (failure === undefined) {
+    while (nextIndex < options.entries.length) {
+      if (failure !== undefined) return;
       const index = nextIndex;
-      if (index >= options.entries.length) return;
       nextIndex += 1;
       try {
         await publishPreparedEntry({
@@ -169,9 +174,7 @@ async function publishMissingEntries(options: {
           prepared: options.entries[index]!,
         });
       } catch (error) {
-        if (failure === undefined || index < failure.index) {
-          failure = { error, index };
-        }
+        recordFailure(error, index);
         return;
       }
     }

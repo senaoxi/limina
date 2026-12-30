@@ -50,7 +50,7 @@ interface IndexedResolutionTarget {
 }
 
 interface CompilationInputIndex {
-  readonly caseSensitive: boolean;
+  readonly policyIdentity: string;
   readonly coverageByTargetKey: ReadonlyMap<
     string,
     readonly IndexedItem<NativeCoverage>[]
@@ -82,11 +82,11 @@ function verifiedTargetKey(target: NativeFileIdentity): string | undefined {
 function getCompilationInputIndex(
   snapshot: CompilationInputs,
 ): CompilationInputIndex {
-  const caseSensitive = nativeCompilerPathPolicy().caseSensitive;
+  const policyIdentity = nativeCompilerPathPolicy().identity;
   const existing = inputIndexes.get(snapshot);
   if (
     existing !== undefined &&
-    existing.caseSensitive === caseSensitive &&
+    existing.policyIdentity === policyIdentity &&
     existing.requestsRef === snapshot.requests &&
     existing.requestsLength === snapshot.requests.length &&
     existing.resolutionsRef === snapshot.resolutions &&
@@ -132,7 +132,7 @@ function getCompilationInputIndex(
     }
   }
   const built: CompilationInputIndex = {
-    caseSensitive,
+    policyIdentity,
     coverageByTargetKey,
     coverageLength: snapshot.coverage.length,
     coverageRef: snapshot.coverage,

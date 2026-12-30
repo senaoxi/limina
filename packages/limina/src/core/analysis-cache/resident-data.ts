@@ -130,7 +130,7 @@ export function detachResidentData<T>(
     if (value === null || typeof value !== 'object') return value;
     const previous = copies.get(value);
     if (previous !== undefined) return previous;
-    const isPublished = isPublishedNativeData(value);
+    const isPublished: boolean = isPublishedNativeData(value);
     if (!isPublished && types.isProxy(value))
       throw new TypeError('Expected plain data.');
     if (Array.isArray(value)) {

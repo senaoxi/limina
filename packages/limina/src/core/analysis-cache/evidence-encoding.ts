@@ -91,7 +91,8 @@ function preflight(
       charge(typeof item === 'string' ? 4 * item.length + 16 : 48);
       return;
     }
-    if (isPublishedNativeData(item)) {
+    const isPublished: boolean = isPublishedNativeData(item);
+    if (isPublished) {
       visitTrusted(item);
       return;
     }

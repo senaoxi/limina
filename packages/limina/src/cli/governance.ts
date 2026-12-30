@@ -3,6 +3,7 @@ import { withRequestSignal } from '#utils/request-signal';
 import type { FlowRenderer } from '../flow/reporter/types';
 import {
   loadConfiguredCheck,
+  runBuildAction,
   runCheckerAction,
   runGraphAction,
   runProofAction,
@@ -50,7 +51,7 @@ export function executeGovernance(
           break;
         }
         case 'build': {
-          await actions.runBuildAction(command.configPath, command.flags);
+          await runBuildAction(command.configPath, command.flags);
           break;
         }
         case 'checker': {

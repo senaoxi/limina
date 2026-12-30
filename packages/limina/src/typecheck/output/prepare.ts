@@ -38,18 +38,21 @@ async function mapBounded<T, R>(
   const concurrency = Math.max(1, Math.min(limit, items.length));
   let nextIndex = 0;
   let failure: { error: unknown; index: number } | undefined;
+  const recordFailure = (error: unknown, index: number) => {
+    if (failure === undefined || index < failure.index) {
+      failure = { error, index };
+    }
+  };
 
   async function runWorker(): Promise<void> {
-    while (failure === undefined) {
+    while (nextIndex < items.length) {
+      if (failure !== undefined) return;
       const index = nextIndex;
-      if (index >= items.length) return;
       nextIndex += 1;
       try {
         results[index] = await worker(items[index]!, index);
       } catch (error) {
-        if (failure === undefined || index < failure.index) {
-          failure = { error, index };
-        }
+        recordFailure(error, index);
         return;
       }
     }
