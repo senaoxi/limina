@@ -4,7 +4,7 @@ import type {
   EventType,
   SubscribeCallback,
 } from '@parcel/watcher';
-import {
+import fs, {
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -16,6 +16,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
@@ -172,6 +173,38 @@ async function fixture(
     refresh,
   };
 }
+
+it('detects a new source when an ignored directory shares its timestamp', async () => {
+  const { file, session, sourceDirectory, refresh } = await fixture();
+  await refresh(true);
+  const changeVersion = session.changes.version;
+  const stamps = captureStamps([sourceDirectory]);
+  mkdirSync(file('project', 'src', '.limina'));
+  utimesSync(sourceDirectory, 1000, 1000);
+  const tick = lstatSync(sourceDirectory, { bigint: true });
+  session.reconcileInputs([{ changeVersion, stamps }]);
+  session.endCommand();
+  expect(session.changes.version).toBe(changeVersion);
+
+  const added = file('project', 'src', 'new.ts');
+  writeFileSync(added, 'export {};');
+  const original = fs.lstatSync;
+  const stat = vi
+    .spyOn(fs, 'lstatSync')
+    .mockImplementation((name, options) =>
+      name === sourceDirectory && options?.bigint
+        ? tick
+        : original(name, options),
+    );
+  syncBuiltinESMExports();
+  try {
+    session.reconcileInputs([{ changeVersion, stamps }]);
+    expect(session.changes.since(changeVersion).files).toEqual([added]);
+  } finally {
+    stat.mockRestore();
+    syncBuiltinESMExports();
+  }
+});
 
 it('does not replay an existing JavaScript member when an unrelated name arrives', async () => {
   const { file, session, sourceDirectory, refresh } = await fixture((at) => {

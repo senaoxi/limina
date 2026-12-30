@@ -46,7 +46,7 @@ export interface Suite {
 
 export const suites: Suite[] = Object.entries(workloads).flatMap(
   ([name, workload]) =>
-    name === 'switch'
+    workload.steps.every((step) => step.lane !== undefined)
       ? [{ id: name, workload, lane: 'check' as const }]
       : lanes.map((lane) => ({ id: `${name}-${lane}`, workload, lane })),
 );
@@ -62,14 +62,12 @@ function diagnosticReason(reason: string) {
 const localDistribution = fileURLToPath(
   new URL('../../dist/', import.meta.url),
 );
-const typescript = path.dirname(
-  createRequire(import.meta.url).resolve('typescript/package.json'),
-);
+const driver = createRequire(import.meta.url);
 
 async function prepare(
   root: string,
   files: Workload['initial'],
-  links: Workload['links'],
+  { links, checker }: Workload,
   distribution: string,
 ) {
   await writeFiles(root, files);
@@ -78,7 +76,23 @@ async function prepare(
     Object.entries(links).map(([link, target]) => [link, file(target)]),
   );
   targets.set('node_modules/limina', distribution);
-  targets.set('node_modules/typescript', typescript);
+  // Vue's selected compiler and the CLI must share a module instance
+  // on both sides of a pair. The driver can live in either checkout.
+  const resolve = checker
+    ? createRequire(path.join(distribution, 'package.json'))
+    : driver;
+  const names = checker ? ['typescript', 'vue', checker] : ['typescript'];
+  for (const name of names) {
+    const manifest = `${name}/package.json`;
+    const location = resolve.resolve(manifest);
+    if (checker)
+      assert.equal(
+        (resolve(manifest) as { version: string }).version,
+        (driver(manifest) as { version: string }).version,
+        `Different ${name} versions in replay and CLI`,
+      );
+    targets.set(`node_modules/${name}`, path.dirname(location));
+  }
   for (const [link, target] of targets) {
     const destination = file(link);
     await mkdir(path.dirname(destination), { recursive: true });
@@ -273,7 +287,7 @@ async function coldControl(
     // Match the live workspace depth. Diagnostics for external files contain
     // relative paths, including each parent directory on the way out.
     const root = path.join(realpathSync.native(temporary), 'live');
-    await prepare(root, files, workload.links, distribution);
+    await prepare(root, files, workload, distribution);
     return result(
       root,
       lane,
@@ -289,6 +303,13 @@ export function replayPlan({ workload, lane: defaultLane }: Suite) {
   const history = createHash('sha256').update(
     JSON.stringify([workload.initial, workload.links]),
   );
+  if (workload.checker) {
+    const versions = ['typescript', 'vue', workload.checker].map((name) => [
+      name,
+      (driver(`${name}/package.json`) as { version: string }).version,
+    ]);
+    history.update(JSON.stringify(versions));
+  }
   return workload.steps.map((step) => {
     const lane = step.lane ?? defaultLane;
     const command = arguments_(lane, step);
@@ -349,7 +370,7 @@ export async function replay(
     mode?: ReplayMode;
     distribution?: string;
     prewarmMs?: number;
-    onStep?: (step: StepRecord) => void;
+    onStep?: (step: StepRecord, root: string) => void;
   },
 ): Promise<Recording> {
   const { workload } = suite;
@@ -368,7 +389,7 @@ export async function replay(
     const files = { ...workload.initial };
     const steps: StepRecord[] = [];
     let lastExitAt = 0;
-    await prepare(root, files, workload.links, distribution);
+    await prepare(root, files, workload, distribution);
     try {
       for (const { step, command, edits, input } of replayPlan(suite)) {
         const { lane } = input;
@@ -449,7 +470,7 @@ export async function replay(
           profile,
         };
         steps.push(record);
-        options.onStep?.(record);
+        options.onStep?.(record, root);
       }
       return { version: 1, suite: suite.id, steps };
     } finally {

@@ -103,6 +103,14 @@ pnpm run test:incremental --mode disk --output ../disk
 
 在两种模式下分别跑 `knip-check` 和 `knip-source`，核对选包范围。对照摘要里的 `knipPackages`、`knipClient` 和 `knipPublications`。`inspect` 会核对客户端执行的包是否都在待处理名单内，以及发布的包是否都执行过。如果 Daemon 和客户端一致地选错了包，`verify` 会依据场景中的实际改动路径发现错误。两种模式还会核对复用了哪些包。
 
+用 `knip-switch` 检查切换命令后目录导入能否复用结果。候选路径退出图后，Daemon 在复用、报告和发布前都要重新检查缺失路径。新增同名文件遮蔽目录时，相关包必须失效。用 `execution-inputs` 检查大型 Checker 输入列表，覆盖替换文件后列表长度不变的情况。核对 `verify-execution` 的请求总字节数，再按进程和执行目标分别检查路径复制（`execution.inputs.copy`）、与校验范围的比较（`execution.inputs.compare`）及与已验证闭包的比较（`execution.inputs.replay`）。独立命令和磁盘路线不应产生这次通信。
+
+用 `subscription` 连续运行默认检查和三条独立命令。查看 `batch-consumed` 对应的最近一次已提交批次，核对它是否覆盖请求的全部能力。对照无编辑切回、在 Source 下保存后扩大范围、切回时同时保存三种情况。分别比较批次数、输入校验量与下一次编辑的运行时收集范围。两次准备也可能产出正确结果，所以行为契约检查覆盖范围，性能判定另计多做的工作。磁盘路线逐步对照冷算，不要求存在常驻批次。
+
+用 `generated-subscription` 检查 `vue-tsc` 消费方删除和恢复导入的过程。[回放驱动](../../../packages/limina/integration/incremental/replay.ts)从每个被测安装中链接编译器和检查器，并与驱动核对依赖版本。相同版本的两个模块实例仍有不同的身份。核对生成配置中的引用、Graph 回执是否被接受以及下一次独立 Graph 的决策。即使每次回执都被拒，公开结果仍可能与冷算一致。[写入测试](../../../packages/limina/src/__tests__/daemon-prewarm.spec.ts)还会在内容核验后修改文件或移除已核验的文件戳，两种情况都必须拒绝回执。
+
+运行 `runtime-switch`，分别核对 Core、运行时收集与 Knip。连续两次在独立项目中执行 Source 编辑，应保留 Vue 消费方的 Graph 判断。修改消费方本身时应丢弃该判断。如果后台 Graph 已处理这次编辑，默认命令可以直接使用结果。性能总量仍计入被抢占的工作。检查 Proof 时，对照订阅、编辑文件和批次，区分命令进入前由前一次 Source 订阅触发的工作与 Proof 发起的工作。
+
 [历史检查](../../../packages/limina/integration/incremental/trace-contract.ts)要求事件流完整，生产批次、输入和发布关系成立。[比较器](../../../packages/limina/integration/incremental/compare.ts)要求运行环境、场景和编辑历史一致。结构有差异时返回非零退出状态，包括诊断未变但工作重复的情况。即使差异来自有意改进，也需要审阅。耗时、已有文件写入时的通知差异和能独立核对的首次命中顺序仅供观察。对于之前未观察过的新文件，单次通知也可能只报告写入。只有本次唯一的前台批次已提交，且具备下列任一证据，才把这项差异单列在 `variations` 中。一是工作区重置使整个旧日志范围在重建基线前失效。二是增量批次消费了该输入，项目发现也独立记录了文件从无归属到有归属的变化。缺少这些证据时仍区分创建和单独的写入。这些波动不能证明性能改善，也不能作为增加解析器调用的理由。
 
 ### 比较增量成本
@@ -128,6 +136,8 @@ pnpm run test:incremental challenge ../paired/disk/1/after
 在 `pair` 上指定 `--mode daemon --prewarm-ms 500` 可启用后台预热，防抖时间为 100 ms，每步最后一次编辑后请求等待 500 ms。传入 0 仍会开启预热，随后立即启动命令。与默认实验分开采集。核对实际的 `batch-start.trigger` 和 `batch-consumed.producer`，等待过一段时间无法证明预热命中。配置变更可能让进程在下一次回包前退出。保留这份不完整的记录，并用连续的前台历史检查该变更。后台失败和前台重试各有工作量。Proof 可能没有后台批次。
 
 [指标命令](../../../packages/limina/integration/incremental/performance-metrics.ts)从原始记录还原绝对值，未变的工作量也会列出。可按场景、步骤、命令、指标名和目标查看。项目候选范围与实际工作量需分开看。同一项目还可按文件、查询哈希和解析模式核对脏文件和模块查询。回调命中已有凭据时可以不调用 TypeScript。`command.wall` 从启动计到进程关闭。发生编辑的步骤还会从最后一次写入或移除开始，分别计到首次输出、首个任务结果（如有）和进程关闭，实际启动前等待只计一次。编辑步骤缺少保存时间时，即使对照双方都缺失，性能分析也会拒绝这组记录。启动信息可能早于有用结果。详细输出回放中，记录列出任务时必须采集首个结果的时间。没有任务的提前退出可以缺少这个时间点。排队时间、并行任务和子进程运行区间的并集需分开看。磁盘缓存大小按退出后普通文件的长度统计。读写量另查快照操作计数。IPC 主统计不含计时帧和最后一次取回追踪数据的通信。分别查看这些开销，以及请求和回包的大小。
+
+[Vue 子进程](../../../packages/limina/src/core/vue-semantic/declaration-candidate.ts)按项目和用途分别记录启动次数、Program 尝试次数、成功创建数和失败数。进程耗时包含 Program 创建时间。复用观测时不会启动进程。旧记录缺少子进程计数时，相应数据流中的子进程工作量未知。子进程报告缺失或无效时，启动次数仍可用，该次 Program 工作量未知。查看 `coverage.unmeasuredSteps` 和 `rows[].unmeasured`。其他指标仍可判为退化，证据不完整时不能判为通过。
 
 在 `runtime` 场景中，对照总量检查 `daemon.runtime.retained.collections`、`daemon.runtime.retained.file-slots` 和 `daemon.runtime.retained.direct-evidence`。按事件流和步骤判定实际工作。`epoch.revisit.calls`、`.visited`、`.checks` 和 `.duration` 统计同一输入集合从第二次开始的非空遍历，包括失败前已经访问的部分。整轮命中仍计入 `epoch.calls`。[再次登记已有键](../../../packages/limina/src/core/analysis-cache/epoch-inputs.ts)会推进修订号，条目数可能不变。因此同一轮遍历也可能改变 `epoch.repeated`、`epoch.repeat-visits` 或 `epoch.repeat-duration`。在 `rows[].sameRevisionChanges` 查看这些差异。给某项设置显式预算后，该项重新参与判定。分别检查总访问量、实际重验次数、`admission.inputs.visited`、检查点访问量以及客户端和 Daemon 的工作，其他位置的减少不能抵消单项增加。较早的 v2 报告可能没有 `command-inputs` 计数，读取时按零处理。如果报告包含准入事件，计数仍须与实际事件数一致。
 

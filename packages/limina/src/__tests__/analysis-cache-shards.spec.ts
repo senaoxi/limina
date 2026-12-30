@@ -1609,6 +1609,80 @@ it('keeps a shared query bound when its config also belongs to an unopened proje
   });
 });
 
+it('keeps a shared base and its binding with a project that has no import queries', () => {
+  const { cache, file } = createFixture();
+  const base = file('base.json');
+  const owner = file('tsconfig.owner.json');
+  const sibling = file('tsconfig.sibling.json');
+  const extra = file('extra.json');
+  for (const config of [base, owner, sibling, extra])
+    writeFileSync(config, '{}');
+
+  const prepare = (previous?: AnalysisSnapshot) => {
+    const current = cache(previous);
+    for (const config of [sibling, owner]) {
+      const closure = [config, base];
+      current.configClosures.set(config, closure);
+      current.writeProjectRecord(
+        'projects',
+        config,
+        previous
+          ? readAnalysisRecord(previous.projects, config)!
+          : createProjectRecord(),
+      );
+      current.inputs.observeConfig(closure.map((filePath) => ({ filePath })));
+      const dependencies =
+        config === sibling
+          ? [current.inputs.observe(base, 'config-mtime')]
+          : [];
+      current.writeProjectRecord(
+        'contexts',
+        config,
+        previous
+          ? readAnalysisRecord(previous.contexts, config)!
+          : createContextRecord(config, { dependencies }),
+      );
+      current.finishProjectRecords(config);
+    }
+    return current;
+  };
+
+  const seed = prepare();
+  const { index, contents, read } = createBlockStore(
+    emptySnapshot('fixture', 'fixture-config'),
+    [...encodeScopedAnalysisBlocks(snapshotPublication(seed))],
+  );
+  const selected = read(undefined, { filter: { scopes: new Set([owner]) } });
+  expect(selected).toHaveProperty(['contexts', owner]);
+  expect(selected).not.toHaveProperty(['contexts', sibling]);
+  for (const kind of ['config-mtime', 'binding'] as const) {
+    const { inputId } = seed.inputs.observe(base, kind);
+    expect(selected).toMatchObject({
+      inputs: { [inputId]: seed.inputs.records[inputId] },
+    });
+  }
+
+  const previous = openStoredAnalysisSnapshot(
+    index,
+    ({ digest }) => contents.get(digest)!,
+    'fixture',
+    'fixture-config',
+  );
+  expect(previous).toBeDefined();
+  const same = prepare(previous);
+  expect(
+    snapshotPublication(same).readUntouchedSrcBlock?.(owner),
+  ).toBeDefined();
+
+  // Identical context rows alone cannot authorize reuse after an extends edit.
+  const changed = prepare(previous);
+  changed.configClosures.set(owner, [owner, base, extra]);
+  changed.inputs.observeConfig([{ filePath: extra }]);
+  expect(
+    snapshotPublication(changed).readUntouchedSrcBlock?.(owner),
+  ).toBeUndefined();
+});
+
 it('filters already-emitted inputs and files before building the global ledger shard', () => {
   const { file, records } = createFixture();
   const snapshot = records();

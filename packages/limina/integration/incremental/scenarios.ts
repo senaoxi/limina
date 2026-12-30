@@ -10,6 +10,7 @@ export interface Scenario {
 }
 
 export interface Workload {
+  readonly checker?: 'vue-tsc';
   readonly initial: Readonly<Record<string, string>>;
   readonly links: Readonly<Record<string, string>>;
   readonly steps: readonly Scenario[];
@@ -66,14 +67,15 @@ const project = {
   extends: '../../shared/base.json',
   include: ['src/**/*.ts'],
 };
+const rootManifest = {
+  name: 'audit-root',
+  private: true,
+  type: 'module',
+  packageManager: 'pnpm@12.10.1',
+  devDependencies: { typescript: '6.0.3', limina: '0.6.0' },
+};
 const initial = {
-  'package.json': json({
-    name: 'audit-root',
-    private: true,
-    type: 'module',
-    packageManager: 'pnpm@12.10.1',
-    devDependencies: { typescript: '6.0.3', limina: '0.6.0' },
-  }),
+  'package.json': json(rootManifest),
   [config]: 'export default {};\n',
   'pnpm-workspace.yaml': "packages:\n  - 'packages/*'\n",
   [base]: json({ compilerOptions: baseOptions }),
@@ -309,6 +311,192 @@ const knip: Workload = {
   initial: { ...initial, [config]: 'export default {source:{knip:true}};\n' },
   links,
   steps: sourceSteps,
+};
+
+const largeRoot = 'packages/c/src/';
+const largeFile = `${largeRoot}member-0.ts`;
+const replacementFile = `${largeRoot}replacement.ts`;
+const executionInputs: Workload = {
+  initial: {
+    ...initial,
+    ...Object.fromEntries(
+      Array.from({ length: 260 }, (_, index) => [
+        `${largeRoot}member-${index}.ts`,
+        `export const value = ${index};\n`,
+      ]),
+    ),
+  },
+  links,
+  steps: [
+    { id: 'baseline', lane: 'check', edits: {} },
+    { id: 'hot', lane: 'check', edits: {} },
+    {
+      id: 'member-edit',
+      lane: 'check',
+      edits: { [largeFile]: 'export const value = 3;\n' },
+    },
+    {
+      id: 'graph-member',
+      lane: 'graph',
+      edits: { [largeFile]: 'export const value = 4;\n' },
+    },
+    {
+      id: 'source-member',
+      lane: 'source',
+      edits: { [largeFile]: 'export const value = 5;\n' },
+    },
+    {
+      id: 'proof-member',
+      lane: 'proof',
+      edits: { [largeFile]: 'export const value = 6;\n' },
+    },
+    {
+      id: 'member-replaced',
+      lane: 'check',
+      edits: {
+        [largeFile]: null,
+        [replacementFile]: 'export const value = 7;\n',
+      },
+    },
+    {
+      id: 'member-restored',
+      lane: 'check',
+      edits: {
+        [replacementFile]: null,
+        [largeFile]: 'export const value = 0;\n',
+      },
+    },
+  ],
+};
+
+const feature = 'packages/b/src/feature.ts';
+const changeOther = { [other]: 'export const value = 333;\n' };
+const secondChange = { [other]: 'export const value = 444;\n' };
+const knipSwitch: Workload = {
+  initial: {
+    ...knip.initial,
+    [base]: json({
+      compilerOptions: {
+        ...baseOptions,
+        module: 'ESNext',
+        moduleResolution: 'bundler',
+      },
+    }),
+    [provider]: "export { value } from './feature';\n",
+    'packages/b/src/feature/index.ts': initial[provider],
+  },
+  links,
+  steps: [
+    { id: 'from-default', lane: 'check', edits: {} },
+    { id: 'source-hot', lane: 'source', edits: {} },
+    { id: 'source-c', lane: 'source', edits: changeOther },
+    { id: 'source-repeat', lane: 'source', edits: {} },
+    { id: 'default-c', lane: 'check', edits: secondChange },
+    { id: 'default-repeat', lane: 'check', edits: {} },
+    { id: 'graph', lane: 'graph', edits: changeOther },
+    { id: 'after-graph', lane: 'source', edits: {} },
+    { id: 'proof', lane: 'proof', edits: secondChange },
+    { id: 'after-proof', lane: 'source', edits: {} },
+    {
+      id: 'shadow',
+      lane: 'source',
+      edits: { [feature]: 'export const value=73;\n' },
+    },
+    { id: 'repeat-shadow', lane: 'source', edits: {} },
+    { id: 'undo-shadow', lane: 'check', edits: { [feature]: null } },
+    { id: 'end', lane: 'check', edits: {} },
+  ],
+};
+
+// Returning to the same subscription can reuse a complete batch. A Source
+// commit between requests changes which capabilities the latest batch covers.
+const subscription: Workload = {
+  initial,
+  links,
+  steps: [
+    { id: 'baseline', lane: 'check', edits: {} },
+    { id: 'to-source', lane: 'source', edits: {} },
+    { id: 'restore-default', lane: 'check', edits: {} },
+    { id: 'narrow-again', lane: 'source', edits: {} },
+    { id: 'proof-only', lane: 'proof', edits: {} },
+    { id: 'restore-graph', lane: 'graph', edits: {} },
+    { id: 'from-graph', lane: 'check', edits: {} },
+    { id: 'before-edit', lane: 'source', edits: {} },
+    { id: 'source-edit', lane: 'source', edits: changeOther },
+    { id: 'expand-after-edit', lane: 'check', edits: {} },
+    { id: 'narrow-after-edit', lane: 'source', edits: {} },
+    { id: 'edit-on-return', lane: 'check', edits: secondChange },
+    { id: 'return-hot', lane: 'check', edits: {} },
+  ],
+};
+
+const vueRegion = { checkers: { 'vue-tsc': { include: [consumerConfig] } } };
+
+// This checker reads its generated configuration from the staged view before
+// the first default command creates the corresponding file on disk.
+const generatedSubscription: Workload = {
+  checker: 'vue-tsc',
+  initial: {
+    ...initial,
+    [config]: `export default ${json({ regions: vueRegion })}`,
+    'package.json': json({
+      ...rootManifest,
+      devDependencies: {
+        ...rootManifest.devDependencies,
+        vue: '^3.5.0',
+        'vue-tsc': '^3.2.0',
+      },
+    }),
+  },
+  links,
+  steps: [
+    { id: 'baseline', lane: 'check', edits: {} },
+    { id: 'repeat-default', lane: 'check', edits: {} },
+    ...subscription.steps.slice(1, 7),
+    {
+      id: 'consumer-detached',
+      lane: 'check',
+      edits: { [consumer]: 'export const result = 1;\n' },
+    },
+    { id: 'after-detach', lane: 'graph', edits: {} },
+    {
+      id: 'consumer-restored',
+      lane: 'check',
+      edits: { [consumer]: initial[consumer] },
+    },
+    { id: 'after-restore', lane: 'graph', edits: {} },
+  ],
+};
+
+// C remains independent of the Vue consumer A. Source must keep Graph's
+// proof for A across both C edits and retire it as soon as A itself changes.
+const runtimeSwitch: Workload = {
+  ...generatedSubscription,
+  initial: {
+    ...generatedSubscription.initial,
+    [config]: `export default ${json({ regions: vueRegion, source: { knip: true } })}`,
+  },
+  steps: [
+    { id: 'baseline', lane: 'check', edits: {} },
+    { id: 'to-source', lane: 'source', edits: {} },
+    { id: 'independent', lane: 'source', edits: changeOther },
+    { id: 'second-edit', lane: 'source', edits: secondChange },
+    { id: 'restore-default', lane: 'check', edits: {} },
+    {
+      id: 'vue-edit',
+      lane: 'source',
+      edits: {
+        [consumer]: initial[consumer].replace('value + 1', 'value + 2'),
+      },
+    },
+    { id: 'restore-after-vue', lane: 'check', edits: {} },
+    {
+      id: 'undo',
+      lane: 'check',
+      edits: { [consumer]: initial[consumer], [other]: initial[other] },
+    },
+    { id: 'proof', lane: 'proof', edits: {} },
+  ],
 };
 
 const via = 'packages/c/via.json';
@@ -809,6 +997,11 @@ export const workloads: Readonly<Record<string, Workload>> = {
   preset,
   main,
   switch: switches,
+  'knip-switch': knipSwitch,
+  'execution-inputs': executionInputs,
+  subscription,
+  'generated-subscription': generatedSubscription,
+  'runtime-switch': runtimeSwitch,
   chain,
   imports,
   knip,

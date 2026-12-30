@@ -15,7 +15,7 @@ import {
 import type { CandidateReferenceMap } from '../declaration-governance/native-reference-map';
 import { deriveCompilerCoverage } from '../typescript-semantic/compiler-coverage';
 import { observeNativeFileIdentity } from '../typescript-semantic/native-file-identity';
-import { validateDeclarationPackageFormat } from './declaration-package-format';
+import { createDeclarationPackageValidator } from './declaration-package-format';
 import { validateJsonInputMembership } from './json-input-membership';
 
 export interface ConsumerDeclarationProject {
@@ -45,6 +45,7 @@ export function validateConsumerDeclarationRequests(
   input: ConsumerRequestsInput,
 ): DeclarationContextReceipt['mappings'] {
   const { candidate, observation, fileKey } = input;
+  const validateFormat = createDeclarationPackageValidator(candidate.files);
   const selected = new Map(
     [...input.selected].map(([file, owner]) => [fileKey(file), owner]),
   );
@@ -142,7 +143,12 @@ export function validateConsumerDeclarationRequests(
       else {
         const targetKey = fileKey(target);
         if (!roots.has(targetKey))
-          validateImplementation(input, target, mappings.get(targetKey));
+          validateImplementation(
+            input,
+            target,
+            mappings.get(targetKey),
+            validateFormat,
+          );
       }
     }
   }
@@ -221,6 +227,7 @@ function validateImplementation(
   input: ConsumerRequestsInput,
   file: string,
   mapping: DeclarationCandidateObservation['mappings'][number] | undefined,
+  validateFormat: ReturnType<typeof createDeclarationPackageValidator>,
 ): void {
   const { candidate, fileKey } = input;
   const proof = declarationCoverage(input, file);
@@ -246,14 +253,7 @@ function validateImplementation(
       'Unproved necessary compilation relation from declaration consumer',
     );
   if (provider.parsed.options.emitDeclarationOnly)
-    validateDeclarationPackageFormat({
-      sourceConfig: provider.sourceConfig,
-      sourceFile: file,
-      outputFile: mapping.declarationOutput,
-      files: candidate.files,
-      compiler: provider.executionIdentity?.toolchain.tsModule,
-      vueProfiles: provider.executionIdentity?.profilesByFileName,
-    });
+    validateFormat(provider, file, mapping.declarationOutput);
 }
 
 function unavailable(

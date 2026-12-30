@@ -137,6 +137,13 @@ export class BatchScheduler {
     directories: Set<string>;
   };
   #producer?: { stream: string; attempt: number };
+  // A narrower subscription controls future edits. Only a committed batch
+  // can establish what is already prepared at the current revision.
+  #prepared?: {
+    binding: PrewarmBinding;
+    generation: number;
+    watches: symbol;
+  };
   readonly #stats = {
     aborts: 0,
     attempts: 0,
@@ -302,6 +309,15 @@ export class BatchScheduler {
               this.#stats.completed++;
               this.#stats.consumedThrough = version;
               this.#producer = trace && { stream: trace.id, attempt };
+              this.#prepared =
+                binding.capabilities.length > 1 &&
+                binding.capabilities.includes('source:check')
+                  ? {
+                      binding,
+                      generation: this.#session.cache.generation,
+                      watches: this.#session.watchGeneration,
+                    }
+                  : undefined;
             },
           }),
       );
@@ -409,6 +425,31 @@ export class BatchScheduler {
       this.#background = undefined;
   }
 
+  #canRestore(binding: PrewarmBinding): boolean {
+    const prepared = this.#prepared;
+    if (
+      !prepared ||
+      this.#active ||
+      this.#baseline ||
+      this.#lastBatch?.status !== 'committed' ||
+      this.#session.changes.version !== this.#stats.consumedThrough ||
+      !this.#session.hasCurrentRegions ||
+      this.#session.cache.generation !== prepared.generation ||
+      this.#session.watchGeneration !== prepared.watches
+    )
+      return false;
+    const previous = prepared.binding;
+    return (
+      previous.needsCallerEnvironment === binding.needsCallerEnvironment &&
+      previous.caller.environment === binding.caller.environment &&
+      previous.caller.resolution === binding.caller.resolution &&
+      previous.configBuffer.equals(binding.configBuffer) &&
+      binding.capabilities.every((capability) =>
+        previous.capabilities.includes(capability),
+      )
+    );
+  }
+
   reportBackground(action: 'retain' | 'consume'): void {
     const last = this.#lastBackground;
     if (!last) return;
@@ -450,7 +491,9 @@ export class BatchScheduler {
         (capability) => !previous.capabilities.includes(capability),
       )
     ) {
-      if (previous) {
+      const canRestore =
+        previous !== undefined && !narrowsToSource && this.#canRestore(binding);
+      if (previous && !canRestore) {
         this.#binding = undefined;
         this.#cancel(false);
         await this.#active?.done;
@@ -459,7 +502,7 @@ export class BatchScheduler {
       this.#binding = binding;
       // A current complete batch already contains Source. Restrict future
       // work, including a pending edit, to the incoming subscription.
-      if (!narrowsToSource) {
+      if (!narrowsToSource && !canRestore) {
         this.#baseline = true;
         wasBaseline = true;
       }
@@ -514,9 +557,14 @@ export class BatchScheduler {
     }
   }
 
+  forgetPreparedCoverage(): void {
+    this.#prepared = undefined;
+  }
+
   refreshConfig(previous: Buffer, current: Buffer): void {
-    if (this.#binding?.configBuffer.equals(previous))
-      this.#binding = { ...this.#binding, configBuffer: current };
+    if (!this.#binding?.configBuffer.equals(previous)) return;
+    this.#prepared = undefined;
+    this.#binding = { ...this.#binding, configBuffer: current };
   }
 
   // A standalone preparation can establish the initial subscription too.
@@ -543,6 +591,7 @@ export class BatchScheduler {
       return;
     this.#stats.consumedThrough = version;
     this.#producer = undefined;
+    this.#prepared = undefined;
     this.#baseline = false;
     this.#binding = {
       caller: callerIdentity(this.#options.root),
@@ -563,6 +612,7 @@ export class BatchScheduler {
     this.#first = undefined;
     this.#failedThrough = undefined;
     this.#producer = undefined;
+    this.#prepared = undefined;
     this.#lastBackground = undefined;
     this.#background = undefined;
     if (!shouldKeepChanges)
@@ -600,6 +650,7 @@ export class BatchScheduler {
 
   close(): void {
     this.#stopping = true;
+    this.#prepared = undefined;
     this.#lastBackground = undefined;
     this.#background = undefined;
     this.#binding = undefined;

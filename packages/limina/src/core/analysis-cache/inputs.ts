@@ -62,6 +62,7 @@ const contentInputKinds: ReadonlySet<InputKind> = new Set([
 export class AnalysisInputs {
   #nativeConsumed = false;
   readonly #baseline: { baselineTime: number; generation: string } | undefined;
+  readonly #contentCutoff: number | undefined;
   readonly #liveConfigTimes: ReadonlyMap<string, number> | undefined;
   readonly #sourceStamps = new Map<string, string>();
   readonly #bytesStamps = new Map<string, string>();
@@ -86,9 +87,11 @@ export class AnalysisInputs {
     metrics: AnalysisCacheMetrics,
     baseline?: { baselineTime: number; generation: string },
     liveConfigTimes?: ReadonlyMap<string, number>,
+    residentContentCutoff?: number,
   ) {
     this.#liveConfigTimes = liveConfigTimes;
     this.#baseline = baseline;
+    this.#contentCutoff = baseline?.baselineTime ?? residentContentCutoff;
     this.previous = previous;
     this.metrics = metrics;
   }
@@ -145,6 +148,7 @@ export class AnalysisInputs {
         previous,
         metrics: this.metrics,
         baseline: this.#baseline,
+        contentCutoff: this.#contentCutoff,
         captureTextVersions: kind === 'content',
         observeMtime: (file, mtime) => this.#observeMtime(file, mtime),
       });
@@ -466,8 +470,8 @@ export class AnalysisInputs {
     const version =
       beforeStamp !== undefined &&
       previous?.contentStamp === beforeStamp &&
-      this.#baseline !== undefined &&
-      beforeMtime <= this.#baseline.baselineTime
+      this.#contentCutoff !== undefined &&
+      beforeMtime <= this.#contentCutoff
         ? previous.version
         : this.#observeFile(
             { bytes: options.read(), beforeMtime },

@@ -1,14 +1,20 @@
 import childProcess from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { mkdir, symlink } from 'node:fs/promises';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import path from 'node:path';
 import ts from 'typescript';
 import { expect, it, vi } from 'vitest';
+import {
+  IncrementalTrace,
+  runWithIncrementalTrace,
+} from '../application/analysis/incremental-trace';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { DeclarationObservationUnavailable } from '../core/declaration-governance/candidate';
 import {
   observeVueDeclarationCandidate,
+  prepareVueDeclarationCandidateJob,
   VueMemberBindingReplay,
 } from '../core/vue-semantic/declaration-candidate';
 import { freezeNativeData } from '../domain/analysis/native-evidence-freeze';
@@ -62,6 +68,61 @@ async function linkCandidateToolchain(
       'junction',
     );
 }
+
+it('counts actual Programs from both Vue worker paths without a profile', async () => {
+  const f = await createSemanticRepairFixture({
+    'tsconfig.json': JSON.stringify({
+      compilerOptions: { noLib: true, types: [] },
+      files: ['entry.d.ts'],
+    }),
+    'entry.d.ts': 'export declare const value: number;',
+  });
+  try {
+    await linkCandidateToolchain(f);
+    const config = f.path('tsconfig.json');
+    const entry = f.path('entry.d.ts');
+    const input = {
+      checker: 'vue-tsc',
+      sourceConfig: config,
+      generatedConfig: config,
+      parsed: f.parse(),
+      files: new Map<string, string>(),
+      coverage: readFixtureSourceCoverage([config]),
+      configs: [config],
+      roots: [entry],
+      declarations: [entry],
+      requiresDelegationProof: false,
+    };
+    const trace = new IncrementalTrace(randomUUID(), f.root);
+    const sync = runWithIncrementalTrace(trace, () =>
+      observeVueDeclarationCandidate(input),
+    );
+    const asyncResult = await runWithIncrementalTrace(
+      trace,
+      async () => {
+        const job = prepareVueDeclarationCandidateJob(input);
+        return job.finalize(await job.runProcess());
+      },
+      1,
+    );
+    expect(asyncResult.sources).toEqual(sync.sources);
+    expect(sync.sources).toContainEqual({ file: entry, defaultLibrary: false });
+    const { events, workCounts } = trace.drain();
+    const rows = events.filter(({ event }) => event.kind === 'vue-worker');
+    expect(workCounts?.['vue-worker']).toBe(2);
+    expect(rows.map(({ batch }) => batch)).toEqual([undefined, 1]);
+    for (const { event } of rows) {
+      expect(event).toMatchObject({
+        config: 'tsconfig.json',
+        purpose: 'declaration-candidate',
+        outcome: 'completed',
+        programs: { attempts: 1, created: 1, failed: 0 },
+      });
+    }
+  } finally {
+    await f.cleanup();
+  }
+});
 
 it.each(['utf8', 'utf16le', 'utf16be'] as const)(
   'rejects changed %s declaration bytes at the Vue candidate handoff',

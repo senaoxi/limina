@@ -72,13 +72,17 @@ const maxEvents = 32_768;
 const maxBytes = 8 * 1024 * 1024;
 const maxPaths = 256;
 
-const emptyWorkCounts: WorkTraceCounts = {
+const emptyWorkCounts: Required<WorkTraceCounts> = {
   'runtime-collection': 0,
   'epoch-validation': 0,
   'checkpoint-validation': 0,
   'command-inputs': 0,
+  'execution-input-list': 0,
+  'knip-probe-capture': 0,
+  'knip-probe-check': 0,
   'workspace-discovery': 0,
   'managed-writes': 0,
+  'vue-worker': 0,
 };
 
 function processSample(): IncrementalResourceUsage['command'] | undefined {

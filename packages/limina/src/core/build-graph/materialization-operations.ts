@@ -325,11 +325,16 @@ export async function writeTargetArtifacts(options: {
   }
 }
 
+export interface VerifiedArtifactFiles {
+  readonly paths: readonly string[];
+  readonly stamps: readonly string[];
+}
+
 export async function verifyDesiredTree(options: {
   namespace: LiminaArtifactNamespace;
   plan: ArtifactPlan;
   targetArtifacts: Map<string, TargetArtifact>;
-}): Promise<void> {
+}): Promise<VerifiedArtifactFiles | undefined> {
   const ownedPaths = options.plan.ownedPaths;
   const absolutePaths: string[] = [];
   for (const relativePath of ownedPaths) {
@@ -353,14 +358,14 @@ export async function verifyDesiredTree(options: {
     { shouldAllowMissing: false },
   );
   if (actualRevision === options.plan.desiredRevision) {
-    recordVerifiedMaterializationRevision(
+    const stamps = recordVerifiedMaterializationRevision(
       options.namespace,
       ownedPaths,
       absolutePaths,
       beforeStamps,
       actualRevision,
     );
-    return;
+    return stamps && { paths: absolutePaths, stamps };
   }
   throw new Error(
     'Generated-artifact desired tree verification failed after materialization.',

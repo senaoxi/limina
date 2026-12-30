@@ -31,8 +31,10 @@ export function snapshotWorkspaceDigest(snapshot: ComputedSnapshot): string {
 }
 
 function snapshotContext(snapshot: ComputedSnapshot): SnapshotContext {
-  const { graph, capabilities } = snapshot;
-  const topology = graphTopologyInputs(graph);
+  const { graph } = snapshot;
+  // Both Source and Graph consume this snapshot. Keep the graph role and
+  // subscription in the consumer key below, outside the shared input digest.
+  const topology = { ...graphTopologyInputs(graph), purpose: undefined };
   const { sourceConfigCoverage: coverage, dependencyEdges } = graph;
   const workspace = computeWorkspaceDigest(snapshot);
   const fallback = () => ({
@@ -42,7 +44,6 @@ function snapshotContext(snapshot: ComputedSnapshot): SnapshotContext {
       topology,
       dependencyEdges,
       coverage,
-      capabilities,
     ]),
   });
   if (
@@ -111,7 +112,6 @@ function snapshotContext(snapshot: ComputedSnapshot): SnapshotContext {
     workspace,
     shared: hashGovernanceInput([
       workspace,
-      capabilities,
       shared,
       scopeFingerprint,
       selectionEvidenceId,
@@ -153,6 +153,9 @@ export class GovernanceContext {
       owners.values().every((path) => context.projects!.has(path));
     this.shared = hashGovernanceInput([
       context.shared,
+      // Source is already gated by source:check. Both snapshot kinds supply
+      // the same Source inputs, which still require project and read proofs.
+      graph && [snapshot.graph.purpose, snapshot.capabilities],
       isComplete ? undefined : context.projects,
       projects.map(({ path, project }) => [path, project.resolverConfigPath]),
     ]);

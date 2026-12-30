@@ -21,11 +21,8 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { z } from 'zod';
-import {
-  type AnalysisObserver,
-  currentProfile,
-  type ProfileScope,
-} from '../../application/analysis/observability';
+import { currentIncrementalTrace } from '../../application/analysis/incremental-trace';
+import { currentProfile } from '../../application/analysis/observability';
 import { resolveVueSemanticToolchain } from '../../checker/vue-semantic-toolchain';
 import type { NativeFileIdentity } from '../../domain/analysis/native-coverage';
 import { isPublishedNativeData } from '../../domain/analysis/native-evidence-freeze';
@@ -108,17 +105,33 @@ const programWorkSchema = z
   .refine(({ attempts, created, failed }) => attempts === created + failed);
 
 function recordCandidateProgramWork(
-  observer: AnalysisObserver,
-  scope: ProfileScope,
-  stderr: string,
+  config: string,
+  prepared: ReturnType<typeof prepareVueCompilerContext>,
+  result: VueWorkerProcessResult,
+  durationMs: number,
 ): void {
+  const { observer, purpose } = prepared;
+  const trace = currentIncrementalTrace();
+  if (!trace && !observer) return;
   let decoded: unknown;
   try {
-    decoded = JSON.parse(stderr);
+    decoded = JSON.parse(result.stderr);
   } catch {
     decoded = undefined;
   }
   const work = programWorkSchema.safeParse(decoded);
+  // A worker can attempt zero, one or several Programs. The process timer
+  // includes compiler time. Never derive a Program count from a launch.
+  trace?.emit({
+    kind: 'vue-worker',
+    config: trace.path(config),
+    purpose,
+    outcome: result.error || result.status !== 0 ? 'failed' : 'completed',
+    durationUs: Math.round(durationMs * 1000),
+    programs: work.success ? work.data : null,
+  });
+  if (!observer) return;
+  const scope = prepared.scope ?? observer.currentScope;
   if (!work.success) {
     observer.metric(
       'vue-declaration-candidate-program-observation-unavailable',
@@ -524,7 +537,7 @@ function prepareVueCompilerContext(
   // worker's compiler observation on stdout; keep it out of the cache identity.
   const request = {
     ...cacheRequest,
-    profile: observer !== undefined,
+    profile: observer !== undefined || currentIncrementalTrace() !== undefined,
   };
   return {
     cwd: path.dirname(input.sourceConfig),
@@ -533,6 +546,7 @@ function prepareVueCompilerContext(
     isMappingOnly,
     observer,
     payload: JSON.stringify(request),
+    purpose,
     // The mapping worker observes the whole namespace, but reads only
     // some of its contents. The manifest carries a new receipt every run.
     overlay: isTrackOverlay
@@ -656,16 +670,12 @@ function recordVueWorkerResult(
   result: VueWorkerProcessResult,
   start: number,
 ): VueWorkerProcessResult {
-  if (prepared.observer !== undefined)
-    recordCandidateProgramWork(
-      prepared.observer,
-      prepared.scope ?? prepared.observer.currentScope,
-      result.stderr,
-    );
+  const durationMs = performance.now() - start;
+  recordCandidateProgramWork(input.sourceConfig, prepared, result, durationMs);
   input.metrics?.record({
     name: 'bounded-program-create',
     count: 1,
-    durationMs: performance.now() - start,
+    durationMs,
   });
   requestSignal()?.throwIfAborted();
   if (result.error || result.status !== 0)

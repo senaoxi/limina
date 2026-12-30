@@ -241,8 +241,10 @@ export async function evaluatePerformance(
   }
   if (invalid.length === 0) gate.checkRules();
   const summary = summarizePerformance(rows);
+  const unmeasuredSteps = rows.filter((row) => row.unmeasured?.length).length;
   const verdict = performanceVerdict(summary, {
     invalid: invalid.length > 0,
+    incomplete: unmeasuredSteps > 0,
     screen: isScreen,
     confirm: options.confirm ?? false,
   });
@@ -254,7 +256,8 @@ export async function evaluatePerformance(
     sampling: isScreen ? 'screen' : 'paired',
     minimumPairs,
     coverage: {
-      full: isFull && invalid.length === 0,
+      full: isFull && invalid.length === 0 && unmeasuredSteps === 0,
+      unmeasuredSteps,
       cold,
       prewarmMs: pairs[0]!.before.manifest.prewarmMs,
       routes: coverage,

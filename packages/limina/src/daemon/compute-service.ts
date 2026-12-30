@@ -67,6 +67,7 @@ import {
   assertObservedGraphInputsStable,
   assertRemainingGraphInputsStable,
   getObservedGraphInputPaths,
+  getStagedOnlyGraphInputPaths,
 } from '../core/analysis-cache/execution-inputs';
 import {
   ProjectBatch,
@@ -137,6 +138,7 @@ import type { TypecheckTarget } from '../typecheck/target-types';
 import {
   captureDaemonProfileTelemetry,
   captureExecutionInput,
+  captureScopedExecution,
   type DaemonProfileMetricEntry,
   type DaemonProfileTelemetry,
   type GovernanceFactsResponse,
@@ -329,6 +331,7 @@ type CachedPrepareResponseTemplate = Omit<
 >;
 
 interface CachedAnalysisSnapshot {
+  runtimeChecks?: RuntimeCheckProofs;
   sourceCheckpoint?: SourceCheckpoint;
   readonly batch?: true;
   readonly changeVersion: number;
@@ -341,7 +344,7 @@ interface CachedAnalysisSnapshot {
 }
 
 interface CachedPreparedSnapshot extends CachedAnalysisSnapshot {
-  runtimeChecks?: RuntimeCheckProofs;
+  stagedWrites?: ReadonlySet<string>;
   readonly responseTemplate: CachedPrepareResponseTemplate;
   readonly snapshot: BuildSnapshot;
 }
@@ -685,6 +688,7 @@ interface ActiveCommand {
     readonly cacheableTargetDirectories: ReadonlySet<string>;
     readonly checkId: string;
     readonly dependencyStamps: ReadonlyMap<string, string>;
+    readonly retiredProbes: readonly string[];
     readonly graphVersion: number;
     readonly read: RuleRead;
     readonly targetDirectories: ReadonlySet<string>;
@@ -820,6 +824,7 @@ type ProofBaseline = Pick<
 >;
 
 interface CachedGovernanceData {
+  readonly stagedWrites?: ReadonlySet<string>;
   readonly watchGeneration?: symbol;
   readonly sourceCheckpoint?: SourceCheckpoint;
   readonly proofMembership?: ProofMembership;
@@ -928,13 +933,17 @@ function hasSameConfigInputs(
 function collectDerivedObservedPaths(
   snapshot: ComputedSnapshot,
   root: string,
+  graphOnly?: Set<string>,
+  stagedWrites?: Set<string>,
 ): Set<string> {
   const { config, graph, workspaceContext, workspacePackages } = snapshot;
   const files = new Set<string>();
-  const addFile = (rawPath: string) => {
+  const addFile = (rawPath: string, probes?: Set<string>) => {
     const normalized = normalizeAbsolutePath(rawPath);
-    if (!isTransientLiminaPath(normalized) && !isInsideNodeModules(normalized))
-      files.add(normalized);
+    if (isTransientLiminaPath(normalized) || isInsideNodeModules(normalized))
+      return;
+    if (probes && !files.has(normalized)) probes.add(normalized);
+    files.add(normalized);
   };
   if (config.configPath.length > 0) {
     addFile(config.configPath);
@@ -962,9 +971,26 @@ function collectDerivedObservedPaths(
       }
     }
   }
+  // Only the exact overlay used by this plan may follow our own write.
+  // Explicit inputs (including source config closures) keep their old stamps.
+  if (stagedWrites && graph.purpose === 'complete') {
+    const staged = getStagedOnlyGraphInputPaths(graph);
+    if (staged?.size) {
+      for (const change of graph.artifactPlan.changes) {
+        if (change.status !== 'create' && change.status !== 'update') continue;
+        const file = normalizeAbsolutePath(change.artifact.path);
+        if (
+          change.artifact.kind === 'generated-config' &&
+          staged.has(file) &&
+          !files.has(file)
+        )
+          stagedWrites.add(file);
+      }
+    }
+  }
   const graphInputPaths = getObservedGraphInputPaths(graph);
   if (graphInputPaths !== undefined) {
-    for (const file of graphInputPaths) addFile(file);
+    for (const file of graphInputPaths) addFile(file, graphOnly);
   }
   return addObservedParentDirectories(files, root);
 }
@@ -1613,6 +1639,43 @@ export class DaemonComputeService {
     return result;
   }
 
+  #priorRuntimeChecks(
+    entry: CachedAnalysisSnapshot,
+    changes: BatchAttempt['changes'],
+  ): RuntimeCheckProofs | undefined {
+    if (
+      this.#session.isDegraded ||
+      entry.snapshot.graph.purpose === 'producer-build'
+    )
+      return undefined;
+    const through = this.#prewarm.status().consumedThrough;
+    for (const prior of this.#preparedSnapshotCache.values()) {
+      if (
+        !prior.batch ||
+        !prior.runtimeChecks ||
+        prior.changeVersion !== through ||
+        prior.configHash !== entry.configHash ||
+        prior.storeRevision !== entry.storeRevision
+      )
+        continue;
+      // An expansion with no further edits can follow a Source batch.
+      // Only the last committed batch can hold a proof. Each intervening
+      // implementation edit has already retired the affected projects.
+      if (
+        (prior.snapshot.graph.purpose === 'source' &&
+          entry.snapshot.graph.purpose === 'complete' &&
+          entry.changeVersion === through &&
+          !changes.overflow &&
+          changes.contentOnly &&
+          !changes.directories?.length &&
+          changes.files.length === 0) ||
+        hasOnlyImplementationEdits(changes)
+      )
+        return prior.runtimeChecks;
+    }
+    return undefined;
+  }
+
   async #prepareBatchPublication(
     snapshot: ComputedSnapshot,
     configBuffer: Buffer,
@@ -1651,11 +1714,21 @@ export class DaemonComputeService {
       ),
       storeRevision: readPhysicalRevision(snapshot.storePath),
     };
-    if (snapshot.graph.purpose === 'source')
+    if (snapshot.graph.purpose === 'source') {
+      // Keep only the prior Graph decision, never its snapshot or inputs.
+      // Graph must validate the current scope and the exact locked row again.
+      const prior = this.#priorRuntimeChecks(baseline, changes);
+      if (prior) {
+        const remaining = new Map(prior);
+        for (const config of remaining.keys())
+          if (batch.requiresWork(config)) remaining.delete(config);
+        if (remaining.size > 0) baseline.runtimeChecks = remaining;
+      }
       return {
         stamps: baseline.stamps,
         publish: () => this.#setPreparedSnapshotCache(baseline),
       };
+    }
     assertBuildSnapshot(snapshot);
     const entry: CachedPreparedSnapshot = {
       ...baseline,
@@ -1674,8 +1747,14 @@ export class DaemonComputeService {
     const workspaceLookup =
       await snapshot.preflight.ensureWorkspaceLookupIndex();
     signal.throwIfAborted();
+    const stagedWrites = new Set<string>();
     const derivedStamps = captureStamps(
-      collectDerivedObservedPaths(snapshot, this.#root),
+      collectDerivedObservedPaths(
+        snapshot,
+        this.#root,
+        undefined,
+        stagedWrites,
+      ),
       this.#latestData.get('derived-reference-graph')?.stamps,
     );
     const runtimeChecks = this.#session.isDegraded
@@ -1683,15 +1762,7 @@ export class DaemonComputeService {
       : prepareGraphRuntimeChecks(
           snapshot,
           batch,
-          isPreparedSnapshot(previous) &&
-            previous.runtimeChecks &&
-            hasOnlyImplementationEdits(changes) &&
-            previous.batch &&
-            previous.changeVersion === this.#prewarm.status().consumedThrough &&
-            previous.configHash === configHash &&
-            previous.storeRevision === entry.storeRevision
-            ? previous.runtimeChecks
-            : undefined,
+          this.#priorRuntimeChecks(entry, changes),
         );
     const pubCollector = currentDaemonGovernanceCollector();
     const derivedStartUs = pubCollector?.now();
@@ -1732,8 +1803,10 @@ export class DaemonComputeService {
       stamps: derivedStamps,
       usedCallerEnvironment: snapshot.usedCallerEnvironment,
     };
+    if (stagedWrites.size > 0) entry.stagedWrites = stagedWrites;
     const derivedEntry: CachedGovernanceData = {
       ...shared,
+      stagedWrites: entry.stagedWrites,
       dataVersion: derived.dataVersion,
       payload: derived,
     };
@@ -2220,8 +2293,7 @@ export class DaemonComputeService {
             for (const entry of this.#preparedSnapshotCache.values()) {
               entry.sourceCheckpoint =
                 entry.snapshot === snapshot ? checkpoint : undefined;
-              if (entry.snapshot !== snapshot && isPreparedSnapshot(entry))
-                entry.runtimeChecks = undefined;
+              if (entry.snapshot !== snapshot) entry.runtimeChecks = undefined;
             }
             if (this.#command?.phase === 'waiting')
               this.#command.batchTelemetry = probe
@@ -3789,9 +3861,12 @@ export class DaemonComputeService {
     try {
       const workspaceLookup =
         await activeSnapshot.preflight.ensureWorkspaceLookupIndex();
+      const graphOnly =
+        dataKind === 'source-knip-plan' ? new Set<string>() : undefined;
       const baseObservedPaths = collectDerivedObservedPaths(
         activeSnapshot,
         this.#root,
+        graphOnly,
       );
       const ensureDerivedGraph = async (
         graphRoute: PrepareResponse['graphRoute'],
@@ -3916,6 +3991,7 @@ export class DaemonComputeService {
           buildSourceKnipPlanEntry({
             activeSnapshot,
             baseObservedPaths,
+            graphOnly: graphOnly!,
             entries: preparation?.entries,
             graphRoute,
             root: this.#root,
@@ -4311,7 +4387,10 @@ export class DaemonComputeService {
 
   #validateKnipDependencies(command: ActiveCommand): boolean {
     if (!command.knipRead) return true;
-    const file = changedKnipDependency(command.knipRead.dependencyStamps);
+    const file = changedKnipDependency(
+      command.knipRead.dependencyStamps,
+      command.knipRead.retiredProbes,
+    );
     if (file === undefined) return true;
     this.#abortCommand(command, [path.relative(this.#root, file)]);
     return false;
@@ -4691,6 +4770,7 @@ export class DaemonComputeService {
       throw new Error('Daemon snapshot is no longer active.');
     }
     const { graph, preflight, materialized } = handle.snapshot;
+    const derived = this.#latestData.get('derived-reference-graph');
     const outcome = await withRequestSignal(signal, () =>
       materializePreparedGraphArtifacts(
         preflight.artifactNamespace,
@@ -4709,8 +4789,32 @@ export class DaemonComputeService {
       !handle.snapshot.hasSvelteCheckProjects &&
       !graph.auxiliaryArtifacts?.length &&
       graph.artifactPlan.baseRevision !== graph.artifactPlan.desiredRevision
-    )
+    ) {
       handle.snapshot.materialized = true;
+      const prepared = this.#preparedSnapshotCache.get('complete');
+      // Never restat to bless a later external edit. These are the stable
+      // stamps bracketing the verified byte read under the writer lease.
+      if (
+        !materialized &&
+        !handle.aborted &&
+        outcome.plan === graph.artifactPlan &&
+        outcome.verified &&
+        derived?.stagedWrites &&
+        isPreparedSnapshot(prepared) &&
+        prepared.snapshot === handle.snapshot &&
+        prepared.stagedWrites === derived.stagedWrites &&
+        derived === this.#latestData.get('derived-reference-graph') &&
+        derived.watchGeneration === this.#session.watchGeneration &&
+        derived.changeVersion === this.#session.changes.version
+      ) {
+        const { paths, stamps } = outcome.verified;
+        for (const [index, path] of paths.entries()) {
+          const file = normalizeAbsolutePath(path);
+          if (derived.stagedWrites.has(file) && derived.stamps.has(file))
+            derived.stamps.set(file, `f:${stamps[index]}`);
+        }
+      }
+    }
     return {
       changed: !materialized && graph.changed,
       desiredRevision: graph.artifactPlan.desiredRevision,
@@ -4984,6 +5088,7 @@ export class DaemonComputeService {
       this.#knipGovernance.syncBeforeQuery({
         config: this.#boundConfig,
         currentStamps: knip.read.entry.stamps,
+        missingProbeOwners: registry.missingProbeOwners,
         isDegraded: this.#session.isDegraded,
         journal: this.#session.changes,
         packageFingerprints: registry.byDirectory,
@@ -5041,6 +5146,7 @@ export class DaemonComputeService {
           ),
           checkId: request.checkId,
           dependencyStamps: selection.dependencyStamps,
+          retiredProbes: selection.retiredProbes,
           graphVersion: request.graphVersion,
           read: knip.read,
           targetDirectories: new Set(
@@ -5058,7 +5164,9 @@ export class DaemonComputeService {
         unselectedPackageDirectories.delete(target.directory);
       const payload: SourceKnipPackagesData = {
         generatedKnipDiagnostics: registry.generatedKnipDiagnostics,
-        hasCacheDependencies: selection.dependencyStamps.size > 0,
+        hasCacheDependencies:
+          selection.dependencyStamps.size > 0 ||
+          selection.retiredProbes.length > 0,
         pendingPackages: selection.pendingPackages,
         reusedChecks: selection.reusedChecks,
         reusedPackages: selection.reusedPackages,
@@ -5436,6 +5544,8 @@ export class DaemonComputeService {
           request,
         )
       ) {
+        if (projection === 'derived-reference-graph')
+          this.#prewarm.forgetPreparedCoverage();
         traceMemoRejection(report, 'stale-inputs', request);
         return false;
       }
@@ -6104,11 +6214,24 @@ export class DaemonComputeService {
       if (
         !registered ||
         'closure' in request ||
+        'scopeId' in request ||
         registered.closureId !== request.closureId ||
         !isDeepStrictEqual(registered.request.invocation, request.invocation)
       )
         return invalid();
       input = registered.request;
+    } else if ('scopeId' in request) {
+      const selection = handle.scopes.get(request.scopeId)?.selection;
+      if (
+        !selection ||
+        'closure' in request ||
+        selection.executedConfigs[0] !== configPath ||
+        !Array.isArray(request.evidence?.references) ||
+        (request.evidence.projects !== undefined &&
+          !Array.isArray(request.evidence.projects))
+      )
+        return invalid();
+      input = captureScopedExecution(request, selection);
     } else {
       if (!request.closure) return invalid();
       input = captureExecutionInput(request);

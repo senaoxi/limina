@@ -93,6 +93,15 @@ it('never clears a sustained increase with savings, noise or incomplete evidence
   );
   expect(performanceVerdict(reduced, paired)).toBe('within-budget');
   expect(performanceVerdict(reduced, screen)).toBe('screened');
+  expect(performanceVerdict(reduced, { ...screen, incomplete: true })).toBe(
+    'inconclusive',
+  );
+  expect(performanceVerdict(reduced, { ...paired, incomplete: true })).toBe(
+    'inconclusive',
+  );
+  expect(performanceVerdict(mixed, { ...paired, incomplete: true })).toBe(
+    'regression',
+  );
   expect(performanceVerdict(reduced, { ...screen, confirm: true })).toBe(
     'inconclusive',
   );
@@ -231,6 +240,18 @@ it('reads paired CLI histories, rejects forged evidence and screens a balanced I
     await expect(measuredSteps(after, ['main-graph'])).rejects.toThrow(
       /not recorded/u,
     );
+    const prior = structuredClone(original);
+    delete prior.steps[0]!.profile.incremental.local.workCounts!['vue-worker'];
+    await writeFile(file, JSON.stringify(prior));
+    const legacy = await evaluatePerformance([output]);
+    expect(legacy).toMatchObject({
+      verdict: 'inconclusive',
+      coverage: { full: false, unmeasuredSteps: 1 },
+      invalid: [],
+    });
+    expect(legacy.rows.flatMap((row) => row.unmeasured ?? [])).toEqual([
+      { prefix: 'local.vue-worker.' },
+    ]);
     const candidate = structuredClone(original);
     const baseline = candidate.steps[0]!;
     const summary = baseline.profile.incremental.local.events.find(

@@ -200,7 +200,9 @@ export async function materializePreparedGraphArtifacts(
   graph: PreparedTsconfigGraph,
   metrics?: AnalysisMetricsRecorder,
   wasApplied?: boolean,
-): Promise<'materialized' | 'needs-replan'> {
+): Promise<
+  Awaited<ReturnType<typeof materializeGeneratedArtifactPlan>> | 'needs-replan'
+> {
   const replan = async (): Promise<never> => {
     throw new RemoteMaterializationReplanRequired();
   };
@@ -214,11 +216,15 @@ export async function materializePreparedGraphArtifacts(
         { metrics, replan },
       );
     }
-    await materializeGeneratedArtifactPlan(namespace, graph.artifactPlan, {
-      wasApplied,
-      metrics,
-      replan,
-    });
+    const applied = await materializeGeneratedArtifactPlan(
+      namespace,
+      graph.artifactPlan,
+      {
+        wasApplied,
+        metrics,
+        replan,
+      },
+    );
     for (const auxiliary of auxiliaries) {
       if (auxiliary.retiring) continue;
       await materializeGeneratedArtifactPlan(
@@ -227,7 +233,7 @@ export async function materializePreparedGraphArtifacts(
         { metrics, replan },
       );
     }
-    return 'materialized';
+    return applied;
   } catch (error) {
     if (error instanceof RemoteMaterializationReplanRequired) {
       return 'needs-replan';

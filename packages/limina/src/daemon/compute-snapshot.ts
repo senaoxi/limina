@@ -12,7 +12,10 @@ import type * as CheckerRoutes from '#core/tsconfig/actions';
 import type { PackageOwner, WorkspacePackage } from '#core/workspace/actions';
 import { authenticateMutationAuthority } from '#utils/mutation-boundary';
 import type ts from 'typescript';
-import { runWithIncrementalTrace } from '../application/analysis/incremental-trace';
+import {
+  currentIncrementalTrace,
+  runWithIncrementalTrace,
+} from '../application/analysis/incremental-trace';
 import type { AnalysisObserver } from '../application/analysis/observability';
 import type {
   CacheFact,
@@ -189,9 +192,59 @@ export interface VerifyExecutionInput {
   readonly snapshotId: string;
 }
 
+const sharedSelectionSize = 256;
+
 export type VerifyExecutionRequest =
+  | (Omit<VerifyExecutionInput, 'closure'> & {
+      readonly scopeId: string;
+      readonly evidence: Pick<
+        VerifyExecutionInput['closure'],
+        'projects' | 'references'
+      >;
+    })
   | VerifyExecutionInput
   | (Omit<VerifyExecutionInput, 'closure'> & { readonly closureId: string });
+
+export type ScopedExecutionRequest = Extract<
+  VerifyExecutionRequest,
+  { scopeId: string }
+>;
+
+export function captureScopedExecution(
+  request: ScopedExecutionRequest,
+  selection: ExecutionSelection,
+): VerifyExecutionInput {
+  const { configs, executedConfigs, paths: inputs } = selection;
+  return {
+    snapshotId: request.snapshotId,
+    invocation: structuredClone(request.invocation),
+    closure: {
+      ...structuredClone(request.evidence),
+      configs,
+      executedConfigs,
+      inputs,
+    },
+  };
+}
+
+function copyExecutionPaths(
+  paths: readonly string[],
+  action: 'scope' | 'closure',
+  target: string,
+): readonly string[] {
+  const trace = currentIncrementalTrace();
+  const start = trace?.now();
+  const result = paths.slice();
+  trace?.emit({
+    kind: 'execution-input-list',
+    target: trace.path(target),
+    action,
+    paths: paths.length,
+    visited: paths.length,
+    durationUs: trace.elapsed(start),
+  });
+  return result;
+}
 
 export interface RegisteredExecutionInput {
   readonly closureId: string;
@@ -205,7 +258,10 @@ export function captureExecutionInput({
 }: VerifyExecutionInput): VerifyExecutionInput {
   const { inputs, ...selection } = closure;
   return {
-    closure: { ...structuredClone(selection), inputs: inputs.slice() },
+    closure: {
+      ...structuredClone(selection),
+      inputs: copyExecutionPaths(inputs, 'closure', invocation.configPath),
+    },
     invocation: structuredClone(invocation),
     snapshotId,
   };
@@ -230,6 +286,32 @@ export type ValidateInputsRequest = {
       readonly paths: readonly string[];
     }
 );
+
+export type ExecutionSelection = Pick<
+  Extract<ValidateInputsRequest, { mode: 'scope' }>,
+  'configs' | 'executedConfigs' | 'paths'
+>;
+
+export function captureExecutionSelection(
+  request: ValidateInputsRequest,
+): ExecutionSelection | undefined {
+  if (
+    request.mode !== 'scope' ||
+    request.except !== undefined ||
+    request.paths.length < sharedSelectionSize ||
+    !request.executedConfigs[0]
+  )
+    return undefined;
+  return {
+    configs: request.configs.slice(),
+    executedConfigs: request.executedConfigs.slice(),
+    paths: copyExecutionPaths(
+      request.paths,
+      'scope',
+      request.executedConfigs[0],
+    ),
+  };
+}
 
 export function validationBatchKind(
   request: ValidateInputsRequest,

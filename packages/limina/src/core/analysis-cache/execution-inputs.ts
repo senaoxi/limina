@@ -139,6 +139,12 @@ export function retainGraphExecutionInputs(
   if (!graphs.has(graph)) graphs.set(graph, inputs);
 }
 
+export function getStagedOnlyGraphInputPaths(
+  graph: AnalyzedTsconfigGraph,
+): ReadonlySet<string> | undefined {
+  return graphs.get(graph)?.stagedOnlyPaths;
+}
+
 export function getObservedGraphInputPaths(
   graph: AnalyzedTsconfigGraph,
 ): ReadonlySet<string> | undefined {

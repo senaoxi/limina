@@ -81,6 +81,7 @@ interface InputReadOptions {
   previous?: AnalysisInput;
   metrics: AnalysisCacheMetrics;
   baseline?: { baselineTime: number; generation: string };
+  contentCutoff?: number;
   captureTextVersions?: boolean;
   observeMtime?(path: string, mtime: number | undefined): void;
 }
@@ -128,15 +129,16 @@ function observedMtime(options: InputReadOptions): number | undefined {
 
 const absentVersion = analysisHash(null);
 
-function canReusePublishedInput(
+function canReuseInputVersion(
   options: InputReadOptions,
   mtime: number,
+  cutoff = options.baseline?.baselineTime,
 ): boolean {
   return (
     options.previous !== undefined &&
     options.previous.version !== absentVersion &&
-    options.baseline !== undefined &&
-    mtime <= options.baseline.baselineTime
+    cutoff !== undefined &&
+    mtime <= cutoff
   );
 }
 
@@ -147,7 +149,7 @@ function readModifiedTime(options: InputReadOptions): AnalysisInput {
       : 'affectingMtimeChecks';
   options.metrics[metric] += 1;
   const mtime = observedMtime(options);
-  if (mtime !== undefined && canReusePublishedInput(options, mtime))
+  if (mtime !== undefined && canReuseInputVersion(options, mtime))
     return options.previous!;
   const version =
     mtime === undefined
@@ -160,7 +162,8 @@ function readContent(options: InputReadOptions): AnalysisInput {
   const mtime = observedMtime(options);
   if (mtime === undefined)
     return { path: options.path, kind: options.kind, version: absentVersion };
-  if (canReusePublishedInput(options, mtime)) return options.previous!;
+  if (canReuseInputVersion(options, mtime, options.contentCutoff))
+    return options.previous!;
   const start = performance.now();
   const bytes = readFileSync(options.path);
   options.metrics.reads += 1;

@@ -190,6 +190,7 @@ export class NativeAnalysisCache {
         ? undefined
         : { baselineTime, generation: state.header.revision },
       config.liveConfigTimes,
+      this.allowResidentReuse ? startup?.residentContentCutoff : undefined,
     );
     this.epoch = new EpochInputs(this.inputs);
     const changed = new DirectoryChildrenReplay().run(() =>

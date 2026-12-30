@@ -74,7 +74,13 @@ it('distinguishes truncated work, a fresh empty interval and a legacy trace', as
       ...next,
       local: { ...legacy, workCounts: priorCounts },
     }).local.workCounts,
-  ).toEqual({ ...priorCounts, 'command-inputs': 0 });
+  ).toEqual({
+    ...priorCounts,
+    'command-inputs': 0,
+    'execution-input-list': 0,
+    'knip-probe-capture': 0,
+    'knip-probe-check': 0,
+  });
   expect(
     incrementalReport.parse({ ...next, local: legacy }).local.workCounts,
   ).toBeUndefined();

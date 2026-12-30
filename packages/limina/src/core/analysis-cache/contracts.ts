@@ -268,6 +268,7 @@ export type ImporterSourceVersion = readonly [
 ];
 
 export interface StoredSnapshotStartup {
+  readonly residentContentCutoff?: number;
   readonly snapshot: AnalysisSnapshot;
   readonly vueToolCandidates: ReadonlySet<string>;
   readonly importerVersions: Iterable<ImporterSourceVersion>;

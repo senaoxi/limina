@@ -1,11 +1,16 @@
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
+import path from 'node:path';
 import { expect, it } from 'vitest';
 import {
   withTemporaryDirectory,
   writeText,
 } from '../../src/__tests__/helpers/fixture-files';
-import { createFixturePathResolver } from '../../src/__tests__/helpers/path';
+import {
+  createFixturePathResolver,
+  toPortablePath,
+} from '../../src/__tests__/helpers/path';
 import type { IncrementalEvent } from '../../src/application/analysis/incremental-trace';
+import { getGeneratedDtsConfigPath } from '../../src/core/build-graph/generated/paths';
 import { challengeRecording } from '../incremental/challenge';
 import {
   compareRecordings,
@@ -28,13 +33,19 @@ import {
 const smoke = [
   ['main-check', 5],
   ['main-graph', 3],
-  ['main-source', 3],
+  ['main-source', 6],
   ['main-proof', 3],
   ['chain-check', 7],
   ['chain-proof', 4],
   ['imports-proof', 5],
   ['imports-source', 5],
   ['knip-source', 3],
+  ['knip-switch', 14],
+  ['switch', 12],
+  ['runtime-switch', 9],
+  ['execution-inputs', 8],
+  ['subscription', 13],
+  ['generated-subscription', 12],
   ['extends-proof', 7],
   ['solution-graph', 7],
   ['preset-source', 4],
@@ -58,7 +69,31 @@ it.each(smoke)(
       steps: suite.workload.steps.slice(0, length),
     };
     const sample = { ...suite, workload };
-    const data = await replay(sample, { cold: true });
+    const data = await replay(sample, {
+      cold: true,
+      onStep(step, root) {
+        if (id !== 'generated-subscription' || step.lane !== 'check') return;
+        const file = createFixturePathResolver(root);
+        const output = (name: string) =>
+          getGeneratedDtsConfigPath({
+            rootDir: root,
+            checkerName: 'vue-tsc',
+            sourceConfigPath: file('packages', name, 'tsconfig.json'),
+          });
+        const config = output('a');
+        const { references } = JSON.parse(readFileSync(config, 'utf8')) as {
+          references?: { path: string }[];
+        };
+        const directory = path.dirname(config);
+        const targets = (references ?? []).map((reference) =>
+          toPortablePath(path.resolve(directory, reference.path)),
+        );
+        const expected = toPortablePath(path.resolve(output('b')));
+        expect(targets, step.id).toEqual(
+          step.id === 'consumer-detached' ? [] : [expected],
+        );
+      },
+    });
     assertReplayInputs(sample, data);
     if (id.startsWith('main-')) {
       const original = structuredClone(data);
@@ -121,6 +156,174 @@ it.each(smoke)(
         expect(() => expectBehavior(id, extra)).toThrow();
         break;
       }
+      case 'generated-subscription': {
+        const unchanged = data.steps.filter(
+          (step) =>
+            step.id !== 'baseline' &&
+            step.changes.length === 0 &&
+            step.lane !== 'proof',
+        );
+        for (const step of unchanged) {
+          const daemon = step.profile.incremental.daemon!.events;
+          expect(events(daemon, 'batch-start'), step.id).toEqual([]);
+          expect(events(daemon, 'runtime-collection'), step.id).toEqual([]);
+          expect(events(daemon, 'program-create'), step.id).toEqual([]);
+        }
+        break;
+      }
+      case 'subscription': {
+        const stream = new TraceHistory();
+        const history = data.steps.map((step) => stream.check(step));
+        // Keep the cost assertion separate so the performance command can
+        // measure an older build that prepared a valid subscription twice.
+        for (const { step, daemon } of history) {
+          if (step.lane === 'proof') continue;
+          const requiresPreparation = [
+            'baseline',
+            'source-edit',
+            'expand-after-edit',
+            'edit-on-return',
+          ].includes(step.id);
+          expect(
+            events(daemon, 'batch-start'),
+            `unexpected subscription batch at ${step.id}`,
+          ).toHaveLength(Number(requiresPreparation));
+          if (requiresPreparation) continue;
+          expect(events(daemon, 'batch-consumed')).toMatchObject([
+            { baseline: false, batchesRun: 0 },
+          ]);
+          expect(events(daemon, 'runtime-collection')).toEqual([]);
+          expect(events(daemon, 'program-create')).toEqual([]);
+        }
+        const source = history.find(({ step }) => step.id === 'source-edit')!;
+        expect(events(source.daemon, 'source-checkpoint')).toHaveLength(1);
+        const consumer = events(source.daemon, 'batch-consumed')[0]!;
+        consumer.capabilities = ['source:check', 'graph:check'];
+        const invalid = new TraceHistory();
+        expect(() => {
+          for (const step of data.steps) invalid.check(step);
+        }).toThrow(/producer did not cover graph:check/u);
+        break;
+      }
+      case 'execution-inputs': {
+        for (const step of data.steps) {
+          if (step.lane !== 'check') continue;
+          const local = events(
+            step.profile.incremental.local.events,
+            'execution-input-list',
+          );
+          const daemon = events(
+            step.profile.incremental.daemon!.events,
+            'execution-input-list',
+          );
+          const matches = local.filter((event) => event.action === 'matched');
+          expect(matches).toHaveLength(1);
+          const match = matches[0]!;
+          expect(match.visited).toBeGreaterThanOrEqual(260);
+          for (const stream of [local, daemon]) {
+            const target = stream.filter(
+              (event) => event.target === match.target,
+            );
+            expect(
+              target
+                .filter((event) => event.action === 'scope')
+                .map((event) => event.paths),
+            ).toEqual([match.paths]);
+            expect(
+              target.filter((event) => event.action === 'closure'),
+            ).toEqual([]);
+          }
+        }
+        break;
+      }
+      case 'runtime-switch': {
+        const stream = new TraceHistory();
+        const steps = data.steps.map((step) => stream.check(step));
+        const independent = steps.find(
+          ({ step }) => step.id === 'restore-default',
+        )!;
+        const edited = steps.find(
+          ({ step }) => step.id === 'restore-after-vue',
+        )!;
+        const runtime = edited.daemon.filter(
+          ({ event }) => event.kind === 'runtime-collection',
+        );
+        for (const altered of [
+          { ...independent, daemon: [...independent.daemon, ...runtime] },
+          {
+            ...edited,
+            daemon: edited.daemon.filter(
+              ({ event }) => event.kind !== 'runtime-collection',
+            ),
+          },
+        ])
+          expect(() => expectBehavior(id, altered)).toThrow(
+            /runtime collection scope/u,
+          );
+        const warm = structuredClone(edited);
+        warm.step.capture!.prewarmMs = 0;
+        expect(() => expectBehavior(id, warm)).not.toThrow();
+        expect(() =>
+          expectBehavior(id, {
+            ...warm,
+            daemon: [...warm.daemon, ...runtime],
+          }),
+        ).toThrow(/runtime collection scope/u);
+        expect(() =>
+          expectBehavior(id, {
+            ...warm,
+            daemon: warm.daemon.filter(
+              ({ event }) => event.kind !== 'runtime-collection',
+            ),
+          }),
+        ).toThrow(/runtime collection scope/u);
+        break;
+      }
+      case 'knip-switch': {
+        const stream = new TraceHistory();
+        const steps = data.steps.map((step) => stream.check(step));
+        const body = steps.find((entry) => entry.step.id === 'source-c')!;
+        const collection = events(body.daemon, 'core-collect')[0]!;
+        const config = collection.config;
+        Object.assign(collection, { config: 'packages/a/tsconfig.json' });
+        expect(() => expectBehavior(id, body)).toThrow(
+          /recollected unchanged/u,
+        );
+        Object.assign(collection, { config });
+
+        const proof = structuredClone(
+          steps.find((entry) => entry.step.id === 'proof')!,
+        );
+        const background = structuredClone(
+          body.daemon.filter(({ batch }) => batch !== undefined),
+        );
+        const start = events(background, 'batch-start')[0]!;
+        Object.assign(start, { trigger: 'background' });
+        proof.step.capture!.prewarmMs = 0;
+        const prior = { ...proof, daemon: [...background, ...proof.daemon] };
+        expect(() => expectBehavior(id, prior)).not.toThrow();
+        expect(() =>
+          expectBehavior(id, { ...prior, previousCapabilities: [] }),
+        ).toThrow(/prior Source/u);
+        expect(() =>
+          expectBehavior(id, {
+            ...proof,
+            daemon: [...proof.daemon, ...background],
+          }),
+        ).toThrow(/Proof started/u);
+        Object.assign(start, { trigger: 'foreground' });
+        expect(() => expectBehavior(id, prior)).toThrow(/Proof started/u);
+        const [selection, report] = events(body.daemon, 'knip-probe-check');
+        Object.assign(selection!, { phase: 'validation' });
+        Object.assign(report!, { phase: 'selection' });
+        expect(() => expectBehavior(id, body)).toThrow(/validation order/u);
+        Object.assign(selection!, { phase: 'selection' });
+        Object.assign(report!, { phase: 'validation', changed: true });
+        expect(() => expectBehavior(id, body)).toThrow(
+          /retired Knip input changed/u,
+        );
+        break;
+      }
       case 'knip-source': {
         challengeKnipTargets(data);
         break;
@@ -164,6 +367,36 @@ it.each(smoke)(
       }
       case 'main-source': {
         challengeReceipts(data);
+        // Only a sibling imports a module. Its query must not take the
+        // shared base away from the project whose body changed.
+        const { copy, event } = changeEvent(data, 2, 'source-checkpoint');
+        Object.assign(event, { affected: ['packages/b/tsconfig.json'] });
+        const replayed = new TraceHistory();
+        const steps = copy.steps.map((step) => replayed.check(step));
+        expect(() => expectBehavior(id, steps[2]!)).toThrow(
+          /body checkpoint scope/u,
+        );
+        // Even if the bad checkpoint itself went unchecked, C must not
+        // appear as extra work on a later edit of A without that history.
+        expect(() => expectBehavior(id, steps[4]!)).toThrow(
+          /project invalidation scope/u,
+        );
+        const original = new TraceHistory();
+        const history = data.steps.map((step) => original.check(step));
+        expect(history[4]!.priorSourceUpdates).toEqual(
+          new Set(['packages/b/tsconfig.json', 'packages/c/tsconfig.json']),
+        );
+        expect(history[5]!.priorSourceUpdates?.size).toBe(0);
+        const selection = history[4]!.daemon.find(
+          ({ event }) =>
+            event.kind === 'core-select' &&
+            event.config === 'packages/b/tsconfig.json',
+        );
+        expect(selection).toBeDefined();
+        Object.assign(selection!.event, { scheduleDirty: true });
+        expect(() => expectBehavior(id, history[4]!)).toThrow(
+          /checkpoint dirtied the schedule/u,
+        );
         break;
       }
       case 'imports-source': {

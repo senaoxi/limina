@@ -45,8 +45,8 @@ import {
 } from '../vue-semantic/declaration-candidate';
 import { validateConsumerDeclarationRequests } from './declaration-consumer-requests';
 import {
+  createDeclarationPackageValidator,
   declarationPackageFiles,
-  validateDeclarationPackageFormat,
 } from './declaration-package-format';
 import { recordDeclarationEndpointWork } from './endpoint-work';
 import {
@@ -1114,6 +1114,7 @@ function finishProjectValidation(options: {
     selected,
   } = options;
   validateImplementationMappings(implementations, closure, observation);
+  const validateFormat = createDeclarationPackageValidator(input.files);
   for (const mapping of observation.mappings) {
     if (
       !mapping.qualified ||
@@ -1126,14 +1127,7 @@ function finishProjectValidation(options: {
     );
     if (provider === undefined || !provider.parsed.options.emitDeclarationOnly)
       continue;
-    validateDeclarationPackageFormat({
-      sourceConfig: provider.sourceConfig,
-      sourceFile: mapping.file,
-      outputFile: mapping.declarationOutput,
-      files: input.files,
-      compiler: provider.executionIdentity?.toolchain.tsModule,
-      vueProfiles: provider.executionIdentity?.profilesByFileName,
-    });
+    validateFormat(provider, mapping.file, mapping.declarationOutput);
   }
   const sources = new Set(
     observation.sources.map((source) => key(source.file)),

@@ -71,6 +71,7 @@ type SnapshotSource =
   | ({ kind: 'session' } & MemoryCandidate);
 
 interface MemoryCandidate {
+  readonly residentContentCutoff?: number;
   readonly batchToken?: symbol;
   parent: string | undefined;
   baseBlocks: readonly AnalysisBlockReference[];
@@ -850,6 +851,7 @@ export class AnalysisCacheStore {
         }),
       );
       const candidate: MemoryCandidate = {
+        residentContentCutoff: base.kind === 'absent' ? Date.now() : undefined,
         batchToken:
           firstBatch &&
           batch &&
@@ -969,8 +971,14 @@ export class AnalysisCacheStore {
     // A forced cold start still needs the physical publication baseline.
     const shouldRestore = options.restore !== false;
     const source = this.#source(bytes, shouldRestore);
+    const capture = options.captureStartup;
+    const residentContentCutoff =
+      source.kind === 'session' ? source.residentContentCutoff : undefined;
     const snapshot = this.#decodeSnapshot(source, shouldRestore, {
-      captureStartup: options.captureStartup,
+      captureStartup:
+        capture && residentContentCutoff !== undefined
+          ? (startup) => capture({ ...startup, residentContentCutoff })
+          : capture,
       physicalLookup,
       skipCode: shouldRestore ? undefined : 'force-skip-restore',
     });

@@ -1,4 +1,5 @@
 import { configFileStamp } from '#utils/config-file-stamp';
+import { ResidentAnalysis } from '#utils/resident-analysis';
 import { createHash } from 'node:crypto';
 import fs, {
   mkdirSync,
@@ -19,6 +20,8 @@ import {
   AnalysisObserver,
   runWithProfile,
 } from '../application/analysis/observability';
+import { bindObservedConfig } from '../config/input-observation';
+import { ConfigLoadEvidence } from '../config/load-evidence';
 import {
   AnalysisInputDriftError,
   type AnalysisSnapshot,
@@ -36,11 +39,13 @@ import type { NativeDependencyFact } from '../core/typescript-semantic/dependenc
 import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
 import { nativeCollectionStatus } from '../domain/analysis/native-collection';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
+import { AnalysisCacheController } from '../preflight/analysis-cache';
 import { AnalysisCacheStore } from '../preflight/analysis-cache-store';
 import {
   readStoredAnalysisSnapshot,
   writeStoredAnalysisSnapshot,
 } from './helpers/analysis-snapshot';
+import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { collectSourceConfigCoverage } from './helpers/native-coverage';
 import { createFixturePathResolver } from './helpers/path';
 
@@ -891,6 +896,87 @@ it('uses the same physical Native roots with or without the cache and honors sta
     ).toBe(file('staged.ts'));
   } finally {
     reader.mockRestore();
+  }
+});
+
+it('reuses only qualified resident bytes and still detects a backdated edit', async () => {
+  const text = 'export const a = 1;';
+  const { file, project } = createFixture({
+    'package.json': '{"name":"resident","private":true}',
+    'limina.config.mjs': 'export default {};',
+    'a.ts': text,
+    'b.ts': 'export const b = 1;',
+  });
+  const configPath = file('limina.config.mjs');
+  const evidence = new ConfigLoadEvidence('native');
+  evidence.capture(configPath);
+  evidence.loaded(configPath, {
+    format: 'module',
+    source: readFileSync(configPath),
+  });
+  const config = bindObservedConfig(
+    withFixtureGovernanceRoot({ configPath, rootDir: file() }),
+    evidence.inputs,
+    evidence,
+  );
+  const namespace = createLiminaArtifactNamespace({
+    rootDir: file(),
+    generation: 0,
+  });
+  const controller = () =>
+    new AnalysisCacheController(config, namespace, { publication: 'batch' });
+  const resident = new ResidentAnalysis(() => {});
+  const a = file('a.ts');
+  const b = file('b.ts');
+  const time = Math.floor(Date.now() / 1000) - 60;
+  for (const path of [a, b]) utimesSync(path, time, time);
+  const bounded = withCoverage(project(['a.ts', 'b.ts']));
+  await resident.runBatch(async () => {
+    const writer = controller();
+    await writer.analyze({
+      analyze: async () => {
+        const context = createTypeScriptDependencyContext(bounded, {
+          analysisCache: writer.cache,
+        });
+        context.getImportRecords(a);
+        context.getImportRecords(b);
+        context.dispose();
+        writer.cache.inputs.observe(b, 'bytes');
+      },
+      refresh: () => writer.refresh(),
+    });
+    await writer.rememberBatch();
+    return () => {};
+  });
+  const read = vi.spyOn(fs, 'readFileSync');
+  syncBuiltinESMExports();
+  try {
+    const open = () => resident.run(() => controller().cache);
+    const stable = open();
+    expect(stable.previousOrigin).toBe('invocation-memory');
+    expect(stable.previous).toBeDefined();
+    expect(stable.previous?.header.baselineTime).toBeUndefined();
+    const version = stable.inputs.observe(a, 'content');
+    stable.inputs.observe(b, 'bytes');
+    for (const path of [a, b]) {
+      const reads = read.mock.calls.filter(([p]) => p === path);
+      if (configFileStamp(path)) expect(reads).toHaveLength(0);
+      else expect(reads.length).toBeGreaterThan(0);
+    }
+    const changed = 'export const a = 2;';
+    writeFileSync(a, changed);
+    utimesSync(a, time, time);
+    expect(() => stable.inputs.assertStable()).toThrow(AnalysisInputDriftError);
+    const after = open();
+    const current = after.inputs.observe(a, 'content');
+    expect(current.expectedVersion).not.toBe(version.expectedVersion);
+    expect(current.expectedVersion).toBe(
+      createHash('sha256').update(changed).digest('hex'),
+    );
+    after.inputs.assertStable();
+  } finally {
+    read.mockRestore();
+    syncBuiltinESMExports();
   }
 });
 

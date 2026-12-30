@@ -1188,10 +1188,25 @@
               "default": 0,
               "$ref": "#/$defs/__schema2"
             },
+            "execution-input-list": {
+              "default": 0,
+              "$ref": "#/$defs/__schema2"
+            },
+            "knip-probe-capture": {
+              "default": 0,
+              "$ref": "#/$defs/__schema2"
+            },
+            "knip-probe-check": {
+              "default": 0,
+              "$ref": "#/$defs/__schema2"
+            },
             "workspace-discovery": {
               "$ref": "#/$defs/__schema2"
             },
             "managed-writes": {
+              "$ref": "#/$defs/__schema2"
+            },
+            "vue-worker": {
               "$ref": "#/$defs/__schema2"
             }
           },
@@ -3300,6 +3315,106 @@
                         "properties": {
                           "kind": {
                             "type": "string",
+                            "const": "execution-input-list"
+                          },
+                          "target": {
+                            "$ref": "#/$defs/__schema4"
+                          },
+                          "action": {
+                            "type": "string",
+                            "enum": [
+                              "scope",
+                              "closure",
+                              "matched",
+                              "fallback",
+                              "reused",
+                              "changed"
+                            ]
+                          },
+                          "paths": {
+                            "$ref": "#/$defs/__schema2"
+                          },
+                          "visited": {
+                            "$ref": "#/$defs/__schema2"
+                          },
+                          "durationUs": {
+                            "$ref": "#/$defs/__schema2"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "target",
+                          "action",
+                          "paths",
+                          "visited",
+                          "durationUs"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "const": "knip-probe-capture"
+                          },
+                          "visited": {
+                            "$ref": "#/$defs/__schema2"
+                          },
+                          "directories": {
+                            "$ref": "#/$defs/__schema2"
+                          },
+                          "retained": {
+                            "$ref": "#/$defs/__schema2"
+                          },
+                          "durationUs": {
+                            "$ref": "#/$defs/__schema2"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "visited",
+                          "directories",
+                          "retained",
+                          "durationUs"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "const": "knip-probe-check"
+                          },
+                          "phase": {
+                            "type": "string",
+                            "enum": ["selection", "validation"]
+                          },
+                          "visited": {
+                            "$ref": "#/$defs/__schema3"
+                          },
+                          "changed": {
+                            "type": "boolean"
+                          },
+                          "durationUs": {
+                            "$ref": "#/$defs/__schema2"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "phase",
+                          "visited",
+                          "changed",
+                          "durationUs"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "type": "string",
                             "const": "command-inputs"
                           },
                           "visited": {
@@ -3378,6 +3493,72 @@
                           "candidates",
                           "members",
                           "outcome",
+                          "durationUs"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "type": "string",
+                            "const": "vue-worker"
+                          },
+                          "config": {
+                            "$ref": "#/$defs/__schema4"
+                          },
+                          "purpose": {
+                            "type": "string",
+                            "enum": [
+                              "declaration-candidate",
+                              "generated-execution-input",
+                              "producer-output-mapping"
+                            ]
+                          },
+                          "outcome": {
+                            "$ref": "#/$defs/__schema28"
+                          },
+                          "programs": {
+                            "anyOf": [
+                              {
+                                "type": "object",
+                                "properties": {
+                                  "attempts": {
+                                    "$ref": "#/$defs/__schema2"
+                                  },
+                                  "created": {
+                                    "$ref": "#/$defs/__schema2"
+                                  },
+                                  "failed": {
+                                    "$ref": "#/$defs/__schema2"
+                                  },
+                                  "elapsedUs": {
+                                    "$ref": "#/$defs/__schema2"
+                                  }
+                                },
+                                "required": [
+                                  "attempts",
+                                  "created",
+                                  "failed",
+                                  "elapsedUs"
+                                ],
+                                "additionalProperties": false
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
+                          "durationUs": {
+                            "$ref": "#/$defs/__schema2"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "config",
+                          "purpose",
+                          "outcome",
+                          "programs",
                           "durationUs"
                         ],
                         "additionalProperties": false

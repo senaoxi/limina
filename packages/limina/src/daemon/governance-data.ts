@@ -7,7 +7,10 @@ import {
   isPathInsideDirectory,
   normalizeAbsolutePath,
 } from '#utils/path';
-import { readReplayLstat } from '#utils/physical-file-identity';
+import {
+  canonicalProjectedPathSync,
+  readReplayLstat,
+} from '#utils/physical-file-identity';
 import { createHash } from 'node:crypto';
 import {
   type BigIntStats,
@@ -254,6 +257,7 @@ export function statStamp(
 export function captureStamps(
   files: Iterable<string>,
   previous?: ReadonlyMap<string, string>,
+  readLstat: typeof liveLstat = liveLstat,
 ): Map<string, string> {
   const stamps = new Map<string, string>();
   for (const file of files) {
@@ -262,7 +266,11 @@ export function captureStamps(
     const prior = previous?.get(normalized);
     stamps.set(
       normalized,
-      statStamp(normalized, prior?.startsWith('d:') ? prior : undefined),
+      statStamp(
+        normalized,
+        prior?.startsWith('d:') ? prior : undefined,
+        readLstat,
+      ),
     );
   }
   return stamps;
@@ -807,6 +815,7 @@ export interface SourceKnipPackageEntry {
 }
 
 export interface SourceKnipRegistry {
+  readonly missingProbeOwners: ReadonlyMap<string, string>;
   readonly byDirectory: ReadonlyMap<string, SourceKnipPackageEntry>;
   readonly generatedKnipDiagnostics: GeneratedTsconfigGraphResult['generatedKnipDiagnostics'];
   readonly ownerModuleSets: readonly OwnerSourceModuleSet[];
@@ -827,6 +836,7 @@ function safeConfigDigest(filePath: string): string | null {
 
 export async function buildSourceKnipPlanEntry(options: {
   readonly activeSnapshot: ComputedSnapshot;
+  readonly graphOnly: ReadonlySet<string>;
   readonly baseObservedPaths: ReadonlySet<string>;
   readonly entries?: readonly SourceProjectEntry[];
   readonly graphRoute: NonNullable<PrepareResponse['graphRoute']>;
@@ -965,7 +975,7 @@ export async function buildSourceKnipPlanEntry(options: {
     .map((entry) => entry.sourceConfigPath ?? entry.project.resolverConfigPath)
     .sort(compareCodeUnits);
 
-  const observed = new Set(baseObservedPaths);
+  const observed = new Set<string>();
   addFilteredPath(observed, root);
   addFilteredPath(observed, config.governanceRoot.rootDir);
   addFilteredPath(observed, rootKnipPath);
@@ -997,8 +1007,47 @@ export async function buildSourceKnipPlanEntry(options: {
     }
   }
 
+  const missingProbes = new Set<string>();
+  const stamps = captureStamps(
+    addObservedParentDirectories(baseObservedPaths.union(observed), root),
+    undefined,
+    (file) => {
+      const stat = liveLstat(file);
+      if (!stat && options.graphOnly.has(file) && !observed.has(file))
+        missingProbes.add(file);
+      return stat;
+    },
+  );
+  const trace = currentIncrementalTrace();
+  const started = trace?.now();
+  const missingProbeOwners = new Map<string, string>();
+  const directories = new Map<string, string>();
+  for (const file of missingProbes) {
+    const parent = path.dirname(file);
+    let directory = directories.get(parent);
+    if (directory === undefined) {
+      directory = canonicalProjectedPathSync(parent);
+      directories.set(parent, directory);
+    }
+    const projected =
+      directory === parent ? file : path.join(directory, path.basename(file));
+    const owner = workspacePathIndex.classifyPhysicalPath(
+      projected,
+      file,
+    ).package;
+    if (owner)
+      missingProbeOwners.set(file, normalizeAbsolutePath(owner.directory));
+  }
+  trace?.emit({
+    kind: 'knip-probe-capture',
+    visited: missingProbes.size,
+    directories: directories.size,
+    retained: missingProbeOwners.size,
+    durationUs: trace.elapsed(started),
+  });
   return {
     payload: {
+      missingProbeOwners,
       byDirectory,
       generatedKnipDiagnostics,
       ownerModuleSets,
@@ -1008,6 +1057,6 @@ export async function buildSourceKnipPlanEntry(options: {
       workspaceDependencyDeclarations,
       workspacePackages,
     },
-    stamps: captureStamps(addObservedParentDirectories(observed, root)),
+    stamps,
   };
 }

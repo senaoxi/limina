@@ -53,9 +53,15 @@ export function isActivityMetric({ key, unit }: PerformanceMetric): boolean {
     : /^(?:local|daemon)\./u.test(key);
 }
 
+export function isKnipReuseMetric({ key }: PerformanceMetric): boolean {
+  return key === 'daemon.knip.checks' || key === 'local.knip.checks';
+}
+
 // Only budget increases in work or cost. A larger coverage set, more reuse
 // or a different graph is useful context, but is not itself wasted work.
-export function isCostMetric({ key, unit }: PerformanceMetric): boolean {
+export function isCostMetric(metric: PerformanceMetric): boolean {
+  if (isKnipReuseMetric(metric)) return false;
+  const { key, unit } = metric;
   if (
     key === 'disk.cache.files' ||
     key === 'daemon.execution.replay.unique' ||
@@ -389,7 +395,10 @@ function streamMetrics(
   const { workCounts, events } = stream;
   assert.equal(stream.omitted, 0, `incomplete ${name} stream`);
   assert.ok(workCounts, `missing ${name} work counts, record a new history`);
-  const remaining = { ...workCounts };
+  const remaining = {
+    ...workCounts,
+    'vue-worker': workCounts['vue-worker'] ?? 0,
+  };
   resources(metrics, name, stream);
   const count = (key: string, value = 1, target?: string) => {
     metrics.add(`${name}.${key}`, 'count', value);
@@ -401,6 +410,7 @@ function streamMetrics(
     if (target !== undefined)
       metrics.add(`${name}.${key}`, 'us', value, target);
   };
+  if (workCounts['vue-worker'] === undefined) count('vue-worker.unmeasured');
   const revisions = new Set<string>();
   const traversed = new Set<number>();
   // A result can follow runtime work. Join within the producing batch only.
@@ -417,6 +427,26 @@ function streamMetrics(
   for (const { event, batch } of events) {
     if (isWorkTraceEvent(event)) remaining[event.kind]--;
     switch (event.kind) {
+      case 'vue-worker': {
+        const { config, programs, purpose } = event;
+        // Process time includes Program creation. Keep both counters separate
+        // so moving work between a worker and the host remains visible.
+        for (const key of ['vue-worker', `vue-worker.${purpose}`]) {
+          count(`${key}.calls`, 1, config);
+          elapsed(`${key}.duration`, event.durationUs, config);
+          if (event.outcome === 'failed')
+            count(`${key}.failed.calls`, 1, config);
+          if (!programs) {
+            count(`${key}.program.unmeasured`, 1, config);
+            continue;
+          }
+          count(`${key}.program.calls`, programs.attempts, config);
+          count(`${key}.program.created.calls`, programs.created, config);
+          count(`${key}.program.failed.calls`, programs.failed, config);
+          elapsed(`${key}.program.duration`, programs.elapsedUs, config);
+        }
+        continue;
+      }
       case 'runtime-collection': {
         const { config } = event;
         if (event.hit) {
@@ -477,6 +507,50 @@ function streamMetrics(
         count('epoch.revalidation.checks', event.visited - event.hits);
         count(`epoch.${event.outcome}`);
         elapsed('epoch.duration', event.durationUs);
+        continue;
+      }
+      case 'execution-input-list': {
+        const { action, visited, paths, target } = event;
+        assert.ok(
+          action === 'fallback' || action === 'changed'
+            ? visited <= paths
+            : visited === paths,
+          'invalid execution input list',
+        );
+        const key =
+          action === 'scope' || action === 'closure'
+            ? 'execution.inputs.copy'
+            : action === 'reused' || action === 'changed'
+              ? 'execution.inputs.replay'
+              : 'execution.inputs.compare';
+        count(`${key}.calls`, 1, target);
+        count(`${key}.visited`, visited, target);
+        count(
+          `${key}.${action === 'fallback' || action === 'changed' ? 'fallbacks' : action}`,
+          1,
+          target,
+        );
+        elapsed(`${key}.duration`, event.durationUs, target);
+        continue;
+      }
+      case 'knip-probe-capture': {
+        assert.ok(
+          event.directories <= event.visited && event.retained <= event.visited,
+          'invalid Knip probe capture',
+        );
+        count('knip.probes.capture.calls');
+        count('knip.probes.capture.visited', event.visited);
+        count('knip.probes.capture.directory.lookups', event.directories);
+        count('knip.probes.capture.retained', event.retained);
+        elapsed('knip.probes.capture.duration', event.durationUs);
+        continue;
+      }
+      case 'knip-probe-check': {
+        const key = `knip.probes.${event.phase}`;
+        count(`${key}.calls`);
+        count(`${key}.visited`, event.visited);
+        if (event.changed) count(`${key}.changes`);
+        elapsed(`${key}.duration`, event.durationUs);
         continue;
       }
       case 'command-inputs': {
@@ -840,8 +914,10 @@ function streamMetrics(
       }
       case 'knip-package': {
         count(`knip.${event.action}`, 1, event.packageDirectory);
-        if (event.checks !== undefined)
+        if (event.checks !== undefined) {
+          assert.equal(event.action, 'reused', 'Knip checks require reuse');
           count('knip.checks', event.checks, event.packageDirectory);
+        }
         if (
           event.input?.via === 'stamp' &&
           event.input.before === 'missing' &&

@@ -38,6 +38,10 @@ import { effectiveConfigVersion } from '../config/analysis-version';
 import { receiveConfig } from '../config/transfer';
 import { ProjectBatch } from '../core/analysis-cache/project-batch';
 import { nativeCompilerPathPolicy } from '../core/typescript-semantic/compiler-path-key';
+import {
+  collectValidatedWorkspaceContext,
+  WorkspaceRegionPathIndex,
+} from '../core/workspace/validated-context';
 import { DaemonComputeService } from '../daemon/compute-service';
 import { endpoint } from '../daemon/endpoint';
 import { captureStamps } from '../daemon/governance-data';
@@ -55,6 +59,7 @@ import {
   AnalysisCacheStore,
   publishDetachedAnalysisCache,
 } from '../preflight/analysis-cache-store';
+import * as materialization from '../preflight/materialization';
 import {
   coverageRule,
   graphRule,
@@ -314,6 +319,53 @@ function bindGraph(
     new AbortController().signal,
   );
 }
+
+it('restores prepared coverage only while the cache and watches remain current', async () => {
+  const { service, session, root, configBuffer, configHash } =
+    await createServiceFixture();
+  const bind = async (
+    ...subscriptionCapabilities: ('graph:check' | 'source:check')[]
+  ) => {
+    await service.bindWorkspace(
+      {
+        config: configBuffer,
+        configHash,
+        rootDir: root,
+        analysis: { force: false, profile: false, subscriptionCapabilities },
+      },
+      new AbortController().signal,
+    );
+    return service.status().prewarm.completed;
+  };
+  const full = () => bind('graph:check', 'source:check');
+  expect(await bind('source:check')).toBe(1);
+  expect(await full()).toBe(2);
+  expect(await bind('source:check')).toBe(2);
+  expect(await full()).toBe(2);
+  const revision = session.changes.version;
+  expect(await bind('source:check')).toBe(2);
+  session.cache.clear();
+  expect(await full()).toBe(3);
+  expect(await bind('source:check')).toBe(3);
+  const generation = session.cache.generation;
+  const watches = session.watchGeneration;
+  const context = await collectValidatedWorkspaceContext({
+    config: receiveConfig(configBuffer),
+    rawPackages: [
+      {
+        directory: root,
+        manifest: { name: 'prewarm-unit' },
+        name: 'prewarm-unit',
+      },
+    ],
+  });
+  await session.observeRegions(context, new WorkspaceRegionPathIndex(context));
+  expect(session.hasCurrentRegions).toBe(true);
+  expect(session.watchGeneration).not.toBe(watches);
+  expect(session.cache.generation).toBe(generation);
+  expect(session.changes.version).toBe(revision);
+  expect(await full()).toBe(4);
+});
 
 it('reuses the last bound graph until a real edit is delivered and deduplicates timestamp-only saves', async () => {
   const fixture = await createServiceFixture();
@@ -1513,6 +1565,86 @@ it.each([
   },
 );
 
+it.each(['unchanged', 'retimed', 'unverified'])(
+  'binds Graph receipts to the verified generated config (%s)',
+  async (change) => {
+    const fixture = await createServiceFixture();
+    const { file, service, root } = fixture;
+    const resolve = createRequire(import.meta.url);
+    for (const packageName of ['vue', 'vue-tsc'])
+      symlinkSync(
+        path.dirname(resolve.resolve(`${packageName}/package.json`)),
+        file('node_modules', packageName),
+        'junction',
+      );
+    writeFileSync(
+      file('limina.config.mjs'),
+      "export default { regions: { checkers: { 'vue-tsc': { include: ['tsconfig.json'] } } } };\n",
+    );
+    const transfer = await fixture.captureTransfer();
+    const apply = materialization.materializePreparedGraphArtifacts;
+    let didWrite = false;
+    vi.spyOn(
+      materialization,
+      'materializePreparedGraphArtifacts',
+    ).mockImplementationOnce(async (...arguments_) => {
+      const result = await apply(...arguments_);
+      if (result === 'needs-replan') throw new Error('Unexpected replan');
+      const generated = result.plan.changes.find(
+        (row) =>
+          row.status === 'create' &&
+          row.artifact.path.endsWith('/tsconfig.dts.json'),
+      );
+      if (generated?.status !== 'create')
+        throw new Error('No generated config');
+      didWrite = true;
+      if (change === 'retimed') {
+        // Change only file metadata after the content check and before the
+        // daemon sees the write result. Restatting here would hide the edit.
+        const before = new Date(Date.now() - 60_000);
+        utimesSync(generated.artifact.path, before, before);
+      }
+      return change === 'unverified'
+        ? { ...result, verified: undefined }
+        : result;
+    });
+    const { signal, full } = await installFullGraph({
+      ...fixture,
+      ...transfer,
+    });
+    expect(didWrite).toBe(true);
+    service.admitCommand(vi.fn());
+    const first = await service.requestGovernanceTask(
+      graphRule('routes'),
+      signal,
+    );
+    const wasAccepted = service.reportGovernanceTask(
+      graphSuccess('routes', first),
+    );
+    expect(wasAccepted).toBe(change === 'unchanged');
+    service.endCommand(false);
+    const before = service.status().prewarm.completed;
+    for (const capabilities of [['source:check'] as const, full]) {
+      await service.bindWorkspace(
+        {
+          rootDir: root,
+          config: transfer.configBuffer,
+          configHash: transfer.configHash,
+          analysis: {
+            force: false,
+            profile: false,
+            subscriptionCapabilities: capabilities,
+          },
+        },
+        signal,
+      );
+    }
+    expect(service.status().prewarm.completed - before).toBe(
+      wasAccepted ? 0 : 1,
+    );
+  },
+);
+
 async function installFullGraph({
   configBuffer,
   configHash,
@@ -1854,6 +1986,89 @@ it('rechecks execution evidence under a closure handle only for its live snapsho
   await expect(service.verifyExecution(reuse)).resolves.toMatchObject({
     verified: false,
   });
+});
+
+it('uses a selected input list only to reconstruct a fresh execution proof', async () => {
+  const { configBuffer, file, service } = await createServiceFixture();
+  const paths = Array.from({ length: 256 }, (_, index) =>
+    file('src', `input-${index}.ts`),
+  );
+  for (const entry of paths) writeFileSync(entry, 'export {};\n');
+  paths.push(file('src', 'index.ts'));
+  const prepare = () =>
+    service.prepare(
+      {
+        config: configBuffer,
+        canPublish: false,
+        force: false,
+        profile: false,
+        purpose: 'complete',
+        subscriptionCapabilities: ['graph:check'],
+      },
+      new AbortController().signal,
+    );
+  const { snapshotId, graph } = await prepare();
+  const sourceConfigPath = file('tsconfig.json');
+  const configPath = graph?.sourceToDts.get('tsc')?.get(sourceConfigPath);
+  if (!configPath || !graph) throw new Error('Missing declaration target.');
+  const invocation = { configPath, checkerName: 'tsc' };
+  const evidence = {
+    projects: [{ sourceConfigPath, checkerName: 'tsc' }],
+    references: [],
+  };
+  const selection = {
+    mode: 'scope' as const,
+    snapshotId,
+    configs: [sourceConfigPath],
+    executedConfigs: [configPath],
+    paths,
+  };
+  const [scope] = await service.validateInputs(selection);
+  if (!scope?.ok || !scope.scopeId)
+    throw new Error(scope?.errorMessage ?? 'Missing selected input scope.');
+  const request = { snapshotId, invocation, evidence, scopeId: scope.scopeId };
+  const first = await service.verifyExecution(request);
+  expect(first.verified).toBe(true);
+  expect(first.closureId).toBeDefined();
+  const closure = {
+    ...evidence,
+    configs: selection.configs,
+    executedConfigs: selection.executedConfigs,
+    inputs: paths,
+  };
+  const full = await service.verifyExecution({
+    snapshotId,
+    invocation,
+    closure,
+  });
+  expect(full).toEqual({
+    verified: first.verified,
+    observations: first.observations,
+  });
+  const { snapshotId: other } = await prepare();
+  const [excepted] = await service.validateInputs({ ...selection, except: [] });
+  if (!excepted?.scopeId)
+    throw new Error('Missing validation scope with exceptions.');
+  for (const input of [
+    { ...request, scopeId: 'unknown' },
+    { ...request, scopeId: excepted.scopeId },
+    { ...request, snapshotId: other },
+    { ...request, invocation: { ...invocation, configPath: sourceConfigPath } },
+    { ...request, closure },
+    { ...request, closureId: first.closureId! },
+  ]) {
+    expect((await service.verifyExecution(input)).verified).toBe(false);
+  }
+  service.releaseSnapshot(other);
+  const files = graph.generatedFiles as Map<string, string>;
+  const original = files.get(configPath)!;
+  files.set(configPath, `${original} `);
+  expect((await service.verifyExecution(request)).verified).toBe(false);
+  files.set(configPath, original);
+  const pending = service.verifyExecution(request);
+  service.releaseSnapshot(snapshotId);
+  expect((await pending).verified).toBe(false);
+  expect((await service.verifyExecution(request)).verified).toBe(false);
 });
 
 it('revalidates a selected scope and keeps plan failures local to their bindings', async () => {

@@ -251,6 +251,8 @@ Vue 输出投影复用现有 `vue-tsc`／Vue Language Core／Volar provider 和�
 
 受管声明输出目录通过必要的逐目录 `package.json` 标记保持源 package format。现有编译器计算各 Native 声明输出及源包格式；嵌套源作用域保留独立标记，`.d.mts`／`.d.cts` 继续使用显式格式。合格的 Vue profile 也保持源 package scope，不要求额外存在 Native 根文件。仅用于元数据的编译器探测使用原始目录；实际 CLI Reference Map 独立验证声明输出位置的 package format。不创建伪造 SourceFile 或源分析事实。这些元数据不改变引用拓扑，也不把整个 `.limina` 标记为同一模块类型。冷准备及恢复候选校验准确的标记内容，生成产物所有权与过期清理包含这些文件。
 
+[声明格式校验](../../../packages/limina/src/core/build-graph/declaration-package-format.ts)对每个格式待定的映射调用选定的编译器。同一次同步校验中，来自同一提供方并使用同一组暂存文件的映射可以复用 TypeScript 的包信息。只有输出侧能看到计划创建的目录，因此源码和输出各自使用独立缓存。即使宿主忽略大小写，暂存和校验仍保留包路径的大小写，因为虚拟文件可以区分这些路径。未经规范化的路径绕过缓存，避免把软链后的父目录错误地归到另一包作用域。
+
 输出格式探针根据编译器已确认的输出映射提供目录祖先的可见性，不伪造声明文件或 Program 成员。实际 package.json 查询（包括缺失的嵌套标记及其路径绑定）仍受观察，因此正常 Checker emit 创建目录不会使分析 epoch 失效，同时保留真实包格式冲突和输入漂移拒绝。冷检查与恢复检查使用同一探针，analysis adapter 使旧观察模型失效。[格式回归](../../../packages/limina/src/__tests__/declaration-package-format.spec.ts)与[完整检查回归](../../../packages/limina/integration/tests/declaration-output-freshness.spec.ts)覆盖 emit、真实包变化、最终发布和跨进程恢复。
 
 推断引用可以前向指向随后由有序 `tsc -b` 创建的声明。不要求构建前 Checker 诊断成功或产物已存在，也不许可陈旧输出成为 discovery 证据。生成配置不能建立源 Checker 权威。

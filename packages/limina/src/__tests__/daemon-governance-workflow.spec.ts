@@ -55,6 +55,7 @@ import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import type { LiminaCheckIssue } from '../check-reporting/snapshot';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
+import * as executionInputs from '../core/analysis-cache/execution-inputs';
 import {
   collectValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
@@ -3480,6 +3481,238 @@ export default {
       ]);
     });
 
+    it.each(['missing', 'file', 'directory'])(
+      'distinguishes a %s stamp becoming a directory from an ordinary directory update',
+      async (initial) => {
+        const { options, tracker, workspace } = await knipStampFixture();
+        const file = workspace.file('entry');
+        if (initial === 'file') workspace.write('entry', 'contents');
+        else if (initial === 'directory') mkdirSync(file);
+        const sync = () =>
+          tracker.syncBeforeQuery({
+            ...options,
+            currentStamps: new Map([[file, statStamp(file)]]),
+          });
+        sync();
+        tracker.commitReport({
+          cacheRefreshed: [workspace.root],
+          completed: [{ packageDirectory: workspace.root, checks: 1 }],
+        });
+        if (initial === 'file') rmSync(file);
+        if (initial !== 'directory') mkdirSync(file);
+        workspace.write('entry/other', 'change');
+        const trace = new IncrementalTrace(randomUUID(), workspace.root);
+        runWithIncrementalTrace(trace, sync);
+        const invalidations = trace
+          .drain()
+          .events.filter(
+            ({ event }) =>
+              event.kind === 'knip-package' && event.action === 'invalidated',
+          );
+        expect(invalidations).toHaveLength(initial === 'directory' ? 0 : 1);
+      },
+    );
+
+    it.each(['stable', 'unknown', 'omitted', 'edited', 'restored'])(
+      'guards a missing graph observation only with a known owner and an unchanged parent (%s)',
+      async (condition) => {
+        const { options, tracker, workspace } = await knipStampFixture();
+        const directory = workspace.root;
+        const probe = workspace.file('absent.d.ts');
+        const missing = new Map([
+          [directory, statStamp(directory)],
+          [probe, statStamp(probe)],
+        ]);
+        const owners = new Map([[probe, directory]]);
+        tracker.syncBeforeQuery({
+          ...options,
+          currentStamps: missing,
+          missingProbeOwners: condition === 'unknown' ? new Map() : owners,
+        });
+        tracker.commitReport({
+          cacheRefreshed: [directory],
+          completed: [{ packageDirectory: directory, checks: 1 }],
+        });
+        if (condition === 'edited') workspace.write('other', 'changed');
+        const remaining = new Map<string, string>();
+        if (condition !== 'omitted')
+          remaining.set(directory, statStamp(directory));
+        const trace = new IncrementalTrace(randomUUID(), directory);
+        runWithIncrementalTrace(trace, () => {
+          tracker.syncBeforeQuery({ ...options, currentStamps: remaining });
+          if (condition === 'restored')
+            tracker.syncBeforeQuery({
+              ...options,
+              currentStamps: missing,
+              missingProbeOwners: owners,
+            });
+        });
+        const invalidations = trace
+          .drain()
+          .events.filter(
+            ({ event }) =>
+              event.kind === 'knip-package' && event.action === 'invalidated',
+          );
+        expect(invalidations).toHaveLength(
+          condition === 'stable' || condition === 'restored' ? 0 : 1,
+        );
+      },
+    );
+
+    async function seedKnipProbe() {
+      const tsconfig = JSON.stringify({
+        compilerOptions: tsOptions({ noLib: true }),
+        include: ['*.ts'],
+      });
+      const workspace = createWorkspace({
+        'package.json': JSON.stringify({ name: 'root', private: true }),
+        'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+        'packages/app/package.json': JSON.stringify({ name: '@ws/app' }),
+        'packages/app/tsconfig.json': tsconfig,
+        'packages/app/index.ts': 'export const app = 1;\n',
+        'packages/lib/package.json': JSON.stringify({ name: '@ws/lib' }),
+        'packages/lib/tsconfig.json': tsconfig,
+        'packages/lib/index.ts': 'export const lib = 1;\n',
+      });
+      const app = workspace.file('packages/app');
+      const library = workspace.file('packages/lib');
+      const probe = workspace.file('packages/lib/candidate.js');
+      const paths = executionInputs.getObservedGraphInputPaths;
+      const observe = vi
+        .spyOn(executionInputs, 'getObservedGraphInputPaths')
+        .mockImplementation(
+          (graph) => new Set([...(paths(graph) ?? []), probe]),
+        );
+      const activeConfig = makeConfig(workspace.root, {
+        cache: undefined,
+        source: { knip: true },
+      });
+      const config = transferConfig(activeConfig)!;
+      const { service, session } = startService(workspace.root);
+      const signal = new AbortController().signal;
+
+      await service.bindWorkspace(
+        { config, configHash: 'graph', rootDir: workspace.root },
+        signal,
+      );
+      const open = (checkId: string) => {
+        service.admitCommand(vi.fn());
+        return readKnipPackages(service, signal, checkId);
+      };
+      const trace = new IncrementalTrace(randomUUID(), workspace.root);
+      const cold = await runWithIncrementalTrace(trace, () => open('seed'));
+      const captures = trace
+        .drain()
+        .events.map(({ event }) => event)
+        .filter((event) => event.kind === 'knip-probe-capture');
+      expect(captures).toHaveLength(1);
+      expect(captures[0]!.directories).toBeGreaterThan(0);
+      expect(captures[0]!.retained).toBeGreaterThan(0);
+      expect(cold.payload.pendingPackages).toHaveLength(2);
+      expect(service.reportKnipPackages(cold.report)).toBe(true);
+      publishCommand(service);
+      observe.mockRestore();
+      session.recordChange(
+        workspace.write('packages/app/index.ts', 'export const app = 2;\n'),
+      );
+      return {
+        activeConfig,
+        app,
+        config,
+        library,
+        open,
+        probe,
+        session,
+        service,
+        signal,
+        workspace,
+      };
+    }
+
+    it('invalidates the former Knip owner when a missing graph probe becomes a link into a sibling', async () => {
+      const { app, library, open, probe, service } = await seedKnipProbe();
+      symlinkSync(app, probe, 'junction');
+      const { payload } = await open('redirected');
+      const pending = payload.pendingPackages.map(
+        ({ packageDirectory }) => packageDirectory,
+      );
+      expect(new Set(pending)).toEqual(new Set([app, library]));
+      expect(payload.reusedPackages).toBe(0);
+      service.endCommand(false);
+    });
+
+    async function retireKnipProbe() {
+      const fixture = await seedKnipProbe();
+      const { open, app, service } = fixture;
+      const edited = await open('retired');
+      expect(edited.payload.pendingPackages).toMatchObject([
+        { packageDirectory: app },
+      ]);
+      expect(edited.payload.reusedPackages).toBe(1);
+      expect(edited.payload.hasCacheDependencies).toBe(true);
+      expect(service.reportKnipPackages(edited.report)).toBe(true);
+      publishCommand(service);
+      return fixture;
+    }
+
+    it.each(['same', 'later'])(
+      'rechecks missing probes when a package uses its old Knip cache in the %s batch',
+      async (batch) => {
+        const { library, open, service, session, workspace } =
+          batch === 'same' ? await seedKnipProbe() : await retireKnipProbe();
+        session.recordChange(
+          workspace.write('packages/lib/index.ts', 'export const lib = 3;\n'),
+        );
+        const edited = await open('edit-library');
+        expect(
+          edited.payload.pendingPackages.filter(
+            ({ packageDirectory }) => packageDirectory === library,
+          ),
+        ).toMatchObject([{ packageDirectory: library, clearKnipCache: false }]);
+        expect(edited.payload.hasCacheDependencies).toBe(true);
+        workspace.write('packages/lib/candidate.js', 'export const c = 4;');
+        expect(service.reportKnipPackages(edited.report)).toBe(false);
+        service.endCommand(false);
+      },
+    );
+
+    it('keeps successful Knip packages guarded when a graph-only probe goes out of scope', async () => {
+      const { workspace, library, open, service, config, signal } =
+        await retireKnipProbe();
+      const trace = new IncrementalTrace(randomUUID(), workspace.root);
+      const reused = await runWithIncrementalTrace(trace, () => open('reused'));
+      expect(reused.payload.reusedPackages).toBe(2);
+      expect(reused.payload.hasCacheDependencies).toBe(true);
+      workspace.write('packages/lib/candidate.js', 'export const x = 4;');
+      const isApproved = runWithIncrementalTrace(trace, () =>
+        service.beginFinish(),
+      );
+      expect(isApproved).toBe(false);
+      const checks = trace
+        .drain()
+        .events.map(({ event }) => event)
+        .filter((event) => event.kind === 'knip-probe-check');
+      expect(checks).toMatchObject([
+        { phase: 'selection', visited: 1, changed: false },
+        { phase: 'validation', visited: 1, changed: true },
+      ]);
+      service.endCommand(false);
+      await service.bindWorkspace(
+        { config, configHash: 'graph', rootDir: workspace.root },
+        signal,
+      );
+      const retry = await open('retry');
+      expect(retry.payload.pendingPackages).toMatchObject([
+        { packageDirectory: library, clearKnipCache: true },
+      ]);
+      expect(service.reportKnipPackages(retry.report)).toBe(true);
+      publishCommand(service);
+      const current = await open('refreshed');
+      expect(current.payload.reusedPackages).toBe(2);
+      expect(current.payload.hasCacheDependencies).toBe(false);
+      publishCommand(service);
+    });
+
     it('clears Knip caches only for consumers of changed file dependencies', async () => {
       const external = createWorkspace({});
       const tsconfig = JSON.stringify({
@@ -3648,24 +3881,32 @@ export default {
       publishCommand(service);
     });
 
-    it.each([false, true])(
-      'blocks disconnected publication only when a reused Knip result needs validation (declared input %s)',
-      async (hasDependency) => {
-        const { activeConfig, config, service, session, signal } =
-          await graphPair({
-            source: {
-              knip: !hasDependency || {
-                root: { cache: { dependencies: ['index.html'] } },
-              },
+    async function seedKnipDependency(hasDependency: boolean) {
+      const { activeConfig, config, service, session, signal } =
+        await graphPair({
+          source: {
+            knip: !hasDependency || {
+              root: { cache: { dependencies: ['index.html'] } },
             },
-          });
-        manualChanges(session);
-        service.admitCommand(vi.fn());
-        const cold = await readKnipPackages(service, signal, 'seed');
-        expect(cold.payload.pendingPackages).toHaveLength(1);
-        expect(service.reportKnipPackages(cold.report)).toBe(true);
-        publishCommand(service);
+          },
+        });
+      manualChanges(session);
+      service.admitCommand(vi.fn());
+      const cold = await readKnipPackages(service, signal, 'seed');
+      expect(cold.payload.pendingPackages).toHaveLength(1);
+      expect(service.reportKnipPackages(cold.report)).toBe(true);
+      publishCommand(service);
 
+      return { activeConfig, config, service, signal };
+    }
+
+    it.each(['none', 'declared', 'retired'])(
+      'blocks disconnected publication only when a reused Knip result needs validation (%s)',
+      async (source) => {
+        const { activeConfig, config, service, signal } =
+          source === 'retired'
+            ? await retireKnipProbe()
+            : await seedKnipDependency(source === 'declared');
         const client = sourceClient(service, signal);
         service.admitCommand(vi.fn());
         await withDaemonSession(
@@ -3701,16 +3942,16 @@ export default {
             expect(profile.snapshot().metrics).toContainEqual(
               expect.objectContaining({
                 key: 'governance.source.knip.reused',
-                value: 1,
+                value: source === 'retired' ? 2 : 1,
               }),
             );
             client.close();
-            if (hasDependency) {
+            if (source === 'none') {
+              await expect(beginDaemonFinish()).resolves.toBeUndefined();
+            } else {
               await expect(beginDaemonFinish()).rejects.toBeInstanceOf(
                 DaemonComputeDisconnectedError,
               );
-            } else {
-              await expect(beginDaemonFinish()).resolves.toBeUndefined();
             }
           },
         );

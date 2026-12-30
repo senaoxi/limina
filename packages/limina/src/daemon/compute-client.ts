@@ -18,17 +18,25 @@ import {
   DaemonGovernanceAbortedError,
 } from '../preflight/daemon-bridge';
 import type {
+  ExecutionSelection,
   GovernanceFactsResponse,
   PrepareConsumerRequest,
   PrepareConsumerResponse,
   PrepareResponse,
   RegisteredExecutionInput,
+  ScopedExecutionRequest,
   ValidateInputsRequest,
   ValidateInputsResponse,
   VerifyExecutionInput,
+  VerifyExecutionRequest,
   VerifyExecutionResponse,
 } from './compute-snapshot';
-import { captureExecutionInput, validationBatchKind } from './compute-snapshot';
+import {
+  captureExecutionInput,
+  captureExecutionSelection,
+  captureScopedExecution,
+  validationBatchKind,
+} from './compute-snapshot';
 import type { FactBinding, FactManifest, FactRequest } from './fact-manifest';
 import { profileRequest, type RequestProfile } from './ipc-profile';
 import type {
@@ -60,6 +68,65 @@ interface PendingReply {
   receive: (message: Message) => void;
 }
 
+interface ExecutionRegistration {
+  verified?: RegisteredExecutionInput;
+  selected?: { scopeId: string; selection: ExecutionSelection };
+}
+
+function isExecutionMatch(
+  input: VerifyExecutionInput,
+  previous: VerifyExecutionInput | ExecutionSelection,
+): boolean {
+  const trace = currentIncrementalTrace();
+  const start = trace?.now();
+  const { inputs, configs, executedConfigs } = input.closure;
+  const isRegistered = 'closure' in previous;
+  const paths = isRegistered ? previous.closure.inputs : previous.paths;
+  let visited = 0;
+  let isMatch =
+    paths.length === inputs.length &&
+    (isRegistered
+      ? isDeepStrictEqual(
+          { ...previous, closure: { ...previous.closure, inputs } },
+          input,
+        )
+      : isDeepStrictEqual(previous.configs, configs) &&
+        isDeepStrictEqual(previous.executedConfigs, executedConfigs));
+  while (isMatch && visited < inputs.length) {
+    const file = inputs[visited];
+    isMatch = typeof file === 'string' && file === paths[visited];
+    visited++;
+  }
+  trace?.emit({
+    kind: 'execution-input-list',
+    target: trace.path(input.invocation.configPath),
+    action: isRegistered
+      ? isMatch
+        ? 'reused'
+        : 'changed'
+      : isMatch
+        ? 'matched'
+        : 'fallback',
+    paths: inputs.length,
+    visited,
+    durationUs: trace.elapsed(start),
+  });
+  return isMatch;
+}
+
+function selectExecution(
+  input: VerifyExecutionInput,
+  selected: NonNullable<ExecutionRegistration['selected']>,
+): ScopedExecutionRequest | undefined {
+  if (!isExecutionMatch(input, selected.selection)) return undefined;
+  const { closure, invocation, snapshotId } = input;
+  const { projects, references } = closure;
+  const evidence = Object.hasOwn(closure, 'projects')
+    ? { projects, references }
+    : { references };
+  return { invocation, snapshotId, scopeId: selected.scopeId, evidence };
+}
+
 interface WaitingInputs {
   snapshotId: string;
   replay: EpochInputReplay | undefined;
@@ -72,7 +139,7 @@ export class DaemonComputeClient {
   #waiting?: WaitingInputs;
   readonly #socket: Socket;
   readonly #pending = new Map<string, PendingReply>();
-  readonly #closures = new Map<string, Map<string, RegisteredExecutionInput>>();
+  readonly #executions = new Map<string, Map<string, ExecutionRegistration>>();
   readonly #signal: AbortSignal;
   readonly #governance = new AbortController();
   readonly #telemetry: DaemonTelemetryCollector | undefined;
@@ -158,7 +225,7 @@ export class DaemonComputeClient {
       pending.reject(error);
     }
     this.#pending.clear();
-    this.#closures.clear();
+    this.#executions.clear();
   }
 
   #request<T extends Message['kind']>(
@@ -315,6 +382,53 @@ export class DaemonComputeClient {
     return reply.responses;
   }
 
+  #validationBatch(
+    request: ValidateInputsRequest,
+    phase: EpochInputReplay | undefined,
+  ): WaitingInputs {
+    if (
+      this.#waiting?.snapshotId !== request.snapshotId ||
+      this.#waiting.replay !== phase
+    ) {
+      this.#flushInputs();
+      const requests: ValidateInputsRequest[] = [];
+      const responses =
+        Promise.withResolvers<readonly ValidateInputsResponse[]>();
+      const queuedAt = currentProfile()?.now();
+      this.#waiting = {
+        snapshotId: request.snapshotId,
+        replay: phase,
+        requests,
+        responses,
+        send: AsyncLocalStorage.bind(() => {
+          responses.resolve(
+            this.#sendValidation(request, requests.slice(1), queuedAt),
+          );
+        }),
+      };
+      if (phase !== undefined) {
+        queueMicrotask(() => {
+          if (this.#waiting?.requests === requests) this.#flushInputs();
+        });
+      }
+    }
+    return this.#waiting;
+  }
+
+  #execution(snapshotId: string, configPath: string): ExecutionRegistration {
+    let targets = this.#executions.get(snapshotId);
+    if (!targets) {
+      targets = new Map();
+      this.#executions.set(snapshotId, targets);
+    }
+    let target = targets.get(configPath);
+    if (!target) {
+      target = {};
+      targets.set(configPath, target);
+    }
+    return target;
+  }
+
   get isClosed(): boolean {
     return this.#closed || this.#socket.destroyed;
   }
@@ -435,7 +549,7 @@ export class DaemonComputeClient {
   async prepareConsumer(
     request: PrepareConsumerRequest,
   ): Promise<PrepareConsumerResponse> {
-    this.#closures.delete(request.snapshotId);
+    this.#executions.delete(request.snapshotId);
     return (
       await this.#request(
         { id: randomUUID(), kind: 'prepare-consumer', request },
@@ -486,68 +600,61 @@ export class DaemonComputeClient {
     input: VerifyExecutionInput,
   ): Promise<VerifyExecutionResponse> {
     const { invocation, snapshotId } = input;
-    let closures = this.#closures.get(snapshotId);
-    if (!closures) {
-      closures = new Map();
-      this.#closures.set(snapshotId, closures);
+    const target = this.#execution(snapshotId, invocation.configPath);
+    const registered = target.verified;
+    let captured: VerifyExecutionInput | undefined;
+    let request: VerifyExecutionRequest;
+    if (registered && isExecutionMatch(input, registered.request)) {
+      request = { closureId: registered.closureId, invocation, snapshotId };
+    } else {
+      const { selected } = target;
+      const scoped = selected && selectExecution(input, selected);
+      captured =
+        scoped && selected
+          ? captureScopedExecution(scoped, selected.selection)
+          : captureExecutionInput(input);
+      request = scoped ?? captured;
     }
-    const registered = closures.get(invocation.configPath);
-    const request =
-      registered && isDeepStrictEqual(registered.request, input)
-        ? { closureId: registered.closureId, invocation, snapshotId }
-        : captureExecutionInput(input);
     const reply = await this.#request(
       { id: randomUUID(), kind: 'verify-execution', request },
       'verify-execution-result',
     );
     const { closureId } = reply.response;
-    if (closureId && 'closure' in request)
-      closures.set(request.invocation.configPath, { closureId, request });
+    if (closureId && captured && reply.response.verified) {
+      target.verified = { closureId, request: captured };
+      delete target.selected;
+    }
     return reply.response;
   }
 
   async validateInputs(
-    request: ValidateInputsRequest,
+    input: ValidateInputsRequest,
     replay?: EpochInputReplay,
   ): Promise<ValidateInputsResponse> {
+    const selection = captureExecutionSelection(input);
+    const target =
+      selection &&
+      this.#execution(input.snapshotId, selection.executedConfigs[0]!);
+    const request = selection ? { ...input, ...selection } : input;
     const kind = validationBatchKind(request);
+    let reply: ValidateInputsResponse;
     if (
       kind === undefined ||
       (kind === 'governance' ? this.#pending.size === 0 : replay === undefined)
-    )
-      return (await this.#sendValidation(request))[0]!;
-
-    const phase = kind === 'execution' ? replay : undefined;
-    if (
-      this.#waiting?.snapshotId !== request.snapshotId ||
-      this.#waiting.replay !== phase
     ) {
-      this.#flushInputs();
-      const requests: ValidateInputsRequest[] = [];
-      const responses =
-        Promise.withResolvers<readonly ValidateInputsResponse[]>();
-      const queuedAt = currentProfile()?.now();
-      this.#waiting = {
-        snapshotId: request.snapshotId,
-        replay: phase,
-        requests,
-        responses,
-        send: AsyncLocalStorage.bind(() => {
-          responses.resolve(
-            this.#sendValidation(request, requests.slice(1), queuedAt),
-          );
-        }),
-      };
-      if (kind === 'execution') {
-        queueMicrotask(() => {
-          if (this.#waiting?.requests === requests) this.#flushInputs();
-        });
-      }
+      reply = (await this.#sendValidation(request))[0]!;
+    } else {
+      const { requests, responses } = this.#validationBatch(
+        request,
+        kind === 'execution' ? replay : undefined,
+      );
+      const index = requests.length;
+      requests.push(request);
+      reply = (await responses.promise)[index]!;
     }
-    const { requests, responses } = this.#waiting;
-    const index = requests.length;
-    requests.push(request);
-    return (await responses.promise)[index]!;
+    if (target && selection && reply.ok && reply.scopeId)
+      target.selected = { scopeId: reply.scopeId, selection };
+    return reply;
   }
 
   publicationReader(
@@ -585,7 +692,7 @@ export class DaemonComputeClient {
   }
 
   releaseSnapshot(snapshotId: string): void {
-    this.#closures.delete(snapshotId);
+    this.#executions.delete(snapshotId);
     if (this.isClosed || !this.#socket.writable) return;
     try {
       this.#flushInputs();

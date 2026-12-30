@@ -26,6 +26,7 @@ import {
   getTargetArtifacts,
   orderArtifactChanges,
   validateArtifactPlanSafety,
+  type VerifiedArtifactFiles,
   verifyDesiredTree,
   writeTargetArtifacts,
 } from './materialization-operations';
@@ -158,6 +159,12 @@ async function selectValidatedPlan(options: {
   };
 }
 
+interface MaterializedArtifactPlan {
+  namespace: LiminaArtifactNamespace;
+  plan: ArtifactPlan;
+  verified?: VerifiedArtifactFiles;
+}
+
 async function materializeUnderWriteLease(options: {
   leaseOwner: Awaited<
     ReturnType<typeof acquireCrossProcessWriteLease>
@@ -165,7 +172,7 @@ async function materializeUnderWriteLease(options: {
   materialization: MaterializeGeneratedArtifactPlanOptions;
   namespace: LiminaArtifactNamespace;
   plan: ArtifactPlan;
-}): Promise<{ namespace: LiminaArtifactNamespace; plan: ArtifactPlan }> {
+}): Promise<MaterializedArtifactPlan> {
   const oldMarker = await readMaterializationMarker(options.namespace);
   const selected = await selectValidatedPlan({
     wasApplied: options.materialization.wasApplied,
@@ -260,7 +267,7 @@ async function materializeUnderWriteLease(options: {
         namespace: selected.namespace,
         orderedChanges,
       });
-      await verifyDesiredTree({
+      const verified = await verifyDesiredTree({
         namespace: selected.namespace,
         plan: selected.plan,
         targetArtifacts,
@@ -268,7 +275,7 @@ async function materializeUnderWriteLease(options: {
       await (
         options.materialization.removeMarker ?? removeMaterializationMarker
       )(selected.namespace);
-      return { namespace: selected.namespace, plan: selected.plan };
+      return { namespace: selected.namespace, plan: selected.plan, verified };
     },
     'artifact-application-failed',
   );
@@ -278,7 +285,7 @@ export async function materializeGeneratedArtifactPlan(
   namespace: LiminaArtifactNamespace,
   plan: ArtifactPlan,
   options: MaterializeGeneratedArtifactPlanOptions = {},
-): Promise<{ namespace: LiminaArtifactNamespace; plan: ArtifactPlan }> {
+): Promise<MaterializedArtifactPlan> {
   assertLiminaArtifactNamespace(namespace);
   assertArtifactPlan(plan);
   if (isRemoteArtifactPlan(plan)) {

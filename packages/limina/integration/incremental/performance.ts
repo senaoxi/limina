@@ -5,6 +5,7 @@ import { traceKey, tracePath } from '../../src/profiling/incremental-fields';
 import {
   isActivityMetric,
   isCostMetric,
+  isKnipReuseMetric,
   metricIdentity,
   type PerformanceMetric,
 } from './performance-metrics';
@@ -176,16 +177,36 @@ export class PerformanceGate {
     const { metrics, pairs } = series(samples);
     const changes = [];
     const sameRevisionChanges = [];
+    // Old traces cannot prove that no worker ran. An unreadable report
+    // still proves the launch, and does not hide work in other projects.
+    const unmeasured = metrics
+      .values()
+      .filter(({ key }) => key.endsWith('.unmeasured'))
+      .map(({ key, target }) => ({
+        prefix: key.slice(0, -'unmeasured'.length),
+        target,
+      }))
+      .toArray();
     let compared = 0;
     for (const [id, metric] of metrics) {
-      if (!isCostMetric(metric)) continue;
+      const isCost = isCostMetric(metric);
+      if (!isCost && !isKnipReuseMetric(metric)) continue;
+      const override = this.#override(route, metric);
+      if (!isCost && !override) continue;
+      if (
+        unmeasured.some(
+          ({ prefix, target }) =>
+            metric.key.startsWith(prefix) &&
+            (target === metric.target || prefix.endsWith('.vue-worker.')),
+        )
+      )
+        continue;
       const read = (values: Map<string, number>) => {
         const value = values.get(id);
         if (value !== undefined) return value;
         assert.ok(isActivityMetric(metric), `missing measurement ${id}`);
         return 0;
       };
-      const override = this.#override(route, metric);
       const isRevisionObservation =
         !override &&
         /^(?:local|daemon)\.epoch\.(?:repeated|repeat-visits|repeat-duration)$/u.test(
@@ -215,6 +236,7 @@ export class PerformanceGate {
       pairs: pairs.length,
       metrics: metrics.size,
       compared,
+      ...(unmeasured.length > 0 && { unmeasured }),
       changes,
       sameRevisionChanges,
     };
@@ -255,11 +277,17 @@ export function performanceVerdict(
     invalid,
     screen,
     confirm,
-  }: { invalid: boolean; screen: boolean; confirm?: boolean },
+    incomplete,
+  }: {
+    invalid: boolean;
+    screen: boolean;
+    confirm?: boolean;
+    incomplete?: boolean;
+  },
 ) {
   if (invalid) return 'invalid';
   if (!screen && increase > 0) return 'regression';
-  if (unstable > 0 || (screen && (confirm || increase > 0)))
+  if (incomplete || unstable > 0 || (screen && (confirm || increase > 0)))
     return 'inconclusive';
   return screen ? 'screened' : 'within-budget';
 }

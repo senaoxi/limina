@@ -29,8 +29,9 @@ export interface LockedProjectSlot {
   readonly key: string;
   readonly definition: string;
 }
-// Locked project rows depend only on whether runtime-only facts are collected
-// and whether declaration reference inputs are primed for graph consumers.
+
+// The schedule keeps both flags. Its prior ordering and dirty candidates
+// belong to the consuming subscription.
 export function lockedProjectSubscriptionKey(
   plan: LockedProjectOptions['caches']['subscriptionPlan'],
 ): readonly [boolean, boolean] {
@@ -46,13 +47,24 @@ export function lockedProjectSlot(
   const { project, caches, state, workspaceSourceBoundary } = options;
   const analysis = caches.analysisCache;
   if (!canProject(analysis) || project.virtualFiles?.size) return undefined;
+  // A runtime row contains declaration reference indexes even when Source
+  // produced it. Graph can project the indexes lazily when it binds the
+  // restored row. Proof and preparation omit runtime evidence.
+  const [runtime, graph] = lockedProjectSubscriptionKey(
+    caches.subscriptionPlan,
+  );
+  const canShareRuntime =
+    runtime &&
+    (state.semanticAuthority.family === 'typescript' ||
+      state.semanticAuthority.family === 'vue');
   const key = analysisHash([
     'locked',
     analysis.identity,
     analysis.configVersion,
     project.configPath,
     project.analysisGeneration,
-    ...lockedProjectSubscriptionKey(caches.subscriptionPlan),
+    runtime,
+    graph || canShareRuntime,
   ]);
   // Check the current discovery result before using normalized roots or memo
   // keys. File contents and non-root lookups have separate compiler proofs.

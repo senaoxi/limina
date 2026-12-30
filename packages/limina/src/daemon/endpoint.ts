@@ -177,7 +177,12 @@ export function runtimeEnvironmentDigest(): string {
   const isWin32 = process.platform === 'win32';
   const read = createEnvironmentLookup(process.env, isWin32);
   return digest([
+    // Keep a single owner at the same endpoint across upgrades. Reject a
+    // peer that cannot decode scoped execution or the expanded work trace
+    // before it can acquire a command, even after an in-place install.
     'indexed-preparation-v1',
+    'execution-selection-v1',
+    'vue-worker-work-v1',
     runtimeEnvironmentVariables.map((key) => read(key)),
     isWin32 ? read('SystemRoot') : undefined,
   ]);

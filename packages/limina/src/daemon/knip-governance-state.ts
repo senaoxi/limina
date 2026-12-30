@@ -6,7 +6,7 @@ import {
   isPathInsideDirectory,
   normalizeAbsolutePath,
 } from '#utils/path';
-import { realpathSync, statSync } from 'node:fs';
+import { lstatSync, realpathSync, statSync } from 'node:fs';
 import path from 'pathe';
 import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import type { WorkspaceRegionPathIndex } from '../core/workspace/validated-context';
@@ -25,6 +25,7 @@ import type { PendingKnipWorkspacePackage } from './protocol';
 
 export interface KnipPackageGovernanceRecord {
   completed: boolean;
+  retiredProbes?: Set<string>;
   clearKnipCache: boolean;
   checks: number;
   membersDigest?: string;
@@ -59,8 +60,38 @@ function dependencyStamp(file: string): string {
   return `${identity}\0${realpathSync.native(file)}`;
 }
 
+function firstUnconfirmedAbsence(
+  files: Iterable<string>,
+  phase: 'selection' | 'validation',
+): string | undefined {
+  const trace = currentIncrementalTrace();
+  const started = trace?.now();
+  let visited = 0;
+  let changed: string | undefined;
+  for (const file of files) {
+    visited++;
+    try {
+      if (lstatSync(file, { throwIfNoEntry: false }) !== undefined)
+        changed = file;
+    } catch {
+      changed = file;
+    }
+    if (changed !== undefined) break;
+  }
+  if (visited)
+    trace?.emit({
+      kind: 'knip-probe-check',
+      phase,
+      visited,
+      changed: changed !== undefined,
+      durationUs: trace.elapsed(started),
+    });
+  return changed;
+}
+
 export function changedKnipDependency(
   stamps: ReadonlyMap<string, string>,
+  retiredProbes: readonly string[],
 ): string | undefined {
   for (const [file, stamp] of stamps) {
     try {
@@ -70,7 +101,9 @@ export function changedKnipDependency(
       return file;
     }
   }
-  return undefined;
+  return retiredProbes.length > 0
+    ? firstUnconfirmedAbsence(retiredProbes, 'validation')
+    : undefined;
 }
 
 function isIgnoredKnipPath(filePath: string): boolean {
@@ -109,8 +142,12 @@ function collectChangedStampedFiles(
 ): string[] {
   const changed: string[] = [];
   for (const [file, currentStamp] of current) {
-    if (currentStamp.startsWith('d:')) continue;
     const previousStamp = previous.get(file);
+    if (
+      currentStamp.startsWith('d:') &&
+      (!previousStamp || previousStamp.startsWith('d:'))
+    )
+      continue;
     if (previousStamp !== currentStamp) changed.push(file);
   }
   for (const [file, previousStamp] of previous) {
@@ -130,6 +167,7 @@ export class KnipGovernanceTracker {
   #dependencyStamps: ReadonlyMap<string, string> | undefined;
   #journalVersion = 0;
   #lastSyncedStamps: ReadonlyMap<string, string> | undefined;
+  #lastProbeOwners?: ReadonlyMap<string, string>;
   readonly #packages = new Map<string, KnipPackageGovernanceRecord>();
   readonly #configOwners = new Map<string, string>();
   // A batch can invalidate a package before the next command selects it.
@@ -187,9 +225,19 @@ export class KnipGovernanceTracker {
       : normalizeAbsolutePath(current.directory);
   }
 
+  #sameProbeParent(
+    file: string,
+    current: ReadonlyMap<string, string> | undefined,
+  ): boolean {
+    const parent = path.dirname(file);
+    const prior = this.#lastSyncedStamps?.get(parent);
+    return prior?.startsWith('d:') === true && current?.get(parent) === prior;
+  }
+
   #applyFileChanges(options: {
     readonly via: 'batch' | 'journal' | 'stamp';
     readonly currentStamps?: ReadonlyMap<string, string>;
+    readonly missingProbeOwners?: ReadonlyMap<string, string>;
     readonly directories: readonly string[];
     readonly files: readonly string[];
     readonly pathIndex: WorkspaceRegionPathIndex;
@@ -215,6 +263,14 @@ export class KnipGovernanceTracker {
             }
           : { via: options.via, path: file });
       const owner = pathIndex.findPackageForPath(file);
+      const priorOwner =
+        options.via === 'stamp' ? this.#lastProbeOwners?.get(file) : undefined;
+      if (priorOwner !== undefined && priorOwner !== owner?.directory)
+        this.invalidatePackage(priorOwner, {
+          clearCache: true,
+          reason: 'file',
+          input,
+        });
       if (owner === null) {
         const formerOwner = this.#configOwners.get(file);
         if (formerOwner !== undefined) {
@@ -231,6 +287,25 @@ export class KnipGovernanceTracker {
         file ===
         normalizeAbsolutePath(path.join(packageDirectory, 'package.json'));
       const isTrackedConfig = this.#configOwners.has(file);
+      if (!isTrackedConfig && !isPackageManifest && options.via === 'stamp') {
+        const record = this.#packages.get(packageDirectory);
+        if (record && !record.clearKnipCache) {
+          if (
+            priorOwner === packageDirectory &&
+            this.#lastSyncedStamps?.get(file) === 'missing' &&
+            !options.currentStamps?.has(file) &&
+            this.#sameProbeParent(file, options.currentStamps)
+          ) {
+            (record.retiredProbes ??= new Set()).add(file);
+            continue;
+          }
+          if (
+            options.missingProbeOwners?.get(file) === packageDirectory &&
+            record.retiredProbes?.delete(file)
+          )
+            continue;
+        }
+      }
       const shouldClearCache =
         isPackageManifest ||
         isTrackedConfig ||
@@ -297,6 +372,7 @@ export class KnipGovernanceTracker {
     this.#configOwners.clear();
     this.#rootKnipDigest = undefined;
     this.#lastSyncedStamps = undefined;
+    this.#lastProbeOwners = undefined;
     if (journalVersion !== undefined) {
       this.#journalVersion = Math.max(this.#journalVersion, journalVersion);
     }
@@ -400,6 +476,7 @@ export class KnipGovernanceTracker {
   syncBeforeQuery(options: {
     readonly config: ResolvedLiminaConfig;
     readonly currentStamps?: ReadonlyMap<string, string>;
+    readonly missingProbeOwners?: ReadonlyMap<string, string>;
     readonly isDegraded: boolean;
     readonly journal: ChangeJournal;
     readonly packageFingerprints: ReadonlyMap<string, KnipPackageFingerprint>;
@@ -460,6 +537,7 @@ export class KnipGovernanceTracker {
           const didStampReset = this.#applyFileChanges({
             via: 'stamp',
             currentStamps,
+            missingProbeOwners: options.missingProbeOwners,
             directories: [],
             files: changedStampedFiles,
             pathIndex,
@@ -517,6 +595,7 @@ export class KnipGovernanceTracker {
     }
     this.#refreshConfigOwners(sourceConfigPaths, pathIndex);
     this.#lastSyncedStamps = currentStamps;
+    this.#lastProbeOwners = options.missingProbeOwners;
   }
 
   selectPendingPackages(options: {
@@ -524,6 +603,7 @@ export class KnipGovernanceTracker {
     readonly targets: readonly SelectedKnipTarget[];
   }): {
     readonly dependencyStamps: ReadonlyMap<string, string>;
+    readonly retiredProbes: readonly string[];
     readonly pendingPackages: PendingKnipWorkspacePackage[];
     readonly reusedChecks: number;
     readonly reusedPackages: number;
@@ -532,6 +612,7 @@ export class KnipGovernanceTracker {
     const trace = currentIncrementalTrace();
     const started = trace?.now();
     const dependencyStamps = new Map<string, string>();
+    const retiredProbes: string[] = [];
     const pendingPackages: PendingKnipWorkspacePackage[] = [];
     let reusedChecks = 0;
     let reusedPackages = 0;
@@ -577,6 +658,23 @@ export class KnipGovernanceTracker {
         }
       }
       const record = this.#packages.get(packageDirectory);
+      if (options.canCache && record?.retiredProbes && !record.clearKnipCache) {
+        const file = firstUnconfirmedAbsence(record.retiredProbes, 'selection');
+        if (file === undefined) {
+          for (const probe of record.retiredProbes) retiredProbes.push(probe);
+        } else {
+          this.invalidatePackage(packageDirectory, {
+            clearCache: true,
+            reason: 'file',
+            input: {
+              via: 'stamp',
+              path: file,
+              before: 'missing',
+              after: 'untracked',
+            },
+          });
+        }
+      }
       if (options.canCache && record?.completed) {
         reusedPackages++;
         reusedChecks += record.checks;
@@ -619,6 +717,7 @@ export class KnipGovernanceTracker {
     });
     return {
       dependencyStamps,
+      retiredProbes,
       pendingPackages,
       reusedChecks,
       reusedPackages,
@@ -644,6 +743,7 @@ export class KnipGovernanceTracker {
         });
       } else {
         record.completed = true;
+        record.retiredProbes = undefined;
         this.#pendingReasons?.delete(record);
         record.clearKnipCache = false;
         record.checks = entry.checks;

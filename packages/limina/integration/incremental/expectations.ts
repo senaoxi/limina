@@ -1,5 +1,6 @@
 import { compareCodeUnits } from '#utils/collections';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import type { GovernanceSubtaskId } from '../../src/governance/subscriptions';
 import { expectDisk } from './disk-contract';
 import {
@@ -17,7 +18,7 @@ import {
   withTools,
 } from './fixture-projects';
 import type { Verdict } from './record';
-import { type CheckedStep, type EventOf, events } from './trace-contract';
+import { type CheckedStep, type EventOf, events, only } from './trace-contract';
 
 const graphRules = [
   'graph:routes',
@@ -230,6 +231,42 @@ function projectScope(
   }
 }
 
+// A Source-only checkpoint leaves the previous graph intact. When a later
+// edit needs that graph, only those earlier edits can require fresh Core
+// evidence for an otherwise reusable project. Old builds took the graph path
+// immediately and must still reuse the untouched complement.
+function expectGraphAfterSource(
+  checked: CheckedStep,
+  changed: string,
+  earlier: readonly string[],
+) {
+  const { daemon, priorSourceUpdates } = checked;
+  const refreshed = earlier.filter((config) => priorSourceUpdates?.has(config));
+  projectScope(checked, { incremental: [changed, ...refreshed] });
+  for (const config of refreshed) {
+    const rows = daemon.filter(
+      ({ event }) => 'config' in event && event.config === config,
+    );
+    const plan = only(rows, 'project-plan');
+    assert.equal(plan.action, 'reused', 'checkpoint changed the plan');
+    assert.equal(plan.priorComplete, true, 'incomplete checkpoint plan');
+    const selection = only(rows, 'core-select');
+    assert.equal(
+      selection.scheduleDirty,
+      false,
+      'checkpoint dirtied the schedule',
+    );
+    assert.equal(selection.decision, 'pending', 'missing Core refresh');
+    assert.equal(
+      only(rows, 'core-collect').outcome,
+      'completed',
+      'incomplete Core refresh',
+    );
+    for (const kind of ['program-create', 'native-module-resolution'] as const)
+      assert.equal(events(rows, kind).length, 0, `checkpoint repeated ${kind}`);
+  }
+}
+
 function expectWorkspaceMembers({ daemon, step: { id, lane } }: CheckedStep) {
   const isMemberStep = id.startsWith('member-');
   if (
@@ -307,6 +344,37 @@ function expectExecuted(checked: CheckedStep, rules: readonly string[]) {
     selected(checked, rules),
     'unexpected Memo execution scope',
   );
+}
+
+// Older distributions can reanalyse the owner. A committed Source
+// checkpoint must prove the same edit without preparing a new graph.
+function expectBodyCheckpoint(checked: CheckedStep, owner: string) {
+  const { daemon, step } = checked;
+  assert.equal(step.lane, 'source', 'body checkpoint outside Source');
+  assert.deepEqual(
+    events(daemon, 'source-checkpoint').map(({ affected, moved }) => ({
+      affected,
+      moved,
+    })),
+    [{ affected: [owner], moved: [] }],
+    'body checkpoint scope',
+  );
+  assert.deepEqual(
+    events(daemon, 'program-create')
+      .filter((event) => event.countedInBatch)
+      .map((event) => event.config),
+    [owner],
+    'body checkpoint compiler scope',
+  );
+  for (const kind of [
+    'runtime-collection',
+    'project-plan',
+    'project-edges',
+    'native-module-resolution',
+    'source-expansion',
+  ] as const)
+    assert.equal(events(daemon, kind).length, 0, `body checkpoint ran ${kind}`);
+  expectExecuted(checked, []);
 }
 
 function expectRetirement(checked: CheckedStep, ...targets: string[]) {
@@ -515,7 +583,8 @@ function expectPropagation(checked: CheckedStep) {
   const { daemon, step } = checked;
   expectExecuted(checked, [...graphRules, imports(b)]);
   if (step.lane === 'proof') return;
-  projectScope(checked, { incremental: [b] });
+  if (step.lane === 'source') expectGraphAfterSource(checked, b, [c]);
+  else projectScope(checked, { incremental: [b] });
   // B's relationship with C can affect A's facts without replacing the
   // compiler snapshot A produced before any of these edits.
   const consumer = events(daemon, 'project-result').find((p) => p.config === a);
@@ -666,15 +735,13 @@ function expectDirectoryInputs({ step, daemon }: CheckedStep): void {
   }
 }
 
-function expectKnip({ step, local, daemon }: CheckedStep) {
-  const { id, changes } = step;
-  const targets = ['packages/a', 'packages/b', 'packages/c'];
-  const pending =
-    id === 'baseline'
-      ? targets
-      : targets.filter((directory) =>
-          changes.some(({ file }) => file.startsWith(`${directory}/`)),
-        );
+const knipPackages = ['packages/a', 'packages/b', 'packages/c'];
+function expectKnipExecutions(
+  { step, local, daemon }: CheckedStep,
+  pending: string[],
+) {
+  const targets =
+    step.lane === 'check' || step.lane === 'source' ? knipPackages : [];
   const reused = targets.filter((directory) => !pending.includes(directory));
   const client = events(local, 'client-knip-package');
   const executions = client.filter((item) => item.outcome === 'executed');
@@ -707,6 +774,87 @@ function expectKnip({ step, local, daemon }: CheckedStep) {
     reused,
     'Knip Daemon reuse',
   );
+}
+function expectKnipSwitch(checked: CheckedStep) {
+  const {
+    step: { id, mode },
+    daemon,
+  } = checked;
+  let pending: string[];
+  switch (id) {
+    case 'from-default': {
+      pending = knipPackages;
+      break;
+    }
+    case 'source-c':
+    case 'default-c':
+    case 'after-graph':
+    case 'after-proof': {
+      pending = ['packages/c'];
+      break;
+    }
+    case 'shadow':
+    case 'repeat-shadow':
+    case 'undo-shadow': {
+      pending = ['packages/b'];
+      break;
+    }
+    default: {
+      pending = [];
+    }
+  }
+  expectKnipExecutions(checked, pending);
+  if (mode === 'daemon' && id === 'source-c') {
+    projectScope(checked, { incremental: [c] });
+    assert.deepEqual(
+      events(daemon, 'core-collect').map((event) => event.config),
+      [c],
+      'Source recollected unchanged Core projects',
+    );
+  }
+  if (
+    mode !== 'daemon' ||
+    !['source-c', 'source-repeat', 'after-graph', 'after-proof'].includes(id)
+  )
+    return;
+  const order: string[] = [];
+  for (const { event } of daemon) {
+    if (event.kind === 'knip-probe-check') {
+      assert.equal(event.changed, false, 'retired Knip input changed');
+      assert.equal(event.visited, 5, 'incomplete directory import probes');
+      order.push(event.phase);
+    } else if (
+      event.kind === 'knip-package' &&
+      event.packageDirectory === 'packages/b' &&
+      event.action === 'reused'
+    ) {
+      order.push(event.action);
+    } else if (
+      event.kind === 'knip-report' ||
+      event.kind === 'knip-publication'
+    ) {
+      order.push(event.kind);
+    }
+  }
+  const expected = ['selection', 'reused', 'validation'];
+  if (id !== 'source-repeat')
+    expected.push('knip-report', 'validation', 'knip-publication');
+  assert.deepEqual(order, expected, 'retired Knip input validation order');
+}
+
+function expectKnip(checked: CheckedStep) {
+  const { step, daemon } = checked;
+  const { id, changes } = step;
+
+  const pending =
+    id === 'baseline'
+      ? knipPackages
+      : knipPackages.filter((directory) =>
+          changes.some(({ file }) => file.startsWith(`${directory}/`)),
+        );
+  expectKnipExecutions(checked, pending);
+  if (step.mode === 'disk') return;
+  const packages = events(daemon, 'knip-package');
   const inputs = packages.flatMap(({ input, packageDirectory }) =>
     input ? [{ ...input, packageDirectory }] : [],
   );
@@ -758,6 +906,134 @@ function expectKnip({ step, local, daemon }: CheckedStep) {
   );
 }
 
+function expectRuntimeSwitch(checked: CheckedStep) {
+  const { step, daemon } = checked;
+  const { id } = step;
+  const edits: Partial<Record<string, string[]>> = {
+    baseline: initial,
+    independent: [c],
+    'second-edit': [c],
+    'vue-edit': [a],
+    undo: [a, c],
+  };
+  const owners = edits[id] ?? [];
+  expectKnipExecutions(
+    checked,
+    owners.map((config) => path.posix.dirname(config)),
+  );
+  if (step.mode !== 'daemon') return;
+
+  // A previous full subscription can finish the Vue edit before Source is
+  // admitted. The following check then consumes that batch without expanding.
+  const shouldExpandVue =
+    id === 'restore-after-vue' &&
+    (step.capture?.prewarmMs === undefined ||
+      only(daemon, 'batch-consumed').batchesRun > 0);
+  const runtime = shouldExpandVue ? [a] : owners;
+  // Preempted attempts still count towards performance. Enforce the same
+  // project boundary there, but count exact collections on committed work.
+  const preempted = new Set<number>();
+  for (const { event, batch } of daemon) {
+    if (
+      batch !== undefined &&
+      event.kind === 'batch-end' &&
+      event.status === 'preempted'
+    )
+      preempted.add(batch);
+    if (event.kind === 'core-collect')
+      assert.ok(
+        owners.includes(event.config),
+        'unrelated Core work during switch',
+      );
+    if (event.kind === 'runtime-collection' && !event.hit)
+      assert.ok(
+        runtime.includes(event.config),
+        'unrelated runtime collection scope',
+      );
+  }
+  const completed = daemon.filter(
+    ({ batch }) => batch === undefined || !preempted.has(batch),
+  );
+  assert.deepEqual(
+    events(completed, 'core-collect')
+      .map(({ config }) => config)
+      .sort(compareCodeUnits),
+    owners,
+    'unexpected Core scope after subscription change',
+  );
+  assert.deepEqual(
+    events(completed, 'runtime-collection')
+      .filter((row) => !row.hit)
+      .map(({ config }) => config)
+      .sort(compareCodeUnits),
+    runtime,
+    'incorrect runtime collection scope after subscription change',
+  );
+}
+
+function expectProofIsolation({
+  step,
+  local,
+  daemon,
+  previousCapabilities,
+}: CheckedStep) {
+  assert.equal(
+    events(local, 'program-create').length,
+    0,
+    'Proof created a local Program',
+  );
+  // A save can wake the preceding Source subscription before Proof arrives.
+  // Keep all its work in the recording and in the cost comparison.
+  let pending: number | undefined;
+  let isAdmitted = false;
+  for (const { event, batch } of daemon) {
+    if (event.kind === 'command-admitted') {
+      isAdmitted = true;
+      continue;
+    }
+    if (event.kind === 'batch-start') {
+      assert.ok(
+        !isAdmitted &&
+          step.capture?.prewarmMs !== undefined &&
+          event.trigger === 'background' &&
+          batch !== undefined &&
+          !event.baseline &&
+          !event.overflow &&
+          event.contentOnly &&
+          step.changes.length > 0,
+        'Proof started a compiler batch',
+      );
+      assert.deepEqual(
+        previousCapabilities,
+        ['source:check'],
+        'missing prior Source subscription',
+      );
+      assert.deepEqual(
+        event.capabilities,
+        previousCapabilities,
+        'wrong background subscription',
+      );
+      assert.deepEqual(
+        event.files,
+        step.changes.map(({ file }) => file),
+        'unrelated background inputs',
+      );
+      pending = batch;
+      continue;
+    }
+    if (event.kind === 'program-create') {
+      assert.ok(
+        !isAdmitted && pending !== undefined && batch === pending,
+        'Proof created a Program',
+      );
+      continue;
+    }
+    if (event.kind === 'batch-end') {
+      pending = undefined;
+    }
+  }
+}
+
 export function expectBehavior(suite: string, checked: CheckedStep): void {
   const { step, daemon, local, requests } = checked;
   const { id, lane, verdict } = step;
@@ -806,6 +1082,8 @@ export function expectBehavior(suite: string, checked: CheckedStep): void {
         'Daemon did not collect imported policy',
       );
   }
+  if (suite === 'knip-switch' && (id === 'shadow' || id === 'repeat-shadow'))
+    expected.push('LIMINA_SOURCE_UNUSED_MODULE');
   const isKnip = suite === 'knip-check' || suite === 'knip-source';
   if (isKnip && ['source-added', 'source-renamed'].includes(id))
     expected.push('LIMINA_SOURCE_UNUSED_MODULE');
@@ -824,17 +1102,105 @@ export function expectBehavior(suite: string, checked: CheckedStep): void {
       requests.every((r) => r.rule.startsWith(`${lane}:`)),
       'unrelated domain was executed',
     );
-  if (lane === 'proof') {
-    assert.equal(
-      events(daemon, 'batch-start').length,
-      0,
-      'Proof started a compiler batch',
+  if (lane === 'proof') expectProofIsolation(checked);
+  if (suite === 'subscription' || suite === 'generated-subscription') {
+    if (step.mode === 'disk') return;
+    expectRequests(checked, initial);
+    if (lane === 'proof') return;
+    const consumers = events(daemon, 'batch-consumed');
+    assert.equal(consumers.length, 1, 'missing subscription consumer');
+    if (
+      suite === 'generated-subscription' &&
+      (lane === 'check' || lane === 'graph')
+    ) {
+      const graph = requests.filter((request) =>
+        request.rule.startsWith('graph:'),
+      );
+      const isDetached = id === 'consumer-detached';
+      const hasChanged = isDetached || id === 'consumer-restored';
+      if (hasChanged) {
+        assert.deepEqual(
+          events(daemon, 'project-edges').flatMap(
+            (event) => event.changes ?? [],
+          ),
+          [
+            {
+              action: isDetached ? 'removed' : 'added',
+              relation: 'declaration-provider',
+              from: a,
+              to: b,
+            },
+          ],
+          'wrong generated reference change',
+        );
+      }
+      if (id === 'baseline' || hasChanged) {
+        assert.ok(
+          graph.every((request) => request.report?.accepted),
+          'missing Graph receipts after a generated-config write',
+        );
+      } else {
+        assert.ok(
+          graph.every(
+            ({ memo }) => memo.kind === 'memo' && memo.decision === 'skip',
+          ),
+          'unchanged Graph executed after materialization',
+        );
+      }
+    }
+    const requested =
+      lane === 'check'
+        ? [
+            'graph:check',
+            'source:check',
+            'proof:check',
+            'checker:build',
+            'checker:typecheck',
+          ]
+        : [`${lane}:check`];
+    assert.deepEqual(
+      consumers[0]!.capabilities.toSorted(compareCodeUnits),
+      requested.toSorted(compareCodeUnits),
+      'wrong requested subscription',
     );
-    assert.equal(
-      events([...local, ...daemon], 'program-create').length,
-      0,
-      'Proof created a Program',
-    );
+    if (id === 'source-edit') {
+      assert.deepEqual(
+        events(daemon, 'batch-start').map((batch) => batch.capabilities),
+        [['source:check']],
+        'retained a broader subscription',
+      );
+      if (events(daemon, 'source-checkpoint').length > 0)
+        expectBodyCheckpoint(checked, c);
+    }
+    return;
+  }
+  if (suite === 'execution-inputs') {
+    if (step.mode === 'daemon') expectRequests(checked, initial);
+    if (lane !== 'check' || step.mode === 'disk') {
+      assert.deepEqual(
+        events([...local, ...daemon], 'execution-input-list'),
+        [],
+        'standalone command processed Checker input lists',
+      );
+      assert.ok(
+        !step.profile.ipc?.some((frame) => frame['verify-execution.frames']),
+        'unrelated execution verification',
+      );
+    } else {
+      assert.ok(
+        step.profile.ipc?.some((frame) => frame['verify-execution.frames']),
+        'missing execution verification',
+      );
+    }
+    return;
+  }
+  if (suite === 'runtime-switch') {
+    expectRuntimeSwitch(checked);
+    return;
+  }
+  if (suite === 'knip-switch') {
+    expectKnipSwitch(checked);
+    return;
   }
   if (suite.startsWith('typed-')) {
     const isLoaded = hasTypedPolicy(id);
@@ -1158,7 +1524,10 @@ export function expectBehavior(suite: string, checked: CheckedStep): void {
     }
     case 'source-after-graph':
     case 'graph-dependency-body': {
-      projectScope(checked, { incremental: initial });
+      projectScope(
+        checked,
+        id === 'source-after-graph' ? {} : { incremental: [b] },
+      );
       expectExecuted(
         checked,
         id === 'source-after-graph' ? checked.requests.map(requestKey) : [],
@@ -1240,6 +1609,10 @@ export function expectBehavior(suite: string, checked: CheckedStep): void {
     case 'leaf-body':
     case 'unlinked-change': {
       const changed = id.includes('dependency') ? b : c;
+      if (events(daemon, 'source-checkpoint').length > 0) {
+        expectBodyCheckpoint(checked, changed);
+        break;
+      }
       projectScope(checked, { incremental: [changed] });
       expectExecuted(checked, []);
       if (lane !== 'proof') {
@@ -1293,9 +1666,7 @@ export function expectBehavior(suite: string, checked: CheckedStep): void {
     case 'source-added':
     case 'source-renamed':
     case 'source-deleted': {
-      projectScope(checked, {
-        incremental: suite === 'switch' ? initial : [c],
-      });
+      projectScope(checked, { incremental: [c] });
       expectExecuted(checked, [
         ...membership(c),
         ...(id === 'source-renamed' ? [] : [coverage]),
@@ -1370,7 +1741,10 @@ export function expectBehavior(suite: string, checked: CheckedStep): void {
     }
     case 'bad-import':
     case 'bad-specifier': {
-      projectScope(checked, { incremental: [a] });
+      if (suite === 'main-source') expectGraphAfterSource(checked, a, [b, c]);
+      else if (suite === 'runtime-source')
+        expectGraphAfterSource(checked, a, [c]);
+      else projectScope(checked, { incremental: [a] });
       expectExecuted(checked, ['graph:routes', imports(a)]);
       expectImportChange(checked);
       break;
@@ -1383,7 +1757,9 @@ export function expectBehavior(suite: string, checked: CheckedStep): void {
     }
     case 'unrelated-root':
     case 'delete-unrelated-root': {
-      projectScope(checked, { incremental: [a] });
+      if (suite === 'imports-source' && id === 'delete-unrelated-root')
+        expectGraphAfterSource(checked, a, [b]);
+      else projectScope(checked, { incremental: [a] });
       expectExecuted(checked, [
         ...membership(a),
         coverage,

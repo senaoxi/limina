@@ -400,6 +400,262 @@ it('separates scope hits, repeated visits, and work on a new revision', () => {
   );
 });
 
+function rpc(request: string, reply: string, bytes: number) {
+  return {
+    [`${request}.${reply === 'failed' ? 'failed' : 'success'}`]: 1,
+    [`${request}.frames`]: 1,
+    [`${request}.bytes`]: 5,
+    [`${request}.roundtrip`]: 27,
+    [`${request}.encode`]: 1,
+    [`${reply}.frames`]: 1,
+    [`${reply}.bytes`]: bytes,
+    [`${reply}.decode`]: 1,
+    'response-timing.frames': 1,
+    'response-timing.bytes': 100,
+    'response-timing.decode': 1,
+    [`${request}.server.decode`]: 1,
+    [`${request}.server.work`]: 4,
+    [`${request}.server.encode`]: 2,
+  };
+}
+
+it('counts extra Knip runs without charging reused checks to the default budget', () => {
+  const target = 'packages/a';
+  const reused = {
+    kind: 'knip-package',
+    packageDirectory: target,
+    action: 'reused',
+    reason: 'completed',
+    checks: 30,
+  } as const;
+  const measure = (...events: IncrementalEvent[]) => {
+    const daemon = new IncrementalTrace(randomUUID(), process.cwd());
+    const local = [];
+    for (const event of events) {
+      if (event.kind === 'knip-package') daemon.emit(event);
+      else local.push(event);
+    }
+    const { profile } = sample(local);
+    profile.incremental.daemonStatus = 'received';
+    profile.incremental.daemon = daemon.drain(0);
+    profile.ipc = [
+      {
+        ...rpc('end-command', 'command-ended', 40),
+        'end-command.reply.work': 1,
+      },
+    ];
+    return profileMetrics(profile).filter(({ key }) => key.includes('.knip.'));
+  };
+  const route = {
+    mode: 'daemon',
+    lane: 'source',
+    suite: 'knip-source',
+    step: 'body',
+  } as const;
+  const key = 'daemon.knip.checks';
+  const before = measure();
+  const after = measure(reused);
+  expect(after).toContainEqual({ key, target, unit: 'count', value: 30 });
+  const gate = new PerformanceGate();
+  expect(gate.judge(route, [{ before, after }]).changes).toEqual([]);
+  const explicit = new PerformanceGate({
+    version: 1,
+    rules: [{ key, target, unit: 'count', absolute: 0, relative: 0 }],
+  });
+  expect(explicit.judge(route, [{ before, after }]).changes).toMatchObject([
+    { key, target, delta: 30, direction: 'increase' },
+  ]);
+  explicit.checkRules();
+
+  for (const outcome of ['failed', 'executed'] as const) {
+    const actual = measure(reused, {
+      kind: 'client-knip-package',
+      directory: 'packages/b',
+      outcome,
+      cache: 'reuse',
+      durationUs: 3,
+    });
+    const { changes } = gate.judge(route, [{ before, after: actual }]);
+    expect(changes).toContainEqual(
+      expect.objectContaining({
+        key: 'local.knip.calls',
+        target: 'packages/b',
+        delta: 1,
+        direction: 'increase',
+      }),
+    );
+    expect(changes.some((change) => change.key === key)).toBe(false);
+  }
+  expect(() => measure({ ...reused, action: 'pending' })).toThrow(
+    /Knip checks require reuse/u,
+  );
+});
+
+it('accounts for the paths copied and actually compared for execution verification', () => {
+  const base = {
+    kind: 'execution-input-list',
+    target: 'a.json',
+    action: 'scope',
+    paths: 300,
+    visited: 300,
+    durationUs: 12,
+  } as const;
+  const data = sample([
+    base,
+    { ...base, action: 'matched' },
+    { ...base, action: 'fallback', visited: 17 },
+    { ...base, action: 'closure' },
+    { ...base, action: 'reused' },
+    { ...base, action: 'changed', visited: 43 },
+  ]);
+  const costs = performanceMetrics(data).filter(
+    (metric) =>
+      metric.key.startsWith('local.execution.inputs.') &&
+      metric.target === undefined &&
+      isCostMetric(metric),
+  );
+  expect(
+    Object.fromEntries(costs.map(({ key, value }) => [key, value])),
+  ).toEqual({
+    'local.execution.inputs.copy.calls': 2,
+    'local.execution.inputs.copy.visited': 600,
+    'local.execution.inputs.copy.duration': 24,
+    'local.execution.inputs.compare.calls': 2,
+    'local.execution.inputs.compare.visited': 317,
+    'local.execution.inputs.compare.fallbacks': 1,
+    'local.execution.inputs.compare.duration': 24,
+    'local.execution.inputs.replay.calls': 2,
+    'local.execution.inputs.replay.visited': 343,
+    'local.execution.inputs.replay.fallbacks': 1,
+    'local.execution.inputs.replay.duration': 24,
+  });
+  for (const input of [
+    { ...base, visited: 299 },
+    { ...base, action: 'fallback' as const, visited: 301 },
+    { ...base, action: 'matched' as const, visited: 17 },
+    { ...base, action: 'reused' as const, visited: 17 },
+    { ...base, action: 'changed' as const, visited: 301 },
+  ]) {
+    expect(() => performanceMetrics(sample([input]))).toThrow(
+      /invalid execution input list/u,
+    );
+  }
+});
+
+it('detects execution input work moving between Checker targets at a fixed total', () => {
+  const measure = (left: number, right: number) =>
+    performanceMetrics(
+      sample(
+        [left, right].map((paths, index) => ({
+          kind: 'execution-input-list' as const,
+          action: 'scope' as const,
+          target: index === 0 ? 'a.json' : 'b.json',
+          paths,
+          visited: paths,
+          durationUs: 42,
+        })),
+      ),
+    );
+  const route = {
+    mode: 'daemon',
+    lane: 'check',
+    suite: 'execution-inputs',
+    step: 'member-edit',
+  } as const;
+  const { changes } = new PerformanceGate().judge(route, [
+    { before: measure(420, 300), after: measure(300, 420) },
+  ]);
+  expect(changes).toHaveLength(2);
+  for (const [target, delta] of [
+    ['a.json', -120],
+    ['b.json', 120],
+  ] as const)
+    expect(changes).toContainEqual(
+      expect.objectContaining({
+        key: 'local.execution.inputs.copy.visited',
+        target,
+        delta,
+      }),
+    );
+});
+
+it('counts projected parent directories separately from retained Knip probes', () => {
+  const capture = {
+    kind: 'knip-probe-capture',
+    visited: 15,
+    directories: 4,
+    retained: 13,
+    durationUs: 9,
+  } as const;
+  const values = performanceMetrics(sample([capture])).filter(({ key }) =>
+    key.includes('knip.probes.'),
+  );
+  expect(
+    Object.fromEntries(
+      values.filter(isCostMetric).map(({ key, value }) => [key, value]),
+    ),
+  ).toEqual({
+    'local.knip.probes.capture.calls': 1,
+    'local.knip.probes.capture.visited': 15,
+    'local.knip.probes.capture.directory.lookups': 4,
+    'local.knip.probes.capture.duration': 9,
+  });
+  expect(values).toContainEqual(
+    expect.objectContaining({
+      key: 'local.knip.probes.capture.retained',
+      value: 13,
+    }),
+  );
+  for (const invalid of [{ directories: 16 }, { retained: 16 }])
+    expect(() =>
+      performanceMetrics(sample([{ ...capture, ...invalid }])),
+    ).toThrow(/invalid Knip probe capture/u);
+});
+
+it('charges retired Knip probe visits separately at selection and validation even without a tool execution', () => {
+  const step = sample([
+    {
+      kind: 'knip-probe-check',
+      phase: 'selection',
+      visited: 5,
+      changed: false,
+      durationUs: 4,
+    },
+    {
+      kind: 'knip-probe-check',
+      phase: 'validation',
+      visited: 2,
+      changed: true,
+      durationUs: 1,
+    },
+  ]);
+  const values = performanceMetrics(step).filter(({ key }) =>
+    key.includes('knip.probes.'),
+  );
+  expect(
+    Object.fromEntries(
+      values.filter(isCostMetric).map(({ key, value }) => [key, value]),
+    ),
+  ).toEqual({
+    'local.knip.probes.selection.calls': 1,
+    'local.knip.probes.selection.visited': 5,
+    'local.knip.probes.selection.duration': 4,
+    'local.knip.probes.validation.calls': 1,
+    'local.knip.probes.validation.visited': 2,
+    'local.knip.probes.validation.duration': 1,
+  });
+  expect(values).toContainEqual(
+    expect.objectContaining({
+      key: 'local.knip.probes.validation.changes',
+      value: 1,
+    }),
+  );
+  step.profile.incremental.local.events.pop();
+  expect(() => performanceMetrics(step)).toThrow(
+    /inconsistent local work counts/u,
+  );
+});
+
 it('charges command admission independently of later validation and rejects dropped observations', () => {
   const event = {
     kind: 'command-inputs',
@@ -539,24 +795,6 @@ it('counts a failed main reply and keeps the trace reply and timing frames separ
     randomUUID(),
     process.cwd(),
   ).drain(127);
-  function rpc(request: string, reply: string, bytes: number) {
-    return {
-      [`${request}.${reply === 'failed' ? 'failed' : 'success'}`]: 1,
-      [`${request}.frames`]: 1,
-      [`${request}.bytes`]: 5,
-      [`${request}.roundtrip`]: 27,
-      [`${request}.encode`]: 1,
-      [`${reply}.frames`]: 1,
-      [`${reply}.bytes`]: bytes,
-      [`${reply}.decode`]: 1,
-      'response-timing.frames': 1,
-      'response-timing.bytes': 100,
-      'response-timing.decode': 1,
-      [`${request}.server.decode`]: 1,
-      [`${request}.server.work`]: 4,
-      [`${request}.server.encode`]: 2,
-    };
-  }
   profile.ipc = [
     rpc('acquire', 'admitted', 11),
     {
@@ -691,4 +929,126 @@ it('requires a matching cancelled request and an aborted lease when no Memo ran'
   parsed.cancelledGovernance = [request];
   parsed.invocation.result = 'passed';
   expect(check).toThrow(/without a failed command/u);
+});
+
+const worker = {
+  kind: 'vue-worker',
+  config: 'app/tsconfig.json',
+  durationUs: 440,
+  purpose: 'declaration-candidate',
+  outcome: 'completed',
+  programs: { attempts: 2, created: 1, failed: 1, elapsedUs: 120 },
+} as const;
+const workerRoute = {
+  mode: 'disk',
+  suite: 'generated-subscription',
+  lane: 'check',
+  step: 'baseline',
+} as const;
+
+it('measures Vue worker launches and nested Program attempts independently', () => {
+  const mapping = {
+    ...worker,
+    purpose: 'producer-output-mapping',
+    durationUs: 40,
+    programs: { attempts: 0, created: 0, failed: 0, elapsedUs: 0 },
+  } as const;
+  const step = sample([worker, mapping]);
+  const measured = performanceMetrics(step);
+  const totals = Object.fromEntries(
+    measured
+      .filter((metric) => !metric.target)
+      .map(({ key, value }) => [key, value]),
+  );
+  expect(totals).toMatchObject({
+    'local.vue-worker.calls': 2,
+    'local.vue-worker.duration': 480,
+    'local.vue-worker.program.calls': 2,
+    'local.vue-worker.program.created.calls': 1,
+    'local.vue-worker.program.failed.calls': 1,
+    'local.vue-worker.program.duration': 120,
+    'local.vue-worker.producer-output-mapping.program.calls': 0,
+  });
+  expect(measured).toContainEqual({
+    key: 'local.vue-worker.declaration-candidate.program.failed.calls',
+    target: worker.config,
+    value: 1,
+    unit: 'count',
+  });
+  const events = step.profile.incremental.local.events;
+  events.pop();
+  expect(() => performanceMetrics(step)).toThrow(
+    /inconsistent local work counts for vue-worker/u,
+  );
+  const invalid = { ...worker, programs: { ...worker.programs, attempts: 1 } };
+  expect(() => sample([invalid])).toThrow();
+});
+
+it('reports a Program cost shift when process count and total attempts are unchanged', () => {
+  const other = { ...worker, config: 'other/tsconfig.json' };
+  const before = performanceMetrics(sample([worker, other]));
+  const after = performanceMetrics(
+    sample([
+      { ...worker, programs: { ...worker.programs, attempts: 1, created: 0 } },
+      { ...other, programs: { ...other.programs, attempts: 3, created: 2 } },
+    ]),
+  );
+  const row = new PerformanceGate().judge(workerRoute, [{ before, after }]);
+  expect(
+    row.changes.filter(({ key }) => key === 'local.vue-worker.program.calls'),
+  ).toMatchObject([
+    { target: worker.config, direction: 'decrease', delta: -1 },
+    { target: other.config, direction: 'increase', delta: 1 },
+  ]);
+  expect(row.unmeasured).toBeUndefined();
+});
+
+it('keeps other projects and launch failures visible when a worker returns no Program evidence', () => {
+  const unknown = { ...worker, outcome: 'failed', programs: null } as const;
+  const other = {
+    ...worker,
+    config: 'other/tsconfig.json',
+    purpose: 'generated-execution-input',
+  } as const;
+  const before = performanceMetrics(sample([worker]));
+  const after = performanceMetrics(sample([unknown, other]));
+  const row = new PerformanceGate().judge(workerRoute, [{ before, after }]);
+  expect(row.unmeasured).toContainEqual({
+    prefix: 'local.vue-worker.program.',
+    target: worker.config,
+  });
+  expect(
+    row.changes.filter(({ key }) => key === 'local.vue-worker.program.calls'),
+  ).toMatchObject([{ target: other.config, direction: 'increase', delta: 2 }]);
+  expect(row.changes).toContainEqual(
+    expect.objectContaining({
+      key: 'local.vue-worker.failed.calls',
+      target: worker.config,
+      direction: 'increase',
+    }),
+  );
+  expect(row.changes).toContainEqual(
+    expect.objectContaining({
+      key: 'local.vue-worker.generated-execution-input.program.calls',
+      direction: 'increase',
+    }),
+  );
+});
+
+it('does not turn a legacy worker coverage gap into a zero or hide other costs', () => {
+  const legacy = sample();
+  delete legacy.profile.incremental.local.workCounts!['vue-worker'];
+  const before = performanceMetrics(stepRecord.parse(legacy));
+  const measured = sample([worker]);
+  const after = performanceMetrics(measured);
+  after.push({ key: 'daemon.vue-worker.calls', unit: 'count', value: 1 });
+  const row = new PerformanceGate().judge(workerRoute, [{ before, after }]);
+  expect(row.unmeasured).toMatchObject([{ prefix: 'local.vue-worker.' }]);
+  expect(
+    row.changes.filter(({ key }) => key.includes('.vue-worker.')),
+  ).toMatchObject([{ key: 'daemon.vue-worker.calls', direction: 'increase' }]);
+  delete measured.profile.incremental.local.workCounts!['vue-worker'];
+  expect(() => performanceMetrics(measured)).toThrow(
+    /inconsistent local work counts for vue-worker/u,
+  );
 });

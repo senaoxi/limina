@@ -24,7 +24,7 @@ export function events<K extends IncrementalEvent['kind']>(
   );
 }
 
-function only<K extends IncrementalEvent['kind']>(
+export function only<K extends IncrementalEvent['kind']>(
   rows: readonly IncrementalRow[],
   kind: K,
 ): EventOf<K> {
@@ -123,6 +123,7 @@ export interface RuleExecution {
 export interface CheckedStep extends CheckedTrace {
   step: StepRecord;
   initialBatch?: number;
+  previousCapabilities?: readonly string[];
 }
 
 export interface CheckedTrace {
@@ -130,6 +131,8 @@ export interface CheckedTrace {
   daemon: readonly IncrementalRow[];
   requests: RuleExecution[];
   cancelled?: EventOf<'client-request'>[];
+  // Source advanced these owners before the current graph was published.
+  priorSourceUpdates?: ReadonlySet<string>;
 }
 
 function byRequest(rows: readonly IncrementalRow[]) {
@@ -265,9 +268,11 @@ export class TraceHistory {
   >();
   #lastAttempt = 0;
   #initialBatch?: number;
+  #previousCapabilities?: readonly string[];
   readonly #producers = new Map<string, number>();
   readonly #sourceOwners = new Map<string, string>();
-  #lastBatch?: { id: number; version: number };
+  readonly #sourceUpdates = new Set<string>();
+  #lastBatch?: { id: number; version: number; capabilities: readonly string[] };
   readonly #inputs = new Map<string, number>();
   readonly #edgeTotals = new Map<string, number>();
   readonly #published = new Map<string, EventOf<'memo'>>();
@@ -310,6 +315,7 @@ export class TraceHistory {
     let origin: string | undefined;
     let active: IncrementalRow[] | undefined;
     const decisions = new Map<string, EventOf<'memo'>>();
+    const priorSourceUpdates = new Set<string>();
     for (const row of daemon) {
       const { event, batch } = row;
       if (event.kind === 'journal') {
@@ -357,6 +363,8 @@ export class TraceHistory {
         this.#lastBatch = undefined;
         this.#producers.clear();
         this.#sourceOwners.clear();
+        this.#sourceUpdates.clear();
+        priorSourceUpdates.clear();
         this.#published.clear();
         this.#inputs.clear();
         this.#edgeTotals.clear();
@@ -390,7 +398,11 @@ export class TraceHistory {
               'committed batch did not advance',
             );
             assert.ok(event.summary, 'missing committed counters');
-            this.#lastBatch = { id: batch, version: event.version };
+            this.#lastBatch = {
+              id: batch,
+              version: event.version,
+              capabilities: start.capabilities,
+            };
             for (const [file, change] of this.#pending)
               if (change.version <= event.version) this.#pending.delete(file);
             const created = events(active, 'program-create').filter(
@@ -468,13 +480,22 @@ export class TraceHistory {
               event.summary.lookups,
               'missing project lookup probes',
             );
-            if (events(active, 'source-checkpoint').length > 0) {
+            const checkpoints = events(active, 'source-checkpoint');
+            if (checkpoints.length > 0) {
+              for (const owner of only(active, 'source-checkpoint').affected)
+                this.#sourceUpdates.add(owner);
               assert.equal(
                 projects.length,
                 0,
                 'Source delta cannot claim a new graph',
               );
             } else {
+              if (projects.length > 0) {
+                if (!start.baseline)
+                  for (const owner of this.#sourceUpdates)
+                    priorSourceUpdates.add(owner);
+                this.#sourceUpdates.clear();
+              }
               const summary = event.summary;
               for (const action of [
                 'full',
@@ -567,6 +588,11 @@ export class TraceHistory {
             this.#lastBatch && event.producer === this.#lastBatch.id,
             'command used an unobserved or stale batch',
           );
+          for (const capability of event.capabilities)
+            assert.ok(
+              this.#lastBatch.capabilities.includes(capability),
+              `producer did not cover ${capability}`,
+            );
           assert.equal(
             event.consumedThrough,
             this.#lastBatch.version,
@@ -685,6 +711,7 @@ export class TraceHistory {
       }
     }
     assert.ok(!active, 'unfinished batch');
+    return priorSourceUpdates;
   }
 
   check(step: StepRecord): CheckedStep {
@@ -742,7 +769,17 @@ export class TraceHistory {
       );
     }
     if (step.id === 'baseline') this.#initialBatch = this.#lastBatch?.id;
-    return { step, initialBatch: this.#initialBatch, ...checked };
+    const previousCapabilities = this.#previousCapabilities;
+    this.#previousCapabilities = events(
+      checked.daemon,
+      'workspace-bound',
+    )[0]?.capabilities;
+    return {
+      step,
+      initialBatch: this.#initialBatch,
+      previousCapabilities,
+      ...checked,
+    };
   }
 
   checkProfile({
@@ -838,7 +875,7 @@ export class TraceHistory {
       );
     }
     verifyKnip(daemon.events, local.events, end.publishRequested);
-    this.#verifyRows(daemon.events, bound.reset);
+    const priorSourceUpdates = this.#verifyRows(daemon.events, bound.reset);
     const clients = byRequest(local.events);
     const servers = byRequest(daemon.events);
     const cancelled: EventOf<'client-request'>[] = [];
@@ -893,7 +930,13 @@ export class TraceHistory {
         this.#sourceOwners,
       ),
     );
-    return { local: local.events, daemon: daemon.events, requests, cancelled };
+    return {
+      local: local.events,
+      daemon: daemon.events,
+      requests,
+      cancelled,
+      priorSourceUpdates,
+    };
   }
 }
 

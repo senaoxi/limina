@@ -1,4 +1,5 @@
 import { compareCodeUnits } from '#utils/collections';
+import { normalizeAbsolutePath } from '#utils/path';
 import { isAnalysisRecord } from './analysis-record-origin';
 import type { AnalysisSnapshot, InputDependency } from './contracts';
 import { analysisHash } from './identity';
@@ -9,6 +10,7 @@ import {
 import type { NativeAnalysisCache } from './native-cache';
 import type { InvocationAnchors } from './project-row-page';
 import { analysisRecordEntries } from './record-iteration';
+import { physicalInputId } from './shard-codec';
 import {
   emptyRecords,
   type ReusableSourceBlock,
@@ -180,8 +182,16 @@ export function currentSnapshotScopes(
     addInputs(referenced, row.dependencies);
     addInputs(referenced, row.environment.dependencies);
   }
+  // A sibling's resolution query can own a shared base in the old snapshot.
+  // Both a new block and a reused block must cover this project's closure.
+  function configInputs(scope: string): string[] {
+    return (cache.configClosures.get(scope) ?? []).map((file) =>
+      physicalInputId('config-mtime', normalizeAbsolutePath(file)),
+    );
+  }
   return {
     projectScopes: orderedProjects(scopes),
+    configInputs,
     resolveInput(id) {
       return cache.inputs.records[id];
     },
@@ -336,7 +346,8 @@ export function currentSnapshotScopes(
       };
       if (
         !areReferencedInputsCurrent(summary.referencedInputs) ||
-        !areReferencedInputsCurrent(summary.vueReferencedInputs)
+        !areReferencedInputsCurrent(summary.vueReferencedInputs) ||
+        !areReferencedInputsCurrent(configInputs(scope))
       )
         return undefined;
       const expectedFiles = new Set<string>();

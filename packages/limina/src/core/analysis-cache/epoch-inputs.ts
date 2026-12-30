@@ -1047,12 +1047,19 @@ function hasDescendantDirectoryMatch(
 }
 
 interface OutputReadIndex {
+  stagedOnly?: Set<string>;
   paths: Set<string>;
   descendantDirs: Set<string>;
   membershipInputs: Map<string, AnalysisRead>;
 }
 
 function indexOutputRead(index: OutputReadIndex, input: AnalysisRead): void {
+  // A staged value can share its path with a real read in another view.
+  // Once a real read was observed, appending an overlay cannot hide it.
+  if (input.virtual && input.stagedFile) {
+    if (!index.paths.has(input.path))
+      (index.stagedOnly ??= new Set()).add(input.path);
+  } else index.stagedOnly?.delete(input.path);
   index.paths.add(input.path);
   if (input.membership !== undefined) {
     index.membershipInputs.set(input.key, input);
@@ -1067,6 +1074,8 @@ function hasDifferentOutputIndexShape(
 ): boolean {
   return (
     before.path !== after.path ||
+    (before.virtual && before.stagedFile) !==
+      (after.virtual && after.stagedFile) ||
     (before.membership === undefined) !== (after.membership === undefined) ||
     isDescendantDirectoryRead(before) !== isDescendantDirectoryRead(after)
   );
@@ -1481,6 +1490,9 @@ export class EpochInputs {
     return (
       (this.#reads instanceof Map ? this.#reads.size : this.#reads.length) > 0
     );
+  }
+  get stagedOnlyPaths(): ReadonlySet<string> | undefined {
+    return this.#outputIndexForReads().stagedOnly;
   }
   get paths(): ReadonlySet<string> {
     return this.#outputIndexForReads().paths;

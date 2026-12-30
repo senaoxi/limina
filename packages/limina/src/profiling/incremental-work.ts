@@ -5,6 +5,28 @@ import { traceCount, traceOrdinal, tracePath } from './incremental-fields';
 type Completion = 'completed' | 'failed';
 const validationOutcomes = ['reused', 'stable', 'managed', 'failed'] as const;
 
+const workerPurposes = [
+  'declaration-candidate',
+  'generated-execution-input',
+  'producer-output-mapping',
+] as const;
+
+interface WorkerProgramCounts {
+  attempts: number;
+  created: number;
+  failed: number;
+  elapsedUs: number;
+}
+
+const workerPrograms: z.ZodType<WorkerProgramCounts> = z
+  .strictObject({
+    attempts: traceCount,
+    created: traceCount,
+    failed: traceCount,
+    elapsedUs: traceCount,
+  })
+  .refine(({ attempts, created, failed }) => attempts === created + failed);
+
 export type WorkTraceEvent = { durationUs: number } & (
   | {
       kind: 'runtime-collection';
@@ -28,6 +50,31 @@ export type WorkTraceEvent = { durationUs: number } & (
       outcome: (typeof validationOutcomes)[number];
     }
   | {
+      kind: 'execution-input-list';
+      target: string;
+      action:
+        | 'scope'
+        | 'closure'
+        | 'matched'
+        | 'fallback'
+        | 'reused'
+        | 'changed';
+      paths: number;
+      visited: number;
+    }
+  | {
+      kind: 'knip-probe-capture';
+      visited: number;
+      directories: number;
+      retained: number;
+    }
+  | {
+      kind: 'knip-probe-check';
+      phase: 'selection' | 'validation';
+      visited: number;
+      changed: boolean;
+    }
+  | {
       kind: 'command-inputs';
       visited: number;
       listings: number;
@@ -46,6 +93,13 @@ export type WorkTraceEvent = { durationUs: number } & (
       outcome: Completion;
     }
   | {
+      kind: 'vue-worker';
+      config: string;
+      purpose: (typeof workerPurposes)[number];
+      outcome: Completion;
+      programs: WorkerProgramCounts | null;
+    }
+  | {
       kind: 'managed-writes';
       outputs: number;
       registered: number;
@@ -53,14 +107,24 @@ export type WorkTraceEvent = { durationUs: number } & (
     }
 );
 
-export type WorkTraceCounts = Record<WorkTraceEvent['kind'], number>;
+// Earlier recordings had no independent evidence of worker activity.
+export type WorkTraceCounts = Record<
+  Exclude<WorkTraceEvent['kind'], 'vue-worker'>,
+  number
+> & {
+  'vue-worker'?: number;
+};
 export const workTraceCounts: z.ZodType<WorkTraceCounts> = z.strictObject({
   'runtime-collection': traceCount,
   'epoch-validation': traceCount,
   'checkpoint-validation': traceCount,
   'command-inputs': traceCount.default(0),
+  'execution-input-list': traceCount.default(0),
+  'knip-probe-capture': traceCount.default(0),
+  'knip-probe-check': traceCount.default(0),
   'workspace-discovery': traceCount,
   'managed-writes': traceCount,
+  'vue-worker': traceCount.optional(),
 });
 
 const completion = z.enum(['completed', 'failed']);
@@ -89,6 +153,35 @@ const events = [
     durationUs: traceCount,
   }),
   z.strictObject({
+    kind: z.literal('execution-input-list'),
+    target: tracePath,
+    action: z.enum([
+      'scope',
+      'closure',
+      'matched',
+      'fallback',
+      'reused',
+      'changed',
+    ]),
+    paths: traceCount,
+    visited: traceCount,
+    durationUs: traceCount,
+  }),
+  z.strictObject({
+    kind: z.literal('knip-probe-capture'),
+    visited: traceCount,
+    directories: traceCount,
+    retained: traceCount,
+    durationUs: traceCount,
+  }),
+  z.strictObject({
+    kind: z.literal('knip-probe-check'),
+    phase: z.enum(['selection', 'validation']),
+    visited: traceOrdinal,
+    changed: z.boolean(),
+    durationUs: traceCount,
+  }),
+  z.strictObject({
     kind: z.literal('command-inputs'),
     visited: traceCount,
     listings: traceCount,
@@ -107,6 +200,14 @@ const events = [
     candidates: traceCount,
     members: traceCount,
     outcome: completion,
+    durationUs: traceCount,
+  }),
+  z.strictObject({
+    kind: z.literal('vue-worker'),
+    config: tracePath,
+    purpose: z.enum(workerPurposes),
+    outcome: completion,
+    programs: workerPrograms.nullable(),
     durationUs: traceCount,
   }),
   z.strictObject({

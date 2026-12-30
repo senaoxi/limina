@@ -374,7 +374,7 @@ export function recordVerifiedMaterializationRevision(
   absolutePaths: readonly string[],
   beforeStamps: readonly string[] | undefined,
   revision: MaterializationRevision,
-): void {
+): readonly string[] | undefined {
   if (
     beforeStamps !== undefined &&
     hasUnchangedStamps(absolutePaths, beforeStamps)
@@ -384,7 +384,9 @@ export function recordVerifiedMaterializationRevision(
       stamps: [...beforeStamps],
       revision,
     });
+    return beforeStamps;
   }
+  return undefined;
 }
 
 type SmallRevisionReadOutcome =

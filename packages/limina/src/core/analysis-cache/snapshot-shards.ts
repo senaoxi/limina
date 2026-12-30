@@ -42,6 +42,7 @@ export interface ReusableSourceBlock {
 // One snapshot per capture. Read each project before the global ledger.
 export interface SnapshotScopes {
   readonly projectScopes: readonly string[];
+  configInputs?(scope: string): readonly string[];
   readScope(scope: string | null, exclude?: SnapshotLedgerExclude): Records;
   resolveInput?(id: string): AnalysisInput | undefined;
   resolveFile?(file: string): FileDependencyFacts | undefined;
@@ -142,6 +143,7 @@ function addDependencies(
 
 function collectSourceShardEvidence(
   rows: Records,
+  configInputs: readonly string[] | undefined,
   resolveInput: (id: string) => AnalysisInput | undefined,
   resolveFile: ((file: string) => FileDependencyFacts | undefined) | undefined,
   emittedInputs: Set<string>,
@@ -182,6 +184,9 @@ function collectSourceShardEvidence(
     for (const resolution of moduleResolutions)
       addDependencies(inputIds, resolution.dependencies);
   }
+  // Source validates extends even when this project has no import queries.
+  // populateShardEvidence keeps each configuration with its path binding.
+  if (configInputs) for (const id of configInputs) inputIds.add(id);
   populateShardEvidence(
     rows,
     inputIds,
@@ -336,12 +341,13 @@ function encodeShard(
 }
 
 function splitProjectShard(
+  snapshot: SnapshotScopes,
+  scope: string,
   rows: Records,
-  resolveInput: ((id: string) => AnalysisInput | undefined) | undefined,
-  resolveFile: ((file: string) => FileDependencyFacts | undefined) | undefined,
   emittedInputs: Set<string>,
   emittedFiles: Set<string>,
 ): { src?: Records; proj?: Records } {
+  const { resolveInput, resolveFile } = snapshot;
   let source: Records | undefined;
   let proj: Records | undefined;
   const hasSource =
@@ -356,6 +362,7 @@ function splitProjectShard(
     if (resolveInput !== undefined)
       collectSourceShardEvidence(
         source,
+        snapshot.configInputs?.(scope),
         resolveInput,
         resolveFile,
         emittedInputs,
@@ -486,9 +493,9 @@ export function* captureProjectScopes<T>(
     }
     const rows = source.readScope(scope);
     const { src, proj } = splitProjectShard(
+      source,
+      scope,
       rows,
-      source.resolveInput,
-      source.resolveFile,
       emittedInputs,
       emittedFiles,
     );
@@ -528,13 +535,7 @@ export function captureSourceUpdate(
   // validated projection for a later reader that needs project discovery.
   const config = previous.sourceConfigs[scope];
   if (config) rows.sourceConfigs = { [scope]: config };
-  const { src } = splitProjectShard(
-    rows,
-    source.resolveInput,
-    source.resolveFile,
-    new Set(),
-    new Set(),
-  );
+  const { src } = splitProjectShard(source, scope, rows, new Set(), new Set());
   return src && encodeShard(scope, 'src', src);
 }
 

@@ -15,7 +15,11 @@ import { frameworkExecutionInputs } from '../core/analysis-cache/framework-execu
 import { generatedExecutionInputs } from '../core/analysis-cache/generated-execution-inputs';
 import { vueExecutionInputs } from '../core/analysis-cache/vue-execution-inputs';
 import { peekGeneratedVueExecutionInputs } from '../core/build-graph/vue-execution-receipt';
-import type { ValidateInputsRequest } from './compute-snapshot';
+import {
+  captureExecutionSelection,
+  type ExecutionSelection,
+  type ValidateInputsRequest,
+} from './compute-snapshot';
 import { validateWithStamps } from './governance-data';
 
 const maxCheckpointsPerScope = 8;
@@ -45,6 +49,8 @@ export class SelectedExecutionInputs {
   readonly #additional: Set<string>;
   readonly #checkpoints = new Map<string, ExecutionInputStampCheckpoint>();
 
+  readonly selection?: ExecutionSelection;
+
   constructor(
     graph: PreparedTsconfigGraph,
     request: Extract<ValidateInputsRequest, { mode: 'scope' }>,
@@ -56,6 +62,7 @@ export class SelectedExecutionInputs {
       !Array.isArray(request.paths)
     )
       throw new Error('Missing execution input selection.');
+    this.selection = captureExecutionSelection(request);
     this.#graph = graph;
     const configs = new Set(request.configs);
     for (const units of graph.governedSources.values()) {

@@ -13,8 +13,13 @@ import {
   type DaemonGovernanceProfile,
   runWithClientGovernanceCollector,
 } from '../application/analysis/daemon-governance-profile';
+import {
+  IncrementalTrace,
+  runWithIncrementalTrace,
+} from '../application/analysis/incremental-trace';
 import { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
 import { DaemonComputeClient } from '../daemon/compute-client';
+import type { VerifyExecutionInput } from '../daemon/compute-snapshot';
 import {
   callerIdentity,
   clientRuntimeHello,
@@ -481,8 +486,11 @@ it('transfers an unchanged execution closure once and resends any changed select
     references: [{ from: project, to: { ...project } }],
   };
   const request = { snapshotId: 'one', invocation, closure };
+  const trace = new IncrementalTrace('execution', process.cwd());
   async function exchange(input: typeof request, closureId?: string) {
-    const pending = client.verifyExecution(input);
+    const pending = runWithIncrementalTrace(trace, () =>
+      client.verifyExecution(input),
+    );
     const frame = await wire.next();
     if (frame.done || frame.value.kind !== 'verify-execution')
       throw new Error('Missing execution verification.');
@@ -510,6 +518,19 @@ it('transfers an unchanged execution closure once and resends any changed select
       invocation,
       closureId: 'issued',
     });
+    const loads = trace
+      .report()
+      .local.events.flatMap(({ event }) =>
+        event.kind === 'execution-input-list'
+          ? [[event.action, event.visited]]
+          : [],
+      );
+    expect(loads).toEqual([
+      ['closure', 1],
+      ['changed', 1],
+      ['closure', 1],
+      ['reused', 1],
+    ]);
     const other = { ...request, snapshotId: 'two' };
     expect(await exchange(other)).toEqual(other);
     closure.references[0]!.to.checkerName = 'tsgo';
@@ -523,6 +544,131 @@ it('transfers an unchanged execution closure once and resends any changed select
       kind: 'release-snapshot',
     });
     expect(await exchange(request)).toEqual(request);
+  } finally {
+    close();
+  }
+});
+
+it('reuses only an exact ordered input selection acknowledged for this snapshot', async () => {
+  const { client, peer, wire, close } = await openComputeClient();
+  const snapshotId = 'snapshot';
+  const invocation = { configPath: 'generated.json', checkerName: 'tsc' };
+  const evidence = {
+    references: [],
+    projects: [{ sourceConfigPath: 'input.json' }],
+  };
+  const scope = {
+    mode: 'scope' as const,
+    snapshotId,
+    configs: ['input.json', 'base.json'],
+    executedConfigs: [invocation.configPath, 'additional.json'],
+    paths: Array.from({ length: 300 }, (_, index) => `file-${index}.ts`),
+  };
+  const closure = {
+    ...evidence,
+    configs: scope.configs,
+    executedConfigs: scope.executedConfigs,
+    inputs: scope.paths,
+  };
+  const full = { snapshotId, invocation, closure };
+  const compact = { snapshotId, invocation, evidence, scopeId: 'selected' };
+  async function exchange(input: VerifyExecutionInput, closureId?: string) {
+    const run = client.verifyExecution(input);
+    const frame = await wire.next();
+    if (frame.done || frame.value.kind !== 'verify-execution')
+      throw new Error('Missing execution request.');
+    send(peer, {
+      kind: 'verify-execution-result',
+      id: frame.value.id,
+      response: closureId
+        ? {
+            verified: true,
+            closureId,
+            observations: { conflicts: [], missing: [] },
+          }
+        : { verified: false },
+    });
+    await run;
+    return frame.value.request;
+  }
+  try {
+    const replay = new EpochInputReplay();
+    const first = client.validateInputs({ ...scope, paths: [] }, replay);
+    const pending = structuredClone(scope);
+    const second = client.validateInputs(pending, replay);
+    pending.paths.reverse();
+    const validation = await wire.next();
+    if (validation.done || validation.value.kind !== 'validate-inputs')
+      throw new Error('Missing selection.');
+    expect(validation.value.peers).toEqual([scope]);
+    send(peer, {
+      kind: 'validate-inputs-result',
+      id: validation.value.id,
+      responses: [
+        { ok: true, scopeId: 'another' },
+        { ok: true, scopeId: 'selected' },
+      ],
+    });
+    await Promise.all([first, second]);
+    for (const request of [
+      { ...full, snapshotId: 'other' },
+      { ...full, closure: { ...closure, configs: scope.configs.toReversed() } },
+      {
+        ...full,
+        closure: {
+          ...closure,
+          executedConfigs: scope.executedConfigs.toReversed(),
+        },
+      },
+      { ...full, closure: { ...closure, inputs: scope.paths.toReversed() } },
+      {
+        ...full,
+        closure: { ...closure, inputs: [...scope.paths, scope.paths[0]!] },
+      },
+    ])
+      expect(await exchange(request)).toEqual(request);
+    for (const metadata of [
+      { references: [] },
+      { references: [], projects: undefined },
+    ]) {
+      const { configs, executedConfigs, inputs } = closure;
+      const request = {
+        ...full,
+        closure: { ...metadata, configs, executedConfigs, inputs },
+      };
+      expect(await exchange(request)).toStrictEqual({
+        ...compact,
+        evidence: metadata,
+      });
+    }
+    expect(await exchange(full, 'proof')).toEqual(compact);
+    expect(await exchange(full)).toEqual({
+      snapshotId,
+      invocation,
+      closureId: 'proof',
+    });
+    const changed = structuredClone(full);
+    changed.closure.inputs[299] = 'new-tail.ts';
+    expect(await exchange(changed)).toEqual(changed);
+    client.releaseSnapshot(snapshotId);
+    expect((await wire.next()).value).toMatchObject({
+      kind: 'release-snapshot',
+    });
+    expect(await exchange(full)).toEqual(full);
+    const sparse = scope.paths.slice(0, 42);
+    sparse.length++;
+    sparse.push(...scope.paths.slice(43));
+    const withGap = client.validateInputs({ ...scope, paths: sparse });
+    const reply = await wire.next();
+    if (reply.done || reply.value.kind !== 'validate-inputs')
+      throw new Error('Missing sparse validation.');
+    send(peer, {
+      kind: 'validate-inputs-result',
+      id: reply.value.id,
+      responses: [{ ok: true, scopeId: 'gap' }],
+    });
+    await withGap;
+    expect(await exchange(full)).toEqual(full);
   } finally {
     close();
   }

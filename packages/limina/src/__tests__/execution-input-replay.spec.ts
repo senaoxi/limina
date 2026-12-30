@@ -13,6 +13,10 @@ import {
   readPhysicalFileBinding,
   readPhysicalFileIdentity,
 } from '#utils/physical-file-identity';
+import {
+  readSourceConfigText,
+  withSourceConfigTextScope,
+} from '#utils/source-config-text';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { Hash } from 'node:crypto';
 import fs, {
@@ -214,6 +218,41 @@ function fixture() {
   };
   return { file, target, scopes, retargetView, reads: () => reads };
 }
+
+it('keeps real reads at a staged configuration path in either observation order', async () => {
+  const file = fixture().file('a/tsconfig.json');
+  writeFileSync(file, '{}');
+  const virtual = new Map([[file, '{"files":[]}']]);
+  const read = (overlay?: ReadonlyMap<string, string>) => {
+    const scope = new EpochInputs();
+    scope.run(() =>
+      withSourceConfigTextScope(() => readSourceConfigText(file, overlay)),
+    );
+    scope.compact();
+    return scope;
+  };
+  const staged = read(virtual);
+  expect(staged.stagedOnlyPaths?.has(file)).toBe(true);
+  const real = read();
+  const fallback = read(new Map());
+  const combined = [real, fallback].flatMap((other) =>
+    [
+      [staged, other],
+      [other, staged],
+    ].map((parts) => {
+      const scope = new EpochInputs();
+      for (const part of parts) {
+        scope.append(part);
+        expect(scope.paths.has(file)).toBe(true);
+      }
+      expect(scope.stagedOnlyPaths?.has(file) ?? false).toBe(false);
+      return scope;
+    }),
+  );
+  writeFileSync(file, '{"extends":"./base"}');
+  await staged.assertStable();
+  for (const scope of combined) await expectDrift(scope);
+});
 
 it.each(['content', 'binding'] as const)(
   'shares duplicate observations only within a round and rejects later %s drift',
