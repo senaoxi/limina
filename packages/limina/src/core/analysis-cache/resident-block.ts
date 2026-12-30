@@ -149,12 +149,43 @@ function omitUndefinedFields(row: object): void {
     if (value === undefined) Reflect.deleteProperty(row, key);
 }
 
+function collectPublishedCoverage(
+  rows: Record<string, unknown>,
+): SourceConfigCoverageIndex[] | undefined {
+  const contexts = rows.contexts;
+  if (contexts === null || typeof contexts !== 'object') return undefined;
+  let result: SourceConfigCoverageIndex[] | undefined;
+  for (const context of Object.values(contexts as Record<string, unknown>)) {
+    const indexes = (
+      context as {
+        native?: {
+          snapshot?: { coverageIndexes?: readonly SourceConfigCoverageIndex[] };
+        };
+      }
+    )?.native?.snapshot?.coverageIndexes;
+    if (!Array.isArray(indexes) || indexes.length === 0) continue;
+    result ??= [];
+    for (const index of indexes) result.push(index);
+  }
+  return result;
+}
+
 // Leave small pages on the cheap copy path. For larger pages account for
 // shared nodes and interned text instead of estimating from wire size alone.
-function planBlock<T extends object>(bytes: Buffer, rows: T) {
+function planBlock<T extends object>(
+  bytes: Buffer,
+  rows: T,
+  coverage?: Iterable<SourceConfigCoverageIndex>,
+  isOwnedPlainData = false,
+) {
   const raw = inspectShardContainerHeader(bytes).rawByteLength;
   if (raw < 32 * 1024) return { size: raw * 8 };
-  const owned = detachResidentData(rows, false);
+  const owned = detachResidentData(
+    rows,
+    false,
+    coverage,
+    isOwnedPlainData ? { ownedPlainData: true } : undefined,
+  );
   return owned
     ? { size: Math.max(raw, owned.bytes), copy: owned.data }
     : undefined;
@@ -178,7 +209,11 @@ function planPublication(
           coverageReader,
         }) as SnapshotRecordGroups)
       : rows;
-  return planBlock(block.bytes, compact);
+  return planBlock(
+    block.bytes,
+    compact,
+    collectPublishedCoverage(compact as Record<string, unknown>),
+  );
 }
 
 export function stageResidentPublication(): ResidentPublication | undefined {
@@ -337,7 +372,9 @@ function decodeRecords(
       },
     }),
   );
-  const plan = shouldRetain ? planBlock(bytes, value) : undefined;
+  const plan = shouldRetain
+    ? planBlock(bytes, value, collectPublishedCoverage(value), true)
+    : undefined;
   const rows = profileSnapshot('snapshot.schema', () =>
     parseStoredSnapshotRecords(plan?.copy ?? value),
   );

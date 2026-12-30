@@ -292,6 +292,24 @@ it('retains the same published coverage across projects without lending mutable 
   expect(plain.data.coverageIndexes[0]).not.toBe(mutable);
   expect(Object.isFrozen(plain.data.coverageIndexes[0])).toBe(true);
   expect(Object.isFrozen(mutable)).toBe(false);
+
+  // Published coverage indexes are also preserved without cloning when
+  // detaching mutable templates or measuring freshly decoded blocks.
+  const publishedIndex = freezeNativeData(index);
+  const ownedPayload = { coverageIndexes: [publishedIndex], tag: '测试-α' };
+  const detachedMutable = detachResidentData(ownedPayload, false, [
+    publishedIndex,
+  ])!;
+  expect(detachedMutable.data.coverageIndexes[0]).toBe(publishedIndex);
+  expect(Object.isFrozen(detachedMutable.data)).toBe(false);
+  const measuredOwned = detachResidentData(
+    ownedPayload,
+    false,
+    [publishedIndex],
+    { ownedPlainData: true },
+  )!;
+  expect(measuredOwned.data).toBe(ownedPayload);
+  expect(measuredOwned.bytes).toBe(detachedMutable.bytes);
 });
 
 it('rejects live state and getters without running them during resident admission', () => {
