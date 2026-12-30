@@ -725,6 +725,31 @@ it('restores generated module resolutions from disk until a resolver input chang
   );
 });
 
+function nativeProgramWork(profile: AnalysisProfile) {
+  const contextRoles = new Map(
+    profile.contexts.map(({ id, role }) => [id, role]),
+  );
+  const work = new Map(profile.work.map((row) => [row.id, row]));
+  const roleOf = (scope: (typeof profile.work)[number]['scope']) =>
+    scope[0] === 'context' ? contextRoles.get(scope[1]) : undefined;
+  const programs = profile.work.filter(
+    ({ end }) => end === 'computed' || end === 'performed',
+  );
+  const createdRoles = programs
+    .filter(({ op }) => op === 'native-program-create')
+    .map(({ scope }) => roleOf(scope));
+  const restoredRoles = profile.decisions.flatMap((decision) => {
+    if (decision.layer !== 'native-context' || decision.origin !== 'prior-disk')
+      return [];
+    const scope = work.get(decision.work)?.scope;
+    return scope === undefined ? [] : [[roleOf(scope), decision.subject]];
+  });
+  const librarySelections = programs.filter(
+    ({ op }) => op === 'library-selection-program-create',
+  ).length;
+  return { createdRoles, librarySelections, restoredRoles };
+}
+
 it('restores source and both generated outputs after a managed artifact build', () => {
   const compilerOptions = {
     target: 'ES2020',
@@ -784,33 +809,10 @@ it('restores source and both generated outputs after a managed artifact build', 
   );
 
   const { profile } = workspace.profileGraph({ materialize: true });
-  const contextRoles = new Map(
-    profile.contexts.map(({ id, role }) => [id, role]),
-  );
-  const work = new Map(profile.work.map((row) => [row.id, row]));
-  const roleOf = (scope: (typeof profile.work)[number]['scope']) =>
-    scope[0] === 'context' ? contextRoles.get(scope[1]) : undefined;
-  const programs = profile.work.filter(
-    ({ end }) => end === 'computed' || end === 'performed',
-  );
-  const nativePrograms = (role: string) =>
-    programs.filter(
-      ({ op, scope }) =>
-        op === 'native-program-create' && roleOf(scope) === role,
-    ).length;
-  expect([
-    nativePrograms('locked'),
-    nativePrograms('declaration-candidate'),
-    nativePrograms('output-projection'),
-    programs.filter(({ op }) => op === 'library-selection-program-create')
-      .length,
-  ]).toEqual([0, 0, 0, 0]);
-  const restoredRoles = profile.decisions.flatMap((decision) => {
-    if (decision.layer !== 'native-context' || decision.origin !== 'prior-disk')
-      return [];
-    const scope = work.get(decision.work)?.scope;
-    return scope === undefined ? [] : [[roleOf(scope), decision.subject]];
-  });
+  const { createdRoles, librarySelections, restoredRoles } =
+    nativeProgramWork(profile);
+  expect(createdRoles).toEqual([]);
+  expect(librarySelections).toBe(0);
   expect(restoredRoles).toEqual(
     expect.arrayContaining([
       ['locked', 'tsconfig.app.json'],
@@ -824,7 +826,7 @@ it('restores source and both generated outputs after a managed artifact build', 
   expect(readFileSync(declaration, 'utf8')).toBe(emitted);
 });
 
-it('restores valid analysis facts in standalone limina build without seeding or mutating the persistent snapshot', () => {
+it('restores the source and checks the scoped output without publishing build analysis', () => {
   const workspace = fixture({
     ...defaultFixtureFiles,
     'tsconfig.json': JSON.stringify({
@@ -886,18 +888,10 @@ console.log(JSON.stringify({ exitCode, profile: observer.snapshot() }));
   expect(warmBuild.exitCode).toBe(0);
   expect(warmBuild.profile.invocation.cachePolicy).toBe('read-only');
   expect(existsSync(workspace.file('dist/a.js'))).toBe(true);
-  expect(
-    warmBuild.profile.work.filter(
-      ({ end, op }) =>
-        op === 'native-program-create' &&
-        (end === 'computed' || end === 'performed'),
-    ),
-  ).toEqual([]);
-  expect(warmBuild.profile.decisions).toContainEqual(
-    expect.objectContaining({
-      layer: 'native-context',
-      origin: 'prior-disk',
-    }),
-  );
+  // The full graph and the scoped target have distinct generated paths and
+  // relative references. Only the source context has the same identity.
+  const { createdRoles, restoredRoles } = nativeProgramWork(warmBuild.profile);
+  expect(createdRoles).toEqual(['output-projection']);
+  expect(restoredRoles).toEqual([['locked', 'tsconfig.json']]);
   assertStoreUnchanged();
 });

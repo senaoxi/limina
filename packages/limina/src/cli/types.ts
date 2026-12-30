@@ -49,8 +49,9 @@ export interface CheckerFlags extends GlobalFlags {
   watch?: boolean;
 }
 
-export interface BuildFlags extends CheckerFlags {
-  raw?: boolean;
+export interface BuildFlags extends GlobalFlags {
+  '--'?: string[];
+  verbose?: boolean;
 }
 
 export interface GraphFlags extends GlobalFlags {

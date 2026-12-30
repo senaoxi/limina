@@ -11,11 +11,26 @@ import { Button } from '@acme/ui';
 
 ## Find the file TypeScript reads {#how-limina-decides-whether-an-import-needs-a-project-reference}
 
-Run this from the workspace root. The `--traceResolution` flag prints how TypeScript looks up modules. Search for `@acme/ui`, find the lookup starting in `main.ts` and read the final resolved path.
+Run this from the workspace root with a [supported TypeScript version](./getting-started.md#requirements) installed. The TypeScript API traces module resolution for the app without writing output files.
 
 ```sh
-pnpm exec tsc -p packages/app/tsconfig.json --traceResolution --noEmit
+node --input-type=commonjs -e "
+const ts = require('typescript')
+const path = require('node:path').resolve(process.argv[1])
+const config = ts.getParsedCommandLineOfConfigFile(path, {}, {
+  ...ts.sys,
+  onUnRecoverableConfigFileDiagnostic(d) { throw Error(ts.flattenDiagnosticMessageText(d.messageText, ' ')) }
+})
+for (const d of config.errors) console.error(ts.flattenDiagnosticMessageText(d.messageText, ' '))
+ts.createProgram({
+  rootNames: config.fileNames,
+  options: { ...config.options, traceResolution: true, noEmit: true },
+  projectReferences: config.projectReferences
+})
+" packages/app/tsconfig.json
 ```
+
+Fix any config errors first. Search the trace for `@acme/ui`, find the lookup starting in `main.ts` and read the final resolved path.
 
 Here `tsconfig.json` includes `main.ts` directly. If you split your project, substitute [the config that selects this file](./concepts.md). With a framework such as Vue, also consider how [its checker](./config/checkers.md) handles components.
 

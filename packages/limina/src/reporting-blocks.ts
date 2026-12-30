@@ -1,7 +1,7 @@
 import {
   getReportBlockContentWidth,
+  getReportBlockWidth,
   plural,
-  REPORT_BLOCK_MIN_WIDTH,
   wrapReportLine,
 } from '#utils/reporting';
 import boxen from 'boxen';
@@ -38,21 +38,23 @@ function renderBox(options: {
   borderStyle: 'round' | 'single';
   lines: readonly string[];
   title?: string;
+  width: number;
 }): string[] {
   return boxen(options.lines.join('\n'), {
     borderStyle: options.borderStyle,
     padding: { left: 1, right: 1 },
     title: options.title,
-    width: REPORT_BLOCK_MIN_WIDTH,
+    width: options.width,
   }).split('\n');
 }
 
 export function formatCheckDetailBlock(lines: readonly string[]): string[] {
-  const contentWidth = getReportBlockContentWidth(REPORT_BLOCK_MIN_WIDTH);
+  const width = getReportBlockWidth();
+  const contentWidth = getReportBlockContentWidth(width);
   const wrappedLines = lines.flatMap((line) =>
     wrapReportLine(line, contentWidth),
   );
-  return renderBox({ borderStyle: 'single', lines: wrappedLines });
+  return renderBox({ borderStyle: 'single', lines: wrappedLines, width });
 }
 
 function shouldColorLabels(options: CheckSummaryBlockOptions): boolean {
@@ -95,7 +97,8 @@ function applyBorderColor(
 export function formatCheckSummaryBlock(
   options: CheckSummaryBlockOptions,
 ): string[] {
-  const contentWidth = getReportBlockContentWidth(REPORT_BLOCK_MIN_WIDTH);
+  const width = getReportBlockWidth();
+  const contentWidth = getReportBlockContentWidth(width);
   const wrappedLines = options.lines.flatMap((line) =>
     wrapReportLine(line, contentWidth),
   );
@@ -108,6 +111,7 @@ export function formatCheckSummaryBlock(
     borderStyle: 'round',
     lines: renderedLines,
     title: options.title,
+    width,
   });
   return applyBorderColor(blockLines, options);
 }

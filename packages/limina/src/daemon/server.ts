@@ -18,6 +18,7 @@ import {
 import { runWithProfile } from '../application/analysis/observability';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
+import { OutputTargetError } from '../domain/analysis/output-target';
 import { DaemonComputeService } from './compute-service';
 import {
   callerIdentity,
@@ -226,6 +227,7 @@ async function handlePrepare(options: {
       id,
       kind: 'failed',
       message: error instanceof Error ? error.message : String(error),
+      ...(error instanceof OutputTargetError && { outputTargetFailure: true }),
       ...(error instanceof AnalysisInputDriftError && {
         driftPath: error.inputPath,
       }),

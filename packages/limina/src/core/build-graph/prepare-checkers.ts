@@ -6,6 +6,7 @@ import type { ResolvedLiminaInputs } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 import { createSolutionBuildModule } from './build-modules';
+import type { BuildOutputDiagnostics } from './build-output-diagnostics';
 import type { CheckerOwnershipPlan } from './checker-ownership-types';
 import { getGeneratedCheckerEntryPath } from './generated/paths';
 import { createGovernedSourceUnit } from './governed-sources';
@@ -182,6 +183,7 @@ function createGraphSolutions(options: {
 
 export function prepareCheckerGraph(options: {
   activatedRegions: WorkspaceRegionPathIndex;
+  buildOutputDiagnostics?: BuildOutputDiagnostics;
   config: ResolvedLiminaInputs;
   projectConfigCache?: CheckerProjectConfigCache;
   selection: ResolvedCheckerEntrySelection;
@@ -198,6 +200,7 @@ export function prepareCheckerGraph(options: {
 }): PreparedCheckerGraph {
   const collection = collectCheckerSourceConfigs({
     activatedRegions: options.activatedRegions,
+    buildOutputDiagnostics: options.buildOutputDiagnostics,
     checkerName: options.selection.checker.name,
     config: options.config,
     entryConfigPaths:

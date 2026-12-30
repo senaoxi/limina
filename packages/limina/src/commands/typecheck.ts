@@ -1,5 +1,8 @@
+import { toRelativePath } from '#utils/path';
+import { formatShellCommand } from '../check-reporting/shell-command';
 import { createTaskFailureIssue } from '../check-reporting/snapshot';
 import { formatErrorMessage } from '../logger';
+import { resolveOutputBuildPath } from '../typecheck/build/target-resolution';
 import { runBuildWithWatch } from '../typecheck/managed-watch';
 import {
   runBuildImpl,
@@ -41,26 +44,57 @@ export type {
 export async function runBuild(
   options: RunBuildOptions & DeferredCheckIssueOptions,
 ): Promise<RunBuildResult> {
+  const outputBuildTarget = resolveOutputBuildPath(options);
+  const relative = toRelativePath(
+    options.cwd ?? process.cwd(),
+    outputBuildTarget,
+  );
+  const verifyCommand = formatShellCommand([
+    'limina',
+    'build',
+    relative.startsWith('-') ? `./${relative}` : relative,
+  ]);
   return runTypecheckLifecycleCommand({
-    createResultFailureIssues: (commandOptions, result) =>
-      createCheckerFailureIssues({
+    createResultFailureIssues(commandOptions, result) {
+      if (result.failureKind === 'target-selection') {
+        // The heading belongs in the summary. Keep the remaining lines
+        // separate so each project and its owner wrap independently.
+        const [heading, ...detailLines] =
+          result.problems?.flatMap((problem) => problem.split(/\r?\n/u)) ?? [];
+        return [
+          createTaskFailureIssue({
+            code: 'LIMINA_CHECKER_TARGET_SELECTION_FAILED',
+            detailLines,
+            filePath: outputBuildTarget,
+            reason: heading?.replace(/:$/u, '.'),
+            rootDir: result.projectRootDir,
+            task: 'checker:build',
+            title: 'Build target selection failed',
+            verifyCommands: [verifyCommand],
+          }),
+        ];
+      }
+      return createCheckerFailureIssues({
         failedTargets: result.failedTargets,
         fallbackFilePath: getCheckerFailureFilePath(commandOptions),
         fallbackReason: 'Checker build finished with failures.',
         failureKind: result.failureKind,
-        fix: 'Inspect the build output above, then rerun `limina build <config>`.',
+        fix: 'Inspect the build output above and correct the reported problems.',
+        verifyCommand,
         projectRootDir: result.projectRootDir,
         problems: result.problems,
         task: 'checker:build',
         title: 'Checker build failed',
-      }),
+      });
+    },
     createUnexpectedIssue: (commandOptions, error) => {
       const errorMessage = formatErrorMessage(error);
       return createTaskFailureIssue({
         code: 'LIMINA_CHECKER_BUILD_FAILED',
         detailLines: [errorMessage],
         filePath: getCheckerFailureFilePath(commandOptions),
-        fix: 'Inspect the build error above, then rerun `limina build <config>`.',
+        fix: 'Inspect the build error above and correct the reported problems.',
+        verifyCommands: [verifyCommand],
         reason: `Checker build failed: ${errorMessage}.`,
         rootDir: commandOptions.config.rootDir,
         task: 'checker:build',
@@ -68,12 +102,14 @@ export async function runBuild(
       });
     },
     execute: (commandOptions, preflight) =>
-      runBuildWithWatch({ ...commandOptions, preflight }, runBuildImpl),
+      runBuildImpl(
+        { ...commandOptions, preflight },
+        commandOptions.outputBuildTarget,
+      ),
     label: 'build',
-    options,
-    reportCommand: 'limina checker build',
+    options: { ...options, outputBuildTarget },
+    reportCommand: 'limina build',
     reportTitle: 'Build summary',
-    suppressForProgress: false,
   });
 }
 
@@ -127,7 +163,6 @@ export async function runCheckerBuild(
     options,
     reportCommand: 'limina checker build',
     reportTitle: 'Checker build summary',
-    suppressForProgress: true,
   });
 }
 
@@ -174,6 +209,5 @@ export async function runCheckerTypecheck(
     options,
     reportCommand: 'limina checker typecheck',
     reportTitle: 'Checker typecheck summary',
-    suppressForProgress: true,
   });
 }

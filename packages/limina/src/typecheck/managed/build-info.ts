@@ -1,3 +1,4 @@
+import { analysisHash } from '#utils/analysis-hash';
 import { compareCodeUnits } from '#utils/collections';
 import {
   type MutationBoundarySnapshot,
@@ -7,10 +8,34 @@ import {
 } from '#utils/mutation-boundary';
 import { existsSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
+import ts from 'typescript';
+import { createOutputMatcher } from '../../core/workspace/validated/descriptors/stability';
+import { isDeclarationInputFile } from '../output/plan';
 import {
   ManagedCheckerEmitBoundaryError,
   type ProvenManagedCheckerMutationContext,
 } from './types';
+
+// A declaration imported from a package output can change without a source
+// timestamp or project reference telling the solution builder to recheck.
+export function outputDeclarationVersion(
+  inputs: ReadonlySet<string>,
+  outputRoots: readonly string[],
+  projected: ReadonlySet<string>,
+): string | undefined {
+  const isOutput = createOutputMatcher(outputRoots);
+  const declarations: [string, string][] = [];
+  for (const file of inputs) {
+    if (!isDeclarationInputFile(file) || projected.has(file) || !isOutput(file))
+      continue;
+    const contents = ts.sys.readFile(file);
+    if (contents !== undefined)
+      declarations.push([file, analysisHash(contents)]);
+  }
+  return declarations.length === 0
+    ? undefined
+    : analysisHash(declarations.sort(([a], [b]) => compareCodeUnits(a, b)));
+}
 
 function hasMissingOutput(outputPaths: readonly string[]): boolean {
   return outputPaths.some((outputPath) => !existsSync(outputPath));

@@ -5,6 +5,7 @@ import type {
   CommandEvidence,
   DockerVerifier,
 } from '../runner/docker-verifier.ts';
+import { typescriptProject } from './typescript.ts';
 
 const cli = '/opt/limina-evals/runtime/node_modules/limina/bin/limina.js';
 
@@ -110,14 +111,10 @@ export async function gradeInitialization(
     '--force',
   ]);
   commands.push(rejected);
-  const diagnostic = await verifier.command('/usr/local/bin/node', [
-    '/opt/limina-evals/runtime/node_modules/typescript/bin/tsc',
-    '--project',
-    'tsconfig.json',
-    '--pretty',
-    'false',
-    '--noEmit',
-  ]);
+  const diagnostic = await verifier.command(
+    '/usr/local/bin/node',
+    typescriptProject('tsconfig.json'),
+  );
   commands.push(diagnostic);
   assertions.push({
     id: 'type-error-detected',

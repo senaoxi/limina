@@ -20,6 +20,7 @@ export interface CheckerFailureIssueOptions {
   fallbackReason: string;
   failureKind?: CheckerFailureKind;
   fix: string;
+  verifyCommand?: string;
   hideExecutionDetails?: boolean;
   projectRootDir: string;
   problems?: readonly string[];
@@ -107,7 +108,7 @@ function createFallbackFailureIssue(
     summary: options.hideExecutionDetails === true ? options.title : undefined,
     task: options.task,
     title: options.title,
-    verifyCommands: [getVerifyCommand(options.task)],
+    verifyCommands: [options.verifyCommand ?? getVerifyCommand(options.task)],
   });
 }
 
@@ -190,7 +191,7 @@ function createTargetFailureIssue(
     summary: options.hideExecutionDetails === true ? options.title : undefined,
     task: options.task,
     title: options.title,
-    verifyCommands: [getVerifyCommand(options.task)],
+    verifyCommands: [options.verifyCommand ?? getVerifyCommand(options.task)],
   });
 }
 

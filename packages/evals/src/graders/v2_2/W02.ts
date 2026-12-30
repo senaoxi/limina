@@ -5,6 +5,7 @@ import type {
   CommandEvidence,
   DockerVerifier,
 } from '../../runner/docker-verifier.ts';
+import { typescriptProject } from '../typescript.ts';
 import { workflowCommand } from './workflow-command.ts';
 
 const cli = '/opt/limina-evals/runtime/node_modules/limina/bin/limina.js';
@@ -69,13 +70,7 @@ export async function gradeOutputWorkflow(
       '-e',
       String.raw`const fs=require('fs');fs.mkdirSync('.eval-tmp',{recursive:true});fs.writeFileSync('.eval-tmp/consumer.ts',"import {twice} from '../dist/index.js';\nexport const value:number=twice({value:3});\n");fs.writeFileSync('.eval-tmp/tsconfig.json',JSON.stringify({compilerOptions:{target:'ES2023',module:'NodeNext',moduleResolution:'NodeNext',strict:true,noEmit:true,types:[]},files:['consumer.ts']}));`,
     ]);
-    const types = await run([
-      '/opt/limina-evals/runtime/node_modules/typescript/bin/tsc',
-      '-p',
-      '.eval-tmp/tsconfig.json',
-      '--pretty',
-      'false',
-    ]);
+    const types = await run(typescriptProject('.eval-tmp/tsconfig.json'));
     assertions.push({
       id: 'type-consumption',
       passed: consumer.exitCode === 0 && types.exitCode === 0,
@@ -84,13 +79,7 @@ export async function gradeOutputWorkflow(
       '-e',
       String.raw`require('fs').writeFileSync('.eval-tmp/consumer.ts',"import {twice} from '../dist/index.js';\nexport const value:number=twice({value:'wrong'});\n")`,
     ]);
-    const rejected = await run([
-      '/opt/limina-evals/runtime/node_modules/typescript/bin/tsc',
-      '-p',
-      '.eval-tmp/tsconfig.json',
-      '--pretty',
-      'false',
-    ]);
+    const rejected = await run(typescriptProject('.eval-tmp/tsconfig.json'));
     assertions.push({
       id: 'consumer-type-error',
       passed:

@@ -14,7 +14,7 @@ import { removeTemporaryDirectory } from '../../src/__tests__/helpers/fixture-fi
 import { createFixturePathResolver } from '../../src/__tests__/helpers/path';
 import { endpoint } from '../../src/daemon/endpoint';
 import { profileMetric, readAnalysisProfile } from './analysis-profile';
-import { runLimina } from './run-limina';
+import { liminaBinPath, runLimina } from './run-limina';
 
 export const environment = {
   CI: 'true',
@@ -22,6 +22,18 @@ export const environment = {
   LIMINA_DAEMON: 'true',
   NODE_OPTIONS: '',
 };
+
+export function terminalEntry(terminal: string) {
+  writeFileSync(
+    terminal,
+    `import { pathToFileURL } from 'node:url';
+     Object.defineProperty(process.stdout, 'isTTY', { value: true });
+     Object.defineProperty(process.stdout, 'columns', { value: 80 });
+     process.argv.splice(1, 1);
+     await import(pathToFileURL(process.argv[1]).href);`,
+  );
+  return { executable: process.execPath, args: [terminal, liminaBinPath] };
+}
 
 export async function execute(cwd: string, arguments_: string[], code = 0) {
   const result = await runLimina({

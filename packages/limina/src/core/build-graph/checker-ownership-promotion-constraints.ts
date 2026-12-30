@@ -1,6 +1,11 @@
 import { isBuildCapablePreset } from '#checkers';
 import type { ResolvedLiminaInputs } from '#config/runner';
 import { toRelativePath } from '#utils/path';
+import {
+  type BuildOutputDiagnostics,
+  collectOutputDeclaration,
+  recordBuildOutputProblems,
+} from './build-output-diagnostics';
 import type { CheckerOwnershipDiscovery } from './checker-ownership-discovery';
 import {
   declarationDependencyTarget,
@@ -9,12 +14,10 @@ import {
 import { createActualMembershipIndex } from './checker-ownership-membership';
 import { lockedOwnershipFacts } from './checker-ownership-pages';
 import type { TypeConfigOwnershipState } from './checker-ownership-types';
-import {
-  readImplicitReferences,
-  readOutputDeclaration,
-} from './generated/config-readers';
+import { readImplicitReferences } from './generated/config-readers';
 
 interface PromotionConstraints {
+  buildOutputDiagnostics?: BuildOutputDiagnostics;
   config: ResolvedLiminaInputs;
   discovery: CheckerOwnershipDiscovery;
   nonBuild: ReadonlySet<string>;
@@ -101,12 +104,16 @@ function configuredReferenceProblems(options: PromotionConstraints): string[] {
         problems.push(
           `Promoted framework checker cannot retain liminaOptions.implicitRefs: ${toRelativePath(config.rootDir, from)} -> ${reference.path}.`,
         );
-      const output = readOutputDeclaration(config, from);
-      problems.push(...output.problems);
-      if (output.outputs !== null)
-        problems.push(
+      const output = {
+        buildOutputDiagnostics: options.buildOutputDiagnostics,
+        config,
+        problems,
+        sourceConfigPath: from,
+      };
+      if (collectOutputDeclaration(output).outputs !== null)
+        recordBuildOutputProblems(output, [
           `Promoted framework checker cannot retain liminaOptions.outputs: ${toRelativePath(config.rootDir, from)}.`,
-        );
+        ]);
       continue;
     }
     for (const { targetConfigPath, path } of implicitRefs) {

@@ -20,17 +20,14 @@ export {
   parseIssueInventoryLimit,
   resolveIssueInventoryPresentation,
 } from './issue-inventory';
-const CHECKER_OPTIONS = new Set([
+const BUILD_OPTIONS = new Set([
   '--',
   'config',
   'configLoader',
   'mode',
-  'preset',
-  'w',
-  'watch',
   'verbose',
 ]);
-const BUILD_OPTIONS = new Set([...CHECKER_OPTIONS, 'raw']);
+const CHECKER_OPTIONS = new Set([...BUILD_OPTIONS, 'preset', 'w', 'watch']);
 
 function rejectUnknownOptions(flags: object, known: ReadonlySet<string>): void {
   const unknown = Object.keys(flags).find((option) => !known.has(option));
@@ -43,6 +40,26 @@ export function rejectUnknownCheckerOptions(flags: CheckerFlags): void {
 }
 
 export function rejectUnknownBuildOptions(flags: BuildFlags): void {
+  if (Object.hasOwn(flags, 'raw')) {
+    throw new Error(
+      'limina build no longer accepts --raw. Run the compiler directly for unmanaged configs, for example tsc -b <config>.',
+    );
+  }
+  if (Object.hasOwn(flags, 'preset')) {
+    throw new Error(
+      'limina build no longer accepts --preset. Omit it or select a managed target with a single checker in regions.checkers.',
+    );
+  }
+  if (Object.hasOwn(flags, 'watch') || Object.hasOwn(flags, 'w')) {
+    throw new Error(
+      'limina build no longer accepts -w or --watch. Use an external watcher to rerun limina build [target].',
+    );
+  }
+  if (flags['--']?.length) {
+    throw new Error(
+      'limina build does not forward arguments. Use limina build [target].',
+    );
+  }
   rejectUnknownOptions(flags, BUILD_OPTIONS);
 }
 
@@ -104,12 +121,11 @@ export function parsePackageTool(
 
 export function parseBuildPreset(
   value: string | undefined,
-  commandLabel = 'checker build',
 ): BuildCheckerPreset | undefined {
   return parseOptionalEnum(
     value,
     BUILD_PRESETS,
-    `Invalid ${commandLabel} --preset`,
+    'Invalid checker build --preset',
   );
 }
 

@@ -56,6 +56,7 @@ export function resolveProviders(options: {
         options.managerOptions.metrics,
         {
           analysisCache: options.analysisCache,
+          outputBuildTarget: options.managerOptions.outputBuildTarget,
           subscriptionPlan: options.managerOptions.subscriptionPlan,
           workspace: { selection: options.managerOptions.workspaceSelection },
         },
@@ -136,7 +137,10 @@ export function managedRefreshOptions(
       options.config,
       namespace,
       options.metrics,
-      { subscriptionPlan: options.subscriptionPlan },
+      {
+        subscriptionPlan: options.subscriptionPlan,
+        outputBuildTarget: options.outputBuildTarget,
+      },
     ),
   };
 }

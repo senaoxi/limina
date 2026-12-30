@@ -9,6 +9,7 @@ import type { LiminaFlowReporter } from '../flow';
 import type { LiminaPreflightManager } from '../preflight';
 import type { ExecutionAdmission } from './admission/execution-admission';
 import type { ExecutionAdmissionRejection } from './admission/types';
+import type { CheckerOutput } from './host-protocol';
 import type {
   CheckerTargetId,
   CheckerTargetOutcome,
@@ -78,9 +79,8 @@ export interface CheckerBuildExecutionResult {
 }
 
 export interface RunBuildOptions {
-  isWatchRecovery?: boolean;
+  checkerOutput?: 'inherit' | CheckerOutput;
   clearScreen?: boolean;
-  checker?: BuildCheckerPreset;
   configPath?: string;
   config: ResolvedLiminaConfig;
   providers?: AnalysisProviderSet;
@@ -90,16 +90,16 @@ export interface RunBuildOptions {
   flowDepth?: number;
   generatedGraphProvider?: () => Promise<GeneratedTsconfigGraphResult>;
   preflight?: LiminaPreflightManager;
+  progress?: TaskProgressReporter;
   report?: CheckIssueReportOptions;
   checkerPackageResolver?: CheckerPackageResolver;
   project?: string;
-  raw?: boolean;
   runner?: TypecheckRunner;
   tscCommand?: string;
-  watch?: boolean;
 }
 
 export interface RunBuildResult {
+  phases?: readonly ExecutionPhaseItemSnapshot[];
   targetResults?: TypecheckTargetResult[];
   targetOutcomes?: CheckerTargetOutcome[];
   failedTargets: CheckerFailureTarget[];

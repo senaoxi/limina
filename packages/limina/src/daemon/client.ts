@@ -430,7 +430,10 @@ export async function dispatch(options: {
       }
       const requiresGraph =
         capabilities?.requiresSemanticFacts ??
-        (command.name !== 'proof' &&
+        // A targeted build prepares only after its entry is known. Binding a
+        // full graph here would reject unrelated output declarations.
+        (command.name !== 'build' &&
+          command.name !== 'proof' &&
           !(command.name === 'graph' && command.action === 'export'));
       const bindStartedAt = performance.now();
       const bound = await client.bindWorkspace({

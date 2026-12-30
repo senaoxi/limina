@@ -46,7 +46,22 @@ export default defineConfig({});
 
 ## 已经有项目引用，哪些能保留？ {#已有项目引用时先迁移}
 
-先找出写着 `references` 的配置。普通 TypeScript 项目可以用 `pnpm exec tsc -p tsconfig.json --showConfig` 查看生效设置和展开的文件列表。检查其他配置时，换成那份配置的路径。即使写着 `files: []`，也要看本文件或继承来的 `include` 有没有选中源码。框架组件还要看对应检查器实际读入的文件。
+先找出写着 `references` 的配置。在安装了 TypeScript 的目录里运行下面的只读命令。逐份检查时，把末尾的 `tsconfig.json` 换成对应的配置路径。
+
+```sh
+node --input-type=commonjs -e "
+const ts = require('typescript')
+const path = require('node:path').resolve(process.argv[1])
+const config = ts.getParsedCommandLineOfConfigFile(path, {}, {
+  ...ts.sys,
+  onUnRecoverableConfigFileDiagnostic(d) { throw Error(ts.flattenDiagnosticMessageText(d.messageText, ' ')) }
+})
+for (const d of config.errors) console.error(ts.flattenDiagnosticMessageText(d.messageText, ' '))
+console.log(JSON.stringify({ options: config.options, files: config.fileNames }, null, 2))
+" tsconfig.json
+```
+
+先处理命令报告的配置错误。TypeScript API 会打印解析后的编译选项，包括继承的设置，并在 `files` 中列出根文件。即使原配置写着 `files: []`，本文件或继承来的 `include` 仍可能选中源码。框架组件还要看对应检查器实际读入的文件。
 
 | 你看到的配置                                                     | 如何处理                                                                   |
 | ---------------------------------------------------------------- | -------------------------------------------------------------------------- |

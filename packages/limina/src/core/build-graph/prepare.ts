@@ -8,6 +8,7 @@ import {
   currentProfile,
   observeWork,
 } from '../../application/analysis/observability';
+import { OutputTargetError } from '../../domain/analysis/output-target';
 import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { retainGraphExecutionInputs } from '../analysis-cache/execution-inputs';
@@ -23,6 +24,7 @@ import {
   createGraphPreparationError,
   failedGraphAnalysis,
 } from './analysis-failure';
+import type { BuildOutputDiagnostics } from './build-output-diagnostics';
 import { prepareCheckerOwnership } from './checker-ownership-resolution';
 import type { CheckerOwnershipPlan } from './checker-ownership-types';
 import { collectionGeneration } from './collection-generation';
@@ -60,6 +62,7 @@ import type {
 import { getBuildGraphWorkspace } from './workspace-input';
 
 function prepareCheckerGraphs(options: {
+  buildOutputDiagnostics?: BuildOutputDiagnostics;
   activatedRegions: WorkspaceRegionPathIndex;
   config: ResolvedLiminaInputs;
   ownershipPlan: CheckerOwnershipPlan;
@@ -115,6 +118,7 @@ async function prepareGraphInScope(
   purpose: AnalyzedTsconfigGraph['purpose'],
 ): Promise<AnalyzedTsconfigGraph | DependencyAnalysisResult> {
   const workspaceContext = await getBuildGraphWorkspace({
+    deferOutputFields: options.outputBuild !== undefined,
     config,
     workspaceContext: options.workspaceContext,
   });
@@ -170,6 +174,7 @@ async function prepareGraphInScope(
     const checkerResolution =
       options.precomputedCheckerSelection === undefined
         ? await prepareCheckerOwnership({
+            buildOutputDiagnostics: options.outputBuild?.diagnostics,
             activatedRegions,
             config,
             importAnalysisContext,
@@ -186,9 +191,11 @@ async function prepareGraphInScope(
       checkerResolution.ownershipPlan,
       purpose === 'source' ? 'complete' : purpose,
     );
+    state.outputBuild = options.outputBuild;
     analysis = state.dependencyAnalysis;
     prepareAndRegisterCheckers(
       {
+        buildOutputDiagnostics: options.outputBuild?.diagnostics,
         activatedRegions,
         config,
         ownershipPlan: checkerResolution.ownershipPlan,
@@ -285,7 +292,11 @@ async function prepareGraphInScope(
       );
     return result;
   } catch (error) {
-    if (error instanceof AnalysisInputDriftError) throw error;
+    if (
+      error instanceof AnalysisInputDriftError ||
+      error instanceof OutputTargetError
+    )
+      throw error;
     const failed = failedGraphAnalysis(
       error,
       analysis,

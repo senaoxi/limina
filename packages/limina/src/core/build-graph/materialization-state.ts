@@ -7,6 +7,15 @@ import { hostname } from 'node:os';
 import path from 'pathe';
 import { performAtomicJsonWrite } from '../../check-reporting/atomic-write-operation';
 import {
+  assertArtifactScope,
+  type BuildArtifactScope,
+  getMaterializationLedgerRelativePath,
+  materializationMarkerRelativePath,
+  toOwnedArtifactRelativePath,
+} from '../../domain/artifacts/build-scope';
+import {
+  assertArtifactPathOperationSafe,
+  assertArtifactPlanPathsOperationSafe,
   type LiminaArtifactNamespace,
   resolveArtifactNamespaceRelativePath,
 } from '../../domain/artifacts/namespace';
@@ -30,16 +39,11 @@ import {
 } from './manifest-stream-binding';
 import { isOwnedArtifactLedgerVersion } from './manifest-version';
 
-export const materializationMarkerRelativePath: string = path.join(
-  '.state',
-  'generated-artifacts',
-  'in-progress.json',
-);
-export const materializationLedgerRelativePath: string = path.join(
-  '.state',
-  'generated-artifacts',
-  'manifest.json',
-);
+export {
+  getMaterializationLedgerRelativePath,
+  materializationLedgerRelativePath,
+  materializationMarkerRelativePath,
+} from '../../domain/artifacts/build-scope';
 
 export interface MaterializationInProgressMarker {
   version: 1;
@@ -70,8 +74,15 @@ function hasCode(error: unknown, code: string): boolean {
 
 export function getMaterializationMarkerPath(
   namespace: LiminaArtifactNamespace,
+  scope?: BuildArtifactScope,
 ): string {
-  return path.join(namespace.rootDir, materializationMarkerRelativePath);
+  assertArtifactScope(scope, namespace);
+  return resolveArtifactNamespaceRelativePath(
+    namespace,
+    scope === undefined
+      ? materializationMarkerRelativePath
+      : `${scope.directory}/${materializationMarkerRelativePath}`,
+  );
 }
 
 function isLeaseOwner(value: unknown): value is CrossProcessLeaseOwner {
@@ -142,23 +153,39 @@ async function readParsedOptional<T>(
   }
 }
 
+function resolveOwnedPath(
+  namespace: LiminaArtifactNamespace,
+  relativePath: string,
+  scope?: BuildArtifactScope,
+): string {
+  const absolutePath = resolveArtifactNamespaceRelativePath(
+    namespace,
+    relativePath,
+    'strict',
+  );
+  toOwnedArtifactRelativePath(namespace, absolutePath, scope);
+  return absolutePath;
+}
+
 function assertMarkerPaths(
   namespace: LiminaArtifactNamespace,
   marker: MaterializationInProgressMarker,
+  scope?: BuildArtifactScope,
 ): void {
   const paths = [...marker.ownedPathUniverse, ...marker.targetOwnedPaths];
   for (const relativePath of paths) {
-    resolveArtifactNamespaceRelativePath(namespace, relativePath);
+    resolveOwnedPath(namespace, relativePath, scope);
   }
 }
 
 function parseMarker(
   namespace: LiminaArtifactNamespace,
   text: string,
+  scope?: BuildArtifactScope,
 ): MaterializationInProgressMarker {
   const value: unknown = JSON.parse(text);
   if (!isMarker(value)) throw new Error('invalid marker shape');
-  assertMarkerPaths(namespace, value);
+  assertMarkerPaths(namespace, value, scope);
   return value;
 }
 
@@ -170,11 +197,17 @@ function corruptMarker(error: unknown): CorruptMaterializationStateError {
 
 export async function readMaterializationMarker(
   namespace: LiminaArtifactNamespace,
+  scope?: BuildArtifactScope,
 ): Promise<MaterializationInProgressMarker | null> {
-  const markerPath = getMaterializationMarkerPath(namespace);
+  const markerPath = getMaterializationMarkerPath(namespace, scope);
+  if (scope !== undefined) {
+    await assertArtifactPathOperationSafe(namespace, markerPath, {
+      targetKind: 'file',
+    });
+  }
   return readParsedOptional(markerPath, (text) => {
     try {
-      return parseMarker(namespace, text);
+      return parseMarker(namespace, text, scope);
     } catch (error) {
       throw corruptMarker(error);
     }
@@ -184,19 +217,26 @@ export async function readMaterializationMarker(
 export async function writeMaterializationMarker(options: {
   marker: MaterializationInProgressMarker;
   namespace: LiminaArtifactNamespace;
+  scope?: BuildArtifactScope;
 }): Promise<void> {
+  assertMarkerPaths(options.namespace, options.marker, options.scope);
   await performAtomicJsonWrite({
     namespace: options.namespace,
     options: {},
-    targetPath: getMaterializationMarkerPath(options.namespace),
+    targetPath: getMaterializationMarkerPath(options.namespace, options.scope),
     value: options.marker,
   });
 }
 
 export async function removeMaterializationMarker(
   namespace: LiminaArtifactNamespace,
+  scope?: BuildArtifactScope,
 ): Promise<void> {
-  await rm(getMaterializationMarkerPath(namespace), { force: false });
+  const markerPath = getMaterializationMarkerPath(namespace, scope);
+  await assertArtifactPathOperationSafe(namespace, markerPath, {
+    targetKind: 'file',
+  });
+  await rm(markerPath, { force: false });
 }
 
 function isManifest(value: unknown): value is {
@@ -225,6 +265,7 @@ function corruptManifest(error: unknown): CorruptMaterializationStateError {
 
 async function readManifestOwnedPaths(
   namespace: LiminaArtifactNamespace,
+  scope?: BuildArtifactScope,
 ): Promise<string[]> {
   const read = (filePath: string) =>
     readParsedOptional(filePath, (text) => {
@@ -234,9 +275,18 @@ async function readManifestOwnedPaths(
         throw corruptManifest(error);
       }
     });
-  const ledger = await read(
-    path.join(namespace.rootDir, materializationLedgerRelativePath),
+  const ledgerPath = resolveArtifactNamespaceRelativePath(
+    namespace,
+    getMaterializationLedgerRelativePath(scope),
   );
+  // Only the workspace owner can inherit pre-ledger manifest ownership.
+  if (scope !== undefined) {
+    await assertArtifactPathOperationSafe(namespace, ledgerPath, {
+      targetKind: 'file',
+    });
+    return (await read(ledgerPath)) ?? [];
+  }
+  const ledger = await read(ledgerPath);
   if (ledger !== null) return ledger;
   const incumbent = path.join(namespace.rootDir, 'manifest.json');
   if (workflowMode() === 'active') {
@@ -374,12 +424,13 @@ export function recordVerifiedMaterializationRevision(
   absolutePaths: readonly string[],
   beforeStamps: readonly string[] | undefined,
   revision: MaterializationRevision,
+  scope?: BuildArtifactScope,
 ): readonly string[] | undefined {
   if (
     beforeStamps !== undefined &&
     hasUnchangedStamps(absolutePaths, beforeStamps)
   ) {
-    storeRevisionCache(namespace.rootDir, {
+    storeRevisionCache(revisionCacheKey(namespace, scope), {
       ownedPaths: [...ownedPaths],
       stamps: [...beforeStamps],
       revision,
@@ -387,6 +438,15 @@ export function recordVerifiedMaterializationRevision(
     return beforeStamps;
   }
   return undefined;
+}
+
+function revisionCacheKey(
+  namespace: LiminaArtifactNamespace,
+  scope?: BuildArtifactScope,
+): string {
+  return scope === undefined
+    ? namespace.rootDir
+    : path.join(namespace.rootDir, scope.directory);
 }
 
 type SmallRevisionReadOutcome =
@@ -472,12 +532,17 @@ export async function createMaterializationRevisionFromFiles(
 
 export async function readMaterializationStateSnapshot(
   namespace: LiminaArtifactNamespace,
+  scope?: BuildArtifactScope,
 ): Promise<MaterializationStateSnapshot> {
-  const ownedPaths = await readManifestOwnedPaths(namespace);
+  assertArtifactScope(scope, namespace);
+  const ownedPaths = await readManifestOwnedPaths(namespace, scope);
   const absolutePaths = ownedPaths.map((relativePath) =>
-    resolveArtifactNamespaceRelativePath(namespace, relativePath),
+    resolveOwnedPath(namespace, relativePath, scope),
   );
-  const cached = revisionCache.get(namespace.rootDir);
+  if (scope !== undefined) {
+    await assertArtifactPlanPathsOperationSafe(namespace, absolutePaths);
+  }
+  const cached = revisionCache.get(revisionCacheKey(namespace, scope));
   if (
     cached !== undefined &&
     hasMatchingRevisionCache(cached, ownedPaths, absolutePaths)
@@ -503,6 +568,7 @@ export async function readMaterializationStateSnapshot(
     absolutePaths,
     beforeStamps,
     revision,
+    scope,
   );
   return {
     ownedPaths,

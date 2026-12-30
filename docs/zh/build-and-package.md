@@ -29,7 +29,7 @@
 
 这个项目一旦纳入检查，Limina 就会把 `dist` 视为[输出目录](./config/regions.md#output-directories)，即使还没执行构建。请把手写声明放在源码目录里。如果 `include` 也会选中 `dist` 里的文件，请收窄匹配范围。
 
-这两个目录相对于声明它们的配置。先确认需要输出的源码都在 `src` 下。如果 `ui` 构建时要引用另一个由 Limina 管理的项目，那个项目也要声明 `outputs`。运行下面的命令会写入输出目录，请先查看其中是否有需要保留的文件。
+这两个目录相对于声明它们的配置。先确认需要输出的源码都在 `src` 下。如果 `ui` 构建时要引用另一个由 Limina 管理的项目，那个项目也要声明 `outputs`，并与 `ui` 使用同一个构建检查器。运行下面的命令会写入输出目录，请先查看其中是否有需要保留的文件。
 
 ```sh
 pnpm exec limina build packages/ui/tsconfig.json
@@ -44,7 +44,7 @@ pnpm exec limina build packages/ui/tsconfig.json
 
 默认的 `rootDir` 是源码配置所在目录，`outDir` 是它下面的 `dist`。`target` 优先使用源码配置的 `compilerOptions.target`，缺省用 `ESNext`。`declarationMap` 默认关闭。打开它会生成 `.d.ts.map`，发布检查会拒绝打进包里的 `.map` 文件。
 
-这种构建将 JavaScript 和声明放在一个输出目录下。需要分开输出、打包框架应用或复制其他文件时，保留项目自己的构建流程。直接指定原始编译配置的方法见[命令行参考](./cli.md)。
+这种构建将 JavaScript 和声明放在一个输出目录下。需要分开输出、打包框架应用或复制其他文件时，保留项目自己的构建流程。选择受管构建目标的其他方式见[命令行参考](./cli.md#limina-build-target)。
 
 ## 把输出目录当作安装后的包来看 {#inspect}
 

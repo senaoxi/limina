@@ -4,6 +4,7 @@ import { runConfiguredCheck as runCheck } from './check-run';
 import { runCheckerAction as runChecker } from './register/checker';
 import { runGraphAction as runGraph } from './register/graph';
 
+export { runBuildAction } from './register/build';
 export { runProofAction } from './register/proof';
 export { runSourceAction } from './register/source';
 

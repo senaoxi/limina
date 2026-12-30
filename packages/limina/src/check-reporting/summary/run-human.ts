@@ -210,6 +210,8 @@ function createRunSummaryLines(options: {
       daemonBacked: options.request.daemonBacked,
       issues: options.request.issues,
       run: options.request.run,
+      shouldShowAllPhases:
+        options.verbose || options.request.standalone?.domain === 'build',
       verbose: options.verbose,
     }),
     ...(options.request.standalone?.matchedIssues === undefined
@@ -264,6 +266,8 @@ export function formatCheckRunSummaryHuman(
     title:
       options.standalone === undefined
         ? 'Limina check summary'
-        : `Limina ${options.standalone.domain} check summary`,
+        : options.standalone.domain === 'build'
+          ? 'Limina build summary'
+          : `Limina ${options.standalone.domain} check summary`,
   }).join('\n');
 }

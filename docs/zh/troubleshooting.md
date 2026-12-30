@@ -104,7 +104,7 @@ export const name = settings.name;
 }
 ```
 
-这里的 `resolveJsonModule` 让 TypeScript 可以解析导入，但 `include` 只选择 `.ts` 文件。普通 `tsc -p` 可能通过。Limina 生成的声明构建配置启用 `composite` 并使用明确的文件列表，在这种布局下，构建可能报告 JSON 的 `TS6307`。实际结果还受文件位置、输出路径和 TypeScript 版本影响，并非每个 JSON 导入都会触发此错误。
+这里的 `resolveJsonModule` 让 TypeScript 可以解析导入，但 `include` 只选择 `.ts` 文件。这份配置没有启用 `composite`，直接检查类型时可能通过。Limina 生成的声明构建配置启用 `composite` 并使用明确的文件列表，在这种布局下，构建可能报告 JSON 的 `TS6307`。实际结果还受文件位置、输出路径和 TypeScript 版本影响，并非每个 JSON 导入都会触发此错误。
 
 要处理这个例子，先将 JSON 加入源码 `tsconfig` 的 `include`，保留其他编译选项：
 

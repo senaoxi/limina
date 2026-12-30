@@ -326,7 +326,11 @@ export class LiminaPreflightManager {
         force:
           this.#initialOptions.forceAnalysisCache === true || session.force,
         profile: session.profile || currentProfile() !== undefined,
-        purpose: requestedPurpose,
+        outputBuildTarget: this.#initialOptions.outputBuildTarget,
+        purpose:
+          this.#initialOptions.outputBuildTarget === undefined
+            ? requestedPurpose
+            : 'complete',
         subscriptionCapabilities:
           this.#subscriptionPlan?.capabilities ??
           session.capabilitiesForPrepare(session.command),
@@ -367,6 +371,11 @@ export class LiminaPreflightManager {
       namespace: this.artifactNamespace,
       serialized: response.graph,
     });
+    if (
+      graph.artifactPlan.scope?.sourceConfigPath !==
+      this.#initialOptions.outputBuildTarget
+    )
+      throw new Error('Daemon returned a different build target.');
     const snapshotId = response.snapshotId;
     const managedOutputs = new Map<string, EpochInputs>();
     bindHydratedGraph(graph, {
@@ -593,6 +602,7 @@ export class LiminaPreflightManager {
         this.#profilingMetrics,
         {
           analysisCache,
+          outputBuildTarget: this.#initialOptions.outputBuildTarget,
           producerHandoff: options.producerHandoff?.providerHandoff,
           subscriptionPlan: this.#subscriptionPlan,
           workspace: {
@@ -903,6 +913,7 @@ export class LiminaPreflightManager {
     const pending = new LiminaPreflightManager(
       setup.managedRefreshOptions(
         {
+          outputBuildTarget: this.#initialOptions.outputBuildTarget,
           config: this.config,
           metrics: this.#profilingMetrics,
           signal: this.#signal,

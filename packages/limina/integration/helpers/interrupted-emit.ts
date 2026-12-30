@@ -9,7 +9,7 @@ import { runLimina } from './run-limina';
 const pauseOnEmit = `const fs = require('node:fs');
 const open = fs.openSync;
 fs.openSync = (file, flags, ...args) => {
-  if (flags === 'w' && String(file).endsWith('index.js')) {
+  if (flags === 'w' && String(file).endsWith(process.env.TEST_PAUSE_EMIT === 'watch' ? 'index.d.ts' : 'index.js')) {
     fs.openSync = open;
     fs.writeFileSync('paused.tmp', JSON.stringify({
       cli: Number(process.env.TEST_CLI_PID), tsc: process.pid,
@@ -79,7 +79,7 @@ if (process.env.TEST_PAUSE_EMIT) {
     cwd: fixture.cwd,
     fixtureName: fixture.fixtureName,
     env: {
-      TEST_PAUSE_EMIT: '1',
+      TEST_PAUSE_EMIT: mode,
       TEST_RUNNER_PID: String(process.pid),
       LIMINA_CHECKER_HOST: mode === 'direct' ? 'off' : undefined,
     },

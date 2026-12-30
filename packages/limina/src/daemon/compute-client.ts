@@ -12,6 +12,7 @@ import type { GovernanceCommand } from '../cli/invocation';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import type { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
 import type { GovernanceCapabilityId } from '../core/facts/subscription';
+import { OutputTargetError } from '../domain/analysis/output-target';
 import { currentExecutionTaskId } from '../execution/task-context';
 import {
   DaemonComputeDisconnectedError,
@@ -318,6 +319,8 @@ export class DaemonComputeClient {
             profile?.finish('failed', reply);
             if (reply.driftPath !== undefined) {
               reject(new AnalysisInputDriftError(reply.driftPath));
+            } else if (reply.outputTargetFailure) {
+              reject(new OutputTargetError(reply.message));
             } else if (reply.structuredIssues?.length) {
               reject(
                 new LiminaStructuredError(
@@ -730,6 +733,9 @@ export function commandCapabilitiesForPrepare(
     }
     case 'proof': {
       return ['proof:check'];
+    }
+    case 'build': {
+      return ['checker:build'];
     }
     case 'checker': {
       return command.action === 'check'

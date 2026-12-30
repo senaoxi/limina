@@ -29,6 +29,7 @@ import {
   execute,
   fixture,
   governanceRun,
+  terminalEntry,
 } from '../helpers/daemon-workspace';
 import { liminaBinPath, runLimina } from '../helpers/run-limina';
 
@@ -111,22 +112,13 @@ it('checks proof coverage again after a new unowned source appears in the same s
 
 it('renders Flow for the requesting terminal even when a pipe shares the daemon', async () => {
   const { root, file, status } = fixture();
-  const terminal = file('terminal.mjs');
-  writeFileSync(
-    terminal,
-    `import { pathToFileURL } from 'node:url';
-     Object.defineProperty(process.stdout, 'isTTY', { value: true });
-     process.argv.splice(1, 1);
-     await import(pathToFileURL(process.argv[1]).href);`,
-  );
+  const terminal = terminalEntry(file('terminal.mjs'));
   const run = async (isTty: boolean, ...arguments_: string[]) => {
     const result = await runLimina({
       cwd: root,
       fixtureName: 'flow',
       args: arguments_,
-      entry: isTty
-        ? { executable: process.execPath, args: [terminal, liminaBinPath] }
-        : undefined,
+      entry: isTty ? terminal : undefined,
       env: { ...environment, CI: '0', CODEX_CI: '0', TERM: 'xterm-256color' },
     });
     expect(result.code, result.stderr).toBe(0);

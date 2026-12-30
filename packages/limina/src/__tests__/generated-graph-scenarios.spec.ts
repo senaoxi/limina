@@ -1259,39 +1259,112 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
     );
   });
 
-  it('accepts watch flags in static package build scripts', async () => {
+  it('resolves implicit and directory build targets from the script package', async () => {
     await withFixture(
       {
         ...knipPackageFiles({
-          'build:watch': 'limina build tsconfig.json --preset tsc -w',
+          build: 'limina build',
+          directory: 'pnpm exec limina build "." --verbose',
+          leaf: 'pnpm limina build tsconfig.lib.json',
         }),
         ...outputSolutionFiles,
       },
       async (fixture) => {
-        const result = await fixture.prepare();
-
-        expect(result.manifest.knip.diagnostics).toEqual([]);
-        expect(result.manifest.knip.packages).toEqual([
-          expect.objectContaining({
-            references: [
-              '.limina/tsconfig/checkers/tsc/outputs/solutions/packages/pkg/tsconfig.output.json',
-              'packages/pkg/tsconfig.lib.json',
-            ],
-            scripts: [
-              {
-                checker: 'tsc',
-                command: 'limina build tsconfig.json --preset tsc -w',
-                configPath: 'packages/pkg/tsconfig.json',
-                mode: 'managed',
-                name: 'build:watch',
-              },
-            ],
-          }),
+        const { knip } = (await fixture.prepare()).manifest;
+        expect(knip.diagnostics).toEqual([]);
+        expect(
+          knip.packages[0]?.scripts.map((script) => script.configPath),
+        ).toEqual([
+          'packages/pkg/tsconfig.json',
+          'packages/pkg/tsconfig.json',
+          'packages/pkg/tsconfig.lib.json',
+        ]);
+        expect(knip.packages[0]?.references).toEqual([
+          '.limina/tsconfig/checkers/tsc/outputs/projects/packages/pkg/tsconfig.lib.output.json',
+          '.limina/tsconfig/checkers/tsc/outputs/solutions/packages/pkg/tsconfig.output.json',
+          'packages/pkg/tsconfig.lib.json',
         ]);
       },
       { source: { knip: { workspaces: {} } } },
     );
   });
+
+  it('never inherits a parent build target when the package has no tsconfig.json', async () => {
+    await withFixture(
+      {
+        ...knipPackageFiles({ build: 'limina build' }),
+        'tsconfig.json': outputTsconfig,
+        'src/index.ts': 'export const value = 1;\n',
+      },
+      async (fixture) => {
+        const { knip } = (await fixture.prepare({ auto: {} })).manifest;
+        expect(knip.diagnostics).toMatchObject([
+          { reason: expect.stringContaining('packages/pkg/tsconfig.json') },
+        ]);
+        expect(knip.packages.map((entry) => entry.packageDirectory)).toEqual([
+          '.',
+        ]);
+      },
+      { source: { knip: true } },
+    );
+  });
+
+  it.each([false, true])(
+    'keeps source references and admits only single-checker outputs (Vue output=%s)',
+    async (vueOutput) => {
+      await withFixture(
+        {
+          ...knipPackageFiles({ build: 'limina build tsconfig.json' }),
+          ...outputSolutionFiles,
+          'packages/pkg/tsconfig.json': solutionConfig([
+            './tsconfig.lib.json',
+            './tsconfig.ui.json',
+          ]),
+          'packages/pkg/tsconfig.ui.json': json({
+            compilerOptions: STANDARD_COMPILER_OPTIONS,
+            files: ['ui/index.ts'],
+            vueCompilerOptions: {},
+            ...(vueOutput && {
+              liminaOptions: {
+                outputs: { rootDir: './ui', outDir: './dist-ui' },
+              },
+            }),
+          }),
+          'packages/pkg/ui/index.ts': 'export const label = "hello";\n',
+        },
+        async (fixture) => {
+          const { knip } = (await fixture.prepare({ auto: {} })).manifest;
+          const sources = [
+            'packages/pkg/tsconfig.lib.json',
+            'packages/pkg/tsconfig.ui.json',
+          ];
+          if (vueOutput) {
+            expect(knip.diagnostics).toMatchObject([
+              {
+                scriptName: 'build',
+                reason: expect.stringContaining('vue-tsc'),
+              },
+            ]);
+            expect(knip.packages).toMatchObject([
+              { references: sources, scripts: [] },
+            ]);
+          } else {
+            expect(knip.diagnostics).toEqual([]);
+            expect(knip.packages).toMatchObject([
+              {
+                references: [
+                  '.limina/tsconfig/checkers/tsc/outputs/solutions/packages/pkg/tsconfig.output.json',
+                  ...sources,
+                ],
+                scripts: [{ name: 'build' }],
+              },
+            ]);
+          }
+        },
+        { source: { knip: true } },
+      );
+    },
+  );
 
   it('ignores global checker build package scripts without Knip config sources', async () => {
     await withFixture(
@@ -1407,6 +1480,8 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
         ...knipPackageFiles({
           build: 'pnpm run limina build tsconfig.json',
           'build:checker': 'limina build tsconfig.json --checker tsgo',
+          'build:empty': 'limina build ""',
+          'build:multiple': 'limina build tsconfig.json tsconfig.lib.json',
         }),
       },
       async (fixture) => {
@@ -1422,9 +1497,16 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
           expect.objectContaining({
             command: 'limina build tsconfig.json --checker tsgo',
             packageName: '@example/pkg',
-            reason:
-              'Limina build script analysis only supports --raw, --preset, -w/--watch, plus one literal config argument.',
+            reason: expect.stringContaining('--checker'),
             scriptName: 'build:checker',
+          }),
+          expect.objectContaining({
+            scriptName: 'build:empty',
+            reason: expect.stringContaining('non-empty'),
+          }),
+          expect.objectContaining({
+            scriptName: 'build:multiple',
+            reason: expect.stringContaining('at most one'),
           }),
         ]);
         expect(result.manifest.knip.diagnostics[0]?.reason).toContain(
@@ -1435,44 +1517,31 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
     );
   });
 
-  it('records diagnostics for raw package build scripts that leave the package owner', async () => {
+  it('reports migration steps for removed build flags without adding output references', async () => {
     await withFixture(
       {
-        'package.json': json({
-          name: '@example/root',
-          private: true,
-          workspaces: ['packages/*'],
+        ...knipPackageFiles({
+          preset: 'limina build tsconfig.json --preset=tsc',
+          raw: 'limina build tsconfig.json --raw --preset tsc',
+          short: 'limina build -w',
+          watch: 'limina build tsconfig.json --watch',
         }),
-        'packages/app/package.json': json({
-          name: '@example/app',
-          scripts: {
-            build:
-              'limina build ../internal/tsconfig.raw.json --raw --preset tsc',
-          },
-          type: 'module',
-        }),
-        'packages/internal/package.json': json({
-          name: '@example/internal',
-          type: 'module',
-        }),
-        'packages/internal/tsconfig.raw.json': json({
-          include: ['src/**/*.ts'],
-        }),
+        ...outputSolutionFiles,
       },
       async (fixture) => {
-        const result = await fixture.prepare();
-
-        expect(result.manifest.knip.packages).toEqual([]);
-        expect(result.manifest.knip.diagnostics[0]).toMatchObject({
-          command:
-            'limina build ../internal/tsconfig.raw.json --raw --preset tsc',
-          packageJsonPath: 'packages/app/package.json',
-          packageName: '@example/app',
-          scriptName: 'build',
-        });
-        expect(result.manifest.knip.diagnostics[0]?.reason).toContain(
-          'raw build configs from package scripts must resolve inside the owning package directory',
-        );
+        const { knip } = (await fixture.prepare()).manifest;
+        expect(knip.diagnostics).toMatchObject([
+          {
+            scriptName: 'preset',
+            reason: expect.stringContaining('regions.checkers'),
+          },
+          { scriptName: 'raw', reason: expect.stringContaining('directly') },
+          { scriptName: 'short', reason: expect.stringContaining('--watch') },
+          { scriptName: 'watch', reason: expect.stringContaining('--watch') },
+        ]);
+        expect(knip.packages).toMatchObject([
+          { references: ['packages/pkg/tsconfig.lib.json'], scripts: [] },
+        ]);
       },
       { source: { knip: true } },
     );

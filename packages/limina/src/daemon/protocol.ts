@@ -35,6 +35,7 @@ import { projectSnapshot, restoreSnapshot } from './snapshot-wire';
 export const maxFrameBytes: number = 128 * 1024 * 1024;
 
 export interface PrepareRequest {
+  readonly outputBuildTarget?: string;
   readonly canPublish: boolean;
   readonly config: Uint8Array;
   readonly force: boolean;
@@ -440,6 +441,7 @@ type BaseMessage =
       id?: string;
       message: string;
       driftPath?: string;
+      outputTargetFailure?: true;
       structuredIssues?: readonly unknown[];
     }
   | { kind: 'status'; status: Record<string, unknown> };

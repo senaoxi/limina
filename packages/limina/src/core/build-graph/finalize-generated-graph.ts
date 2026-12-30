@@ -35,7 +35,7 @@ import {
 } from './manifest-stream';
 import { generatedGraphManifestVersion } from './manifest-version';
 import {
-  materializationLedgerRelativePath,
+  getMaterializationLedgerRelativePath,
   readMaterializationStateSnapshot,
 } from './materialization-state';
 import type { GeneratedGraphPreparationState } from './prepare-state';
@@ -103,12 +103,21 @@ export async function finalizeGeneratedGraph(options: {
   generatedKnip: GeneratedKnipPreparation;
   state: GeneratedGraphPreparationState;
 }): Promise<PreparedTsconfigGraph> {
-  const auxiliaryArtifacts = await planScopedCheckArtifacts(
-    options.state,
-    options.artifactNamespace,
-  );
-  const manifestPath =
-    options.state.purpose === 'producer-build'
+  const scope = options.state.outputSelection?.scope;
+  const materializationLedgerRelativePath =
+    getMaterializationLedgerRelativePath(scope);
+  const auxiliaryArtifacts = scope
+    ? []
+    : await planScopedCheckArtifacts(options.state, options.artifactNamespace);
+  const manifestPath = scope
+    ? normalizeAbsolutePath(
+        path.join(
+          options.artifactNamespace.rootDir,
+          scope.directory,
+          'build-manifest.json',
+        ),
+      )
+    : options.state.purpose === 'producer-build'
       ? normalizeAbsolutePath(
           path.join(
             options.artifactNamespace.rootDir,
@@ -170,13 +179,28 @@ export async function finalizeGeneratedGraph(options: {
   }
   const baseState = await readMaterializationStateSnapshot(
     options.artifactNamespace,
+    scope,
   );
   const previousOwnedPaths = baseState.ownedPaths.map((relativePath) =>
     normalizeAbsolutePath(
       path.join(options.artifactNamespace.rootDir, relativePath),
     ),
   );
-  if (fields === undefined) {
+  if (scope !== undefined) {
+    await writeGeneratedJson({
+      context: options.state.writeContext,
+      filePath: manifestPath,
+      value: {
+        version: generatedGraphManifestVersion,
+        generatedBy: 'limina',
+        target: path.relative(rootDir, scope.sourceConfigPath),
+        checker: scope.checkerName,
+        configToOutputBuild:
+          manifest.checkers[scope.checkerName].configToOutputBuild,
+        ownedArtifacts: manifestInput.ownedArtifacts,
+      },
+    });
+  } else if (fields === undefined) {
     await writeGeneratedJson({
       context: options.state.writeContext,
       filePath: manifestPath,
@@ -198,7 +222,7 @@ export async function finalizeGeneratedGraph(options: {
       filePath: manifestPath,
     });
   }
-  if (workflowMode() === 'shadow') {
+  if (scope === undefined && workflowMode() === 'shadow') {
     let hasMatchingBytes: boolean;
     try {
       const bytes = projectShadowManifestBytes({
@@ -276,6 +300,7 @@ export async function finalizeGeneratedGraph(options: {
     options.artifactNamespace,
     options.state.writeContext.changes,
     {
+      scope,
       baseOwnedPaths: previousOwnedPaths,
       baseRevision: baseState.revision,
       ownedPaths: [...options.state.writeContext.expectedFiles],

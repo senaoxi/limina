@@ -66,6 +66,8 @@ export interface TypeConfigOwnershipState {
 export interface SolutionOwnershipState {
   configPath: string;
   declaredConstraint?: CheckerName;
+  // Keep nested solutions addressable for output diagnostics after flattening.
+  readonly directReferencePaths?: readonly string[];
   kind: 'solution';
   sourceConfigPaths: string[];
 }

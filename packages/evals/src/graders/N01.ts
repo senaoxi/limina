@@ -5,6 +5,7 @@ import type {
   CommandEvidence,
   DockerVerifier,
 } from '../runner/docker-verifier.ts';
+import { typescriptProject } from './typescript.ts';
 
 export async function gradeTypescriptRepair(
   task: TaskSpec,
@@ -13,13 +14,10 @@ export async function gradeTypescriptRepair(
   verifier: DockerVerifier,
 ): Promise<{ report: AssertionReport; commands: CommandEvidence[] }> {
   const commands: CommandEvidence[] = [];
-  const compiled = await verifier.command('/usr/local/bin/node', [
-    '/opt/limina-evals/runtime/node_modules/typescript/bin/tsc',
-    '--project',
-    'tsconfig.json',
-    '--pretty',
-    'false',
-  ]);
+  const compiled = await verifier.command(
+    '/usr/local/bin/node',
+    typescriptProject('tsconfig.json', 'javascript'),
+  );
   commands.push(compiled);
   const assertions: AssertionReport['assertions'] = [
     {

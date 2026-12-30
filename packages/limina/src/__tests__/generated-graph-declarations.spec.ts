@@ -1747,8 +1747,8 @@ describe('checker-neutral declaration governance', () => {
         const bin = requireFromTest.resolve('vue-tsc/bin/vue-tsc.js');
         const listed = await execFileAsync(
           process.execPath,
-          [bin, '-p', source, '--listFilesOnly', '--pretty', 'false'],
-          { cwd: fixture.rootDir },
+          [bin, '--listFilesOnly', '--pretty', 'false'],
+          { cwd: path.dirname(source) },
         );
         expect(
           listed.stdout
@@ -1789,13 +1789,11 @@ describe('checker-neutral declaration governance', () => {
           process.execPath,
           [
             requireFromTest.resolve('vue-tsc/bin/vue-tsc.js'),
-            '-p',
-            fixture.path('packages/b/tsconfig.json'),
             '--noEmit',
             '--pretty',
             'false',
           ],
-          { cwd: fixture.rootDir },
+          { cwd: fixture.path('packages/b') },
         );
         await expect(fixture.prepare()).rejects.toThrow(
           'custom plugins lacks input provenance qualification',

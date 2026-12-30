@@ -440,15 +440,15 @@ Limina 用包级解决方案汇总该包的激活源码配置，包括没有构�
 }
 ```
 
-`<config>` 相对于这个包目录，必须是工作区内的 JSON 文件。使用 Limina 托管构建时，脚本必须指向 Limina 管理且存在输出构建模块的配置。使用原始构建时，脚本必须带上 `--raw --preset <tsc|tsgo|vue-tsc>`，配置还必须留在所属包目录里，并且不能指向生成的 `.limina` 配置。
+Limina 从包目录解析目标。省略目标时，使用该包的 `tsconfig.json`。请指定[能生成产物](../cli.md#limina-build-target)的受管源码配置或聚合配置。传入目录时，使用该目录下的 `tsconfig.json`。不能使用 `.limina` 下的生成配置。
 
-脚本需要直接写出命令和配置路径，例如 `limina build tsconfig.json`、`limina build tsconfig.dts.json --raw --preset tsgo`、`pnpm limina build tsconfig.json` 或 `pnpm exec limina build tsconfig.json`。像 `limina build $CONFIG` 这样的动态 shell 脚本不受支持。npm、Yarn 或 Bun 项目也可以直接使用 `limina build`，但不支持在这里使用它们的命令包装形式。
+解析器支持 `limina build`、`pnpm limina build` 和 `pnpm exec limina build`，最多接受一个直接写出的目标，可带 `--verbose`。解析器会将 `limina build $CONFIG` 等动态写法报告为不支持。使用 npm、Yarn 或 Bun 时，请在脚本中直接写 `limina build`。
 
 包清单中的 `exports`、`main` 和 `bin` 等字段、脚本及插件都能提供入口。请检查 Knip 能否找到每个独立的应用或工具。宽泛的导出模式仍可能漏掉实际入口。
 
 Limina 生成 Knip 项目匹配模式时会转义文件名中的特殊字符。Knip 还会自行读取原始清单和导入。在 Knip 6.38 中，直接导出 `./src/[id].ts` 可能同时匹配 `src/i.ts`，通过相对路径导入 `./!note.js` 后，`!note.ts` 也可能仍被报为未使用。删除文件前请直接核对这些路径。
 
-当包入口指向构建产物时，`Knip` 可能需要一个能说明 `rootDir` / `outDir` 的 `tsconfig`，才能把这些产物映射回源码文件。托管模式下，把这个布局写在源码叶子的 `liminaOptions.outputs` 中，再让包里的静态 `limina build <config>` 脚本指向托管源码配置或聚合配置。如果使用包内手写构建 `tsconfig`，则使用 `limina build <config> --raw --preset <checker>`。
+Knip 需要了解输出目录的布局，才能从构建产物找到对应的源码。请在源码项目的 `liminaOptions.outputs` 中设置 `rootDir` 和 `outDir`。
 
 此例中，`package.json` 暴露构建后的文件，选中的源码 `tsconfig` 描述对应的源码树。`@example/utils` 的导出如下：
 
@@ -477,8 +477,8 @@ Limina 生成 Knip 项目匹配模式时会转义文件名中的特殊字符。K
 }
 ```
 
-布局匹配时，`utils/dist/src/env.js` 可以对应 `utils/src/env.ts`。Limina 将受管产物入口映射回源码时，需要已选中的生成 Knip 配置、该配置引用的生成输出项目中明确的 `rootDir` / `outDir`、位于输出根内的包清单目标，以及已属于该源码归属方受检查源码模块集合的候选。仅有目录选项不保证每个产物入口都可达；原始配置和默认配置还依赖 Knip 自身解析。
+布局匹配时，`utils/dist/src/env.js` 可以对应 `utils/src/env.ts`。Limina 将受管产物入口映射回源码时，需要已选中的生成 Knip 配置、该配置引用的生成输出项目中明确的 `rootDir` / `outDir`、位于输出根内的包清单目标，以及已属于该源码归属方受检查源码模块集合的候选。仅有目录选项不保证每个产物入口都可达。
 
 配合前面的 `"build": "limina build tsconfig.json"` 包脚本，Limina 才会选择该配置作为包入口分析的依据。
 
-如果推导出的 `Knip tsconfig` 未能说明 `outDir` / `rootDir`，`Knip` 可能看到 `dist` 入口却找不到对应源码，进而将源码文件报告为未使用模块。遇到这种情况，优先修正 `liminaOptions.outputs`，或使用显式原始构建的 `limina build <config> --raw --preset <checker>` 包内配置，而不是为了让 `Knip` 通过而给 `package.json` 补只给工具看的导出条件。
+如果 Knip 看到了 `dist` 入口却找不到对应源码，就可能把源码报告为未使用。修改包的导出配置前，请先检查 `liminaOptions.outputs` 和脚本指定的目标。

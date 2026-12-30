@@ -78,7 +78,7 @@ pnpm exec limina checker build
 
 Both files are covered, so the first command passes. The second reports that the script cannot find `document`. You've caught a browser dependency before running the script. Remove the new line from the script and rerun `pnpm exec limina check`.
 
-This also explains why `tsc -p tsconfig.json` alone is insufficient here. The entry now selects no source files itself. To check the script alone, run `pnpm exec tsc --noEmit -p tsconfig.scripts.json`. Use `pnpm exec limina check` to check both groups and their relationships.
+The aggregator itself selects no source files. To check the script project separately, run `pnpm exec limina checker build tsconfig.scripts.json`. This writes internal declarations under `.limina`. Run `pnpm exec limina check` to check both groups and their relationships.
 
 ## What if a file is missing or selected twice?
 

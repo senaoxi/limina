@@ -13,25 +13,24 @@ pnpm exec limina check --issues --verbose
 
 ## 按用途查命令
 
-| 目标                                 | 推荐命令                                   | 判断依据                                               |
-| ------------------------------------ | ------------------------------------------ | ------------------------------------------------------ |
-| 检查改动                             | `limina check`                             | 查找遗漏文件、违规导入、项目引用和类型错误             |
-| 只读上次检查的问题                   | `limina check --issues`                    | 加 `--task proof:check` 可筛选覆盖问题                 |
-| 运行自定义步骤                       | `limina check <name>`                      | 名字来自 `pipelines`，按配置顺序执行                   |
-| 新文件是否纳入检查                   | `limina proof check`                       | 对照源码范围与检查器实际覆盖的文件                     |
-| 这个包能否导入某个依赖               | `limina source check`                      | 看包清单、路径边界及可选的 Knip 分析                   |
-| 项目间的依赖方向是否合规             | `limina graph check`                       | 查工作区导入、项目引用、包依赖和图规则                 |
-| 把包依赖交给外部工具                 | `limina graph export`                      | 输出 JSON，可以区分源码和产物依赖                      |
-| 单独刷新检查器配置                   | `limina graph prepare`                     | 写入 `.limina`，通常由检查命令自动完成                 |
-| 连续执行声明构建与框架类型检查       | `limina checker check`                     | 先运行 `checker:build`，通过后运行 `checker:typecheck` |
-| 检查类型并生成内部声明               | `limina checker build [config]`            | 可指定受管的源码配置或聚合配置                         |
-| 检查 Astro 或 Svelte                 | `limina checker typecheck`                 | 没有适用项目时显示 `disabled`                          |
-| 给使用者生成文件                     | `limina build <config>`                    | 构建已配置 `liminaOptions.outputs` 的项目              |
-| 直接用自己维护的构建配置             | `limina build <config> --raw --preset tsc` | 使用指定的编译器和原始 `tsconfig`                      |
-| 查看构建后的包能否正确提供类型和入口 | `limina package check`                     | 先构建 `package.entries` 指定的输出                    |
-| 发布前检查打包内容                   | `limina release check`                     | 检查必需文件、依赖范围及适用的线上基线                 |
-| 生成基础配置                         | `limina init`                              | 会修改项目文件并清理 `.limina`，先保存记录             |
-| 预览已有 `tsconfig` 需要的调整       | `limina-migrate --dry-run --yes`           | 需要单独安装迁移工具，预览会执行配置模块               |
+| 目标                                 | 推荐命令                         | 判断依据                                               |
+| ------------------------------------ | -------------------------------- | ------------------------------------------------------ |
+| 检查改动                             | `limina check`                   | 查找遗漏文件、违规导入、项目引用和类型错误             |
+| 只读上次检查的问题                   | `limina check --issues`          | 加 `--task proof:check` 可筛选覆盖问题                 |
+| 运行自定义步骤                       | `limina check <name>`            | 名字来自 `pipelines`，按配置顺序执行                   |
+| 新文件是否纳入检查                   | `limina proof check`             | 对照源码范围与检查器实际覆盖的文件                     |
+| 这个包能否导入某个依赖               | `limina source check`            | 看包清单、路径边界及可选的 Knip 分析                   |
+| 项目间的依赖方向是否合规             | `limina graph check`             | 查工作区导入、项目引用、包依赖和图规则                 |
+| 把包依赖交给外部工具                 | `limina graph export`            | 输出 JSON，可以区分源码和产物依赖                      |
+| 单独刷新检查器配置                   | `limina graph prepare`           | 写入 `.limina`，通常由检查命令自动完成                 |
+| 连续执行声明构建与框架类型检查       | `limina checker check`           | 先运行 `checker:build`，通过后运行 `checker:typecheck` |
+| 检查类型并生成内部声明               | `limina checker build [config]`  | 可指定受管的源码配置或聚合配置                         |
+| 检查 Astro 或 Svelte                 | `limina checker typecheck`       | 没有适用项目时显示 `disabled`                          |
+| 给使用者生成文件                     | `limina build [target]`          | 构建已配置 `liminaOptions.outputs` 的项目              |
+| 查看构建后的包能否正确提供类型和入口 | `limina package check`           | 先构建 `package.entries` 指定的输出                    |
+| 发布前检查打包内容                   | `limina release check`           | 检查必需文件、依赖范围及适用的线上基线                 |
+| 生成基础配置                         | `limina init`                    | 会修改项目文件并清理 `.limina`，先保存记录             |
+| 预览已有 `tsconfig` 需要的调整       | `limina-migrate --dry-run --yes` | 需要单独安装迁移工具，预览会执行配置模块               |
 
 ## 命令入口与全局选项
 
@@ -100,7 +99,7 @@ Daemon 监听 `regions.scope` 激活包内的源码目录，包括空目录。�
 
 文件变动后，Daemon 先检查所属项目和直接消费者。对于 Graph 和 Source，只有订阅的依赖事实或解析目标发生变化，才会继续向后续消费者传播。事实保持稳定时，传播停止。无法可靠判断变更归属时，Limina 会检查本次订阅的完整范围。
 
-服务支持默认的 `check`、`graph prepare`、`graph check`、`graph export`、`source check` 和 `proof check`。完整检查会重新求值配置、运行选定的 Checker，执行完毕后发布本次结果。Daemon 和独立执行都可在校验输入后复用 `.limina/cache/governance-v1/` 中没有问题的治理检查。仅修改函数体时，项目引用和导入检查可能全部复用。修改导入时，会重新检查受影响项目的引用和导入事实变化的文件。即使导入文件没变，解析目标和物理资源的变更通知也能触发复查。例如，删除被导入的样式表可能使下次检查失败。缓存损坏时会重新计算。`check --issues` 直接读取已发布的记录。如果具名流水线只含字符串步骤 `['checker:build']`，且配置能安全传给 Daemon，`limina check <name>` 也可以复用项目图。是否复用取决于步骤内容，与流水线名称无关。其他具名流水线仍独立执行。
+服务支持默认的 `check`、`graph prepare`、`graph check`、`graph export`、`source check`、`proof check` 和 `build`。完整检查会重新求值配置、运行选定的 Checker，执行完毕后发布本次结果。Daemon 和独立执行都可在校验输入后复用 `.limina/cache/governance-v1/` 中没有问题的治理检查。仅修改函数体时，项目引用和导入检查可能全部复用。修改导入时，会重新检查受影响项目的引用和导入事实变化的文件。即使导入文件没变，解析目标和物理资源的变更通知也能触发复查。例如，删除被导入的样式表可能使下次检查失败。缓存损坏时会重新计算。`check --issues` 直接读取已发布的记录。如果具名流水线只含字符串步骤 `['checker:build']`，且配置能安全传给 Daemon，`limina check <name>` 也可以复用项目图。是否复用取决于步骤内容，与流水线名称无关。其他具名流水线仍独立执行。
 
 - `check --force` 跳过内存、磁盘分析和治理裁决恢复。`cache: false` 关闭跨请求分析与裁决复用。两者都保留 Checker 自己的 `.tsbuildinfo` 等记录。
 - 服务只接受本机连接。切换终端或调用标识后可以继续共用服务。图导出显式传入绝对 `--config` 路径且工具解析一致时，也可在工作区内切换目录。工具解析不同或可执行框架配置依赖当前环境时，可在前台准备输入。运行时或安装变化可能要求更换进程。
@@ -371,11 +370,11 @@ pnpm exec limina proof check --verbose
 
 ## 构建和检查类型
 
-### `limina build <config>`
+### `limina build [target]` {#limina-build-target}
 
-想在 `dist` 里得到 JavaScript 和声明文件时，用 `build`。默认的受管模式要求所选源码配置声明 `liminaOptions.outputs`。如果选择的是聚合配置，至少有一份直接或间接引用的源码配置要声明输出。只想让编译器查错并生成内部声明，可以用下一节的 `checker build`。
+`build` 为一个受管目标生成 JavaScript 和声明文件，完成后退出。省略目标时，Limina 只使用当前目录下的 `tsconfig.json`，不会向上查找或改选具名配置。传入目录时，使用该目录的 `tsconfig.json`。也可以直接传入受管配置文件，包括通过聚合配置纳入管理的具名源码配置。
 
-例如，一个直接包含 `src/index.ts` 的项目在 `tsconfig.json` 顶层加入下面的字段后，运行 `pnpm exec limina build tsconfig.json`，就可以在 `dist/src` 查看输出。请保留原有的编译选项和其他 `liminaOptions` 字段。
+例如，一个直接包含 `src/index.ts` 的项目在 `tsconfig.json` 顶层加入下面的字段后，运行 `pnpm exec limina build`，就可以在 `dist/src` 查看输出。请保留原有的编译选项和其他 `liminaOptions` 字段。
 
 ```jsonc
 {
@@ -385,24 +384,27 @@ pnpm exec limina proof check --verbose
 }
 ```
 
-下面是选择不同目标或编译器时的几种写法。
+在工作区根目录按需要选择一条命令。最后一条假设应用的聚合配置引用了 `tsconfig.lib.json`。
 
 ```sh
+pnpm exec limina build packages/app
 pnpm exec limina build packages/app/tsconfig.json
-pnpm exec limina build packages/app/tsconfig.json --preset tsc
-pnpm exec limina build packages/app/tsconfig.json --watch
-pnpm exec limina build packages/app/tsconfig.raw.json --raw --preset vue-tsc
+pnpm exec limina build packages/app/tsconfig.lib.json
 ```
 
-托管模式会生成并运行 `.limina/tsconfig/checkers/<checker>/outputs/` 下的输出构建配置。所选目标还可沿生成的依赖边，加入具有输出构建映射的可构建产物提供方，包括由其他检查器负责的产物提供方；这不表示构建全部工作区依赖。多个构建型检查器同时匹配所选目标时，必须传 `--preset`。`--watch` 使用所选检查器适配器的监听能力；不支持时明确失败。
+源码配置必须声明 `liminaOptions.outputs`。选择聚合配置时，Limina 从中选出声明了输出的源码项目，至少要有一个。接下来，Limina 沿着构建所需的声明引用查找直接和间接依赖。这些受管依赖也必须声明输出。
 
-托管的 `build --watch` 和 `checker build --watch` 将普通编辑交给检查器增量处理。Limina 还会监听工作区内的项目成员、源码配置和导入关系变化。生成配置中的文件列表或项目引用发生变化时，Limina 会用更新后的配置重启检查器。例如，新增文件只要匹配 `include`，即使还没有文件导入它，也能报出类型错误。工作区产物目录中已导入的声明文件内容变化时，即使文件列表和项目引用不变，Limina 也会重启检查器。重复写入相同内容不会触发重启。看到 `Managed watch paused` 时，请修复提示中的输入并保存，Limina 会再次尝试。修改 `limina.config.*` 或已安装的依赖后，请重新运行命令。
+所有选中的项目必须使用同一个构建检查器，例如 `tsc`、`tsgo` 或 `vue-tsc`。如果检查器不同，Limina 会在启动编译器前报错。相互独立的项目可以分开构建，有依赖关系的项目则需要[统一检查器配置](./config/checkers.md)。无关项目的输出选项无效或依赖缺少输出声明，不会阻断本次构建。Limina 仍会检查整个工作区的项目归属，拒绝不安全或相互冲突的输出路径。
 
-同一台机器上，同一用户的托管构建会协调对共享输出目录和构建信息文件的写入。后启动的构建可能会等待前一次构建。如果 Limina 提示 `A Checker writer is still using` 并列出路径，请停止之前的监听，或等编译器退出后重试原命令。即使前一个 CLI 被强制终止，或设置了 `LIMINA_CHECKER_HOST=off`，这项保护仍然生效。首次重试时，即使所有产物都存在，受影响的项目也可能重新构建。`--raw` 和独立启动的编译器需要自行协调。
+任务树按执行顺序展示输出图准备、构建前置检查、输入校验、检查器命令和声明发布。结束时，`Limina build summary` 会列出入口、检查器、结果和每个已执行阶段的耗时，包括不足 100 毫秒的阶段。加上 `--verbose` 可以让已完成的步骤保持展开，并查看完整的问题详情。编译失败时，终端会保留编译器诊断，并打印查询本次问题的命令。
 
-托管构建在非 `watch` 模式成功后，还会补充 TypeScript 输出：把输出 `rootDir` 内的本地声明输入（`.d.ts`、`.d.cts`、`.d.mts`）按相对路径复制到 `outDir`。位于 `rootDir` 外或依赖包中的声明不会被复制；需要时把声明移入 `rootDir`、扩大 `liminaOptions.outputs.rootDir`，或添加显式复制步骤。
+本地构建默认由[工作区 Daemon](#复用工作区-daemon) 维护引用图。禁用 Daemon 时，命令会在本地独立准备项目图。Limina 只在 `.limina` 下生成这个目标所需的构建配置，由前台运行检查器。Daemon 不缓存编译产物。需要在文件变化时重新生成产物，可以用外部工具监听并重新执行 `limina build [target]`。
 
-`--raw` 用于直接运行 `tsc`、`tsgo` 或 `vue-tsc` 构建用户维护的 `tsconfig`。原始模式必须传 `--preset`，不会准备生成图，不读取 `liminaOptions.outputs`，不使用 Limina 推断引用，并拒绝 `.limina` 下的生成配置。
+同一台机器上，同一用户的托管构建会协调对共享输出目录和构建信息文件的写入。后启动的构建可能会等待前一次构建。如果 Limina 提示 `A Checker writer is still using` 并列出路径，请停止之前的监听，或等编译器退出后重试原命令。即使前一个 CLI 被强制终止，或设置了 `LIMINA_CHECKER_HOST=off`，这项保护仍然生效。首次重试时，即使所有产物都存在，受影响的项目也可能重新构建。独立启动的编译器需要自行协调。
+
+检查器成功后，Limina 还会把输出 `rootDir` 内的本地声明输入（`.d.ts`、`.d.cts`、`.d.mts`）按相对路径复制到 `outDir`。位于 `rootDir` 外或依赖包中的声明不会被复制；需要时把声明移入 `rootDir`、扩大 `liminaOptions.outputs.rootDir`，或添加显式复制步骤。
+
+要构建未纳管的配置，请直接运行编译器，例如 `pnpm exec tsc -b tsconfig.lib.json`。只需生成供类型检查使用的内部声明时，请用 `limina checker build`。
 
 ### `limina checker check`
 
@@ -428,7 +430,7 @@ pnpm exec limina checker build packages/app/tsconfig.json --preset vue-tsc --wat
 
 不带路径时构建所有适用的内部声明入口。指定路径可以缩小目标，但它必须指向 Limina 已管理的源码配置或聚合配置。这里无需声明 `liminaOptions.outputs`。即使已有输出配置，这条命令也只写内部声明，不会更新给使用者的 `dist`。
 
-`--watch` 和 `--preset` 都需要指定配置路径。监听期间，项目成员或推断出的项目引用发生变化时，Limina 会刷新内部声明图。
+`--watch` 和 `--preset` 都需要指定配置路径。监听期间，检查器会增量处理普通编辑。Limina 还会监听工作区内的项目成员、源码配置和导入关系变化。生成配置中的文件列表或项目引用发生变化时，Limina 会用更新后的配置重启检查器。例如，新增文件只要匹配 `include`，即使还没有文件导入它，也能报出类型错误。工作区产物目录中已导入的声明文件内容变化时，即使文件列表和项目引用不变，Limina 也会重启检查器。重复写入相同内容不会触发重启。看到 `Managed watch paused` 时，请修复提示中的输入并保存，Limina 会再次尝试。修改 `limina.config.*` 或已安装的依赖后，请重新运行命令。
 
 这个命令仍然依赖对应检查器包。缺少对等依赖时，报告会提示需要安装的包，例如 `typescript`、`vue-tsc` 或 `@typescript/native-preview`。
 
@@ -603,7 +605,6 @@ JSONC 编辑保留无关文本、注释和换行符。受管字段存在重复�
 | `Invalid package.json object` / `Unable to read root package.json`                      | 最近的包清单无效                                               | 修复该文件；祖先清单不能替代它                                                      |
 | `checker build --preset requires a config argument`                                     | `--preset` 只能选择某个配置的构建型检查器                      | 改为 `limina checker build <config> --preset tsc`                                   |
 | `checker build --watch requires a config argument`                                      | 监听模式只支持指定配置                                         | 改为 `limina checker build <config> --watch`                                        |
-| `limina build --raw requires --preset`                                                  | 原始模式没有指定检查器预设                                     | 改为 `limina build <config> --raw --preset tsc`                                     |
 | `checker typecheck does not accept --preset` 或 `--watch`                               | 类型检查会运行完整的框架叶子目标集合，不支持逐目标框架监听     | 源码配置、解析器包、框架生成类型或框架源码变化后，重新运行 `checker typecheck`      |
 | `No package checks are enabled`                                                         | 选中的包条目没有启用任何包检查                                 | 检查 `package.entries[].checks`，或移除不需要的包检查任务                           |
 | `outDir package.json not found`                                                         | 包产物尚未构建，或 `outDir` 配置不正确                         | 先运行项目构建，再检查 `package.entries[].outDir`                                   |

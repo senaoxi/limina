@@ -53,6 +53,25 @@ import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
 const observed = observeNativeIssuance();
 
+function checkTypeScriptInputs(
+  configPath: string,
+  expectedInputs: readonly string[],
+): void {
+  const project = parseGeneratedProject(configPath, { noEmit: true });
+  const host = ts.createCompilerHost(project.options);
+  const program = ts.createProgram({
+    host,
+    rootNames: project.fileNames,
+    options: project.options,
+    projectReferences: project.projectReferences,
+  });
+  const diagnostics = ts.getPreEmitDiagnostics(program);
+  expect(ts.formatDiagnostics(diagnostics, host)).toBe('');
+  for (const input of expectedInputs) {
+    expect(program.getSourceFile(input), input).toBeDefined();
+  }
+}
+
 const promotionCompilerOptions = {
   module: 'ESNext',
   moduleResolution: 'Bundler',
@@ -1060,19 +1079,11 @@ describe('reference graph repair compiler differentials', () => {
         'ambient-membership',
       );
       try {
-        const result = await execFileAsync(
-          process.execPath,
-          [
-            requireFromTest.resolve('typescript/bin/tsc'),
-            '-p',
-            fixture.path('packages/a/tsconfig.json'),
-            '--noEmit',
-            '--pretty',
-            'false',
-          ],
-          { cwd: fixture.rootDir },
-        );
-        expect(result.stderr).toBe('');
+        checkTypeScriptInputs(fixture.path('packages/a/tsconfig.json'), [
+          fixture.path('packages/a/src/index.ts'),
+          fixture.path('packages/a/src/env.d.ts'),
+          fixture.path('packages/b/src/value.ts'),
+        ]);
       } finally {
         await fixture.cleanup();
       }
@@ -1330,18 +1341,12 @@ describe('ambient references and compiler membership', () => {
         expect(target('scope-probe/value')).toBe(
           fixture.path('packages/pkg/dist/other.d.cts'),
         );
-        await execFileAsync(
-          process.execPath,
-          [
-            requireFromTest.resolve('typescript/bin/tsc'),
-            '-p',
-            output,
-            '--noEmit',
-            '--pretty',
-            'false',
-          ],
-          { cwd: fixture.rootDir },
-        );
+        checkTypeScriptInputs(output, [
+          fixture.path('packages/pkg/src/main.mts'),
+          fixture.path('packages/pkg/src/main.cts'),
+          fixture.path('packages/pkg/dist/inner.d.mts'),
+          fixture.path('packages/pkg/dist/other.d.cts'),
+        ]);
       },
     );
   });

@@ -29,7 +29,7 @@ In this example, `packages/ui/tsconfig.json` directly includes the source under 
 
 Once this project is selected, Limina treats `dist` as an [output directory](./config/regions.md#output-directories) before you run the build. Keep handwritten declarations in the source tree. Narrow any `include` pattern that also picks up files in `dist`.
 
-Both directories are relative to the config declaring them. Check that the files to emit are under `src`. If building `ui` requires a reference to another project managed by Limina, that project needs `outputs` too. Check for files you want to keep in the output directory before writing to it.
+Both directories are relative to the config declaring them. Check that the files to emit are under `src`. If building `ui` requires a reference to another project managed by Limina, that project must also declare `outputs` and use the same build checker as `ui`. Check for files you want to keep in the output directory before writing to it.
 
 ```sh
 pnpm exec limina build packages/ui/tsconfig.json
@@ -44,7 +44,7 @@ Open `packages/ui/dist`. The value of `rootDir` determines how much of the sourc
 
 The defaults are the source config directory for `rootDir` and its `dist` subdirectory for `outDir`. The default `target` comes from `compilerOptions.target` or falls back to `ESNext`. Enabling `declarationMap`, off by default, produces `.d.ts.map` files. The release check rejects `.map` files included in the package.
 
-This build uses one output directory for JavaScript and declarations. Keep your project build if you need separate outputs, framework application bundling or file copying. For direct builds with an original config, see the [CLI reference](./cli.md).
+This build uses one output directory for JavaScript and declarations. Keep your project build if you need separate outputs, framework application bundling or file copying. For other ways to select a managed target, see the [CLI reference](./cli.md#limina-build-target).
 
 ## Inspect the output as an installed package {#inspect}
 

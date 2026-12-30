@@ -16,6 +16,7 @@ import type { ProjectDependencyCaches } from '../project-dependencies/contracts'
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 import { retainAnalysisFailure } from './analysis-failure';
 import type { AutoScopeProject } from './auto-checker-types';
+import type { BuildOutputDiagnostics } from './build-output-diagnostics';
 import { resolveOwnershipEntries } from './checker-ownership-entries';
 import {
   collectOwnershipScopes,
@@ -122,6 +123,7 @@ function createExplicitOwnerByEntryPath(options: {
 }
 
 export async function discoverCheckerOwnership(options: {
+  buildOutputDiagnostics?: BuildOutputDiagnostics;
   cache?: NativeAnalysisCache;
   activatedRegions: WorkspaceRegionPathIndex;
   config: ResolvedLiminaInputs;
@@ -151,6 +153,7 @@ export async function discoverCheckerOwnership(options: {
   });
   const scopes = observeWork(observer, 'checker-scope-discovery', () =>
     collectOwnershipScopes({
+      buildOutputDiagnostics: options.buildOutputDiagnostics,
       onInputError: (configPath, error) => {
         if (!inputFailures.has(configPath))
           inputFailures.set(configPath, error);
@@ -202,7 +205,9 @@ export async function discoverCheckerOwnership(options: {
     projectByConfigPath,
     unavailableProjects,
   } = prepareSourceConfigProjects({
-    ...options,
+    activatedRegions: options.activatedRegions,
+    config: options.config,
+    projectConfigCache: options.projectConfigCache,
     activeEntryPaths,
     autoChecker,
     cache,

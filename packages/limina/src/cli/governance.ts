@@ -49,6 +49,10 @@ export function executeGovernance(
           });
           break;
         }
+        case 'build': {
+          await actions.runBuildAction(command.configPath, command.flags);
+          break;
+        }
         case 'checker': {
           await actions.runCheckerAction(
             command.action,

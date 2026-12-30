@@ -212,6 +212,14 @@ function typecheckConfig(
   });
 }
 
+function managedOutputConfig(outputDirectory: string): string {
+  return stringifyConfig({
+    liminaOptions: { outputs: { outDir: outputDirectory, rootDir: './src' } },
+    compilerOptions: { ...buildCompilerOptions, noEmit: true },
+    include: ['src/**/*.ts'],
+  });
+}
+
 function buildConfig(options: {
   compilerOptions?: Record<string, unknown>;
   include: string[];
@@ -2735,18 +2743,15 @@ describe('runSourceCheck package authority', () => {
           appManifest: {
             exports: { '.': './dist/index.js' },
             scripts: {
-              build: 'limina build tsconfig.dts.json --raw --preset tsc',
+              build: 'limina build tsconfig.lib.json',
             },
           },
           appSource: "export { internalValue } from '@example/internal';\n",
         }),
-        'packages/app/tsconfig.dts.json': buildConfig({
-          compilerOptions: { outDir: './dist', rootDir: './src' },
-          include: ['src/**/*.ts'],
-          tsBuildInfoFile: './dist/.tsbuildinfo',
-        }),
+        'packages/app/tsconfig.lib.json': managedOutputConfig('./dist'),
       }),
-      name: 'accepts source modules reachable from exported build artifacts through package build script source maps',
+      name: 'accepts exported build artifacts mapped to a named source config',
+      options: { source: { knip: true } },
     },
     {
       expected: true,
@@ -2755,13 +2760,10 @@ describe('runSourceCheck package authority', () => {
           appManifest: { exports: { '.': './dist/index.js' } },
           appSource: "export { internalValue } from '@example/internal';\n",
         }),
-        'packages/app/tsconfig.json': stringifyConfig({
-          liminaOptions: { outputs: { outDir: './dist', rootDir: './src' } },
-          compilerOptions: { ...buildCompilerOptions, noEmit: true },
-          include: ['src/**/*.ts'],
-        }),
+        'packages/app/tsconfig.json': managedOutputConfig('./dist'),
       }),
       name: 'uses generated package Knip tsconfig from static build scripts',
+      options: { source: { knip: true } },
     },
     {
       expected: true,
@@ -2770,38 +2772,27 @@ describe('runSourceCheck package authority', () => {
           appManifest: {
             exports: { '.': './dist/index.js' },
             scripts: {
-              build: 'limina build tsconfig.dts.json --raw --preset tsc',
+              build: 'limina build tsconfig.lib.json',
             },
           },
           appSource: "export { internalValue } from '@example/internal';\n",
         }),
-        'packages/app/tsconfig.dts.json': buildConfig({
-          compilerOptions: { outDir: './dist', rootDir: './src' },
-          include: ['src/**/*.ts'],
-          tsBuildInfoFile: './dist/.tsbuildinfo',
-        }),
+        'packages/app/tsconfig.lib.json': managedOutputConfig('./dist'),
         'packages/tool/package.json': stringifyConfig({
           dependencies: { '@example/internal': 'workspace:*' },
           exports: { '.': './lib/index.js' },
           name: '@example/tool',
           scripts: {
-            build: 'limina build tsconfig.custom.json --raw --preset tsc',
+            build: 'limina build tsconfig.custom.json',
           },
           type: 'module',
         }),
         'packages/tool/src/index.ts':
           "export { internalValue } from '@example/internal';\n",
-        'packages/tool/tsconfig.custom.json': buildConfig({
-          compilerOptions: { outDir: './lib', rootDir: './src' },
-          include: ['src/**/*.ts'],
-          tsBuildInfoFile: './lib/.tsbuildinfo',
-        }),
-        'packages/tool/tsconfig.json': solutionConfig(['./tsconfig.lib.json']),
-        'packages/tool/tsconfig.lib.dts.json': buildConfig({
-          include: ['src/**/*.ts'],
-          tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-        }),
-        'packages/tool/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
+        'packages/tool/tsconfig.custom.json': managedOutputConfig('./lib'),
+        'packages/tool/tsconfig.json': solutionConfig([
+          './tsconfig.custom.json',
+        ]),
       }),
       name: 'merges Knip results for workspaces using different generated Knip tsconfigs',
       options: { source: { knip: true } },
@@ -3601,7 +3592,7 @@ describe('runSourceCheck package authority', () => {
     );
   });
 
-  it('isolates packages regardless of whether they have a raw build script', async () => {
+  it('isolates packages with and without a managed build script', async () => {
     const createSimpleMember = (name: string) => ({
       [`packages/${name}/package.json`]: stringifyConfig({
         exports: { '.': './src/index.ts' },
@@ -3626,22 +3617,13 @@ describe('runSourceCheck package authority', () => {
           exports: { '.': './dist/index.js' },
           name: '@example/app',
           scripts: {
-            build: 'limina build tsconfig.dts.json --raw --preset tsc',
+            build: 'limina build tsconfig.lib.json',
           },
           type: 'module',
         }),
         'packages/app/src/index.ts': 'export const appValue = 1;\n',
-        'packages/app/tsconfig.dts.json': buildConfig({
-          compilerOptions: { outDir: './dist', rootDir: './src' },
-          include: ['src/**/*.ts'],
-          tsBuildInfoFile: './dist/.tsbuildinfo',
-        }),
+        'packages/app/tsconfig.lib.json': managedOutputConfig('./dist'),
         'packages/app/tsconfig.json': solutionConfig(['./tsconfig.lib.json']),
-        'packages/app/tsconfig.lib.dts.json': buildConfig({
-          include: ['src/**/*.ts'],
-          tsBuildInfoFile: './.tsbuild/lib.tsbuildinfo',
-        }),
-        'packages/app/tsconfig.lib.json': typecheckConfig(['src/**/*.ts']),
         ...createSimpleMember('tool'),
         ...createSimpleMember('cli'),
       },

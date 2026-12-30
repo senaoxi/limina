@@ -3,9 +3,11 @@ import {
   currentProfile,
   observeAsyncWork,
 } from '../../application/analysis/observability';
+import { checkerConfigRoot } from '../../domain/artifacts/build-scope';
 import type { TaskProgressReporter } from '../../execution/progress';
 import type { ExecutionAdmission } from '../admission/execution-admission';
 import type { ProducerPreparation } from '../admission/execution-prerequisites';
+import { outputDeclarationVersion } from '../managed/build-info';
 import { ManagedCheckerMutationCoordinator } from '../managed/coordinator';
 import {
   type MeasuredPhaseInterval,
@@ -63,11 +65,21 @@ export async function executeAuthorizedBuild(
                 );
           return new Set(initial.projectedOutputPaths(target));
         },
-        async (recordWrites, releaseAtLaunch) => {
+        async (recordWrites, releaseAtLaunch, inputs) => {
+          const { scope } = admission.graph.artifactPlan;
+          const declarationVersion =
+            scope &&
+            outputDeclarationVersion(
+              inputs,
+              options.workspaceContext.outputRoots,
+              new Set(initial.projectedOutputPaths(target)),
+            );
           const refresh = await options.writer.reserve(
-            initial.writerScopes(target),
+            initial
+              .writerScopes(target)
+              .map((writer) => ({ ...writer, declarationVersion })),
             [
-              options.preflight.artifactNamespace.canonicalRootDir,
+              checkerConfigRoot(options.preflight.artifactNamespace, scope),
               ...(admission.graph.auxiliaryArtifacts ?? []).map(
                 ({ namespace }) => namespace.canonicalRootDir,
               ),

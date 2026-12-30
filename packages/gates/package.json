@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc -p tsconfig.bootstrap.json",
+    "build": "limina build tsconfig.lib.json",
     "test": "vitest run && node --import tsx --test src/commit/*.spec.ts && pnpm run test:ci",
     "clean": "del-cli dist .tsbuild coverage .eslintcache",
     "test:ci": "node --import tsx --test src/ci/*.spec.ts"

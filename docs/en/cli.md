@@ -13,25 +13,24 @@ The default check writes generated configs, internal declarations, and caches un
 
 ## Find a command by task
 
-| Goal                                            | Recommended command                        | Basis for choosing it                                                        |
-| ----------------------------------------------- | ------------------------------------------ | ---------------------------------------------------------------------------- |
-| Check your changes                              | `limina check`                             | Find missed files, disallowed imports, reference issues, and type errors     |
-| Read saved results                              | `limina check --issues`                    | Add `--task proof:check` to narrow the list to coverage findings             |
-| Run custom steps                                | `limina check <name>`                      | Uses the order in the named `pipelines` entry                                |
-| See whether a new file is checked               | `limina proof check`                       | Compare expected source files with actual checker coverage                   |
-| See whether a package can import a dependency   | `limina source check`                      | Inspect dependency declarations, path boundaries, and optional Knip findings |
-| Check dependency direction                      | `limina graph check`                       | Inspect workspace imports, references, package dependencies, and graph rules |
-| Send package dependencies to another tool       | `limina graph export`                      | Get JSON for source or artifact dependencies, or both                        |
-| Refresh checker configs separately              | `limina graph prepare`                     | Writes under `.limina`. Checks normally handle this for you                  |
-| Run declaration builds and framework typechecks | `limina checker check`                     | Runs `checker:build` followed by `checker:typecheck`                         |
-| Check types and generate internal declarations  | `limina checker build [config]`            | Optionally select a managed source config or aggregator                      |
-| Check Astro or Svelte                           | `limina checker typecheck`                 | Shows `disabled` when no project qualifies                                   |
-| Emit files for consumers                        | `limina build <config>`                    | Builds projects with `liminaOptions.outputs`                                 |
-| Use your own build config directly              | `limina build <config> --raw --preset tsc` | Uses the specified compiler and original `tsconfig`                          |
-| Inspect package entries and types               | `limina package check`                     | Build the outputs in `package.entries` first                                 |
-| Check packed contents before release            | `limina release check`                     | Check required files, dependency ranges, and applicable registry baselines   |
-| Generate a starter config                       | `limina init`                              | Edits project files and clears `.limina`. Save records first                 |
-| Preview changes to existing `tsconfig` files    | `limina-migrate --dry-run --yes`           | Install the separate migration tool. Preview runs the config module          |
+| Goal                                            | Recommended command              | Basis for choosing it                                                        |
+| ----------------------------------------------- | -------------------------------- | ---------------------------------------------------------------------------- |
+| Check your changes                              | `limina check`                   | Find missed files, disallowed imports, reference issues, and type errors     |
+| Read saved results                              | `limina check --issues`          | Add `--task proof:check` to narrow the list to coverage findings             |
+| Run custom steps                                | `limina check <name>`            | Uses the order in the named `pipelines` entry                                |
+| See whether a new file is checked               | `limina proof check`             | Compare expected source files with actual checker coverage                   |
+| See whether a package can import a dependency   | `limina source check`            | Inspect dependency declarations, path boundaries, and optional Knip findings |
+| Check dependency direction                      | `limina graph check`             | Inspect workspace imports, references, package dependencies, and graph rules |
+| Send package dependencies to another tool       | `limina graph export`            | Get JSON for source or artifact dependencies, or both                        |
+| Refresh checker configs separately              | `limina graph prepare`           | Writes under `.limina`. Checks normally handle this for you                  |
+| Run declaration builds and framework typechecks | `limina checker check`           | Runs `checker:build` followed by `checker:typecheck`                         |
+| Check types and generate internal declarations  | `limina checker build [config]`  | Optionally select a managed source config or aggregator                      |
+| Check Astro or Svelte                           | `limina checker typecheck`       | Shows `disabled` when no project qualifies                                   |
+| Emit files for consumers                        | `limina build [target]`          | Builds projects with `liminaOptions.outputs`                                 |
+| Inspect package entries and types               | `limina package check`           | Build the outputs in `package.entries` first                                 |
+| Check packed contents before release            | `limina release check`           | Check required files, dependency ranges, and applicable registry baselines   |
+| Generate a starter config                       | `limina init`                    | Edits project files and clears `.limina`. Save records first                 |
+| Preview changes to existing `tsconfig` files    | `limina-migrate --dry-run --yes` | Install the separate migration tool. Preview runs the config module          |
 
 ## Command Entry and Global Options
 
@@ -100,7 +99,7 @@ Compare `pid` and `requests` in `daemon status --json` across commands. The serv
 
 When a file changes, the daemon starts with its owners and direct consumers. For Graph and Source, changes to the subscribed dependency facts or resolved targets can bring in more consumers. Stable facts stop further propagation. If a change cannot be attributed safely, Limina checks the full subscribed scope.
 
-The service handles default `check`, `graph prepare`, `graph check`, `graph export`, `source check` and `proof check`. A full check evaluates the configuration again, runs the selected Checkers and publishes its result on completion. Both daemon and standalone commands can reuse clean governance checks under `.limina/cache/governance-v1/` after validating their inputs. Changing a function body can leave reference and import checks reusable. Changing an import reopens the affected project and the files whose import facts changed. A notification for an import target or physical resource can trigger a recheck even when the importer is unchanged. For example, deleting an imported stylesheet can cause the next check to fail. Damaged cache files trigger recomputation. `check --issues` reads published records directly. A named pipeline can also reuse the daemon’s project graph when its entire definition is `['checker:build']` and Limina can safely transfer the configuration. The pipeline name has no effect on eligibility. Other named pipelines run independently.
+The service handles default `check`, `graph prepare`, `graph check`, `graph export`, `source check`, `proof check`, and `build`. A full check evaluates the configuration again, runs the selected Checkers and publishes its result on completion. Both daemon and standalone commands can reuse clean governance checks under `.limina/cache/governance-v1/` after validating their inputs. Changing a function body can leave reference and import checks reusable. Changing an import reopens the affected project and the files whose import facts changed. A notification for an import target or physical resource can trigger a recheck even when the importer is unchanged. For example, deleting an imported stylesheet can cause the next check to fail. Damaged cache files trigger recomputation. `check --issues` reads published records directly. A named pipeline can also reuse the daemon’s project graph when its entire definition is `['checker:build']` and Limina can safely transfer the configuration. The pipeline name has no effect on eligibility. Other named pipelines run independently.
 
 - `check --force` skips memory, disk analysis, and governance verdict restoration. `cache: false` disables cross-request analysis and verdict reuse. Neither clears Checker state such as `.tsbuildinfo`.
 - The service accepts local connections only. Changing the terminal or invocation ID can reuse the service. A graph export with an absolute `--config` can also run from another directory in the workspace if tool resolution matches. When a caller needs different tools or executable framework settings, preparation can stay local. Changes to the runtime or installation can require a new process.
@@ -371,11 +370,11 @@ If `scripts/tool.ts` lacks coverage, inspect the selected checker entry and the 
 
 ## Build and check types
 
-### limina build \<config\>
+### limina build [target] {#limina-build-target}
 
-Use `build` to emit JavaScript and declarations into a directory such as `dist`. The default managed mode requires `liminaOptions.outputs` on the selected source config or on at least one source config reachable through the selected aggregator. For compiler diagnostics and internal declarations, see `checker build` below.
+Run `build` once to emit JavaScript and declarations for one managed target. Without a target, Limina uses only `tsconfig.json` in the current directory. It does not search parent directories or choose a named config. A directory selects its `tsconfig.json`. You can also pass a managed config file, including a named source config reached through an aggregator.
 
-For example, in a project that directly includes `src/index.ts`, merge this field into `tsconfig.json`. Keep your compiler options and any other `liminaOptions` fields. Run `pnpm exec limina build tsconfig.json` and look for the outputs under `dist/src`.
+For example, in a project that directly includes `src/index.ts`, merge this field into `tsconfig.json`. Keep your compiler options and any other `liminaOptions` fields. Run `pnpm exec limina build` and look for the outputs under `dist/src`.
 
 ```jsonc
 {
@@ -385,24 +384,27 @@ For example, in a project that directly includes `src/index.ts`, merge this fiel
 }
 ```
 
-Here are variations for different targets and compilers.
+From the workspace root, choose one of these forms. The last example assumes that the app's aggregator references `tsconfig.lib.json`.
 
 ```sh
+pnpm exec limina build packages/app
 pnpm exec limina build packages/app/tsconfig.json
-pnpm exec limina build packages/app/tsconfig.json --preset tsc
-pnpm exec limina build packages/app/tsconfig.json --watch
-pnpm exec limina build packages/app/tsconfig.raw.json --raw --preset vue-tsc
+pnpm exec limina build packages/app/tsconfig.lib.json
 ```
 
-Managed mode generates and runs output build configs under `.limina/tsconfig/checkers/<checker>/outputs/`. A selected target can also add build-capable output providers reachable through the generated dependency edges, including providers owned by another checker. This closure depends on available output-build mappings; it does not build every workspace dependency. When multiple build-capable checkers match the selected target, pass `--preset`. `--watch` uses the selected checker adapter's watch support and fails explicitly when unsupported.
+A source target must declare `liminaOptions.outputs`. An aggregator selects the source projects under it that declare outputs. At least one must qualify. Limina then follows the declaration references those projects need, including indirect dependencies. Each required managed project must declare outputs too.
 
-In managed `build --watch` and `checker build --watch`, the checker handles ordinary edits incrementally. Limina also watches the workspace for changes to project membership, source configs and imports. When the generated file list or project references change, Limina restarts the checker with the updated configs. For example, a new file matching `include` can produce a diagnostic before anything imports it. If an imported declaration in a workspace output directory changes, Limina restarts the checker even when the file list and references stay the same. Rewriting identical content does not trigger a restart. If you see `Managed watch paused`, fix the reported input and save it to trigger another attempt. Restart the command after changing `limina.config.*` or installed dependencies.
+All selected projects must use the same build checker, such as `tsc`, `tsgo`, or `vue-tsc`. Limina rejects a mixed selection before starting the compiler. Build independent projects separately or [align the checker settings](./config/checkers.md) for projects that depend on each other. An invalid output option or a missing output dependency in an unrelated project does not block this build. Limina still checks workspace ownership and rejects unsafe or conflicting output paths across the workspace.
 
-Managed builds coordinate writes to shared output directories and build-info files on the same machine for the same user. A second build can wait for an earlier build. If Limina reports `A Checker writer is still using` a path, stop the previous watch or wait for its compiler to exit, then retry the same command. This also applies when the previous CLI was killed or `LIMINA_CHECKER_HOST=off` is set. The first retry can rebuild affected projects even when all outputs exist. Coordinate `--raw` and independently launched compilers separately.
+The task tree shows graph preparation, build prerequisites, input verification, the checker command and declaration publication as they run. `Limina build summary` reports the selected entry, checker, result and elapsed time for each phase that ran, including phases shorter than 100 ms. Use `--verbose` to keep completed steps expanded and see full issue details. If compilation fails, the terminal preserves the compiler diagnostics and prints a command to query this invocation.
 
-After a successful non-watch managed build, Limina supplements TypeScript emit by copying local declaration inputs (`.d.ts`, `.d.cts`, `.d.mts`) that are under the configured output `rootDir` into `outDir` with the same relative path. Declaration inputs outside `rootDir` or from dependencies are not copied; move them under `rootDir`, widen `liminaOptions.outputs.rootDir`, or add an explicit copy step when needed.
+By default, local builds use the [workspace daemon](#reuse-a-workspace-daemon) to maintain the reference graph. With the daemon disabled, the command prepares the graph locally. Limina generates only the build configs needed by this target under `.limina` and runs the checker in the foreground. The daemon does not cache emitted files. To rebuild on edits, use an external watcher to rerun `limina build [target]`.
 
-`--raw` directly runs `tsc`, `tsgo`, or `vue-tsc` against a user-maintained `tsconfig`. Raw mode requires `--preset`, does not prepare the generated graph, does not read `liminaOptions.outputs`, does not use Limina-inferred references, and rejects generated configs under `.limina`.
+Managed builds coordinate writes to shared output directories and build-info files on the same machine for the same user. A second build can wait for an earlier build. If Limina reports `A Checker writer is still using` a path, stop the previous watch or wait for its compiler to exit, then retry the same command. This also applies when the previous CLI was killed or `LIMINA_CHECKER_HOST=off` is set. The first retry can rebuild affected projects even when all outputs exist. Coordinate independently launched compilers yourself.
+
+After the checker succeeds, Limina supplements TypeScript emit by copying local declaration inputs (`.d.ts`, `.d.cts`, `.d.mts`) that are under the configured output `rootDir` into `outDir` with the same relative path. Declaration inputs outside `rootDir` or from dependencies are not copied; move them under `rootDir`, widen `liminaOptions.outputs.rootDir`, or add an explicit copy step when needed.
+
+To build an unmanaged config, invoke your compiler directly, for example `pnpm exec tsc -b tsconfig.lib.json`. To generate internal declarations for type checking, use `limina checker build`.
 
 ### limina checker check
 
@@ -428,7 +430,7 @@ pnpm exec limina checker build packages/app/tsconfig.json --preset vue-tsc --wat
 
 Without a path this builds all applicable internal declaration entries. A path narrows the target to a source config or aggregator managed by Limina. You can use this command without declaring `liminaOptions.outputs`. Even with output settings, it produces internal declarations and leaves consumer output such as `dist` untouched.
 
-Both `--watch` and `--preset` require a config path. In watch mode, changes to project membership and inferred references refresh the internal declaration graph.
+Both `--watch` and `--preset` require a config path. In watch mode, the checker handles ordinary edits incrementally. Limina also watches the workspace for changes to project membership, source configs and imports. When the generated file list or project references change, Limina restarts the checker with the updated configs. For example, a new file matching `include` can produce a diagnostic before anything imports it. If an imported declaration in a workspace output directory changes, Limina restarts the checker even when the file list and references stay the same. Rewriting identical content does not trigger a restart. If you see `Managed watch paused`, fix the reported input and save it to trigger another attempt. Restart the command after changing `limina.config.*` or installed dependencies.
 
 This command still depends on the corresponding checker packages. Missing `peer dependency` packages are reported with the package that needs to be installed, such as `typescript`, `vue-tsc`, or `@typescript/native-preview`.
 
@@ -595,7 +597,6 @@ Start with [Troubleshooting](./troubleshooting.md#identify-the-failing-task) if 
 | `Invalid package.json object` / `Unable to read root package.json`                      | The nearest manifest is invalid                                                                             | Fix that file; an ancestor manifest cannot replace it                                                                         |
 | `checker build --preset requires a config argument`                                     | `--preset` can only choose the build checker for a specific config                                          | Use `limina checker build <config> --preset tsc`                                                                              |
 | `checker build --watch requires a config argument`                                      | Watch mode only supports a specified config                                                                 | Use `limina checker build <config> --watch`                                                                                   |
-| `limina build --raw requires --preset`                                                  | Raw mode did not specify a checker preset                                                                   | Use `limina build <config> --raw --preset tsc`                                                                                |
 | `checker typecheck does not accept --preset` or `--watch`                               | Typecheck runs the complete framework leaf target set; per-target framework watch is unsupported            | Rerun `checker typecheck` after source config, parser package, generated type, or framework source changes                    |
 | `No package checks are enabled`                                                         | The selected package entries do not enable any package checks                                               | Check `package.entries[].checks`, or remove the unneeded package check task                                                   |
 | `outDir package.json not found`                                                         | Package artifacts have not been built, or `outDir` is incorrect                                             | Run the project build first, then check `package.entries[].outDir`                                                            |

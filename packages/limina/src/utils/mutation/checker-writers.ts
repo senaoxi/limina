@@ -108,6 +108,7 @@ function normalizeScope(
     buildInfo:
       scope.buildInfo === undefined ? undefined : physicalKey(scope.buildInfo),
     producer: scope.producer,
+    declarationVersion: scope.declarationVersion,
   };
 }
 
@@ -137,11 +138,15 @@ export class CheckerOutputWriter {
         if (overlap !== undefined) throw busyError(overlap, directory, writer);
       }
       const previous = new Map(
-        state.completed.map((entry) => [entry.producer, entry.outputRoot]),
+        state.completed.map((entry) => [entry.producer, entry]),
       );
-      const refresh = outputs.filter(
-        (output) => previous.get(output.producer) !== output.outputRoot,
-      );
+      const refresh = outputs.filter((output) => {
+        const prior = previous.get(output.producer);
+        return (
+          prior?.outputRoot !== output.outputRoot ||
+          prior.declarationVersion !== output.declarationVersion
+        );
+      });
       state.completed = state.completed.filter(
         (entry) => !scopePaths(entry).some(overlaps),
       );

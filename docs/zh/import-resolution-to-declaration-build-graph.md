@@ -11,11 +11,26 @@ import { Button } from '@acme/ui';
 
 ## 第一步，找到 TypeScript 读到的文件 {#limina-如何判断一条导入是否需要项目引用}
 
-在工作区根目录运行下面的命令。`--traceResolution` 会打印 TypeScript 查找模块的过程。搜 `@acme/ui`，找到从 `main.ts` 出发的那一次查找，看最后选中了哪个文件。
+请在已安装[受支持的 TypeScript 版本](./getting-started.md#requirements)的工作区根目录运行下面的命令。它通过 TypeScript API 跟踪应用的模块解析过程，不写入产物。
 
 ```sh
-pnpm exec tsc -p packages/app/tsconfig.json --traceResolution --noEmit
+node --input-type=commonjs -e "
+const ts = require('typescript')
+const path = require('node:path').resolve(process.argv[1])
+const config = ts.getParsedCommandLineOfConfigFile(path, {}, {
+  ...ts.sys,
+  onUnRecoverableConfigFileDiagnostic(d) { throw Error(ts.flattenDiagnosticMessageText(d.messageText, ' ')) }
+})
+for (const d of config.errors) console.error(ts.flattenDiagnosticMessageText(d.messageText, ' '))
+ts.createProgram({
+  rootNames: config.fileNames,
+  options: { ...config.options, traceResolution: true, noEmit: true },
+  projectReferences: config.projectReferences
+})
+" packages/app/tsconfig.json
 ```
+
+先处理配置错误。再搜索 `@acme/ui`，找到从 `main.ts` 出发的那一次查找，看最后选中了哪个文件。
 
 这里的 `tsconfig.json` 直接包含 `main.ts`。如果你的项目已拆分，请换成[实际选择这个文件的配置](./concepts.md)。使用 Vue 等框架时，还要看[对应检查器](./config/checkers.md)如何处理组件。
 

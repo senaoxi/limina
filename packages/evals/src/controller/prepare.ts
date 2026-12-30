@@ -321,12 +321,8 @@ export async function prepareInputs(
       ],
     },
     {
-      cwd: path.join(build, 'packages/gates'),
-      args: ['exec', 'tsc', '-p', 'tsconfig.bootstrap.json'],
-    },
-    {
-      cwd: path.join(build, 'packages/build-tools'),
-      args: ['exec', 'tsc', '-p', 'tsconfig.bootstrap.json'],
+      cwd: build,
+      args: ['exec', 'limina', 'build', 'packages/build-tools'],
     },
     {
       cwd: path.join(build, 'packages/limina'),
@@ -334,7 +330,7 @@ export async function prepareInputs(
     },
     {
       cwd: path.join(build, 'packages/limina'),
-      args: ['exec', 'tsc', '--project', 'tsconfig.check.json'],
+      args: ['exec', 'node', 'check-public-types.ts'],
     },
     {
       cwd: path.join(build, 'packages/migrate'),

@@ -10,7 +10,7 @@ import type { LiminaFlowReporter, LiminaFlowTask } from '../flow';
 import { formatErrorMessage, TypecheckLogger } from '../logger';
 import { formatCheckIssueSummaryReport } from '../reporting';
 import { prepareCheckerHost, type PreparedCheckerHost } from './process-host';
-import type { CheckerFailureTarget } from './runner-types';
+import type { CheckerFailureTarget, RunBuildOptions } from './runner-types';
 import {
   type BuildTargetCompletion,
   type CheckerTargetId,
@@ -295,13 +295,21 @@ function reportDegradedRunner(options: {
   });
 }
 
-function getRunnerStdio(
-  report: CheckIssueReportOptions | undefined,
-): 'ignore' | 'inherit' {
-  return report?.defer === true ? 'ignore' : 'inherit';
+function getRunnerStdio(options: TypecheckRunnerOptions) {
+  return {
+    stdio:
+      options.checkerOutput || !options.report?.defer
+        ? ('inherit' as const)
+        : ('ignore' as const),
+    onOutput:
+      typeof options.checkerOutput === 'function'
+        ? options.checkerOutput
+        : undefined,
+  };
 }
 
 interface TypecheckRunnerOptions {
+  checkerOutput?: RunBuildOptions['checkerOutput'];
   flow?: LiminaFlowReporter;
   flowDepth?: number;
   report?: CheckIssueReportOptions;
@@ -311,9 +319,9 @@ interface TypecheckRunnerOptions {
 export function prepareTypecheckRunnerHost(
   options: TypecheckRunnerOptions,
 ): PreparedCheckerHost | undefined {
-  return options.runner === undefined
-    ? prepareCheckerHost(getRunnerStdio(options.report))
-    : undefined;
+  if (options.runner !== undefined) return undefined;
+  const { stdio, onOutput } = getRunnerStdio(options);
+  return prepareCheckerHost(stdio, onOutput);
 }
 
 export function resolveTypecheckRunner(
@@ -324,7 +332,7 @@ export function resolveTypecheckRunner(
   return createDefaultRunner({
     onDegraded: (reason) => reportDegradedRunner({ ...options, reason }),
     prepared,
-    stdio: getRunnerStdio(options.report),
+    ...getRunnerStdio(options),
   });
 }
 

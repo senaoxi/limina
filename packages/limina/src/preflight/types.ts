@@ -14,6 +14,7 @@ import type { LiminaPreflightManager } from './manager';
 import type { SourceQuerySeed } from './source-query-history';
 
 export interface LiminaPreflightManagerOptions {
+  outputBuildTarget?: string;
   analysisCache?: boolean | 'read-only' | 'batch' | 'detached';
   cacheBlockReadFilter?: AnalysisBlockReadFilter;
   sourceQueries?: SourceQuerySeed;
@@ -36,6 +37,7 @@ export interface PackageEntryPlanOptions {
 }
 
 export interface PreflightCapableOptions {
+  outputBuildTarget?: string;
   generatedGraphProvider?: () => Promise<GeneratedTsconfigGraphResult>;
   preflight?: LiminaPreflightManager;
   providers?: AnalysisProviderSet;

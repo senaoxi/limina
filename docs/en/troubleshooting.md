@@ -104,7 +104,7 @@ export const name = settings.name;
 }
 ```
 
-Here `resolveJsonModule` allows TypeScript to resolve the import, but `include` selects only `.ts` files. Ordinary `tsc -p` may pass. Limina's generated declaration-build config enables `composite` and uses an explicit file list, so this layout may report `TS6307` for the JSON file. The result also depends on file location, output paths, and the TypeScript version; not every JSON import triggers this error.
+Here `resolveJsonModule` allows TypeScript to resolve the import, but `include` selects only `.ts` files. A type check with this non-composite config may pass. Limina's generated declaration-build config enables `composite` and uses an explicit file list, so this layout may report `TS6307` for the JSON file. The result also depends on file location, output paths, and the TypeScript version; not every JSON import triggers this error.
 
 For this example, add the JSON to the source `tsconfig`'s `include`, retaining the other compiler options:
 

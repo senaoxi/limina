@@ -14,6 +14,7 @@ import {
   type FrameworkInferenceAmbiguity,
   readFrameworkInferenceAmbiguities,
 } from '../build-graph/core-collection-run';
+import type { OutputBuildRequest } from '../build-graph/prepare-state';
 import type {
   CoreAnalysisPhaseObserver,
   ObservedCheckerSelection,
@@ -44,7 +45,10 @@ export class CoreOwnershipProvider {
     | undefined;
   readonly #profileWork = new WeakMap<AnalysisObserver, string>();
 
+  readonly outputBuild?: OutputBuildRequest;
+
   constructor(options: {
+    outputBuildTarget?: string;
     config: ResolvedLiminaInputs;
     facts: CoreFactSession;
     imports: ImportCore;
@@ -52,6 +56,11 @@ export class CoreOwnershipProvider {
     projectDependencies: ProjectDependencyCaches;
     workspace: WorkspaceCore;
   }) {
+    if (options.outputBuildTarget !== undefined)
+      this.outputBuild = {
+        sourceConfigPath: options.outputBuildTarget,
+        diagnostics: new Map(),
+      };
     this.#config = options.config;
     this.#facts = options.facts;
     this.#imports = options.imports;
@@ -78,6 +87,7 @@ export class CoreOwnershipProvider {
           );
           const resolution = await inputs.collect(() =>
             prepareCheckerOwnership({
+              buildOutputDiagnostics: this.outputBuild?.diagnostics,
               activatedRegions: workspacePathIndex,
               config: this.#config,
               importAnalysisContext: this.#imports.context,

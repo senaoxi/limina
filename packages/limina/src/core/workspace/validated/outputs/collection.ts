@@ -158,6 +158,7 @@ async function validateSourceOutput(
 export function createSourceOutputValidator(
   config: ResolvedLiminaInputs,
   activatedPackageRoots: readonly string[],
+  shouldDeferOutputFields = false,
 ): (
   declarations: ReadonlyMap<string, WorkspaceTsconfigOutputRootRead>,
 ) => Promise<{
@@ -171,6 +172,15 @@ export function createSourceOutputValidator(
     const explicitOutputs = new Map<string, string>();
     for (const [file, output] of declarations) {
       if (output.kind === 'absent') continue;
+      // An empty or non-string field grants no visibility or write authority.
+      // A target build diagnoses it with the owning leaf. Real paths always
+      // participate in workspace validation, including absolute/unsafe ones.
+      if (
+        shouldDeferOutputFields &&
+        output.kind === 'invalid' &&
+        output.missingPath
+      )
+        continue;
       let result = checked.get(file);
       if (result === undefined) {
         result = await validateSourceOutput(config, validate, file, output);

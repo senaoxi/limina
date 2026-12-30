@@ -2,6 +2,7 @@ import { type ChildProcess, execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
   access,
+  copyFile,
   mkdir,
   readFile,
   rm,
@@ -12,7 +13,9 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { withMaterializedPlanReadLease } from '../core/build-graph/materialization-read-lease';
 import {
+  getMaterializationLedgerRelativePath,
   getMaterializationMarkerPath,
   readMaterializationStateSnapshot,
 } from '../core/build-graph/materialization-state';
@@ -29,6 +32,9 @@ import {
 import {
   type ArtifactChange,
   type ArtifactPlan,
+  type BuildArtifactScope,
+  createBuildArtifactScope,
+  createRemoteArtifactPlan,
   createRevisionedArtifactPlan,
 } from '../domain/artifacts/plan';
 import {
@@ -232,9 +238,13 @@ function expectChildSuccess(result: ChildResult) {
 async function createArtifactSetPlan(
   namespace: LiminaArtifactNamespace,
   artifacts: Readonly<Record<string, string>>,
+  scope?: BuildArtifactScope,
 ): Promise<ArtifactPlan> {
-  const base = await readMaterializationStateSnapshot(namespace);
-  const ownedArtifacts = [...Object.keys(artifacts), 'manifest.json'].sort(
+  const base = await readMaterializationStateSnapshot(namespace, scope);
+  const ledger = scope
+    ? getMaterializationLedgerRelativePath(scope)
+    : 'manifest.json';
+  const ownedArtifacts = [...Object.keys(artifacts), ledger].sort(
     (left, right) => Number(left > right) - Number(left < right),
   );
   const changes: ArtifactChange[] = [
@@ -254,7 +264,7 @@ async function createArtifactSetPlan(
         content: manifestContent(ownedArtifacts),
         kind: 'generated-manifest',
         origin: { domain: 'test' },
-        path: resolveArtifactNamespaceRelativePath(namespace, 'manifest.json'),
+        path: resolveArtifactNamespaceRelativePath(namespace, ledger),
       },
       status: 'update',
     },
@@ -267,7 +277,31 @@ async function createArtifactSetPlan(
     ownedPaths: ownedArtifacts.map((relativePath) =>
       resolveArtifactNamespaceRelativePath(namespace, relativePath),
     ),
+    scope,
   });
+}
+
+function buildTarget(
+  namespace: LiminaArtifactNamespace,
+  sourceConfigPath: string,
+) {
+  const scope = createBuildArtifactScope({
+    checkerName: 'tsc',
+    rootDir: namespace.configRootDir,
+    sourceConfigPath,
+  });
+  const relative = (file: string) => `${scope.directory}/${file}`;
+  return {
+    scope,
+    relative,
+    ledger: resolveArtifactNamespaceRelativePath(
+      namespace,
+      getMaterializationLedgerRelativePath(scope),
+    ),
+    marker: getMaterializationMarkerPath(namespace, scope),
+    plan: (file: string) =>
+      createArtifactSetPlan(namespace, { [relative(file)]: file }, scope),
+  };
 }
 
 async function createFixture() {
@@ -316,6 +350,142 @@ async function expectMissingMarker(markerPath: string) {
 }
 
 describe('generated artifact materialization recovery', () => {
+  it('recovers an interrupted build target without retiring the workspace graph or another target', async () => {
+    const fixture = await createFixture();
+    const { namespace } = fixture;
+    const a = buildTarget(namespace, 'tsconfig.json');
+    const b = buildTarget(namespace, 'tsconfig.lib.json');
+    const readPlan = (plan: ArtifactPlan, file: string) =>
+      withMaterializedPlanReadLease(namespace, plan, () =>
+        fixture.readArtifact(file),
+      );
+    const full = await fixture.completePlan('full');
+    await fixture.materialize(full);
+    const first = await a.plan('old.json');
+    await fixture.materialize(first);
+    const second = await b.plan('other.json');
+    await fixture.materialize(second);
+    const partial = await a.plan('partial.json');
+    await expect(
+      fixture.materialize(partial, {
+        beforeMutation(change) {
+          if (change.status === 'delete')
+            throw new Error('interrupted cleanup');
+        },
+      }),
+    ).rejects.toThrow('interrupted cleanup');
+
+    await expect(readPlan(first, a.relative('old.json'))).rejects.toThrow(
+      'writer must recover',
+    );
+    await expect(readPlan(second, b.relative('other.json'))).resolves.toBe(
+      'other.json',
+    );
+    await expect(readPlan(full, 'generated.json')).resolves.toBe('full');
+    await expect(
+      fixture.materialize(partial, {
+        replan: async () => ({ namespace, plan: await b.plan('wrong.json') }),
+      }),
+    ).rejects.toThrow('ownership scope');
+    const { plan: recovered } = await fixture.materialize(partial, {
+      replan: async () => ({ namespace, plan: await a.plan('current.json') }),
+    });
+    await fixture.materialize(await fixture.completePlan('new full'));
+    await expect(readPlan(recovered, a.relative('current.json'))).resolves.toBe(
+      'current.json',
+    );
+    await expect(readPlan(first, a.relative('old.json'))).rejects.toThrow(
+      'revision changed',
+    );
+    await expect(readPlan(second, b.relative('other.json'))).resolves.toBe(
+      'other.json',
+    );
+    for (const file of ['old.json', 'partial.json']) {
+      await expectMissingPath(fixture.artifactPath(a.relative(file)));
+    }
+    await expectMissingMarker(a.marker);
+  });
+
+  it('rejects foreign paths in build ledgers and recovery markers before deleting anything', async () => {
+    const fixture = await createFixture();
+    const { namespace } = fixture;
+    const a = buildTarget(namespace, 'a/tsconfig.json');
+    const b = buildTarget(namespace, 'b/tsconfig.json');
+    const first = await a.plan('a.json');
+    await fixture.materialize(first);
+    await expect(
+      fixture.materialize(await b.plan('b.json'), {
+        removeMarker: async () => {
+          throw new Error('crash before cleanup');
+        },
+      }),
+    ).rejects.toThrow('crash before cleanup');
+    await copyFile(b.ledger, a.ledger);
+    await expect(a.plan('replacement.json')).rejects.toThrow('ownership scope');
+    await copyFile(b.marker, a.marker);
+    await expect(fixture.materialize(first)).rejects.toThrow(
+      'recovery marker is corrupt',
+    );
+    await expect(fixture.readArtifact(a.relative('a.json'))).resolves.toBe(
+      'a.json',
+    );
+    await expect(fixture.readArtifact(b.relative('b.json'))).resolves.toBe(
+      'b.json',
+    );
+  });
+
+  it('requires genuine target ownership on both local and remote plans and keeps one workspace lease', async () => {
+    const fixture = await createFixture();
+    const { namespace } = fixture;
+    const a = buildTarget(namespace, 'a/tsconfig.json');
+    const plan = await a.plan('config.json');
+    const options = {
+      baseOwnedPaths: [],
+      baseRevision: plan.baseRevision,
+      desiredRevision: plan.desiredRevision,
+      ownedPaths: plan.ownedPaths.map(fixture.artifactPath),
+    };
+    expect(() => createRemoteArtifactPlan(namespace, options)).toThrow(
+      'ownership scope',
+    );
+    expect(() =>
+      getMaterializationLedgerRelativePath({
+        ...a.scope,
+        directory: '..',
+      }),
+    ).toThrow('Unauthenticated');
+    expect(() =>
+      createRemoteArtifactPlan(namespace, {
+        ...options,
+        scope: { ...a.scope },
+      }),
+    ).toThrow('Unauthenticated');
+    for (const target of [fixture.artifactPath('manifest.json'), a.marker]) {
+      expect(() =>
+        createRevisionedArtifactPlan(
+          namespace,
+          [{ status: 'delete', path: target }],
+          { ...options, scope: a.scope },
+        ),
+      ).toThrow('ownership scope');
+    }
+    await fixture.materialize(plan);
+    const remote = createRemoteArtifactPlan(namespace, {
+      ...options,
+      scope: a.scope,
+    });
+    const full = await fixture.completePlan('workspace');
+    await expect(
+      withMaterializedPlanReadLease(namespace, remote, () =>
+        fixture.materialize(full, { lease: { timeoutMs: 25 } }),
+      ),
+    ).rejects.toBeInstanceOf(CrossProcessLeaseTimeoutError);
+    await fixture.materialize(full);
+    await expect(fixture.readArtifact(a.relative('config.json'))).resolves.toBe(
+      'config.json',
+    );
+  });
+
   it('publishes the marker before mutation, fails readers closed, and fully rematerializes on the next writer', async () => {
     const fixture = await createFixture();
     const firstPlan = await fixture.completePlan('first\n');

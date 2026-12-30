@@ -53,7 +53,6 @@ interface TypecheckCommandSpec<
   options: TOptions;
   reportCommand: string;
   reportTitle: string;
-  suppressForProgress: boolean;
 }
 
 interface TypecheckCommandRuntime<TOptions extends TypecheckCommandOptions> {
@@ -129,11 +128,7 @@ export async function runTypecheckLifecycleCommand<
     elapsed: createElapsedTimer(),
     options: spec.options,
     preflight: resolvePreflight(spec.options.config, spec.options),
-    task: createCommandFlowTask(
-      spec.options,
-      spec.label,
-      spec.suppressForProgress,
-    ),
+    task: createCommandFlowTask(spec.options, spec.label),
   };
 
   try {

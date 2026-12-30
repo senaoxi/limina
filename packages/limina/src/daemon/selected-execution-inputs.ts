@@ -37,6 +37,21 @@ export interface ExecutionInputValidationGuard {
   readonly root: string;
 }
 
+export function* generatedExecutionObservations(
+  graph: PreparedTsconfigGraph,
+  configs: Iterable<string>,
+): Iterable<EpochInputs> {
+  for (const config of configs) {
+    const generated = generatedExecutionInputs(
+      graph.dependencyAnalysis,
+      config,
+    );
+    if (generated) yield generated.inputs;
+    const vueLeaf = peekGeneratedVueExecutionInputs(graph, config);
+    if (vueLeaf) yield vueLeaf;
+  }
+}
+
 // A handle owns the selection, never the result of checking it. Each effect
 // reads fresh evidence and applies only the current managed-write exceptions.
 export class SelectedExecutionInputs {
@@ -93,14 +108,11 @@ export class SelectedExecutionInputs {
         );
       }
     }
-    for (const config of this.#executedConfigs) {
-      const generated = generatedExecutionInputs(
-        this.#graph.dependencyAnalysis,
-        config,
-      );
-      if (generated) this.#observations.append(generated.inputs);
-      const vueLeaf = peekGeneratedVueExecutionInputs(this.#graph, config);
-      if (vueLeaf) this.#observations.append(vueLeaf);
+    for (const inputs of generatedExecutionObservations(
+      this.#graph,
+      this.#executedConfigs,
+    )) {
+      this.#observations.append(inputs);
     }
   }
 

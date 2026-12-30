@@ -46,7 +46,22 @@ Look at your `tsconfig.json` to choose the next step.
 
 ## Which project references can you keep? {#migrate-existing-project-references-first}
 
-Find the configs that declare `references`. For ordinary TypeScript, run `pnpm exec tsc -p tsconfig.json --showConfig` to inspect the effective options and expanded file list. Substitute each config's path as needed. Even with `files: []`, check whether a local or inherited `include` selects source. For components, check the framework tool's inputs too.
+Find the configs that declare `references`. From the directory where TypeScript is installed, run this read-only command. Replace the final `tsconfig.json` with the path to each config.
+
+```sh
+node --input-type=commonjs -e "
+const ts = require('typescript')
+const path = require('node:path').resolve(process.argv[1])
+const config = ts.getParsedCommandLineOfConfigFile(path, {}, {
+  ...ts.sys,
+  onUnRecoverableConfigFileDiagnostic(d) { throw Error(ts.flattenDiagnosticMessageText(d.messageText, ' ')) }
+})
+for (const d of config.errors) console.error(ts.flattenDiagnosticMessageText(d.messageText, ' '))
+console.log(JSON.stringify({ options: config.options, files: config.fileNames }, null, 2))
+" tsconfig.json
+```
+
+Resolve any config errors first. The TypeScript API prints the parsed options, including inherited settings, and the root files in `files`. Even with `files: []` in the original config, a local or inherited `include` can select source. For components, check the framework tool's inputs too.
 
 | Config you find                                                                             | What to do                                                                               |
 | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |

@@ -6,6 +6,21 @@ import {
 } from './process-tree';
 import { spawnWriterGate } from './writer-gate';
 
+// Only the foreground process renders checker output. Never transfer its
+// callback with the serialized spawn request.
+export type CheckerOutput = (
+  stream: 'stdout' | 'stderr',
+  chunk: Buffer,
+) => void;
+
+export function forwardCheckerOutput(
+  child: ChildProcess,
+  write: CheckerOutput,
+): void {
+  child.stdout?.on('data', (chunk: Buffer) => write('stdout', chunk));
+  child.stderr?.on('data', (chunk: Buffer) => write('stderr', chunk));
+}
+
 export interface CheckerHostSpawnSpec {
   args: string[];
   beforeDispatch?: (pid: number) => void;
@@ -143,8 +158,9 @@ function notifyChild(
 Main-owned direct execution, measured through owned process-tree cleanup.
 */
 export function spawnAndMeasure(
-  spec: DirectCheckerSpawnSpec,
+  request: DirectCheckerSpawnSpec,
   options: {
+    onOutput?: CheckerOutput;
     onChild?: (child: ChildProcess) => void;
     onWatchReady?: () => void;
     signal?: AbortSignal;
@@ -171,7 +187,10 @@ export function spawnAndMeasure(
       resolve({ ...measurement, durationMs: performance.now() - startedAt });
     };
 
-    const { onWatchReady } = options;
+    const { onWatchReady, onOutput } = options;
+    const spec: DirectCheckerSpawnSpec = onOutput
+      ? { ...request, stdio: 'pipe' }
+      : request;
     const { beforeDispatch } = spec;
     const gate =
       beforeDispatch && spawnWriterGate(spec, onWatchReady !== undefined);
@@ -188,6 +207,10 @@ export function spawnAndMeasure(
       });
 
     const releaseOwnership = ownChildProcessTree(child);
+    if (onOutput) {
+      forwardCheckerOutput(child, onOutput);
+      child.stdin?.end();
+    }
     const fail = (error: Error): void => {
       cancelledMeasurement ??= { status: 1, durationMs: 0, error };
       terminateChildProcessTree(child);

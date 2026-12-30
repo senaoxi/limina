@@ -3,6 +3,7 @@ import {
   type CheckerHostResponse,
   type CheckerHostSpawnMeasurement,
   type CheckerHostSpawnSpec,
+  type CheckerOutput,
   createCancelledCheckerMeasurement,
   isCheckerHostResponse,
   spawnAndMeasure,
@@ -39,6 +40,7 @@ type HostPhase =
   | 'settled';
 
 export interface CheckerHostOptions {
+  onOutput?: CheckerOutput;
   onChild?: (child: ChildProcess) => void;
   onProtocolMessage?: (message: unknown) => void;
   signal?: AbortSignal;
@@ -120,6 +122,7 @@ export class CheckerProcessHost {
             measurement = await spawnAndMeasure(this.#request.spec, {
               signal,
               onChild: options.onChild,
+              onOutput: options.onOutput,
             });
           } catch (error) {
             measurement = {

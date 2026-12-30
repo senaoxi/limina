@@ -86,6 +86,18 @@ async function collectNamedEntries(
   );
 }
 
+async function scopedOutputConfig(fixture: PreparedFixture): Promise<string> {
+  const configs = await collectNamedEntries(
+    fixture.path('repo/.limina/tsconfig/checkers/tsc/outputs/targets'),
+    (name) => name === 'tsconfig.output.json',
+  );
+  const match = configs.filter((file) =>
+    file.endsWith('/projects/packages/library/tsconfig.output.json'),
+  );
+  expect(match).toHaveLength(1);
+  return match[0];
+}
+
 function expectValidDeclarationMap(map: DeclarationMap): void {
   expect(map.version).toBe(3);
   expect(map.file).toBe('index.d.ts');
@@ -107,12 +119,17 @@ describe('managed outputs public CLI integration', () => {
     'refuses a competing build after the %s CLI is killed and recovers from late emit',
     async (mode) => {
       const fixture = fixtureState.current!;
-      const build = ['build', 'packages/library/tsconfig.json'];
+      const build =
+        mode === 'watch'
+          ? ['checker', 'build', 'packages/library/tsconfig.json']
+          : ['build', 'packages/library/tsconfig.json'];
       const source = fixture.path('repo/packages/library/src/index.ts');
       const js = fixture.path('repo/packages/library/dist/index.js');
       const declaration = fixture.path('repo/packages/library/dist/index.d.ts');
       const buildInfo = fixture.path(
-        'repo/.limina/tsbuildinfo/build/packages/library/tsconfig.json.tsbuildinfo',
+        mode === 'watch'
+          ? 'repo/.limina/tsbuildinfo/checkers/tsc/packages/library/tsconfig.json.tsbuildinfo'
+          : 'repo/.limina/tsbuildinfo/build/packages/library/tsconfig.json.tsbuildinfo',
       );
 
       await withInterruptedEmit(fixture, build, mode, async () => {
@@ -131,6 +148,18 @@ describe('managed outputs public CLI integration', () => {
 
       expect(await isExists(buildInfo)).toBe(true);
       expectLiminaSuccess(await runFixtureLimina(fixture, build));
+      if (mode === 'watch') {
+        const declarations = await collectNamedEntries(
+          fixture.path('repo/.limina/dts'),
+          (name) => name === 'index.d.ts',
+        );
+        expect(declarations).toHaveLength(1);
+        expect(await readFile(declarations[0], 'utf8')).toContain(
+          'export declare const managedValue: "updated";',
+        );
+        expect(await isExists(js)).toBe(false);
+        return;
+      }
       expect({
         js: await readFile(js, 'utf8'),
         declaration: await readFile(declaration, 'utf8'),
@@ -143,13 +172,10 @@ describe('managed outputs public CLI integration', () => {
     },
   );
 
-  it('allows disjoint writes but keeps an interrupted watch bound to its original config', async () => {
+  it('allows disjoint writes but keeps an interrupted build bound to its original config', async () => {
     const fixture = fixtureState.current!;
     const build = ['build', 'packages/library/tsconfig.json'];
     const config = fixture.path('repo/packages/library/tsconfig.json');
-    const generated = fixture.path(
-      'repo/.limina/tsconfig/checkers/tsc/outputs/projects/packages/library/tsconfig.output.json',
-    );
     await mkdir(fixture.path('repo/second/src'), { recursive: true });
     await copyFile(config, fixture.path('repo/second/tsconfig.json'));
     await writeFile(
@@ -163,7 +189,8 @@ describe('managed outputs public CLI integration', () => {
       } } } };`,
     );
     const other = fixture.path('repo/second/dist/index.js');
-    await withInterruptedEmit(fixture, build, 'watch', async () => {
+    await withInterruptedEmit(fixture, build, 'direct', async () => {
+      const generated = await scopedOutputConfig(fixture);
       const before = await readFile(generated, 'utf8');
       expectLiminaSuccess(
         await runFixtureLimina(fixture, ['build', 'second/tsconfig.json']),
@@ -209,7 +236,7 @@ describe('managed outputs public CLI integration', () => {
       expectLiminaSuccess(await runFixtureLimina(second, build));
       expect(await readFile(js, 'utf8')).toContain('other');
 
-      await withInterruptedEmit(first, build, 'watch', async () => {
+      await withInterruptedEmit(first, build, 'direct', async () => {
         const competing = await runFixtureLimina(second, build);
         const failure = formatLiminaResult(competing);
         expect.soft(competing.code, failure).toBe(1);
@@ -252,7 +279,7 @@ fs.openSync = (file, flags, ...args) => {
     );
     await withTscWatch(
       fixture,
-      ['build', 'packages/library/tsconfig.json'],
+      ['checker', 'build', 'packages/library/tsconfig.json'],
       async (waitForCycle) => {
         await waitForCycle(/Found 0 errors/u);
         const failure = await waitForCycle(
@@ -265,11 +292,11 @@ fs.openSync = (file, flags, ...args) => {
     );
   });
 
-  it('updates watched output membership when an unimported source is added and removed', async () => {
+  it('updates watched checker membership when an unimported source is added and removed', async () => {
     const fixture = fixtureState.current!;
     const extra = fixture.path('repo/packages/library/src/extra.ts');
     const config = fixture.path(
-      'repo/.limina/tsconfig/checkers/tsc/outputs/projects/packages/library/tsconfig.output.json',
+      'repo/.limina/tsconfig/checkers/tsc/projects/packages/library/tsconfig.dts.json',
     );
     const members = async () =>
       (await readJson<GeneratedOutputConfig>(config)).files.map((file) =>
@@ -277,7 +304,7 @@ fs.openSync = (file, flags, ...args) => {
       );
     await withTscWatch(
       fixture,
-      ['build', 'packages/library/tsconfig.json'],
+      ['checker', 'build', 'packages/library/tsconfig.json'],
       async (waitForCycle) => {
         await waitForCycle(/Found 0 errors/u);
         expect(await members()).not.toContain(extra);
@@ -307,9 +334,6 @@ fs.openSync = (file, flags, ...args) => {
     const environmentSourcePath = preparedFixture.path(
       'repo/packages/library/src/environment.d.ts',
     );
-    const outputConfigPath = preparedFixture.path(
-      'repo/.limina/tsconfig/checkers/tsc/outputs/projects/packages/library/tsconfig.output.json',
-    );
     const outputRoot = preparedFixture.path('repo/packages/library/dist');
     const jsPath = preparedFixture.path('repo/packages/library/dist/index.js');
     const declarationPath = preparedFixture.path(
@@ -332,6 +356,7 @@ fs.openSync = (file, flags, ...args) => {
       'packages/library/tsconfig.json',
     ]);
     expectLiminaSuccess(firstBuild);
+    const outputConfigPath = await scopedOutputConfig(preparedFixture);
 
     for (const generatedPath of [
       outputConfigPath,
@@ -463,7 +488,7 @@ fs.openSync = (file, flags, ...args) => {
     expect(
       await collectNamedEntries(
         preparedFixture.path(
-          'repo/.limina/tsconfig/checkers/tsc/outputs/projects',
+          'repo/.limina/tsconfig/checkers/tsc/outputs/targets',
         ),
         (entryName) => entryName.endsWith('.output.json'),
       ),

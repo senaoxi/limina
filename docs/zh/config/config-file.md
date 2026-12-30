@@ -103,7 +103,7 @@ export default defineConfig(({ mode }) => (mode === 'ci' ? { concurrency: { task
 | `graph ...`、`source check`、`proof check`          | 对应的 `'graph'`、`'source'`、`'proof'` |
 | `package check`、`release check`                    | 对应的 `'package'`、`'release'`         |
 | 不带配置路径的 `checker build`、`checker typecheck` | `'check'`                               |
-| `checker build <config>`、`build <config>`          | `'build'`                               |
+| `checker build <config>`、`build [target]`          | `'build'`                               |
 | `limina-migrate`                                    | `'migration'`                           |
 
 包输出条目不仅供包检查和发布检查使用，`outDir` 还会参与工作区输出范围的识别和源码过滤。如果日常检查也需要把目录识别为输出，应在日常检查时保留对应条目。
@@ -137,7 +137,7 @@ export default defineConfig(({ command }) => ({
 
 对象形式启用缓存，并要求显式包含 `dependencies: string[]`。空数组合法，`{}` 非法；`enabled`、`force` 等未知字段会报错。`limina` 公开导出 `CacheOptions`。
 
-`check` 和 `graph prepare` 可以读取并保存合格的分析事实。`graph check`、`graph export` 和 `source check` 只能读取。`limina check [pipeline] --force` 跳过本次的持久化复用，通常仍会保存合格的新事实。`cache: false` 时，`--force` 对持久化分析缓存没有额外影响。
+`check` 和 `graph prepare` 可以读取并保存合格的分析事实。`graph check`、`graph export`、`source check` 和 `build` 只能读取。`limina check [pipeline] --force` 跳过本次的持久化复用，通常仍会保存合格的新事实。`cache: false` 时，`--force` 对持久化分析缓存没有额外影响。
 
 `--force` 不删除快照，也不强制检查器重建。该参数不能与只查询结果的 `--issues` 合用。
 

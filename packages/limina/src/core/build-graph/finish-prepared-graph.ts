@@ -1,6 +1,11 @@
-import { isSourceKnipEnabled, type ResolvedLiminaInputs } from '#config/runner';
+import {
+  isSourceKnipEnabled,
+  type ResolvedCheckerConfig,
+  type ResolvedLiminaInputs,
+} from '#config/runner';
 import { workflowMode } from '#utils/workflow-mode';
 import { setImmediate } from 'node:timers/promises';
+import path from 'pathe';
 import type { AnalysisMetricsRecorder } from '../../application/analysis/analysis-run';
 import { currentProfile } from '../../application/analysis/observability';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
@@ -69,7 +74,7 @@ import { writeGeneratedGraphConfigs } from './write-generated-graph';
 export async function finishPreparedGraph(input: {
   sourceOnly: boolean;
   isAnalysisOnly: boolean;
-  checkers: Parameters<typeof prepareGeneratedKnip>[0]['checkers'];
+  checkers: ResolvedCheckerConfig[];
   config: ResolvedLiminaInputs;
   state: ReturnType<typeof createGeneratedGraphPreparationState>;
   workspaceContext: ValidatedWorkspaceContext;
@@ -103,11 +108,15 @@ export async function finishPreparedGraph(input: {
     await setImmediate();
   state.sourceConfigCoverage = projectDependencyCaches.sourceConfigCoverage;
   const generatedKnip = prepareGeneratedKnip({
-    checkers,
     config,
     state,
     workspaceContext,
   });
+  if (state.outputSelection?.scope)
+    state.writeContext.outputRoot = path.join(
+      options.artifactNamespace.rootDir,
+      state.outputSelection?.scope.directory,
+    );
   await writeGeneratedGraphConfigs({
     cache: projectDependencyCaches.analysisCache,
     checkers,
@@ -261,24 +270,14 @@ function releaseReferenceInferenceMemos(
 }
 
 function prepareGeneratedKnip(options: {
-  checkers: Parameters<
-    typeof prepareGeneratedKnipPackageConfigs
-  >[0]['checkers'];
   config: ResolvedLiminaInputs;
   state: ReturnType<typeof createGeneratedGraphPreparationState>;
   workspaceContext: ValidatedWorkspaceContext;
 }): ReturnType<typeof prepareGeneratedKnipPackageConfigs> {
-  if (!isSourceKnipEnabled(options.config)) {
-    return { configs: [], diagnostics: [] };
-  }
-  return prepareGeneratedKnipPackageConfigs({
-    checkers: options.checkers,
-    config: options.config,
-    governedSources: options.state.governedSourcesByChecker.values(),
-    configToOutputBuildByChecker: options.state.configToOutputBuildByChecker,
-    workspacePackages: options.workspaceContext.packages,
-    workspaceContext: options.workspaceContext,
-  });
+  return options.state.outputBuild !== undefined ||
+    !isSourceKnipEnabled(options.config)
+    ? { configs: [], diagnostics: [] }
+    : prepareGeneratedKnipPackageConfigs(options);
 }
 
 function validateStagedDeclarationContexts(

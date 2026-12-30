@@ -1,121 +1,62 @@
 import { toRelativePath } from '#utils/path';
 import { shouldUseColor } from '#utils/reporting';
-import type { ValidatedWorkspaceContext } from '../core/workspace/validated-context';
 import { TypecheckLogger } from '../logger';
-import type { LiminaPreflightManager } from '../preflight';
 import { formatCheckIssueSummaryReport } from '../reporting';
-import {
-  formatManagedBuildCheckerSelectionProblem,
-  formatMultipleOutputBuildPresetProblem,
-} from './build/config-path';
-import {
-  formatOutputBuildTargetResolutionProblem,
-  type ResolvedBuildTarget,
-} from './build/target-resolution';
+import type { ResolvedBuildTarget } from './build/target-resolution';
 import type { CheckerBuildExecutionResult } from './checker/build-execution';
 import {
   formatFailedTargetSummaryReport,
   formatTypecheckProblemSummaryReport,
   shouldLogCheckReport,
 } from './runner-shared';
-import type {
-  RunBuildOptions,
-  RunBuildResult,
-  RunCheckerBuildOptions,
-} from './runner-types';
+import type { RunBuildOptions, RunBuildResult } from './runner-types';
 
 export interface ManagedBuildContext {
   flowDepth: number;
   options: RunBuildOptions;
-  preflight: LiminaPreflightManager;
   projectRootDir: string;
-  target: Extract<ResolvedBuildTarget, { kind: 'managed' }>;
-  workspaceContext: ValidatedWorkspaceContext;
+  target: ResolvedBuildTarget;
 }
 
-function reportSelectionProblem(
-  context: ManagedBuildContext,
-  problem: string,
-): void {
-  if (!shouldLogCheckReport(context.options.report)) return;
-  TypecheckLogger.error(
-    formatCheckIssueSummaryReport({
-      color: shouldUseColor(),
-      details: problem,
-      issueCount: 1,
-      pluralIssueLabel: 'build selection issues',
-      singularIssueLabel: 'build selection issue',
-      title: 'Build summary',
-    }),
-  );
-}
-
-function createSelectionFailure(options: {
-  context: ManagedBuildContext;
+export function createSelectionFailure(input: {
+  options: RunBuildOptions;
   problem: string;
+  projectRootDir: string;
+  sourceConfigPath: string;
 }): RunBuildResult {
-  reportSelectionProblem(options.context, options.problem);
+  if (shouldLogCheckReport(input.options.report)) {
+    TypecheckLogger.error(
+      formatCheckIssueSummaryReport({
+        color: shouldUseColor(),
+        details: input.problem,
+        issueCount: 1,
+        pluralIssueLabel: 'build selection issues',
+        singularIssueLabel: 'build selection issue',
+        title: 'Build summary',
+      }),
+    );
+  }
   return {
     failedTargets: [],
     failureKind: 'target-selection',
     passed: false,
-    problems: [options.problem],
-    projectRootDir: options.context.projectRootDir,
+    problems: [input.problem],
+    projectRootDir: input.projectRootDir,
     rootConfigPaths: [],
-    sourceConfigPath: options.context.target.sourceConfigPath,
+    sourceConfigPath: input.sourceConfigPath,
   };
-}
-
-function getEmptyTargetProblem(context: ManagedBuildContext): string | null {
-  if (context.target.checkerTargets.length > 0) return null;
-  const selectedChecker = context.target.selectedChecker;
-  if (selectedChecker !== undefined) {
-    return formatManagedBuildCheckerSelectionProblem({
-      availableCheckers: context.target.availableCheckers,
-      commandLabel: 'build',
-      projectRootDir: context.projectRootDir,
-      selectedChecker,
-      sourceConfigPath: context.target.sourceConfigPath,
-    });
-  }
-  return formatOutputBuildTargetResolutionProblem({
-    matchingCheckers: context.target.matchingCheckers,
-    projectRootDir: context.projectRootDir,
-    resolutionKind: context.target.resolutionKind,
-    sourceConfigPath: context.target.sourceConfigPath,
-  });
-}
-
-function getAmbiguousTargetProblem(
-  context: ManagedBuildContext,
-): string | null {
-  if (
-    context.target.selectedChecker !== undefined ||
-    context.target.checkerTargets.length <= 1
-  )
-    return null;
-  return formatMultipleOutputBuildPresetProblem({
-    availableCheckers: context.target.availableCheckers,
-    projectRootDir: context.projectRootDir,
-    sourceConfigPath: context.target.sourceConfigPath,
-  });
-}
-
-export function validateManagedSelection(
-  context: ManagedBuildContext,
-): RunBuildResult | null {
-  const problem =
-    getEmptyTargetProblem(context) ?? getAmbiguousTargetProblem(context);
-  return problem === null ? null : createSelectionFailure({ context, problem });
 }
 
 function reportPeerFailure(options: {
   context: ManagedBuildContext;
   problems: readonly string[];
 }): void {
-  options.context.options.flow?.fail('checker dependency preflight failed', {
-    depth: options.context.flowDepth + 1,
-  });
+  const { progress, flow } = options.context.options;
+  if (progress) progress.planItem('checker dependency preflight').fail();
+  else
+    flow?.fail('checker dependency preflight failed', {
+      depth: options.context.flowDepth + 1,
+    });
   if (!shouldLogCheckReport(options.context.options.report)) return;
   TypecheckLogger.error(
     formatTypecheckProblemSummaryReport({
@@ -135,6 +76,8 @@ export function createManagedPeerFailure(options: {
   reportPeerFailure(options);
   return {
     failedTargets: [],
+    failureKind: 'peer-dependency',
+    problems: [...options.problems],
     passed: false,
     projectRootDir: options.context.projectRootDir,
     rootConfigPaths: [],
@@ -148,6 +91,7 @@ export function logManagedBuildStart(options: {
   rootConfigPaths: readonly string[];
   targetCount: number;
 }): void {
+  if (options.context.options.progress) return;
   options.context.options.flow?.info(
     `found ${options.targetCount} build target(s)`,
     { depth: options.context.flowDepth + 1 },
@@ -156,7 +100,6 @@ export function logManagedBuildStart(options: {
   TypecheckLogger.info(
     [
       `Running build for ${options.targetCount} generated target(s).`,
-      ...getManagedDependencyDescription(options.context.target),
       `Source: ${toRelativePath(
         options.context.projectRootDir,
         options.context.target.sourceConfigPath,
@@ -169,39 +112,6 @@ export function logManagedBuildStart(options: {
         .join(', ')}`,
     ].join('\n'),
   );
-}
-
-function getManagedDependencyDescription(
-  target: ManagedBuildContext['target'],
-): string[] {
-  return target.resolutionKind === 'managed-dependency'
-    ? [
-        'Target: TypeScript dependency solution (framework application build is not included).',
-      ]
-    : [];
-}
-
-export function toCheckerBuildOptions(
-  options: RunBuildOptions,
-): RunCheckerBuildOptions {
-  return {
-    checker: options.checker,
-    checkerPackageResolver: options.checkerPackageResolver,
-    clearScreen: options.clearScreen,
-    config: options.config,
-    configPath: options.configPath,
-    cwd: options.cwd,
-    flow: options.flow,
-    flowDepth: options.flowDepth,
-    generatedGraphProvider: options.generatedGraphProvider,
-    isWatchRecovery: options.isWatchRecovery,
-    preflight: options.preflight,
-    providers: options.providers,
-    report: options.report,
-    runner: options.runner,
-    tscCommand: options.tscCommand,
-    watch: options.watch,
-  };
 }
 
 export function reportManagedFailure(options: {
@@ -246,6 +156,7 @@ export function createManagedExecutionFailure(options: {
   rootConfigPaths: string[];
 }): RunBuildResult {
   return {
+    phases: options.execution.phases,
     targetResults: options.execution.results,
     targetOutcomes: options.execution.targetOutcomes,
     failedTargets: options.execution.failedTargets,
@@ -266,6 +177,7 @@ export function createManagedSuccess(options: {
   rootConfigPaths: string[];
 }): RunBuildResult {
   return {
+    phases: options.execution.phases,
     targetResults: options.execution.results,
     targetOutcomes: options.execution.targetOutcomes,
     failedTargets: options.execution.failedTargets,

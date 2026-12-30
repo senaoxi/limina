@@ -35,7 +35,11 @@ export function isReadableTsconfigCandidate(
 
 export type WorkspaceTsconfigOutputRootRead =
   | { readonly kind: 'absent' }
-  | { readonly kind: 'invalid'; readonly reason: string }
+  | {
+      readonly kind: 'invalid';
+      readonly reason: string;
+      readonly missingPath?: true;
+    }
   | { readonly kind: 'output'; readonly outputRoot: string };
 
 export type WorkspaceDescriptorKind =

@@ -44,6 +44,8 @@ Svelte 生产者的编译器视图可能比原提供者存活更久。应对[既
 
 对调度任务，[任务计时](../../../packages/limina/src/execution/trace.ts)分别记录调度器启动至派发、依赖与执行代次全部就绪至派发的时间。前者包括等待前置任务的时间。派发至 runner 入口的区间覆盖进入任务体之前的工作。检查结果中的 runner 耗时也使用任务体入口和完成时间戳。阻塞任务可以结束而没有进入 runner。[计时回归](../../../packages/limina/src/__tests__/execution-timing.spec.ts)覆盖依赖顺序、代次变化、观测器延迟及未启动的任务。
 
+[独立产物构建](../../../packages/limina/src/cli/register/build.ts)与 Graph、Source、Proof 检查共用单次请求的 Flow 任务树和单任务汇总。界面显示 `build`，问题仍归属 `checker:build`。一个检查器入口代表对选中配置的一次调用，包含传递依赖的输出项目。检查器实际运行后才计入入口数。[输出图准备](../../../packages/limina/src/typecheck/build/runner.ts)、前置检查、输入校验和声明发布分别记为计时阶段。短阶段可能在两次屏幕刷新之间就已完成，因此默认汇总保留本次构建记录的所有阶段。其他检查继续按原有时长阈值折叠。延后汇总时仍需显示编译器诊断。交互终端中，前台进程收集托管进程或直接启动的子进程的标准输出与错误输出，在 Flow 关闭后、汇总前回放，防止光标重绘擦除诊断。[构建回归测试](../../../packages/limina/integration/tests/daemon-build.spec.ts)覆盖这两条路径。
+
 Flow 的 `default check` 和命名流水线行计量从执行已准备的计划到结果发布完成的区间，启用持久化分析缓存时包含 `publish analysis cache` 行。任务行使用 runner 墙钟。[进度子项](../../../packages/limina/src/execution/progress.ts)计量其描述的操作，包括其中等待输入或准入的时间，并把阶段条目记录给检查摘要。`outside reported phases` 显示直接子阶段的区间并集以外的显著 runner 耗时。[物化进度](../../../packages/limina/src/execution/graph-materialization-progress.ts)从实际凭据槽区分发起物化、等待正在执行的物化和复用已完成的凭据。复用行只显示状态。禁用的框架任务显示原因，目标发现保留自己的耗时。跳过和阻塞行显示状态与原因。耗时不足一毫秒时，Flow 和检查摘要仅在整项治理检查复用缓存结果时显示 `cached`。部分命中、实际执行的检查和其他计时仍显示 `<1ms`。每行按各自的实测耗时判断。Daemon 处于热状态或任务级命中数都不能证明某一项命中。[运行记录器](../../../packages/limina/src/execution/run-recorder.ts)仅在内存中传递显示标记，快照保留数值耗时和原始状态。
 
 进程外计时覆盖模块加载、性能报告写入、摘要输出和进程退出。[运行时身份](../../../packages/limina/src/profiling/identity.ts)区分精确源码入口的 source/bin/manifest 清单与已安装二进制的完整包清单。两者均保留 canonical containment 和预期身份检查；源码身份不为 workspace 配置或依赖内容建立指纹。[Profiling 回归](../../../packages/limina/src/__tests__/profiling.spec.ts)保护入口、符号链接和内容检查。
@@ -147,7 +149,7 @@ Vue compiler request 回执属于单个语义 context/generation。面向 Progra
 
 [客户端](../../../packages/limina/src/daemon/client.ts) 按用户、物理根目录和[协议版本](../../../packages/limina/src/daemon/endpoint.ts)（`protocol = 26`）定位本机私有端点。[路由策略](../../../packages/limina/src/cli/daemon-policy.ts) 允许第一条符合条件的本地命令自动启动缺失的服务。CI 和 CODEX_CI 默认独立运行。加载器兼容时，显式设置 true 或 false 优先于环境默认值。[CLI 入口](../../../packages/limina/src/cli.ts) 应避免提前加载终端渲染器。CLI 前台进程直接拥有终端渲染：交互式 TTY 在本地加载[终端渲染器](../../../packages/limina/src/flow/terminal-renderer.ts)，管道和结构化调用输出纯文本或结构化结果，不再通过 IPC 传输 Flow 帧。对于非 `acquire` 的请求/应答 RPC，[prepareReply](../../../packages/limina/src/daemon/ipc-profile.ts) 直接在响应帧上附加轻量级 `serverTiming: { decodeUs, workUs }`（在 [snapshot-wire.ts](../../../packages/limina/src/daemon/snapshot-wire.ts) 大帧投影/还原中保持透传，未启用 `--profile` 时不追加额外 `response-timing` 帧），`bind-workspace` 返回本次解析模式、耗时与项目数摘要，冷态 `prepare` 返回 `computeSummary`。客户端 [DaemonTelemetryCollector](../../../packages/limina/src/daemon/telemetry.ts) 在发起 RPC 时捕获当前 `AsyncLocalStorage` 任务上下文，通过 `intervalUnionUs(intervals) - serverWorkUs` 计算并发去重后的 IPC 通讯开销并排除 `acquire` 排队等待（单独计入 `queueDurationMs`），最终将运行级与任务级指标写入 `last-run.json`。用同一构建和等价磁盘缓存进行[命令配对计时](../../../packages/limina/bench/daemon.ts)，覆盖进程启动、IPC 和客户端退出。复用分析引擎仍需承担所选 Checker 的成本。
 
-输入范围编号和新增的工作量事件要求两端理解同一组消息。端点保留 `protocol = 26`，握手摘要加入 `execution-selection-v1`。即使在同一路径覆盖安装同一版本，摘要不同也会在命令获准前触发 `env` 不兼容退出。后续命令需要重新预热。这样可以沿用同一个工作区端点，避免两个进程同时监听和预热。
+两端都必须理解执行范围和构建入口。端点保留 `protocol = 26`，握手摘要包含 `execution-selection-v1` 和 `output-build-v1`。即使在同一路径覆盖安装同一版本，摘要不同也会在命令获准前触发 `env` 不兼容退出。后续命令需要重新预热。这样可以沿用同一个工作区端点，避免两个进程同时监听和预热。
 
 [端点运行时校验](../../../packages/limina/src/daemon/endpoint.ts)与[运行时监视器](../../../packages/limina/src/daemon/runtime-monitor.ts)将进程级兼容性与当前绑定配置状态分离。客户端握手（`clientRuntimeHello`）发送缓存的 Limina 版本与规范入口路径、Node 版本、可执行文件路径及其 `bigint` `stat` 戳、执行参数（运行 `.ts` 源码入口时为 `'source'`），以及覆盖运行时契约版本和指定环境变量（`NODE_ENV`、`NODE_OPTIONS`、`NODE_EXTRA_CA_CERTS`、`TZ`、`NAPI_RS_NATIVE_LIBRARY_PATH`、`NAPI_RS_FORCE_WASI`、`OXC_RESOLVER_YARN_PNP`、`LIMINA_WORKFLOW`、`LIMINA_DAEMON_PREWARM`、`LIMINA_DAEMON_PREWARM_DEBOUNCE_MS`、`LIMINA_DAEMON_IDLE_TIMEOUT_MS`、`LIMINA_DAEMON_IDLE_CHECK_MS`，Windows 上含 `SystemRoot`）的摘要。无关的终端或会话环境变量不会触发 Daemon 重启。Daemon 启动时仅解析一次并以 `toolchain` 类别记录已安装的 `limina`（`<root>/node_modules/limina` 的 `lstatSync` 入口与 `limina/package.json`，不监控 Daemon 入口脚本）与根/宿主 `typescript` 的 `bigint` 元数据戳；锁文件以及可选的 `@typescript/native-preview`（`tsgo` 仅在前台 `checker:build` 中执行，不参与管辖文件解析）均有意识地忽略。当 Vue、Astro 或 Svelte 工具链通过[工具链观测通道](../../../packages/limina/src/utils/toolchain-observation.ts)按需解析时，其规范物理文件按路径去重（`statSync`），同时记录各叶包 `node_modules` 链接入口（`lstatSync`），使后续校验无需重复 `require.resolve` 或读取文件内容。握手与出队仅核对进程级兼容性（`checkClientHello` 与 `checkProcessRuntime`），失配时关闭旧进程并由前台重建（配置与运行环境同时变更时同样优先重启）；仅配置变更则不重开进程，继续进入 `bind-workspace`。独立的调用方摘要对完整排序后的 `process.env` 与 `cwd` 计算哈希，使可执行框架配置或 Vue 插件（包括首个环境匹配的客户端，在 [vue-semantic-overlay.ts](../../../packages/limina/src/checker/vue-semantic-overlay.ts) 中持续追踪）在需要不同环境时于加载前交回前台并跳过不匹配的缓存复用，而不销毁共享 Daemon。`resolution` 仅比较 `NODE_PATH` 与是否越过工作区根目录的 `cwd`；`PATH` 仅保留在完整调用方环境摘要中，因为 Checker 与 Knip 均在前台执行且 Daemon 内部辅助子进程均使用绝对路径启动。只有显式传入绝对配置路径的图导出，才允许在同一工作区内切换目录且解析一致时共用服务。调用方负责配置求值、相对输出路径和渲染。Daemon 不改写自己的进程环境。
 
@@ -363,7 +365,7 @@ Native／Vue snapshot 将声明解析 receipt、结果与类型环境入口一�
 
 [CLI 命令加载器](../../../packages/limina/src/cli/load-actions.ts)在导入执行模块前请求 Node 缓存编译结果。该设置对当前进程后续加载的模块生效，包括配置模块。Node 默认在系统临时目录管理这些文件。Limina 不修改子进程的环境。帮助和历史问题查询跳过此步骤。设置 `NODE_V8_COVERAGE` 时，Limina 跳过自动启用，以保持覆盖率精度。Node 遵循 `NODE_COMPILE_CACHE` 和 `NODE_DISABLE_COMPILE_CACHE=1`。缓存不可用时，命令仍能执行。每次命令仍独立求值配置并校验分析结果是否有效。`--force` 和 `cache: false` 控制分析快照。
 
-checker 的 `.tsbuildinfo` 等构建缓存和 check-result query 保留各自合同。独立执行 `graph prepare` 时，生成文件物化成功后可以发布符合条件的分析快照，为仅运行图命令的工作流建立供后续调用使用的基线。独立执行 `graph check`、`source check` 和受管 `build`（使用 `checker:build` 订阅；`build --raw` 不创建控制器）时可以读取有效分析数据，持久化快照保持不变，既不播种新快照，也不覆盖 `check` 或 `graph prepare` 发布的更完整快照。见 [CLI 进程回归测试](../../../packages/limina/integration/tests/config-process-cache.spec.ts)与[完整缓存回归测试](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)。
+checker 的 `.tsbuildinfo` 等构建缓存和 check-result query 保留各自合同。独立执行 `graph prepare` 时，生成文件物化成功后可以发布符合条件的分析快照，为仅运行图命令的工作流建立供后续调用使用的基线。独立执行 `graph check`、`source check` 和`build`（使用 `checker:build` 订阅）时可以读取有效分析数据，持久化快照保持不变，既不播种新快照，也不覆盖 `check` 或 `graph prepare` 发布的更完整快照。见 [CLI 进程回归测试](../../../packages/limina/integration/tests/config-process-cache.spec.ts)与[完整缓存回归测试](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)。
 
 启用缓存时，普通 CLI 将独立 Source 的[编译器上下文](../../../packages/limina/src/preflight/analysis-cache.ts)保存在 `cache/source-analysis-v1`。[存储层](../../../packages/limina/src/preflight/analysis-cache-store.ts)沿用图分析的输入、模块、作用域和管辖证据校验。没有可用的 Source 索引时，可以读取构建快照作为初始数据。Source 只能替换自己的索引并回收自己的数据块，替换前再次检查原索引、配置和本轮输入是否仍有效。Source 结果不能作为构建或物化回执。Daemon 请求复用常驻批次。
 
@@ -559,6 +561,14 @@ Generated config 身份相对 active workspace root 判定；更高目录里的 
 
 ## Generated artifacts 的发布与恢复
 
+### 按入口构建产物
+
+`limina build [target]` 默认使用调用目录的 `tsconfig.json`。显式路径可以指向目录或已纳管的源配置，包括具名叶。[选择器](../../../packages/limina/src/core/build-graph/output-target.ts)从入口下启用输出的叶子出发，沿已解析的声明引用递归收集依赖。每个必需的提供方都要声明输出。投影之前必须比较这个闭包内各源配置的最终 Checker 归属，因为按 Checker 筛选后的树可能隐藏其他归属。输出字段诊断覆盖选中的配置和遍历到的聚合配置。空白路径或非字符串路径不授予任何权限。工作区归属、目录冲突和不安全路径仍会阻止准备。
+
+前台只求值一次配置，把入口发给 Daemon，或在本地执行[同一套准备逻辑](../../../packages/limina/src/core/build-graph/prepare.ts)。入口快照独占一个有界槽位，不能用于全图预热或发布分析快照。[构建范围](../../../packages/limina/src/domain/artifacts/build-scope.ts)把 Checker 与源路径绑定到 `tsconfig/checkers/<checker>/outputs/targets` 下的子树。入口、清单、台账和恢复标记都与其他入口及全图分开。继续共用工作区租约，按实际产物路径和构建信息路径互斥写入。客户端核对返回的入口，在前台调度一个 Checker。Daemon 不缓存编译产物。
+
+[输入协调器](../../../packages/limina/src/typecheck/admission/input-coordinator.ts)可以识别通过工作区包链接读取的精确预期产物。发射前后比较目标物理路径和链接链，别名只用于跟踪读取。复制声明前重新校验记录的输出和最新执行输入。热请求也要核查生成配置观察到的声明。外部输出声明变化时让过期的编译器构建信息失效。[Daemon 构建测试](../../../packages/limina/integration/tests/daemon-build.spec.ts)覆盖编辑、产物缺失、包链接、无关错误和交替切换构建范围。
+
 生产者 receipt 保留实际 Compiler 观察到的外部声明等输入内容。生产者交接时还会比较两份图的冻结源码配置闭包，将所选配置与 Checker 绑定到各个 extends 路径、内容摘要及当前物理绑定。内存中的计划与最终声明上下文也必须保持一致。[receipt 回归](../../../packages/limina/src/__tests__/producer-receipt.spec.ts)覆盖外部声明改写、计划漂移、闭包变化及恢复控制。
 
 生产者与完整图准备使用独立的 in-flight 槽及物化 receipt。`ensureBuilt` 在当前任务 generation 内共享实际构建执行；失败可重试，外部命令使 generation 失效。生产者成功签发本次调用的输入／输出证据，不能持久化为 `built: true` 权限。声明发布先于消费者 provider 替换，使 unresolved 观察不能进入最终解析视图。输入或输出变化在消费者准入和启动前撤销 receipt。
@@ -603,7 +613,7 @@ Checker-qualified evidence 为版本 5，声明验证 receipt 为版本 3。旧�
 
 [v7 归并](../../../packages/limina/src/core/build-graph/manifest-edge-merge.ts)在六个比较字段相同时保留插入顺序，跨页也不例外。`resolvedFile` 不能作为额外排序键。流式序列化无需构造完整的 manifest 字符串，归并仍持有边数组。[独立绑定检查](../../../packages/limina/src/core/build-graph/manifest-stream-binding.ts)核对流中的字段、所有权、端点、绑定和边清单。[图准入](../../../packages/limina/src/core/build-graph/generated-manifest-binding.ts)还比对内存中的清单与当前投影。磁盘字节一致不能证明内存中被改动的段落有效。物化过程单独校验磁盘字节。[v1 导出](../../../packages/limina/src/dependency-graph/evidence-binding.ts)也会在返回文档前核对源码及产物证据。[清单测试](../../../packages/limina/src/__tests__/manifest-stream.spec.ts)
 
-这套 namespace materialization 管的是 managed generated artifacts。graph export 的用户目标文件、`build --raw` 的外部工具输出和 migration 有不同 writer contract；不能写成“全部磁盘写入都经过 materializer”。managed checker output 另经 [managed](../../../packages/limina/src/typecheck/managed) 与 [output](../../../packages/limina/src/typecheck/output) 校验 authority。
+这套 namespace materialization 管的是 managed generated artifacts。graph export 的用户目标文件和 migration 有不同 writer contract；不能写成“全部磁盘写入都经过 materializer”。managed checker output 另经 [managed](../../../packages/limina/src/typecheck/managed) 与 [output](../../../packages/limina/src/typecheck/output) 校验 authority。
 
 跨进程 holder 通过目录 rename 发布不可变、以 token 命名的 owner record。回收只删除观察到的 record，然后执行非递归 rmdir；替换 holder 的不同 record 会阻止其非空目录被删除。release 使用相同规则。清理中断留下的空已发布 slot 可以恢复；未发布的 reader candidate 不属于 reader membership，不能作为空 lease 被回收。旧 `owner.json` record 可以退役，但不再发布这种格式。这是当前 Limina 进程之间的协作协议；并发运行且递归删除 holder 的旧版二进制不在该协议内。[Lease 回收守卫](../../../packages/limina/src/__tests__/cross-process-lease-reclamation.spec.ts)在另一 writer 获得 slot 时分别延迟 record 删除与目录移除。
 
@@ -621,7 +631,7 @@ Checker-qualified evidence 为版本 5，声明验证 receipt 为版本 3。旧�
 
 执行准入不比较宿主 TypeScript 与 tsgo 的输入集合、版本化类型分支或外部库排除关系。Reservation 和 permit 不再使用 Native preview observer 或其专属异步重放。通用图／输入重放、精确 Checker identity、声明责任、artifact lease 和副作用边界检查保持完整。缓存恢复合格的宿主事实，不恢复执行许可。分析工具身份仅跟踪宿主编译器与解析器，不再包含 `@typescript/native-preview`（`tsgo` 仅在前台执行，由受管 Checker 执行准入独立计算指纹），也不再扫描未使用的 Native observer JavaScript。详见[语义权威](./semantics.md)。
 
-[托管监听](../../../packages/limina/src/typecheck/managed-watch.ts)在首次发现项目之前开始监听工作区。普通实现编辑由现有 Checker 增量处理。[监听输入](../../../packages/limina/src/typecheck/managed/watch-inputs.ts)记录依赖图在工作区产物目录内观测到的声明文件。声明内容变化时，即使生成计划相同也要重启 Checker，内置 tsc 此时使用 `--force`。写入无关产物或重复写入内容相同的声明不会触发重启。项目成员、源码配置或导入请求可能变化时，用新的预检重新计算生成计划。若需要替换，先终止并等待旧 Checker 退出，再物化配置并重新通过启动准入。对内置 [tsc 命令](../../../packages/limina/src/typecheck/managed/tsc-watch.ts)，在启动时和同步入口安装监听器后比对源文件。若期间发生编辑，重新通过准入并给替换进程加上 `--force`，避免沿用过期的构建记录。首轮诊断摘要不能单独证明监听器已就绪。运行期间重新规划失败时，暂停旧检查，下一次相关编辑可触发重试。原始构建由 Checker 直接监听。参见[输出成员测试](../../../packages/limina/integration/tests/managed-outputs.spec.ts)和[跨包引用测试](../../../packages/limina/integration/tests/source-package-incremental.spec.ts)。
+`checker build` 的[托管监听](../../../packages/limina/src/typecheck/managed-watch.ts)在首次发现项目之前开始监听工作区。普通实现编辑由现有 Checker 增量处理。[监听输入](../../../packages/limina/src/typecheck/managed/watch-inputs.ts)记录依赖图在工作区产物目录内观测到的声明文件。声明内容变化时，即使生成计划相同也要重启 Checker，内置 tsc 此时使用 `--force`。写入无关产物或重复写入内容相同的声明不会触发重启。项目成员、源码配置或导入请求可能变化时，用新的预检重新计算生成计划。若需要替换，先终止并等待旧 Checker 退出，再物化配置并重新通过启动准入。对内置 [tsc 命令](../../../packages/limina/src/typecheck/managed/tsc-watch.ts)，在启动时和同步入口安装监听器后比对源文件。若期间发生编辑，重新通过准入并给替换进程加上 `--force`，避免沿用过期的构建记录。首轮诊断摘要不能单独证明监听器已就绪。运行期间重新规划失败时，暂停旧检查，下一次相关编辑可触发重试。原始构建由 Checker 直接监听。参见[输出成员测试](../../../packages/limina/integration/tests/managed-outputs.spec.ts)和[跨包引用测试](../../../packages/limina/integration/tests/source-package-incremental.spec.ts)。
 
 受管 Checker 会在预计输出缺失，或对应叶项目没有匹配当前输出目录的成功交付记录时，删除已认证的 `.tsbuildinfo`。编译器可能在源码修改后才完成旧版本的写入，让过期产物的构建信息比源码更新。此时即使文件齐全，下一次构建也要能重新生成它们（[build-info 失效](../../../packages/limina/src/typecheck/managed/build-info.ts)）。非受管声明、未解析请求以及外部 `node_modules` 输入的 `.tsbuildinfo` 增量复用交由 Checker 自身（`tsc -b` / `tsgo -b`）决定。`preserveSymlinks: false` 下经由 `node_modules` 软链到达的受管 workspace 源码包会生成正式的 Project References，使内部声明构建和用户输出构建的增量重编通过引用图原生传递。[独立进程回归](../../../packages/limina/integration/tests/source-package-incremental.spec.ts)
 
@@ -711,7 +721,7 @@ POSIX Checker 执行由主进程先拥有 detached supervisor 进程组，再发
 
 CLI 被强杀后无法执行清理。[监督进程](../../../packages/limina/src/typecheck/process-host-core.ts)的进程组必须在派发命令前登记。[直接执行](../../../packages/limina/src/typecheck/writer-gate.ts)（包括 Watch 和派发前的回退）要等登记完成后单独放行。放行前通道断开，编译器就不会启动。接管方先检查 CLI，再用信号 0 探测已登记的进程组。进程组被暂停或仍有成员存活时继续保留预约。恢复过程不会根据磁盘上的 PID 终止进程。[物化器](../../../packages/limina/src/core/build-graph/materializer.ts)取得生成产物写租约后，也会拒绝替换存活编译器的主配置或辅助配置，避免旧进程延迟读取配置后改写其他输出目录。
 
-这套协议覆盖同一台机器上共享私有运行目录并遵循协议的受管构建。Windows 跟踪 Node 编译器或外部命令启动器的 PID。Windows 启动器退出后仍存活的后代、脱离 POSIX 进程组的后代、独立运行的工具和 `--raw` 构建需要另行协调。[派发测试](../../../packages/limina/src/__tests__/checker-writer-gate.spec.ts)覆盖执行前拒绝、取消、参数转发和 Watch 就绪通知。
+这套协议覆盖同一台机器上共享私有运行目录并遵循协议的受管构建。Windows 跟踪 Node 编译器或外部命令启动器的 PID。Windows 启动器退出后仍存活的后代、脱离 POSIX 进程组的后代和独立运行的工具需要另行协调。[派发测试](../../../packages/limina/src/__tests__/checker-writer-gate.spec.ts)覆盖执行前拒绝、取消、参数转发和 Watch 就绪通知。
 
 进程组终止使用单调时钟计量 500ms 宽限期，并在实际强制终止尝试后等待最多 1,500ms。逾期 poll 在判断超时之前执行强制升级，避免事件循环阻塞导致尚未执行的 force timer 被取消。事件循环阻塞时，实际清理耗时可能超过两秒；该协议在获得调度后有界，不是硬实时期限。
 

@@ -118,8 +118,7 @@ function compareKnipScripts(
     compareCodeUnits(left.name, right.name) ||
     compareCodeUnits(left.configPath, right.configPath) ||
     compareCodeUnits(left.command, right.command) ||
-    compareCodeUnits(left.mode, right.mode) ||
-    compareCodeUnits(left.checker ?? '', right.checker ?? '')
+    compareCodeUnits(left.mode, right.mode)
   );
 }
 

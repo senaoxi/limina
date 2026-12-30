@@ -21,12 +21,14 @@ import {
 } from '../workspace/validated/source-inventory';
 
 export async function getBuildGraphWorkspace(options: {
+  deferOutputFields?: boolean;
   config: ResolvedLiminaInputs;
   workspaceContext?: ValidatedWorkspaceContext;
 }): Promise<ValidatedWorkspaceContext> {
   const context =
     options.workspaceContext ??
     (await collectValidatedWorkspaceContext({
+      deferOutputFields: options.deferOutputFields,
       config: options.config,
       rawPackages: await collectRawWorkspacePackages(options.config),
     }));
@@ -41,6 +43,7 @@ export async function getBuildGraphWorkspace(options: {
     return withoutAnalysisReads(async () => {
       const replay = listings && { previous: listings, current: new Map() };
       const refreshed = await collectValidatedWorkspaceContext({
+        deferOutputFields: options.deferOutputFields,
         config: options.config,
         replay,
         rawPackages: selection

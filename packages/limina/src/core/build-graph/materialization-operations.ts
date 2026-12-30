@@ -364,6 +364,7 @@ export async function verifyDesiredTree(options: {
       absolutePaths,
       beforeStamps,
       actualRevision,
+      options.plan.scope,
     );
     return stamps && { paths: absolutePaths, stamps };
   }

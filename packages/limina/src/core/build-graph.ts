@@ -126,6 +126,7 @@ export class BuildGraphCore {
       ]) => {
         const profile = currentProfile();
         const graph = await prepare(this.#config, {
+          outputBuild: this.#ownership.outputBuild,
           coreAnalysisWork:
             !shouldReuseOwnership || profile === undefined
               ? undefined

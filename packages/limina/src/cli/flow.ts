@@ -1,5 +1,5 @@
 import { requestSignal } from '#utils/request-signal';
-import type { StandaloneCheckDomain } from '../check-reporting/summary';
+import type { StandaloneSummaryDomain } from '../check-reporting/summary';
 import {
   createLiminaCheckFlowReporter,
   createLiminaFlowReporter,
@@ -13,10 +13,16 @@ export interface CliFlowBoundary {
   outro(message: string): void;
 }
 
-export function isStandaloneCheckDomain(
+export function standaloneFlow(
   domain: string,
-): domain is StandaloneCheckDomain {
-  return ['graph', 'source', 'proof'].includes(domain);
+  isCheckAction: boolean,
+): { domain: StandaloneSummaryDomain; label: string } | undefined {
+  if (domain === 'build') return { domain, label: 'build' };
+  if (!isCheckAction) return undefined;
+  const check = (['graph', 'source', 'proof'] as const).find(
+    (name) => name === domain,
+  );
+  return check ? { domain: check, label: `${check} check` } : undefined;
 }
 
 function throwFlowErrors(primary: unknown, cleanup: unknown): void {

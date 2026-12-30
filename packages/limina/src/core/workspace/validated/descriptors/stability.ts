@@ -156,6 +156,7 @@ export function createConfigAliasGuard(options: {
 }
 
 export async function resolveStableDescriptors(options: {
+  deferOutputFields?: boolean;
   activatedPackageRoots: readonly string[];
   boundaries: readonly WorkspaceRegionBoundary[];
   config: ResolvedLiminaInputs;
@@ -180,6 +181,7 @@ export async function resolveStableDescriptors(options: {
     : createSourceOutputValidator(
         options.config,
         options.activatedPackageRoots,
+        options.deferOutputFields,
       );
   let currentOutputs = new Set(options.packageOutputs);
   const seenOutputSets = new Set([

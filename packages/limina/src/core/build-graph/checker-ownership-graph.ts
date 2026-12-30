@@ -6,6 +6,7 @@ import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 import { collectOwnershipScope } from './auto-checker-scope';
 import type { SourceConfigCandidate } from './auto-checker-types';
+import type { BuildOutputDiagnostics } from './build-output-diagnostics';
 import type {
   CheckerOwnershipPlan,
   SolutionOwnershipState,
@@ -20,6 +21,7 @@ import {
 import type { AutoScope } from './types';
 
 export function collectOwnershipScopes(options: {
+  buildOutputDiagnostics?: BuildOutputDiagnostics;
   onInputError?: (configPath: string, error: Error) => void;
   onProblems?: (problems: string[]) => void;
   activatedRegions: WorkspaceRegionPathIndex;
@@ -57,7 +59,10 @@ export function collectOwnershipScopes(options: {
       const explicitChecker =
         options.explicitOwnerByEntryPath.get(entryConfigPath);
       const scope = collectOwnershipScope({
-        ...options,
+        activatedRegions: options.activatedRegions,
+        buildOutputDiagnostics: options.buildOutputDiagnostics,
+        config: options.config,
+        onInputError: options.onInputError,
         onProblems: reportProblems,
         checkerName: explicitChecker,
         explicitOwnerByConfigPath,
@@ -316,9 +321,10 @@ export function createOwnershipPlan(options: {
       .map((configPath) => [configPath, createTypeState(configPath)]),
   );
   const solutions = new Map<string, SolutionOwnershipState>();
-  for (const solutionPath of options.directReferences.keys()) {
+  for (const [solutionPath, references] of options.directReferences) {
     solutions.set(solutionPath, {
       configPath: solutionPath,
+      directReferencePaths: Object.freeze([...references]),
       kind: 'solution',
       sourceConfigPaths: collectSolutionLeaves({ ...options, solutionPath }),
     });

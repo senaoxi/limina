@@ -1,11 +1,7 @@
 import { effectiveConfigVersion } from '#config/analysis-version';
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { loadCliConfig } from '../cli/command-runtime';
-import {
-  closeCliFlow,
-  createCliFlow,
-  isStandaloneCheckDomain,
-} from '../cli/flow';
+import { closeCliFlow, createCliFlow, standaloneFlow } from '../cli/flow';
 import type {
   GovernanceCommand,
   PreinitializedCliFlow,
@@ -59,14 +55,11 @@ function createPreinitializedCheckFlow(
       return undefined;
     labels = DEFAULT_CHECK_UI_DOMAINS;
     title = 'limina check';
-  } else if (
-    command.action === 'check' &&
-    isStandaloneCheckDomain(command.name)
-  ) {
-    labels = [`${command.name} check`];
-    title = `limina ${command.name} check`;
   } else {
-    return undefined;
+    const standalone = standaloneFlow(command.name, command.action === 'check');
+    if (!standalone) return undefined;
+    labels = [standalone.label];
+    title = `limina ${standalone.label}`;
   }
   const flow = createCliFlow({ check: true });
   if (!flow.interactive) return undefined;

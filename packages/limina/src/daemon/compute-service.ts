@@ -246,6 +246,7 @@ import {
 import type { DaemonRuntimeMonitor } from './runtime-monitor';
 import {
   type ExecutionInputValidationGuard,
+  generatedExecutionObservations,
   SelectedExecutionInputs,
 } from './selected-execution-inputs';
 import type { WorkspaceSession } from './session';
@@ -476,9 +477,10 @@ function collectOwnedArtifactPaths(snapshot: ComputedSnapshot): Set<string> {
     namespace: LiminaArtifactNamespace,
     plan: ComputedSnapshot['graph']['artifactPlan'],
   ) => {
-    owned.add(
-      normalizeAbsolutePath(path.join(namespace.rootDir, 'manifest.json')),
-    );
+    if (plan.scope === undefined)
+      owned.add(
+        normalizeAbsolutePath(path.join(namespace.rootDir, 'manifest.json')),
+      );
     for (const relative of plan.baseOwnedPaths) {
       owned.add(
         normalizeAbsolutePath(
@@ -516,10 +518,12 @@ async function areMaterializationStatesCurrent(
   snapshot: ComputedSnapshot,
 ): Promise<boolean> {
   const checks: {
+    readonly scope?: ComputedSnapshot['graph']['artifactPlan']['scope'];
     readonly baseRevision: string;
     readonly namespace: LiminaArtifactNamespace;
   }[] = [
     {
+      scope: snapshot.graph.artifactPlan.scope,
       baseRevision: snapshot.materialized
         ? snapshot.graph.artifactPlan.desiredRevision
         : snapshot.graph.artifactPlan.baseRevision,
@@ -532,9 +536,15 @@ async function areMaterializationStatesCurrent(
   ];
   for (const check of checks) {
     try {
-      const marker = await readMaterializationMarker(check.namespace);
+      const marker = await readMaterializationMarker(
+        check.namespace,
+        check.scope,
+      );
       if (marker !== null) return false;
-      const current = await readMaterializationStateSnapshot(check.namespace);
+      const current = await readMaterializationStateSnapshot(
+        check.namespace,
+        check.scope,
+      );
       if (current.revision !== check.baseRevision) return false;
     } catch {
       return false;
@@ -597,6 +607,19 @@ function collectSnapshotStamps(
   const graphInputPaths = getObservedGraphInputPaths(graph);
   if (graphInputPaths !== undefined) {
     for (const file of graphInputPaths) addFile(file);
+  }
+  // Restored output contexts can carry physical reads that the graph-level
+  // collector never saw. A build must not reuse those receipts after a write.
+  if (
+    graph.purpose !== 'source' &&
+    snapshot.capabilities.includes('checker:build')
+  ) {
+    for (const inputs of generatedExecutionObservations(
+      graph,
+      graph.generatedFiles.keys(),
+    )) {
+      for (const file of inputs.paths) addFile(file);
+    }
   }
   if (snapshot.expectedSourceFiles !== undefined) {
     for (const file of snapshot.expectedSourceFiles) addFile(file);
@@ -1284,8 +1307,10 @@ export class DaemonComputeService {
     LiminaPreflightManager,
     AbortController
   >();
+  // One bounded slot for target-specific graph evidence. Never serve a
+  // target projection as a complete workspace graph or a prewarm batch.
   readonly #preparedSnapshotCache = new Map<
-    AnalyzedTsconfigGraph['purpose'],
+    AnalyzedTsconfigGraph['purpose'] | 'output-build',
     CachedAnalysisSnapshot
   >();
   #consumerSnapshotCache: CachedConsumerSnapshot | undefined;
@@ -2348,6 +2373,7 @@ export class DaemonComputeService {
   }
 
   async #computePreparedSnapshot(options: {
+    outputBuildTarget?: string;
     discovery?: ValidatedDiscovery | undefined;
     firstGraphBatch?: symbol;
     prewarm?: boolean;
@@ -2432,6 +2458,7 @@ export class DaemonComputeService {
                 const preflight =
                   existingPreflight ??
                   new LiminaPreflightManager({
+                    outputBuildTarget: options.outputBuildTarget,
                     analysisCache:
                       config.cache !== false &&
                       (options.detached
@@ -2715,7 +2742,11 @@ export class DaemonComputeService {
   #setPreparedSnapshotCache(
     entry: CachedPreparedSnapshot | CachedAnalysisSnapshot,
   ): void {
-    const key = entry.snapshot.graph.purpose;
+    const { graph } = entry.snapshot;
+    const key =
+      graph.purpose === 'complete' && graph.artifactPlan.scope !== undefined
+        ? 'output-build'
+        : graph.purpose;
     const previous = this.#preparedSnapshotCache.get(key);
     this.#retainPreflight(entry.snapshot.preflight);
     this.#preparedSnapshotCache.set(key, entry);
@@ -2834,11 +2865,19 @@ export class DaemonComputeService {
 
   #selectPreparedCacheCandidate(
     purpose: PrepareRequest['purpose'],
+    outputBuildTarget?: string,
   ): CachedPreparedSnapshot | undefined {
-    const get = (key: PreparedTsconfigGraph['purpose']) => {
+    const get = (key: PreparedTsconfigGraph['purpose'] | 'output-build') => {
       const candidate = this.#preparedSnapshotCache.get(key);
       return isPreparedSnapshot(candidate) ? candidate : undefined;
     };
+    if (outputBuildTarget !== undefined) {
+      const candidate = get('output-build');
+      return candidate?.snapshot.graph.artifactPlan.scope?.sourceConfigPath ===
+        outputBuildTarget
+        ? candidate
+        : undefined;
+    }
     if (purpose !== 'auto') return get(purpose);
     const producer = get('producer-build');
     if (producer?.snapshot.hasSvelteCheckProjects) return producer;
@@ -5679,6 +5718,17 @@ export class DaemonComputeService {
     ) {
       throw new Error('Invalid workspace root for daemon prepare request.');
     }
+    const { outputBuildTarget } = request;
+    if (
+      outputBuildTarget !== undefined &&
+      (request.purpose !== 'complete' ||
+        request.canPublish ||
+        request.needGraphExport !== undefined ||
+        !isDeepStrictEqual(capabilities, ['checker:build']) ||
+        normalizeAbsolutePath(outputBuildTarget) !== outputBuildTarget ||
+        !isPathInsideDirectory(outputBuildTarget, config.rootDir))
+    )
+      throw new Error('Invalid scoped build request.');
     if (!command && !request.force) {
       // Direct callers lack the foreground admission in #awaitBinding.
       // An unobserved new member must also wake a clean prewarm binding.
@@ -5764,7 +5814,10 @@ export class DaemonComputeService {
     );
     const configHash = this.#boundConfigHash;
     if (isCacheEligible && configHash !== undefined) {
-      let candidate = this.#selectPreparedCacheCandidate(request.purpose);
+      let candidate = this.#selectPreparedCacheCandidate(
+        request.purpose,
+        outputBuildTarget,
+      );
       // Do not share a producer-build snapshot across concurrent live handles,
       // because a prepareConsumer miss mutates its preflight in place.
       const isProducerExclusive =
@@ -5846,13 +5899,14 @@ export class DaemonComputeService {
           producerRequest: request,
           usedCallerEnvironment: candidate.snapshot.usedCallerEnvironment,
         });
-        this.#prewarm.bind(
-          request,
-          config,
-          configBuffer,
-          capabilities,
-          version,
-        );
+        if (outputBuildTarget === undefined)
+          this.#prewarm.bind(
+            request,
+            config,
+            configBuffer,
+            capabilities,
+            version,
+          );
         const { graph } = candidate.responseTemplate;
         return {
           ...candidate.responseTemplate,
@@ -5876,6 +5930,7 @@ export class DaemonComputeService {
 
     const computeStartedAt = performance.now();
     const computed = await this.#computePreparedSnapshot({
+      outputBuildTarget,
       discovery: this.#takeValidatedDiscovery(configBuffer),
       capabilities,
       config,
@@ -5889,7 +5944,8 @@ export class DaemonComputeService {
     const totalProjects = new Set(
       computed.graph.governedSources.values().flatMap((units) => units.keys()),
     ).size;
-    this.#prewarm.bind(request, config, configBuffer, capabilities, version);
+    if (outputBuildTarget === undefined)
+      this.#prewarm.bind(request, config, configBuffer, capabilities, version);
     const response = this.#registerSnapshot({ snapshot: computed }, request);
     if (
       isCacheEligible &&

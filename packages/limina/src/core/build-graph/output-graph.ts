@@ -5,7 +5,8 @@ import type {
 } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
-import { createOutputProjectBuildModule } from './build-modules';
+import type { BuildArtifactScope } from '../../domain/artifacts/plan';
+import { getGeneratedOutputProjectConfigPath } from './generated/paths';
 import {
   addOutputSolution,
   createOutputDeclarationCopyContext,
@@ -34,7 +35,7 @@ function isBuildChecker(checker: ResolvedCheckerConfig): boolean {
   return adapter !== null && adapter.execution === 'build';
 }
 
-function formatMissingOutputDependencyProblem(options: {
+export function formatMissingOutputDependencyProblem(options: {
   config: ResolvedLiminaInputs;
   project: SourceProject;
   targetProject: SourceProject;
@@ -86,24 +87,6 @@ function addOutputProjectReferences(options: {
   }
 }
 
-function createOutputProjectModules(options: {
-  checkerName: string;
-  config: ResolvedLiminaInputs;
-  outputProjects: SourceProject[];
-}): Map<string, GeneratedBuildModule> {
-  return new Map(
-    options.outputProjects.map((project) => [
-      project.configPath,
-      createOutputProjectBuildModule({
-        checkerName: options.checkerName,
-        packageRootDir: project.packageRootDir,
-        rootDir: options.config.rootDir,
-        sourceConfigPath: project.configPath,
-      }),
-    ]),
-  );
-}
-
 function createOutputProjectCopies(
   outputProjects: SourceProject[],
 ): Map<string, GeneratedOutputDeclarationCopyContext[]> {
@@ -127,6 +110,7 @@ interface OutputGraphState {
 }
 
 function createOutputGraphState(options: {
+  scope?: BuildArtifactScope;
   checker: ResolvedCheckerConfig;
   config: ResolvedLiminaInputs;
   projects: SourceProject[];
@@ -134,11 +118,22 @@ function createOutputGraphState(options: {
   const outputProjects = options.projects.filter((project) =>
     Boolean(project.outputOptions),
   );
-  const outputProjectModuleBySourcePath = createOutputProjectModules({
-    checkerName: options.checker.name,
-    config: options.config,
-    outputProjects,
-  });
+  if (options.scope) {
+    for (const project of outputProjects)
+      project.outputConfigPath = getGeneratedOutputProjectConfigPath({
+        scope: options.scope,
+        checkerName: options.checker.name,
+        packageRootDir: project.packageRootDir,
+        rootDir: options.config.rootDir,
+        sourceConfigPath: project.configPath,
+      });
+  }
+  const outputProjectModuleBySourcePath = new Map<string, GeneratedBuildModule>(
+    outputProjects.map((project) => [
+      project.configPath,
+      { kind: 'project', path: project.outputConfigPath },
+    ]),
+  );
   return {
     configToOutputBuild: new Map(outputProjectModuleBySourcePath),
     outputDeclarationCopies: createOutputProjectCopies(outputProjects),
@@ -163,6 +158,7 @@ function addAllOutputProjectReferences(options: {
 }
 
 function addAllOutputSolutions(options: {
+  scope?: BuildArtifactScope;
   checker: ResolvedCheckerConfig;
   collection: CheckerSourceConfigCollection;
   config: ResolvedLiminaInputs;
@@ -172,7 +168,10 @@ function addAllOutputSolutions(options: {
     compareCodeUnits,
   );
   for (const sourceConfigPath of sourceConfigPaths) {
+    if (options.scope && options.scope.sourceConfigPath !== sourceConfigPath)
+      continue;
     addOutputSolution({
+      scope: options.scope,
       checker: options.checker,
       collection: options.collection,
       config: options.config,
@@ -189,6 +188,7 @@ function addAllOutputSolutions(options: {
 }
 
 export function createCheckerOutputGraph(options: {
+  scope?: BuildArtifactScope;
   allProjectsByDtsPath: Map<string, SourceProject>;
   checker: ResolvedCheckerConfig;
   collection: CheckerSourceConfigCollection;
@@ -207,6 +207,7 @@ export function createCheckerOutputGraph(options: {
     problems: options.problems,
   });
   addAllOutputSolutions({
+    scope: options.scope,
     checker: options.checker,
     collection: options.collection,
     config: options.config,

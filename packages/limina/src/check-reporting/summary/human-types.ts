@@ -9,7 +9,7 @@ import type {
   LiminaCheckRunSummary,
 } from '../snapshot';
 
-export type StandaloneCheckDomain = 'graph' | 'source' | 'proof';
+export type StandaloneSummaryDomain = 'build' | 'graph' | 'source' | 'proof';
 
 export type CheckRunSummaryHumanOptions = {
   color: boolean;
@@ -23,7 +23,7 @@ export type CheckRunSummaryHumanOptions = {
   | { standalone?: undefined; queryContext?: InventoryQueryContext }
   | {
       standalone: {
-        domain: StandaloneCheckDomain;
+        domain: StandaloneSummaryDomain;
         matchedIssues?: readonly LiminaCheckIssue[];
       };
       queryContext?: never;

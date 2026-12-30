@@ -1,3 +1,4 @@
+export { OutputTargetError } from '../../domain/analysis/output-target';
 export {
   collectDirectMembers,
   type DirectProjectMembers,

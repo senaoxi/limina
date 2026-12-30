@@ -25,13 +25,16 @@ import {
   createSolutionBuildModule,
 } from './build-modules';
 import {
-  addSourceReferenceConfigProblems,
-  readOutputDeclaration,
-} from './generated/config-readers';
+  type BuildOutputDiagnostics,
+  collectOutputDeclaration,
+  recordBuildOutputProblems,
+} from './build-output-diagnostics';
+import { addSourceReferenceConfigProblems } from './generated/config-readers';
 import { createGeneratedGraphStructuredError } from './problems';
 import type { CheckerSourceConfigCollection } from './types';
 
 interface CollectionContext {
+  buildOutputDiagnostics?: BuildOutputDiagnostics;
   onInputError?: (configPath: string, error: Error) => void;
   onInvalidReference?: (configPath: string, error: Error) => void;
   activatedRegions: WorkspaceRegionPathIndex;
@@ -65,6 +68,7 @@ interface SourceConfigAnalysis {
 }
 
 interface CollectCheckerSourceConfigsOptions {
+  buildOutputDiagnostics?: BuildOutputDiagnostics;
   sourceConfigParser: CollectionContext['sourceConfigParser'];
   onInputError?: (configPath: string, error: Error) => void;
   onProblems?: (problems: string[]) => void;
@@ -267,15 +271,6 @@ function collectSolutionConfig(
   packageRootDirectory: string,
   analysis: SourceConfigAnalysis,
 ): void {
-  const outputOptions = readOutputDeclaration(
-    options.config,
-    options.sourceConfigPath,
-    analysis.configObject,
-  );
-  options.problems.push(...outputOptions.problems);
-  if (outputOptions.outputs) {
-    options.problems.push(getInvalidSolutionOutputProblem(options));
-  }
   options.collection.solutionConfigPaths.add(options.sourceConfigPath);
   options.collection.buildModulesBySourcePath.set(
     options.sourceConfigPath,
@@ -321,21 +316,17 @@ function collectValidConfig(options: {
   packageRootDir: string;
   visit: ConfigVisit;
 }): void {
-  if (options.analysis.isSolution) {
-    collectSolutionConfig(
-      options.visit,
-      options.packageRootDir,
-      options.analysis,
-    );
+  const { visit, analysis, packageRootDir } = options;
+  const { outputs } = collectOutputDeclaration(visit, analysis.configObject);
+  if (analysis.isSolution) {
+    if (outputs !== null)
+      recordBuildOutputProblems(visit, [
+        getInvalidSolutionOutputProblem(visit),
+      ]);
+    collectSolutionConfig(visit, packageRootDir, analysis);
     return;
   }
-  const outputOptions = readOutputDeclaration(
-    options.visit.config,
-    options.visit.sourceConfigPath,
-    options.analysis.configObject,
-  );
-  options.visit.problems.push(...outputOptions.problems);
-  collectLeafConfig(options.visit, options.packageRootDir, options.analysis);
+  collectLeafConfig(visit, packageRootDir, analysis);
 }
 
 export function collectCheckerSourceConfigModules(options: ConfigVisit): void {

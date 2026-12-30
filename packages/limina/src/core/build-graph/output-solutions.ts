@@ -3,7 +3,7 @@ import type {
   ResolvedLiminaInputs,
 } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
-import { createOutputSolutionBuildModule } from './build-modules';
+import type { BuildArtifactScope } from '../../domain/artifacts/plan';
 import { getGeneratedOutputSolutionConfigPath } from './generated/paths';
 import type {
   CheckerSourceConfigCollection,
@@ -28,6 +28,7 @@ export function createOutputDeclarationCopyContext(
 }
 
 function createOutputSolutionProject(options: {
+  scope?: BuildArtifactScope;
   checkerName: string;
   config: ResolvedLiminaInputs;
   packageRootDir: string;
@@ -36,6 +37,7 @@ function createOutputSolutionProject(options: {
 }): OutputSolutionProject {
   return {
     buildConfigPath: getGeneratedOutputSolutionConfigPath({
+      scope: options.scope,
       checkerName: options.checkerName,
       packageRootDir: options.packageRootDir,
       rootDir: options.config.rootDir,
@@ -144,6 +146,7 @@ function createSolutionCopyContexts(options: {
 }
 
 export function addOutputSolution(options: {
+  scope?: BuildArtifactScope;
   checker: ResolvedCheckerConfig;
   collection: CheckerSourceConfigCollection;
   config: ResolvedLiminaInputs;
@@ -166,6 +169,7 @@ export function addOutputSolution(options: {
     options.sourceConfigPath,
   )!;
   const outputSolution = createOutputSolutionProject({
+    scope: options.scope,
     checkerName: options.checker.name,
     config: options.config,
     packageRootDir: packageRootDirectory,
@@ -173,15 +177,10 @@ export function addOutputSolution(options: {
     sourceConfigPath: options.sourceConfigPath,
   });
   options.outputSolutions.push(outputSolution);
-  options.configToOutputBuild.set(
-    options.sourceConfigPath,
-    createOutputSolutionBuildModule({
-      checkerName: options.checker.name,
-      packageRootDir: packageRootDirectory,
-      rootDir: options.config.rootDir,
-      sourceConfigPath: options.sourceConfigPath,
-    }),
-  );
+  options.configToOutputBuild.set(options.sourceConfigPath, {
+    kind: 'solution',
+    path: outputSolution.buildConfigPath,
+  });
   options.outputDeclarationCopies.set(
     options.sourceConfigPath,
     createSolutionCopyContexts({

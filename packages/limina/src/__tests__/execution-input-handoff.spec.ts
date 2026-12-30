@@ -1,8 +1,13 @@
-import { writeFile } from 'node:fs/promises';
+import { mkdir, symlink, unlink, writeFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
+import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import { registerRemoteGraphInputValidator } from '../core/analysis-cache/execution-inputs';
 import { LiminaPreflightManager } from '../preflight/manager';
 import { ExecutionInputCoordinator } from '../typecheck/admission/input-coordinator';
+import {
+  captureOutputReadAliases,
+  includeStableReadAliases,
+} from '../typecheck/admission/output-read-aliases';
 import { executeCheckerBuildTargets } from '../typecheck/checker/build-execution';
 import { createCheckerTarget } from '../typecheck/targets';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
@@ -421,5 +426,35 @@ it('waits for a single refreshed execution view before preparing another target'
     publish.resolve();
     input.preflight.dispose();
     await input.f.cleanup();
+  }
+});
+
+it('rejects a package link retargeted between output projection and receipt capture', async () => {
+  const f = await createSemanticRepairFixture({
+    'package.json': '{}',
+    'a/package.json': '{}',
+    'b/dist/index.d.ts': 'export const answer: number;',
+  });
+  try {
+    await mkdir(f.path('node_modules'));
+    const link = f.path('node_modules', 'provider');
+    await symlink(f.path('a'), link, 'junction');
+    const input = f.path('node_modules', 'provider', 'dist', 'index.d.ts');
+    const output = f.path('a', 'dist', 'index.d.ts');
+    const outputs = new Set([output]);
+    const aliases = captureOutputReadAliases(new Set([input]), outputs);
+    await mkdir(f.path('a', 'dist'));
+    await writeFile(output, 'export const answer: number;');
+    const stable = new Set(outputs);
+    includeStableReadAliases(stable, aliases);
+    expect(stable.has(input)).toBe(true);
+    await unlink(link);
+    await symlink(f.path('b'), link, 'junction');
+    expect(() => includeStableReadAliases(outputs, aliases)).toThrow(
+      AnalysisInputDriftError,
+    );
+    expect(outputs.has(input)).toBe(false);
+  } finally {
+    await f.cleanup();
   }
 });

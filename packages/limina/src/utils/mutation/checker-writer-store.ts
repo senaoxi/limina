@@ -20,6 +20,7 @@ export interface ActiveWriter {
 
 export interface ManagedCheckerWriterScope {
   readonly buildInfo?: string;
+  readonly declarationVersion?: string;
   readonly outputRoot: string;
   readonly producer: string;
 }
@@ -45,6 +46,7 @@ function isManagedCheckerWriterScope(
 ): value is ManagedCheckerWriterScope {
   return isMatchesRecordSchema(value, {
     buildInfo: (item) => item === undefined || isNonEmptyString(item),
+    declarationVersion: (item) => item === undefined || isNonEmptyString(item),
     outputRoot: isNonEmptyString,
     producer: isNonEmptyString,
   });

@@ -80,6 +80,7 @@ export async function collectWorkspaceRegionTopology(
   config: ResolvedLiminaInputs,
   options: {
     provider: WorkspacePackagesProvider;
+    deferOutputFields?: boolean;
     rawPackages?: readonly WorkspacePackage[];
     replay?: DirectoryReplay;
   },
@@ -90,6 +91,7 @@ export async function collectWorkspaceRegionTopology(
   return collectValidatedWorkspaceContext({
     config,
     rawPackages,
+    deferOutputFields: options.deferOutputFields,
     replay: options.replay,
   });
 }

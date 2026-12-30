@@ -38,7 +38,7 @@ import {
   writeFiles,
   writeText,
 } from './helpers/fixture-files';
-import { toPortablePath } from './helpers/path';
+import { toPortablePath, toPortableRelativePath } from './helpers/path';
 import { linkSemanticWorkspacePackages } from './helpers/semantic-repair';
 import { ANSI_ESCAPE, stripAnsi } from './helpers/terminal';
 
@@ -558,12 +558,16 @@ describe('limina CLI', () => {
     );
   });
 
-  it('shows graph export options without the removed task orchestrator command', () => {
+  it('shows managed build and graph export options without removed commands or flags', () => {
     const rootHelp = getHelpOutput(['node', 'limina', '--help']);
     const graphHelp = getHelpOutput(['node', 'limina', 'graph', '--help']);
+    const buildHelp = getHelpOutput(['node', 'limina', 'build', '--help']);
 
     expect(rootHelp).toContain('checker <action> [config]');
-    expect(rootHelp).toContain('build <config>');
+    expect(rootHelp).toContain('build [target]');
+    expect(buildHelp).toContain('build [target]');
+    expect(buildHelp).toContain('--verbose');
+    expect(buildHelp).not.toMatch(/--(?:raw|watch|preset)|-w\b/u);
     expect(rootHelp).toContain('graph <action>');
     expect(rootHelp).not.toContain('nx <action>');
     expect(graphHelp).toContain('--view <view>');
@@ -1435,16 +1439,145 @@ describe('limina CLI', () => {
           cliPath,
           cwd: rootDir,
         });
-        const tscArguments = await readFile(
-          path.join(rootDir, 'tsc-args.txt'),
-          'utf8',
+        const capturePath = path.join(rootDir, 'tsc-args.txt');
+        const tscArguments = await readFile(capturePath, 'utf8');
+
+        const output = stripAnsi(result.stdout);
+        const sections = output.split('Limina build summary');
+        expect(sections).toHaveLength(2);
+        const [flow, summary] = sections;
+        expect(flow).toContain('[start] limina build');
+        expect(flow).toContain('[pass] prepare output graph');
+        expect(flow).toContain('[pass] check build prerequisites');
+        expect(flow).toContain('[pass] verify build inputs');
+        expect(flow).toContain('[pass] tsc: packages/pkg/tsconfig.lib.json');
+        expect(flow).toContain('[pass] publish build declarations');
+        expect(flow).toContain('[done] limina build passed');
+        expect(summary).toContain('✓ build');
+        expect(summary).toContain('✓ tsc: packages/pkg/tsconfig.lib.json');
+        expect(summary).toContain('· prepare output graph');
+        expect(summary).toContain('· check build prerequisites');
+        expect(summary).toContain('· verify build inputs');
+        expect(summary).toContain('· publish build declarations');
+        expect(summary).not.toContain('setup & overhead');
+        expect(summary).toContain('Duration:');
+        expect(output).not.toMatch(
+          /limina\[task\.typecheck\]|check\/last-run\.json|Standalone issue invocation:/u,
+        );
+        const [command, entry] = tscArguments.split('\n', 2);
+        expect(command).toBe('-b');
+        const configPath = path.join(rootDir, entry!);
+        const config = JSON.parse(await readFile(configPath, 'utf8')) as {
+          files: string[];
+          compilerOptions: { outDir: string };
+        };
+        const resolveConfigPath = (file: string) =>
+          toPortableRelativePath(
+            rootDir,
+            path.resolve(path.dirname(configPath), file),
+          );
+        expect(config.files.map(resolveConfigPath)).toEqual([
+          'packages/pkg/src/index.ts',
+        ]);
+        expect(resolveConfigPath(config.compilerOptions.outDir)).toBe(
+          'packages/pkg/dist',
+        );
+        expect(entry).toMatch(
+          /^\.limina\/tsconfig\/checkers\/tsc\/outputs\/targets\/[^/]+\/projects\/packages\/pkg\/tsconfig\.lib\.output\.json$/u,
         );
 
-        expect(result.stdout).toContain('limina build');
-        expect(result.stdout).toContain('limina build passed');
-        expect(tscArguments).toContain(
-          '.limina/tsconfig/checkers/tsc/outputs/projects/packages/pkg/tsconfig.lib.output.json',
+        await rm(capturePath);
+        const generatedInput = await runCliExpectFailure({
+          args: ['build', configPath],
+          cliPath,
+          rootDir,
+        });
+        expect(unwrapReport(generatedInput)).toContain('Invalid build config:');
+        expect(unwrapReport(generatedInput)).toContain(
+          'internal build artifacts',
         );
+        expect(existsSync(capturePath)).toBe(false);
+      },
+      { noLib: true },
+    );
+  });
+
+  it('builds with the source launcher in a deeply nested temporary directory', async () => {
+    await withTemporaryDirectory('limina-bootstrap-', async (rootDirectory) => {
+      const temporary = path.join(rootDirectory, 'build-inputs-'.repeat(9));
+      await mkdir(temporary);
+      await writeFiles(rootDirectory, {
+        'limina.config.mjs': moduleConfig({}),
+        'package.json': stringifyConfig({ name: 'bootstrap', private: true }),
+        'src/index.ts': 'export const answer = 42;\n',
+        'tsconfig.json': stringifyConfig({
+          compilerOptions: { lib: ['es5'], types: [] },
+          include: ['src/**/*.ts'],
+          liminaOptions: { outputs: { rootDir: 'src' } },
+        }),
+      });
+      await runCli({
+        cliPath: fileURLToPath(new URL('../../bin/limina.js', import.meta.url)),
+        cwd: rootDirectory,
+        args: ['build'],
+        env: { TMPDIR: temporary, TEMP: temporary, TMP: temporary },
+      });
+      const output = path.join(rootDirectory, 'dist/index.js');
+      expect(await readFile(output, 'utf8')).toContain('answer');
+    });
+  });
+
+  it('builds only the calling directory default and never searches parent directories', async () => {
+    await withCliBuildFixture(
+      async ({ cliPath, rootDir }) => {
+        const configPath = path.join(rootDir, 'limina.config.mjs');
+        const packageDirectory = path.join(rootDir, 'packages/pkg');
+        const capturePath = path.join(rootDir, 'tsc-args.txt');
+        const failure = await runCliExpectFailure({
+          args: ['build'],
+          cliPath,
+          configPath,
+          rootDir: path.join(packageDirectory, 'src'),
+        });
+        expect(failure).toContain('packages/pkg/src/tsconfig.json');
+        expect(stripAnsi(failure)).toMatch(
+          /Limina build summary.*✕ build.*Standalone issue invocation:/su,
+        );
+        expect(existsSync(capturePath)).toBe(false);
+
+        await runCli({
+          args: ['build'],
+          cliPath,
+          configPath,
+          cwd: packageDirectory,
+        });
+        const compilerArguments = await readFile(capturePath, 'utf8');
+        await rm(capturePath);
+        await runCli({
+          args: ['build', 'packages/pkg'],
+          cliPath,
+          cwd: rootDir,
+        });
+        expect(await readFile(capturePath, 'utf8')).toBe(compilerArguments);
+        expect(compilerArguments).toMatch(
+          /^-b\n\.limina\/tsconfig\/checkers\/tsc\/outputs\/targets\/[^/]+\/solutions\/packages\/pkg\/tsconfig\.output\.json\n/u,
+        );
+
+        await rm(capturePath);
+        await writeText(
+          path.join(packageDirectory, 'src/tsconfig.json/tsconfig.json'),
+          stringifyConfig({ files: ['../index.ts'] }),
+        );
+        const directoryFailure = await runCliExpectFailure({
+          args: ['build'],
+          cliPath,
+          configPath,
+          rootDir: path.join(packageDirectory, 'src'),
+        });
+        expect(unwrapReport(directoryFailure)).toContain(
+          'expected a tsconfig*.json file, but received a directory',
+        );
+        expect(existsSync(capturePath)).toBe(false);
       },
       { noLib: true },
     );
@@ -1693,7 +1826,7 @@ describe('limina CLI', () => {
     });
   });
 
-  it('runs raw build with the requested preset from the public command', async () => {
+  it('rejects legacy raw build scripts before any compiler starts', async () => {
     await withCliBuildFixture(async ({ cliPath, rootDir }) => {
       await writeFiles(rootDir, {
         'packages/raw/src/index.vue': '<script setup lang="ts"></script>\n',
@@ -1702,7 +1835,7 @@ describe('limina CLI', () => {
         }),
       });
 
-      await runCli({
+      const failure = await runCliExpectFailure({
         args: [
           'build',
           'packages/raw/tsconfig.raw.json',
@@ -1711,12 +1844,12 @@ describe('limina CLI', () => {
           'vue-tsc',
         ],
         cliPath,
-        cwd: rootDir,
+        rootDir,
       });
 
-      expect(
-        await readFile(path.join(rootDir, 'vue-tsc-args.txt'), 'utf8'),
-      ).toContain('packages/raw/tsconfig.raw.json');
+      expect(failure).toContain('Run the compiler directly');
+      expect(existsSync(path.join(rootDir, 'vue-tsc-args.txt'))).toBe(false);
+      expect(existsSync(path.join(rootDir, 'tsc-args.txt'))).toBe(false);
     });
   });
 
@@ -1876,19 +2009,29 @@ describe('limina CLI', () => {
     ],
     [
       ['build', 'packages/pkg/tsconfig.lib.json', '--raw'],
-      'limina build --raw requires --preset.',
+      'limina build no longer accepts --raw',
     ],
+    [['build', '--preset=tsc'], 'limina build no longer accepts --preset'],
+    [
+      ['build', 'packages/pkg/tsconfig.lib.json', '--preset', 'vue-tsc'],
+      'limina build no longer accepts --preset',
+    ],
+    [['build', '-w'], 'limina build no longer accepts -w or --watch'],
+    [['build', '--watch'], 'limina build no longer accepts -w or --watch'],
+    [['build', '--no-watch'], 'limina build no longer accepts -w or --watch'],
+    [['build', '--', '--watch'], 'limina build does not forward arguments'],
+    [['build', ''], 'limina build requires a nonempty target when specified.'],
     ...['vue-tsgo', 'svelte-check'].map(
       (preset) =>
         [
           [
+            'checker',
             'build',
             'packages/pkg/tsconfig.lib.json',
-            '--raw',
             '--preset',
             preset,
           ],
-          `Invalid build --preset "${preset}". Expected one of: tsc, vue-tsc, tsgo.`,
+          `Invalid checker build --preset "${preset}". Expected one of: tsc, vue-tsc, tsgo.`,
         ] as const,
     ),
   ] as const)(

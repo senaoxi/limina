@@ -8,7 +8,7 @@ import {
 } from '../types';
 
 type NormalizedOutDirectory =
-  | { kind: 'invalid'; reason: string }
+  | { kind: 'invalid'; reason: string; missingPath?: true }
   | { kind: 'value'; value: string };
 
 function resolveDefaultOutputRoot(configPath: string): string {
@@ -24,6 +24,7 @@ function normalizeStringOutDirectory(
   if (value.length === 0) {
     return {
       kind: 'invalid',
+      missingPath: true,
       reason: 'liminaOptions.outputs.outDir must be a non-empty relative path.',
     };
   }
@@ -42,6 +43,7 @@ function normalizeOutDirectory(outDirectory: unknown): NormalizedOutDirectory {
     return normalizeStringOutDirectory(outDirectory);
   return {
     kind: 'invalid',
+    missingPath: true,
     reason: 'liminaOptions.outputs.outDir must be a non-empty relative path.',
   };
 }

@@ -1,3 +1,4 @@
+import { isPathInsideDirectory } from '#utils/path';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import type { BoundArtifactByteSource } from '../../domain/artifacts/content';
@@ -22,7 +23,8 @@ function getGeneratedArtifactKind(filePath: string): ArtifactKind {
   if (
     filePath.endsWith(generatedManifestPath) ||
     filePath.endsWith('/generated-artifacts/manifest.json') ||
-    filePath.endsWith('/producer-manifest.json')
+    filePath.endsWith('/producer-manifest.json') ||
+    filePath.endsWith('/build-manifest.json')
   ) {
     return 'generated-manifest';
   }
@@ -88,7 +90,16 @@ export async function writeGeneratedContent(options: {
   filePath: string;
   content: string;
 }): Promise<void> {
-  const content = options.content;
+  const { content, context, filePath } = options;
+  // Native evidence still sees the workspace's virtual declaration projects.
+  // Only the requested output closure belongs to this materialization.
+  if (
+    context.outputRoot !== undefined &&
+    !isPathInsideDirectory(filePath, context.outputRoot)
+  ) {
+    context.files.set(filePath, content);
+    return;
+  }
   const status = await getArtifactWriteStatus({
     content,
     filePath: options.filePath,

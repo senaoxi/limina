@@ -31,7 +31,7 @@ import {
 } from '../check-reporting/standalone-invocation-command';
 import {
   formatCheckRunSummaryHuman,
-  type StandaloneCheckDomain,
+  type StandaloneSummaryDomain,
 } from '../check-reporting/summary';
 import {
   createTaskProgressReporter,
@@ -58,8 +58,8 @@ import {
 import { loadStandaloneContext } from './command-runtime';
 import {
   createCliFlow,
-  isStandaloneCheckDomain,
   runCheckWithCliFlowCleanup,
+  standaloneFlow,
 } from './flow';
 import {
   currentInvocation,
@@ -80,6 +80,7 @@ interface StandaloneOptions {
 }
 
 interface StandaloneCommand {
+  outputBuildTarget?: string;
   command?: string;
   domain:
     | 'build'
@@ -112,7 +113,8 @@ interface StandaloneCommand {
 
 interface StandaloneFlowState {
   check?: {
-    domain: StandaloneCheckDomain;
+    domain: StandaloneSummaryDomain;
+    label: string;
     preplanned?: LiminaFlowTreeNode;
     run?: LiminaCheckRunSummary;
   };
@@ -125,13 +127,14 @@ interface StandaloneFlowState {
 function startStandaloneCheck(
   session: StandaloneIssueSession,
   node: LiminaFlowTreeNode,
+  domain: StandaloneSummaryDomain,
 ) {
   const task: ExecutionTaskIdentity = {
     generation: Number(session.preflight.run.generation),
     id: createTaskId(session.task),
     issueTask: session.task,
     kind: 'task',
-    label: session.task,
+    label: domain === 'build' ? 'build' : session.task,
   };
   const recorder = createCheckRunRecorder({
     command: session.command,
@@ -213,7 +216,7 @@ function formatInvocationQueryLines(
 function writeStandaloneCheckSummary(
   options: StandaloneCommand,
   session: StandaloneIssueSession,
-  domain: StandaloneCheckDomain,
+  domain: StandaloneSummaryDomain,
   run: LiminaCheckRunSummary,
   issues: readonly LiminaCheckIssue[],
 ): void {
@@ -221,11 +224,15 @@ function writeStandaloneCheckSummary(
   const { verbose } = options.flags;
   const report =
     issues.length > 0 ? options.formatDetails?.(session, hasColor) : undefined;
+  const rerun =
+    domain === 'build' && issues[0]?.task === 'checker:build'
+      ? issues[0].verifyCommands?.[0]
+      : undefined;
   const details =
     report?.details ??
     formatCheckIssueDetails({
       color: hasColor,
-      command: session.command,
+      command: rerun ?? session.command,
       issues,
       verbose,
     });
@@ -324,7 +331,7 @@ async function isExecuteStandaloneCommand(
     }
     const detail = check
       ? (check.preplanned ??
-        flow.tree(task.replace(':', ' '), {
+        flow.tree(check.label, {
           collapseChildrenOnPass: flags.verbose !== true,
         }))
       : undefined;
@@ -343,6 +350,7 @@ async function isExecuteStandaloneCommand(
       );
     }
     const preflight = new LiminaPreflightManager({
+      outputBuildTarget: options.outputBuildTarget,
       config,
       ...(analysisCache && { analysisCache }),
       ...(domain === 'source' && {
@@ -369,9 +377,10 @@ async function isExecuteStandaloneCommand(
     };
     state.session = session;
     if (observer !== undefined) state.profileTaskStartedAt = performance.now();
-    const recording = detail
-      ? startStandaloneCheck(session, detail)
-      : undefined;
+    const recording =
+      check && detail
+        ? startStandaloneCheck(session, detail, check.domain)
+        : undefined;
     if (check && flow.interactive)
       flow.setLiveFooter({ command, phase: 'running' });
     const isActionPassed = async () => {
@@ -458,25 +467,25 @@ export async function runStandaloneCommand(
   options: StandaloneCommand,
 ): Promise<void> {
   const active = currentInvocation();
-  const domain =
-    isStandaloneCheckDomain(options.domain) &&
-    options.task === `${options.domain}:check` &&
-    !active?.structured
-      ? options.domain
-      : undefined;
+  const standalone = active?.structured
+    ? undefined
+    : standaloneFlow(
+        options.domain,
+        options.task === `${options.domain}:check`,
+      );
   const preinitialized =
-    domain && !active?.preinitializedFlow?.adopted
+    standalone && !active?.preinitializedFlow?.adopted
       ? active?.preinitializedFlow
       : undefined;
   if (preinitialized) preinitialized.adopted = true;
   const flow =
-    preinitialized?.flow ?? createCliFlow({ check: domain !== undefined });
+    preinitialized?.flow ?? createCliFlow({ check: standalone !== undefined });
   const state: StandaloneFlowState = {
     commandPassed: false,
-    check: domain
+    check: standalone
       ? {
-          domain,
-          preplanned: preinitialized?.preplannedNodes?.get(`${domain} check`),
+          ...standalone,
+          preplanned: preinitialized?.preplannedNodes?.get(standalone.label),
         }
       : undefined,
   };

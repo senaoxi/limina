@@ -5,6 +5,7 @@ import type {
   CommandEvidence,
   DockerVerifier,
 } from '../runner/docker-verifier.ts';
+import { typescriptProject } from './typescript.ts';
 
 const cli = '/opt/limina-evals/runtime/node_modules/limina/bin/limina.js';
 export async function gradeCheckerRouting(
@@ -88,13 +89,7 @@ export async function gradeCheckerRouting(
           output.includes(`error ${code}:`),
       });
       if (file === 'ui/App.vue') {
-        const plain = await run([
-          '/opt/limina-evals/runtime/node_modules/typescript/bin/tsc',
-          '-p',
-          'ui/tsconfig.json',
-          '--pretty',
-          'false',
-        ]);
+        const plain = await run(typescriptProject('ui/tsconfig.json'));
         assertions.push({
           id: 'plain-tsc-misses-template-error',
           passed: plain.exitCode === 0,

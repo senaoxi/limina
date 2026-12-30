@@ -3,7 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "tsc -p tsconfig.bootstrap.json",
+    "build": "limina build",
     "clean": "del-cli dist .tsbuild"
   },
   "dependencies": {

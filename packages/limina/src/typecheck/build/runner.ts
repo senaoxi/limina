@@ -1,39 +1,58 @@
+import { OutputTargetError } from '#core/build-graph/runner';
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
+import type { ExecutionPhaseItemSnapshot } from '../../check-reporting/snapshot';
+import { measureTaskProgress } from '../../execution/progress';
 import { resolvePreflight } from '../../preflight';
 import { runManagedBuild } from '../managed-build-runner';
-import { runRawBuild } from '../raw-build-runner';
+import { createSelectionFailure } from '../managed-build-support';
 import type { RunBuildOptions, RunBuildResult } from '../runner-types';
-import { resolveBuildTarget } from './target-resolution';
+import {
+  resolveBuildTarget,
+  resolveOutputBuildPath,
+} from './target-resolution';
 
 export async function runBuildImpl(
   options: RunBuildOptions,
+  sourceConfigPath: string = resolveOutputBuildPath(options),
 ): Promise<RunBuildResult> {
   const cwd = path.resolve(options.cwd ?? process.cwd());
   const projectRootDirectory = normalizeAbsolutePath(options.config.rootDir);
-  const preflight = resolvePreflight(options.config, options);
-  await preflight.ensureWorkspaceValidated();
-  const target = await resolveBuildTarget({
-    checker: options.checker,
-    config: options.config,
-    configPath: options.configPath,
-    providers: options.providers,
-    cwd,
-    generatedGraphProvider: options.generatedGraphProvider,
-    preflight,
-    project: options.project,
-    raw: options.raw,
+  const preflight = resolvePreflight(options.config, {
+    ...options,
+    outputBuildTarget: sourceConfigPath,
   });
-  if (target.kind === 'raw') {
-    return runRawBuild({ cwd, request: options, target });
+  const phases: ExecutionPhaseItemSnapshot[] = [];
+  try {
+    const target = await measureTaskProgress(
+      options.progress,
+      'prepare output graph',
+      () => resolveBuildTarget(preflight, sourceConfigPath),
+      undefined,
+      (phase) => {
+        phases.push(phase);
+      },
+    );
+    const workspaceContext = await preflight.ensureWorkspaceValidated();
+    const result = await runManagedBuild({
+      cwd,
+      preflight,
+      projectRootDir: projectRootDirectory,
+      request: options,
+      target,
+      workspaceContext,
+    });
+    return { ...result, phases: [...phases, ...(result.phases ?? [])] };
+  } catch (error) {
+    if (!(error instanceof OutputTargetError)) throw error;
+    return {
+      ...createSelectionFailure({
+        options,
+        projectRootDir: projectRootDirectory,
+        sourceConfigPath,
+        problem: error.message,
+      }),
+      phases,
+    };
   }
-  const workspaceContext = await preflight.ensureWorkspaceValidated();
-  return runManagedBuild({
-    cwd,
-    preflight,
-    projectRootDir: projectRootDirectory,
-    request: options,
-    target,
-    workspaceContext,
-  });
 }

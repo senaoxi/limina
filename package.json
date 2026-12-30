@@ -23,7 +23,7 @@
     "typecheck": "limina check typecheck",
     "# Scripts for building packages #": "_",
     "build": "pnpm run build:tools && pnpm --filter limina run build && pnpm --filter limina-migrate run build",
-    "build:tools": "pnpm --filter @limina/gates run build && pnpm --filter @limina/build-tools run build",
+    "build:tools": "limina build packages/build-tools",
     "build:watch": "pnpm run build:tools && pnpm --parallel --filter limina --filter limina-migrate run dev",
     "# Scripts for tests #": "_",
     "test": "pnpm run build && pnpm run test:unit && pnpm run test:tooling && pnpm run test:integration",

@@ -5,6 +5,7 @@ import type {
   CommandEvidence,
   DockerVerifier,
 } from '../runner/docker-verifier.ts';
+import { typescriptProject } from './typescript.ts';
 
 export async function gradePackageExports(
   task: TaskSpec,
@@ -98,26 +99,13 @@ process.stdout.write(JSON.stringify({validTargets:valid(entry?.types,'.d.ts')&&v
     id: 'runtime-consumption',
     passed: runtime.exitCode === 0 && runtime.stdout === '[5,-2,3.5]',
   });
-  const tsc = '/opt/limina-evals/runtime/node_modules/typescript/bin/tsc';
-  const types = await execute([
-    tsc,
-    '-p',
-    'consumer/tsconfig.json',
-    '--pretty',
-    'false',
-  ]);
+  const types = await execute(typescriptProject('consumer/tsconfig.json'));
   assertions.push({ id: 'type-consumption', passed: types.exitCode === 0 });
   const inject = await execute([
     '-e',
     String.raw`require('fs').writeFileSync('consumer/index.ts',"import {add} from 'eval-exports-lib';add('wrong',1);\n");`,
   ]);
-  const wrong = await execute([
-    tsc,
-    '-p',
-    'consumer/tsconfig.json',
-    '--pretty',
-    'false',
-  ]);
+  const wrong = await execute(typescriptProject('consumer/tsconfig.json'));
   assertions.push({
     id: 'type-error-detected',
     passed:

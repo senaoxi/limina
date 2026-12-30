@@ -1,5 +1,6 @@
 import type { BuildCheckerPreset, ResolvedCheckerConfig } from '#config/runner';
 import {
+  isDefaultTsconfigPath,
   isLiminaArtifactPath,
   resolveProjectConfigPath,
 } from '#core/tsconfig/actions';
@@ -10,6 +11,22 @@ import {
 } from '#utils/path';
 import { existsSync, statSync } from 'node:fs';
 import path from 'pathe';
+
+type BuildCommand = 'build' | 'checker build';
+
+interface BuildConfigRequest {
+  command?: BuildCommand;
+  configPath?: string;
+  cwd: string;
+  project?: string;
+  rootDir: string;
+}
+
+interface BuildConfigValidation {
+  command: BuildCommand;
+  rootDir: string;
+  targetConfigPath: string;
+}
 
 function getParentDirectory(directory: string): string | null {
   const parent = path.dirname(directory);
@@ -57,41 +74,47 @@ function findNearestDefaultTsconfig(options: {
   });
 }
 
-function resolveConflictingConfigArguments(options: {
-  configPath: string;
-  cwd: string;
-  project: string;
-  rootDir: string;
-}): string {
-  const configPath = resolveProjectConfigPath(options.cwd, options.configPath);
-  const projectPath = resolveProjectConfigPath(options.cwd, options.project);
-  if (configPath === projectPath) return configPath;
-  throw new Error(
-    [
-      'Conflicting checker build config arguments:',
-      `  config: ${toRelativePath(options.rootDir, configPath)}`,
-      `  project: ${toRelativePath(options.rootDir, projectPath)}`,
-      '  reason: positional checker build config and internal project config must refer to the same path when both are provided.',
-    ].join('\n'),
-  );
+export function resolveOutputBuildTarget(
+  cwd: string,
+  target = 'tsconfig.json',
+): string {
+  if (target === '') {
+    throw new Error('limina build requires a nonempty target when specified.');
+  }
+  // Keep the default a file path even when a directory is named tsconfig.json.
+  return isDefaultTsconfigPath(target)
+    ? normalizeAbsolutePath(path.resolve(cwd, target))
+    : resolveProjectConfigPath(cwd, target);
 }
 
-function resolveRequestedConfigPath(options: {
-  configPath?: string;
-  cwd: string;
-  project?: string;
-  rootDir: string;
-}): string | null {
-  if (options.configPath !== undefined) {
-    return resolveProjectConfigPath(options.cwd, options.configPath);
+function resolveRequestedConfigPath(
+  options: BuildConfigRequest,
+): string | null {
+  const {
+    command = 'checker build',
+    cwd,
+    rootDir,
+    configPath,
+    project,
+  } = options;
+  const target = configPath ?? project;
+  if (command === 'checker build' && target === undefined) {
+    return findNearestDefaultTsconfig({ rootDir, startDir: cwd });
   }
-  if (options.project !== undefined) {
-    return resolveProjectConfigPath(options.cwd, options.project);
-  }
-  return findNearestDefaultTsconfig({
-    rootDir: options.rootDir,
-    startDir: options.cwd,
-  });
+  const resolve =
+    command === 'build' ? resolveOutputBuildTarget : resolveProjectConfigPath;
+  const resolved = resolve(cwd, target);
+  if (configPath === undefined || project === undefined) return resolved;
+  const projectPath = resolve(cwd, project);
+  if (resolved === projectPath) return resolved;
+  throw new Error(
+    [
+      `Conflicting ${command} config arguments:`,
+      `  config: ${toRelativePath(rootDir, resolved)}`,
+      `  project: ${toRelativePath(rootDir, projectPath)}`,
+      `  reason: positional ${command} config and internal project config must refer to the same path when both are provided.`,
+    ].join('\n'),
+  );
 }
 
 function requireResolvedConfigPath(options: {
@@ -110,10 +133,7 @@ function requireResolvedConfigPath(options: {
   );
 }
 
-function assertConfigExists(options: {
-  rootDir: string;
-  targetConfigPath: string;
-}): void {
+function assertConfigExists(options: BuildConfigValidation): void {
   if (existsSync(options.targetConfigPath)) return;
   throw new Error(
     [
@@ -124,10 +144,7 @@ function assertConfigExists(options: {
   );
 }
 
-function assertConfigIsFile(options: {
-  rootDir: string;
-  targetConfigPath: string;
-}): void {
+function assertConfigIsFile(options: BuildConfigValidation): void {
   if (!statSync(options.targetConfigPath).isDirectory()) return;
   throw new Error(
     [
@@ -138,68 +155,50 @@ function assertConfigIsFile(options: {
   );
 }
 
-function assertConfigInsideRoot(options: {
-  rootDir: string;
-  targetConfigPath: string;
-}): void {
+function assertConfigInsideRoot(options: BuildConfigValidation): void {
   if (isPathInsideDirectory(options.targetConfigPath, options.rootDir)) return;
   throw new Error(
     [
-      'Invalid checker build config:',
+      `Invalid ${options.command} config:`,
       `  config: ${options.targetConfigPath}`,
       `  reason: build projects must be inside the Limina workspace root at ${options.rootDir}.`,
     ].join('\n'),
   );
 }
 
-function assertJsonConfig(options: {
-  rootDir: string;
-  targetConfigPath: string;
-}): void {
+function assertJsonConfig(options: BuildConfigValidation): void {
   if (options.targetConfigPath.endsWith('.json')) return;
   throw new Error(
     [
-      'Invalid checker build config:',
+      `Invalid ${options.command} config:`,
       `  config: ${toRelativePath(options.rootDir, options.targetConfigPath)}`,
-      '  reason: limina checker build expects a JSON config file.',
+      `  reason: limina ${options.command} expects a JSON config file.`,
     ].join('\n'),
   );
 }
 
-function assertUserConfig(options: {
-  rootDir: string;
-  targetConfigPath: string;
-}): void {
+function assertUserConfig(options: BuildConfigValidation): void {
   if (!isLiminaArtifactPath(options.targetConfigPath, options.rootDir)) return;
   throw new Error(
     [
-      'Invalid checker build config:',
+      `Invalid ${options.command} config:`,
       `  config: ${toRelativePath(options.rootDir, options.targetConfigPath)}`,
       '  reason: .limina generated configs are internal build artifacts, not user build inputs.',
     ].join('\n'),
   );
 }
 
-export function resolveBuildConfigPath(options: {
-  configPath?: string;
-  cwd: string;
-  project?: string;
-  rootDir: string;
-}): string {
-  if (options.configPath !== undefined && options.project !== undefined) {
-    return resolveConflictingConfigArguments({
-      configPath: options.configPath,
-      cwd: options.cwd,
-      project: options.project,
-      rootDir: options.rootDir,
-    });
-  }
+export function resolveBuildConfigPath(options: BuildConfigRequest): string {
   const targetConfigPath = requireResolvedConfigPath({
     cwd: options.cwd,
     rootDir: options.rootDir,
     targetConfigPath: resolveRequestedConfigPath(options),
   });
-  const validation = { rootDir: options.rootDir, targetConfigPath };
+  const validation: BuildConfigValidation = {
+    command: options.command ?? 'checker build',
+    rootDir: options.rootDir,
+    targetConfigPath,
+  };
   assertConfigExists(validation);
   assertConfigIsFile(validation);
   assertConfigInsideRoot(validation);
@@ -230,7 +229,6 @@ export function formatTypecheckOnlyBuildProblem(options: {
 
 export function formatManagedBuildCheckerSelectionProblem(options: {
   availableCheckers: readonly string[];
-  commandLabel?: string;
   projectRootDir: string;
   selectedChecker: BuildCheckerPreset;
   sourceConfigPath: string;
@@ -243,7 +241,7 @@ export function formatManagedBuildCheckerSelectionProblem(options: {
           ...options.availableCheckers.map((checker) => `    - ${checker}`),
         ];
   return [
-    `Invalid Limina ${options.commandLabel ?? 'checker build'} preset:`,
+    'Invalid Limina checker build preset:',
     `  config: ${toRelativePath(
       options.projectRootDir,
       options.sourceConfigPath,
@@ -251,23 +249,5 @@ export function formatManagedBuildCheckerSelectionProblem(options: {
     `  preset: ${options.selectedChecker}`,
     '  reason: --preset must select a build-capable checker preset that reaches this Limina-managed target.',
     ...presets,
-  ].join('\n');
-}
-
-export function formatMultipleOutputBuildPresetProblem(options: {
-  availableCheckers: readonly string[];
-  projectRootDir: string;
-  sourceConfigPath: string;
-}): string {
-  return [
-    'Ambiguous Limina output build preset:',
-    `  config: ${toRelativePath(
-      options.projectRootDir,
-      options.sourceConfigPath,
-    )}`,
-    '  reason: multiple build-capable checker presets can produce output artifacts for this config.',
-    '  fix: pass --preset with one of the available presets.',
-    '  available presets:',
-    ...options.availableCheckers.map((checker) => `    - ${checker}`),
   ].join('\n');
 }

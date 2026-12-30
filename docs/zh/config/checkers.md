@@ -1,6 +1,6 @@
 # 选择检查器，检查框架组件
 
-如果你平时运行 `tsc -p tsconfig.json`，可以先省略 `regions.checkers`，直接运行 `pnpm exec limina check`。Limina 会在已启用的[区域](./regions.md)中寻找 `tsconfig.json`。普通 TypeScript 项目默认交给 `tsc`。
+如果项目只使用 TypeScript，可以先省略 `regions.checkers`，直接运行 `pnpm exec limina check`。Limina 会在已启用的[区域](./regions.md)中寻找 `tsconfig.json`，默认使用 `tsc` 检查普通 TypeScript 项目。
 
 加入 Vue、Astro 或 Svelte 组件后，先拿一个文件（比如 `apps/web/src/Button.vue`）依次看两件事：
 

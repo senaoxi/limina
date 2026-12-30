@@ -1,8 +1,4 @@
-import {
-  colorText,
-  getReportBlockContentWidth,
-  REPORT_BLOCK_MIN_WIDTH,
-} from '#utils/reporting';
+import { colorText, getReportBlockContentWidth } from '#utils/reporting';
 import stringWidth from 'string-width';
 import type {
   ExecutionPhaseItemSnapshot,
@@ -48,7 +44,6 @@ function formatCheckCount(count: number): string {
 }
 
 const TASK_DISPLAY_LIMIT = 12;
-const CONTENT_WIDTH = getReportBlockContentWidth(REPORT_BLOCK_MIN_WIDTH);
 const MIN_COMPACT_PHASE_DURATION_MS = 100;
 const MIN_CMD_DURATION_DIFF_MS = 50;
 const ANSI_DIM = '\u{1B}[2m';
@@ -205,14 +200,14 @@ function isHiddenCheckItem(
 
 function createPhaseRows(
   phases: readonly ExecutionPhaseItemSnapshot[],
-  isVerbose: boolean,
+  shouldShowAllPhases: boolean,
 ): SummaryRow[] {
   const rows: SummaryRow[] = [];
   let minorDurationMs = 0;
   for (const phase of phases) {
     const durationMs = phase.durationMs ?? 0;
     if (
-      isVerbose ||
+      shouldShowAllPhases ||
       phase.status === 'failed' ||
       durationMs >= MIN_COMPACT_PHASE_DURATION_MS
     ) {
@@ -236,9 +231,14 @@ function createPhaseRows(
   return rows;
 }
 
+interface TaskRowOptions {
+  shouldShowAllPhases: boolean;
+  verbose: boolean;
+}
+
 function buildTaskRows(
   task: CheckRunTaskExecutionStats,
-  isVerbose: boolean,
+  { shouldShowAllPhases, verbose: isVerbose }: TaskRowOptions,
   hasPassedGraphRoutes: boolean,
 ): SummaryRow[] {
   const taskRow: SummaryRow = {
@@ -257,10 +257,14 @@ function buildTaskRows(
   if (task.state === 'disabled') return [taskRow, ...daemonRows];
   if (task.kind === 'preparation') {
     return isVerbose || task.state === 'failed'
-      ? [taskRow, ...createPhaseRows(task.phaseItems, isVerbose), ...daemonRows]
+      ? [
+          taskRow,
+          ...createPhaseRows(task.phaseItems, shouldShowAllPhases),
+          ...daemonRows,
+        ]
       : [taskRow];
   }
-  const phaseRows = createPhaseRows(task.phaseItems, isVerbose);
+  const phaseRows = createPhaseRows(task.phaseItems, shouldShowAllPhases);
   const itemRows: SummaryRow[] = [];
   for (const item of task.checkItems) {
     if (!isVerbose && isHiddenCheckItem(task, item, hasPassedGraphRoutes))
@@ -295,7 +299,8 @@ function computeColumnWidths(sections: readonly SummarySection[]) {
       durationWidth = Math.max(durationWidth, row.duration?.length ?? 0);
     }
   }
-  return { durationWidth, issuesWidth };
+  const contentWidth = getReportBlockContentWidth();
+  return { contentWidth, durationWidth, issuesWidth };
 }
 
 function formatSummaryRow(
@@ -312,9 +317,9 @@ function formatSummaryRow(
   }
   const columns = parts.join('  ').trimStart();
   if (!columns) return [row.label];
-  const available = CONTENT_WIDTH - stringWidth(row.label);
+  const available = widths.contentWidth - stringWidth(row.label);
   return available < columns.length + 2
-    ? [row.label, columns.padStart(CONTENT_WIDTH).trimEnd()]
+    ? [row.label, columns.padStart(widths.contentWidth).trimEnd()]
     : [row.label + columns.padStart(available).trimEnd()];
 }
 
@@ -372,12 +377,13 @@ export function colorCheckStatsLine(line: string): string {
   return `${indent}${colorText(MARKER_COLORS[marker] ?? ANSI_RED, `${marker} ${name}`)}${coloredRest}`;
 }
 
-export function formatTaskStatsLines(options: {
-  daemonBacked?: boolean;
-  issues: readonly LiminaCheckIssue[];
-  run: LiminaCheckRunSummary | undefined;
-  verbose: boolean;
-}): string[] {
+export function formatTaskStatsLines(
+  options: TaskRowOptions & {
+    daemonBacked?: boolean;
+    issues: readonly LiminaCheckIssue[];
+    run: LiminaCheckRunSummary | undefined;
+  },
+): string[] {
   if (options.run === undefined || options.run.tasks.length === 0) {
     return ['Checks:', '  (not recorded)'];
   }
@@ -402,7 +408,7 @@ export function formatTaskStatsLines(options: {
     sections.push({
       heading: sectionHeading('Preparation:', preparation.durationMs),
       rows: preparation.tasks.flatMap((task) =>
-        buildTaskRows(task, options.verbose, hasPassedGraphRoutes),
+        buildTaskRows(task, options, hasPassedGraphRoutes),
       ),
     });
   }
@@ -413,7 +419,7 @@ export function formatTaskStatsLines(options: {
     heading: sectionHeading('Checks:', checks.durationMs),
     overflowLine: remaining > 0 ? `  ... ${remaining} more tasks` : undefined,
     rows: visibleCheckTasks.flatMap((task) =>
-      buildTaskRows(task, options.verbose, hasPassedGraphRoutes),
+      buildTaskRows(task, options, hasPassedGraphRoutes),
     ),
   });
 

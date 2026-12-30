@@ -1,5 +1,6 @@
 {
   "extends": "../../tsconfig.base.json",
+  "liminaOptions": { "outputs": {} },
   "compilerOptions": {
     "types": ["node"],
     "isolatedDeclarations": false,

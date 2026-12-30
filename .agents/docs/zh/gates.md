@@ -12,9 +12,9 @@
 
 [提交规则](../../../packages/gates/src/commit/config.mjs)、[消息入口](../../../packages/gates/src/commit/message.ts)、[隐私扫描器](../../../packages/gates/src/privacy/index.ts)、[发布模块](../../../packages/gates/src/release/release.ts)与 [ESLint 配置](../../../packages/gates/src/eslint/general.ts)位于同一个私有包中。第三方引擎、catalog 与 release-age／security 控制保留既有版本和 authority。外部服务检查及 audit／报告步骤仍由对应 workflow 持有。
 
-`build:tools` 独立于 Limina 产品，先编译门禁包，再编译构建工具。构建工具通过门禁包导出消费许可证守卫；门禁包不依赖构建工具或任一产品。该包不属于公开发布组，也不进入已发布产品清单。提交与隐私入口使用 Node 原生 TypeScript 支持，依赖安装后无需生成的 `dist` 文件即可运行。发布／ESLint 导出使用编译产物。
+`build:tools` 在产品分发文件尚不存在时就通过[源码 CLI](../../../packages/limina/bin/limina.js) 启动。启动器用 `--import` 把包内解析出的 `tsx` 加载器交给 Node。这样即使冻结工作区的临时目录过长，超出 `tsx` 命令的 Unix 套接字路径上限，自举和公开声明检查也可以运行。构建工具通过门禁包导出消费许可证守卫；门禁包不依赖构建工具或任一产品。该包不属于公开发布组，也不进入已发布产品清单。提交与隐私入口使用 Node 原生 TypeScript 支持，依赖安装后无需生成的 `dist` 文件即可运行。发布／ESLint 导出使用编译产物。
 
-两个私有工具都通过独立的 `tsconfig.bootstrap.json` 构建。这些配置不在选中的源码图中，其 TypeScript 输出设置不能让 Proof 跳过 `dist`。请在[根配置](../../../limina.config.ts)的 `package.entries` 中登记两个目录并保留 `checks: []`。这样能标明产物位置，同时避免安排发布检查或给工具源码增加第二个直接管辖者。
+`limina build packages/build-tools` 按依赖顺序构建两个私有包。保留[构建工具的 source 条件](../../../packages/build-tools/tsconfig.json)，让许可证模块在全新检出时也能解析到[门禁源码](../../../packages/gates/tsconfig.lib.json)。两个源码叶都声明 `liminaOptions.outputs`。在[根配置](../../../limina.config.ts)的 `package.entries` 中登记两个 `dist` 目录并保留 `checks: []`，以标明私有产物位置并跳过发布检查。干净构建必须在打包器加载插件之前生成门禁的许可证模块及其声明。
 
 门禁包的 TypeScript scope 与根／构建工具中的 typed consumer 使用同一个 build checker。集中模块后，这些 scope 之间形成声明关系；同一个内部声明 component 必须具有同一个 checker owner。修改 checker 路由时保持这一关系，不绕过 graph validation。
 

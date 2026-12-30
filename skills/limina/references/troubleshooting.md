@@ -48,9 +48,15 @@ with no targets is not proof that an expected framework project was discovered.
 Verify entry membership when a target was expected.
 
 If a user-facing artifact is absent after `checker build`, inspect whether the
-project needs `build <config>` with `liminaOptions.outputs` or its production
+project needs `build [target]` with `liminaOptions.outputs` or its production
 bundler. For invalid generated declaration options, find the originating source
 option or unsupported topology, fix it, then regenerate.
+
+If `build` cannot find a target, check the working directory first. It does not
+search ancestors for a source config. Confirm that the selected entry is managed
+and inspect [its output dependencies and checker](./cli.md#build-targets).
+For a mixed solution, build independent leaves separately. A required declaration
+dependency must share the target's checker and declare outputs.
 
 ## Pipelines, issues, and cache
 

@@ -12,6 +12,10 @@ import { isDeclarationInputFile } from '../output/plan';
 import type { TypecheckTarget } from '../targets';
 import { ExecutionInputValidation } from './input-validation';
 import {
+  captureOutputReadAliases,
+  includeStableReadAliases,
+} from './output-read-aliases';
+import {
   collectExecutionReferenceClosure,
   type ExecutionReferenceClosure,
 } from './reference-closure';
@@ -261,14 +265,19 @@ export class ExecutionInputCoordinator {
       if (await this.#waitForReservation(target, outputs)) return;
     }
   }
-  #recordWrites(outputs: ReadonlySet<string>): void {
+  #recordWrites(
+    outputs: ReadonlySet<string>,
+    aliases: ReturnType<typeof captureOutputReadAliases>,
+  ): void {
     const trace = currentIncrementalTrace();
     const started = trace?.now();
     let registered = 0;
     let outcome: 'completed' | 'failed' = 'failed';
     try {
       const roots = protectedInputPaths(this.#original);
-      const receipts = EpochInputs.managedOutputs(outputs.difference(roots));
+      const observed = outputs.difference(roots);
+      includeStableReadAliases(observed, aliases);
+      const receipts = EpochInputs.managedOutputs(observed);
       for (const [file, observation] of receipts) {
         this.#writes.add(file);
         this.#outputObservations.set(file, observation);
@@ -289,9 +298,6 @@ export class ExecutionInputCoordinator {
         durationUs: trace.elapsed(started),
       });
     }
-  }
-  #completeWrites(outputs: ReadonlySet<string>, hasWritten: boolean): void {
-    if (hasWritten) this.#recordWrites(outputs);
   }
   async #validateWithReplay(
     target: TypecheckTarget,
@@ -334,13 +340,20 @@ export class ExecutionInputCoordinator {
     action: (
       recordWrites: () => void,
       releaseAtLaunch: () => void,
+      inputs: ReadonlySet<string>,
     ) => Promise<T>,
   ): Promise<T> {
     await this.#reserve(target, outputs);
-    const reservedOutputs = this.#active.get(target.id)!.writes;
+    const reserved = this.#active.get(target.id)!;
     let hasWritten = false;
+    let aliases: ReturnType<typeof captureOutputReadAliases> = [];
     try {
-      return await this.#reservation.run(this.#active.get(target.id)!, () =>
+      if (this.#graph.artifactPlan.scope)
+        aliases = captureOutputReadAliases(
+          reserved.reads.paths,
+          reserved.writes,
+        );
+      return await this.#reservation.run(reserved, () =>
         action(
           () => {
             hasWritten = true;
@@ -349,12 +362,16 @@ export class ExecutionInputCoordinator {
             this.#active.delete(target.id);
             this.#notify();
           },
+          reserved.reads.paths,
         ),
       );
     } finally {
       this.#active.delete(target.id);
-      this.#completeWrites(reservedOutputs, hasWritten);
-      this.#notify();
+      try {
+        if (hasWritten) this.#recordWrites(reserved.writes, aliases);
+      } finally {
+        this.#notify();
+      }
     }
   }
 }

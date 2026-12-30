@@ -67,6 +67,7 @@ export interface WorkspaceValidatedHandoff {
 }
 
 export interface WorkspaceCoreDependencies {
+  readonly deferOutputFields?: boolean;
   readonly handoff?: WorkspaceValidatedHandoff;
   readonly selection?: WorkspaceSelection;
   readonly runWithInputs?: <T>(operation: () => T) => T;
@@ -76,6 +77,7 @@ export interface WorkspaceCoreDependencies {
 }
 
 export class WorkspaceCore {
+  readonly #deferOutputFields: boolean;
   readonly #handoff: WorkspaceValidatedHandoff | undefined;
   readonly #runWithInputs: <T>(operation: () => T) => T;
   readonly #collectRawWorkspacePackages: (
@@ -114,6 +116,7 @@ export class WorkspaceCore {
     dependencies: WorkspaceCoreDependencies = {},
   ) {
     this.#handoff = dependencies.handoff;
+    this.#deferOutputFields = dependencies.deferOutputFields === true;
     const selection = dependencies.selection;
     this.#collectRawWorkspacePackages =
       dependencies.collectRawWorkspacePackages ??
@@ -189,6 +192,7 @@ export class WorkspaceCore {
         this.#topologyInputs.collect(() =>
           collectWorkspaceRegionTopology(this.#config, {
             provider: collectRawWorkspacePackages,
+            deferOutputFields: this.#deferOutputFields,
             rawPackages,
             replay,
           }),

@@ -1,9 +1,6 @@
 import type { ValidatedWorkspaceContext } from '../core/workspace/validated-context';
 import type { LiminaPreflightManager } from '../preflight';
-import type {
-  BuildTargetDescriptor,
-  ResolvedBuildTarget,
-} from './build/target-resolution';
+import type { ResolvedBuildTarget } from './build/target-resolution';
 import { executeCheckerBuildTargets } from './checker/build-execution';
 import {
   createManagedExecutionFailure,
@@ -13,130 +10,71 @@ import {
   type ManagedBuildContext,
   reportManagedFailure,
   reportManagedSuccess,
-  toCheckerBuildOptions,
-  validateManagedSelection,
 } from './managed-build-support';
 import type { RunBuildOptions, RunBuildResult } from './runner-types';
 import {
   collectCheckerPeerDependencyProblems,
   createCheckerTarget,
-  type TypecheckTarget,
 } from './targets';
-
-function createBuildTargets(options: {
-  context: ManagedBuildContext;
-  descriptors: BuildTargetDescriptor[];
-}): TypecheckTarget[] {
-  return options.descriptors.map(
-    ({ buildModule, checker, sourceConfigPath }) => ({
-      ...createCheckerTarget({
-        checker,
-        commandOverride: options.context.options.tscCommand,
-        configPath: buildModule.path,
-        executionKind: 'build',
-        projectRootDir: options.context.projectRootDir,
-        sourceConfigPath,
-        watch: options.context.options.watch,
-      }),
-      sourceConfigPath,
-    }),
-  );
-}
-
-async function completeManagedBuild(options: {
-  context: ManagedBuildContext;
-  descriptors: BuildTargetDescriptor[];
-  execution: Awaited<ReturnType<typeof executeCheckerBuildTargets>>;
-  rootConfigPaths: string[];
-  targetCount: number;
-  targets: readonly TypecheckTarget[];
-}): Promise<RunBuildResult> {
-  reportManagedFailure({
-    context: options.context,
-    execution: options.execution,
-  });
-  if (!options.execution.passed) return createManagedExecutionFailure(options);
-  reportManagedSuccess({
-    context: options.context,
-    targetCount: options.targetCount,
-  });
-  return createManagedSuccess(options);
-}
-
-function createContext(options: {
-  preflight: LiminaPreflightManager;
-  projectRootDir: string;
-  request: RunBuildOptions;
-  target: Extract<ResolvedBuildTarget, { kind: 'managed' }>;
-  workspaceContext: ValidatedWorkspaceContext;
-}): ManagedBuildContext {
-  return {
-    flowDepth: options.request.flowDepth ?? 0,
-    options: options.request,
-    preflight: options.preflight,
-    projectRootDir: options.projectRootDir,
-    target: options.target,
-    workspaceContext: options.workspaceContext,
-  };
-}
-
-function getManagedPeerProblems(options: {
-  context: ManagedBuildContext;
-  descriptors: BuildTargetDescriptor[];
-}): string[] {
-  return collectCheckerPeerDependencyProblems({
-    checkers: options.descriptors.map(({ checker }) => checker),
-    projectRootDir: options.context.projectRootDir,
-    resolvePackage: options.context.options.checkerPackageResolver,
-  });
-}
 
 export async function runManagedBuild(options: {
   cwd: string;
   preflight: LiminaPreflightManager;
   projectRootDir: string;
   request: RunBuildOptions;
-  target: Extract<ResolvedBuildTarget, { kind: 'managed' }>;
+  target: ResolvedBuildTarget;
   workspaceContext: ValidatedWorkspaceContext;
 }): Promise<RunBuildResult> {
-  const context = createContext(options);
-  const selectionFailure = validateManagedSelection(context);
-  if (selectionFailure !== null) return selectionFailure;
-  const descriptors = [...options.target.checkerTargets];
+  const { projectRootDir, request, target } = options;
+  const { buildModule, checker, sourceConfigPath } = target.descriptor;
+  const context: ManagedBuildContext = {
+    flowDepth: request.flowDepth ?? 0,
+    options: request,
+    projectRootDir,
+    target,
+  };
   const peerFailure = createManagedPeerFailure({
     context,
-    problems: getManagedPeerProblems({ context, descriptors }),
+    problems: collectCheckerPeerDependencyProblems({
+      checkers: [checker],
+      projectRootDir,
+      resolvePackage: request.checkerPackageResolver,
+    }),
   });
   if (peerFailure !== null) return peerFailure;
-  const targets = createBuildTargets({ context, descriptors });
-  const rootConfigPaths = descriptors.map(
-    ({ buildModule }) => buildModule.path,
-  );
+  const entry = createCheckerTarget({
+    checker,
+    commandOverride: request.tscCommand,
+    configPath: buildModule.path,
+    executionKind: 'build',
+    projectRootDir,
+    sourceConfigPath,
+  });
+  const rootConfigPaths = [buildModule.path];
   logManagedBuildStart({
     context,
     cwd: options.cwd,
     rootConfigPaths,
-    targetCount: targets.length,
+    targetCount: 1,
   });
   const execution = await executeCheckerBuildTargets({
-    allCheckers: options.target.allCheckers,
-    config: options.request.config,
+    allCheckers: target.allCheckers,
+    config: request.config,
     flowDepth: context.flowDepth,
-    generatedGraph: options.target.generatedGraph,
+    generatedGraph: target.generatedGraph,
     label: 'build',
     preflight: options.preflight,
-    projectRootDir: options.projectRootDir,
-    runnerOptions: toCheckerBuildOptions(options.request),
-    targets,
-    watch: options.request.watch,
-    workspaceContext: context.workspaceContext,
+    projectRootDir,
+    runnerOptions: request,
+    targets: [entry],
+    watch: false,
+    workspaceContext: options.workspaceContext,
   });
-  return completeManagedBuild({
-    context,
-    descriptors,
-    execution,
-    rootConfigPaths,
-    targetCount: targets.length,
-    targets,
-  });
+  const result = { context, execution, rootConfigPaths };
+  if (!execution.passed) {
+    reportManagedFailure(result);
+    return createManagedExecutionFailure(result);
+  }
+  reportManagedSuccess({ context, targetCount: 1 });
+  return createManagedSuccess(result);
 }

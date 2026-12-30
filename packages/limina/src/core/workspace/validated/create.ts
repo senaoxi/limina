@@ -148,6 +148,7 @@ export async function collectWorkspaceInputSnapshot(options: {
 }
 
 export async function collectValidatedWorkspaceContext(options: {
+  deferOutputFields?: boolean;
   config: ResolvedLiminaInputs;
   rawPackages: readonly WorkspacePackage[];
   replay?: DirectoryReplay;
@@ -212,6 +213,7 @@ function appendVirtualTsconfigDescriptors(options: {
 // config/region authority; output declarations and physical write authority
 // are validated again for each projection.
 export async function collectValidatedWorkspaceContextFromSnapshot(options: {
+  deferOutputFields?: boolean;
   config: ResolvedLiminaInputs;
   rawPackages: readonly WorkspacePackage[];
   inputSnapshot: Awaited<ReturnType<typeof collectWorkspaceInputSnapshot>>;
@@ -232,6 +234,7 @@ export async function collectValidatedWorkspaceContextFromSnapshot(options: {
     'workspace-region-projection',
     () =>
       resolveStableDescriptors({
+        deferOutputFields: options.deferOutputFields,
         activatedPackageRoots,
         boundaries: islands.boundaries,
         config: options.config,

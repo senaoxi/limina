@@ -171,7 +171,7 @@ pnpm run test:incremental challenge ../paired/disk/1/after
 
 [隔离 CLI 缺少 Knip 的用例](../../../packages/limina/src/__tests__/cli.spec.ts)的两次调用使用同一份夹具。`source check` 失败时快照仍为 `not-run`，下一进程须能按调用 ID 查到失败。[CLI 快照写入失败用例](../../../packages/limina/src/__tests__/cli.spec.ts)用目录占用报告路径，断言流程关闭且只报告一次失败。[CLI 工作流合同](../../../packages/limina/src/__tests__/cli-check-contract.spec.ts)为具名选择、内置 graph 检查和缺失 pipeline 拒绝分别创建新夹具，每例调用一次 CLI。保留两个工作流名称、执行标记和精确诊断。
 
-每个[缓存恢复用例](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)使用三个独立进程。保留冷启动发布、命中磁盘缓存时解析器调用次数为零，以及等长修改清单并恢复原 mtime 后拒绝复用的断言。托管构建后，下一个进程必须能恢复源项目上下文和两个输出投影，且不重新创建 Program。独立构建两次都必须生成产物，冷启动不创建缓存，复用已准备的快照时不改变其字节或 mtime。
+每个[缓存恢复用例](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)使用三个独立进程。保留冷启动发布、命中磁盘缓存时解析器调用次数为零，以及等长修改清单并恢复原 mtime 后拒绝复用的断言。托管构建后，下一个进程必须能恢复源项目上下文和两个输出投影，且不重新创建 Program。独立构建两次都必须生成产物，冷启动不创建缓存。全图准备后，源项目必须命中磁盘缓存，快照字节与 mtime 保持不变。仅为入口的输出投影新建一个 Program，因为它的生成配置路径和相对引用与全图不同。
 
 JSDoc 每种损坏变体均使用四个新进程，依次冷启动发布、首次恢复、修复损坏和恢复修复后的快照。断言拒绝损坏的上下文、图语义相等、生成新 revision，并在最终恢复时不创建 Program 或更改快照。
 

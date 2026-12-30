@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { LiminaFlowReporter, LiminaFlowTreeNode } from '../flow';
 import type { FlowRenderer } from '../flow/reporter/types';
 import type {
+  BuildFlags,
   CheckerFlags,
   CheckFlags,
   GraphFlags,
@@ -17,6 +18,7 @@ export interface PreinitializedCliFlow {
 }
 
 export type GovernanceCommand =
+  | { name: 'build'; action: 'build'; configPath: string; flags: BuildFlags }
   | { name: 'check'; flags: CheckFlags; pipeline?: string }
   | {
       name: 'checker';

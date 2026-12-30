@@ -232,19 +232,16 @@ export const examplePackageJson = json({
 
 export function parseGeneratedProject(
   configPath: string,
+  overrides: ts.CompilerOptions = {},
 ): ts.ParsedCommandLine {
-  const parsed = ts.getParsedCommandLineOfConfigFile(
-    configPath,
-    {},
-    {
-      ...ts.sys,
-      onUnRecoverableConfigFileDiagnostic: (diagnostic) => {
-        throw new Error(
-          ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'),
-        );
-      },
+  const parsed = ts.getParsedCommandLineOfConfigFile(configPath, overrides, {
+    ...ts.sys,
+    onUnRecoverableConfigFileDiagnostic: (diagnostic) => {
+      throw new Error(
+        ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'),
+      );
     },
-  )!;
+  })!;
   expect(parsed.errors).toEqual([]);
   return parsed;
 }

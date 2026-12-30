@@ -94,18 +94,13 @@ describe('source package incremental checking', () => {
       const declaration = locate('repo/packages/lib/product/index.d.ts');
       const valid = 'export declare const label: string;\n';
       await writeFile(declaration, valid);
-      await withTscWatch(
-        prepared,
-        ['build', 'packages/app/tsconfig.json'],
-        async (waitForCycle) => {
-          await waitForCycle(/Found 0 errors/u);
-          await writeFile(declaration, 'export declare const label: number;\n');
-          const failure = await waitForCycle(/error TS2322/u);
-          expect(failure).toContain('Found 1 error.');
-          await writeFile(declaration, valid);
-          await waitForCycle(/Found 0 errors/u);
-        },
-      );
+      const build = ['build', 'packages/app/tsconfig.json'];
+      expectLiminaSuccess(await runFixtureLimina(prepared, build));
+      await writeFile(declaration, 'export declare const label: number;\n');
+      const failure = await expectTypeFailure(prepared, build);
+      expect(failure.stdout + failure.stderr).toContain('TS2322');
+      await writeFile(declaration, valid);
+      expectLiminaSuccess(await runFixtureLimina(prepared, build));
     } finally {
       await prepared.cleanup();
     }

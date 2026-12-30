@@ -79,12 +79,9 @@ export function getCommandReportVerbose(
 export function createCommandFlowTask(
   options: CommandLifecycleOptions,
   label: string,
-  shouldSuppressForProgress = true,
 ): CommandTaskHandle | undefined {
-  const task =
-    shouldSuppressForProgress && options.progress !== undefined
-      ? undefined
-      : options.flow?.start(label, { depth: options.flowDepth ?? 0 });
+  if (options.progress !== undefined) return undefined;
+  const task = options.flow?.start(label, { depth: options.flowDepth ?? 0 });
   if (!task) return task;
   return {
     pass: () => reportCommandResult(() => task.pass()),

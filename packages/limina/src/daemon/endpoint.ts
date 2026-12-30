@@ -182,6 +182,7 @@ export function runtimeEnvironmentDigest(): string {
     // before it can acquire a command, even after an in-place install.
     'indexed-preparation-v1',
     'execution-selection-v1',
+    'output-build-v1',
     'vue-worker-work-v1',
     runtimeEnvironmentVariables.map((key) => read(key)),
     isWin32 ? read('SystemRoot') : undefined,

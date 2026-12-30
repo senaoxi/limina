@@ -1,6 +1,6 @@
 # Choose a checker and include components
 
-If you normally run `tsc -p tsconfig.json`, try `pnpm exec limina check` with `regions.checkers` omitted. Limina looks for `tsconfig.json` in active [regions](./regions.md) and uses `tsc` by default for ordinary TypeScript projects.
+For a TypeScript project, try `pnpm exec limina check` with `regions.checkers` omitted. Limina looks for `tsconfig.json` in active [regions](./regions.md) and uses `tsc` by default for ordinary TypeScript projects.
 
 When you add Vue, Astro, or Svelte, follow one component, such as `apps/web/src/Button.vue`, through two decisions:
 

@@ -6,6 +6,7 @@ import type {
   CommandEvidence,
   DockerVerifier,
 } from '../runner/docker-verifier.ts';
+import { typescriptProject } from './typescript.ts';
 
 const cli = '/opt/limina-evals/runtime/node_modules/limina/bin/limina.js';
 export async function gradeExcludedClosure(
@@ -95,14 +96,9 @@ export async function gradeExcludedClosure(
         String.raw`require('fs').writeFileSync(${JSON.stringify(file)},'export const injected: number = "bad";\n')`,
       ]);
       const rejected = await run([cli, 'checker', 'build']);
-      const diagnostic = await run([
-        '/opt/limina-evals/runtime/node_modules/typescript/bin/tsc',
-        '-p',
-        `${directory}/tsconfig.json`,
-        '--pretty',
-        'false',
-        '--noEmit',
-      ]);
+      const diagnostic = await run(
+        typescriptProject(`${directory}/tsconfig.json`),
+      );
       assertions.push({
         id: assertion,
         passed:

@@ -42,6 +42,7 @@ import type { GeneratedTsconfigGraphManifest } from './manifest-types';
 import type { NativeAnalysisEvidence } from './native-analysis-evidence';
 import type { OutputProjectionReceipt } from './output-projection';
 import type { SupplementalAssessment } from './pending-supplemental-assessment';
+import type { OutputBuildRequest } from './prepare-state';
 import type {
   ProducerBuildReceipt,
   ProducerOutputMapping,
@@ -166,6 +167,7 @@ export type AnalyzedTsconfigGraph =
 
 export interface PrepareGeneratedTsconfigGraphOptions {
   coreAnalysisWork?: string;
+  outputBuild?: OutputBuildRequest;
   retainCoreRelations?: boolean;
   precomputedCheckerSelection?: ObservedCheckerSelection;
   producerBuildReceipt?: ProducerBuildReceipt;
@@ -290,6 +292,7 @@ export interface CrossCheckerSourceReference {
 }
 
 export interface GeneratedGraphWriteContext {
+  outputRoot?: string;
   changes: ArtifactChange[];
   changed: boolean;
   expectedFiles: Set<string>;

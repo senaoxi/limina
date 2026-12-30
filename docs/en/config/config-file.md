@@ -103,7 +103,7 @@ Run `pnpm exec limina --mode ci check`. This limits how many top-level tasks run
 | `graph ...`, `source check`, `proof check`                 | `'graph'`, `'source'`, or `'proof'`, respectively |
 | `package check`, `release check`                           | `'package'` or `'release'`, respectively          |
 | `checker build`, `checker typecheck` without a config path | `'check'`                                         |
-| `checker build <config>`, `build <config>`                 | `'build'`                                         |
+| `checker build <config>`, `build [target]`                 | `'build'`                                         |
 | `limina-migrate`                                           | `'migration'`                                     |
 
 Package output entries serve package and release checks, but `outDir` also participates in workspace output discovery and source filtering. Keep an entry during daily checks if its directory must be recognized as output then.
@@ -137,7 +137,7 @@ A named pipeline loads the config once with `command: 'check'`. Its `package:che
 
 Object form enables caching and requires `dependencies: string[]`. An empty array is valid; `{}` is invalid. Unknown fields such as `enabled` and `force` are rejected. `CacheOptions` is exported from `limina`.
 
-`check` and `graph prepare` can read and publish eligible analysis facts. `graph check`, `graph export`, and `source check` have read-only access. `limina check [pipeline] --force` skips persistent reuse for this invocation and normally publishes the new eligible facts. With `cache: false`, force has no additional effect on persistent analysis caching. Force does not delete snapshots or force checker rebuilds. It remains incompatible with `--issues`.
+`check` and `graph prepare` can read and publish eligible analysis facts. `graph check`, `graph export`, `source check`, and `build` have read-only access. `limina check [pipeline] --force` skips persistent reuse for this invocation and normally publishes the new eligible facts. With `cache: false`, force has no additional effect on persistent analysis caching. Force does not delete snapshots or force checker rebuilds. It remains incompatible with `--issues`.
 
 Usually you can leave caching alone. After switching branches, moving source, or changing a config, run `pnpm exec limina check` as usual. Limina rediscovers projects and checkers and uses the current files, configs, and toolchain to decide what to reuse. Structural changes can require analyzing a whole project again.
 

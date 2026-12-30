@@ -1,7 +1,5 @@
 import {
   getGeneratedDtsConfigPath,
-  getGeneratedOutputProjectConfigPath,
-  getGeneratedOutputSolutionConfigPath,
   getGeneratedSolutionBuildConfigPath,
 } from './generated/paths';
 import type { GeneratedBuildModule } from './types';
@@ -25,23 +23,5 @@ export function createSolutionBuildModule(
   return {
     kind: 'solution',
     path: getGeneratedSolutionBuildConfigPath(options),
-  };
-}
-
-export function createOutputProjectBuildModule(
-  options: BuildModulePathOptions,
-): GeneratedBuildModule {
-  return {
-    kind: 'project',
-    path: getGeneratedOutputProjectConfigPath(options),
-  };
-}
-
-export function createOutputSolutionBuildModule(
-  options: BuildModulePathOptions,
-): GeneratedBuildModule {
-  return {
-    kind: 'solution',
-    path: getGeneratedOutputSolutionConfigPath(options),
   };
 }

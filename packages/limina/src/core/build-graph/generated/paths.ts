@@ -1,5 +1,6 @@
 import nativePath from 'node:path';
 import path from 'pathe';
+import type { BuildArtifactScope } from '../../../domain/artifacts/plan';
 
 import {
   normalizeAbsolutePath,
@@ -115,7 +116,7 @@ export function getGeneratedLeafSolutionBuildConfigPath(
 }
 
 export function getGeneratedOutputProjectConfigPath(
-  options: ManagedCheckerSourcePathOptions,
+  options: ManagedCheckerSourcePathOptions & { scope?: BuildArtifactScope },
 ): string {
   const relativeSourcePath = toRelativePath(
     options.rootDir,
@@ -124,10 +125,14 @@ export function getGeneratedOutputProjectConfigPath(
   return joinManagedPath(
     options,
     [
-      generatedTsconfigDirectory,
-      'checkers',
-      options.checkerName,
-      'outputs',
+      options.scope
+        ? path.join(generatedRootDirectoryName, options.scope.directory)
+        : path.join(
+            generatedTsconfigDirectory,
+            'checkers',
+            options.checkerName,
+            'outputs',
+          ),
       'projects',
     ],
     createSuffixedConfigFileName(path.basename(relativeSourcePath), 'output'),
@@ -135,15 +140,19 @@ export function getGeneratedOutputProjectConfigPath(
 }
 
 export function getGeneratedOutputSolutionConfigPath(
-  options: ManagedCheckerSourcePathOptions,
+  options: ManagedCheckerSourcePathOptions & { scope?: BuildArtifactScope },
 ): string {
   return joinManagedPath(
     options,
     [
-      generatedTsconfigDirectory,
-      'checkers',
-      options.checkerName,
-      'outputs',
+      options.scope
+        ? path.join(generatedRootDirectoryName, options.scope.directory)
+        : path.join(
+            generatedTsconfigDirectory,
+            'checkers',
+            options.checkerName,
+            'outputs',
+          ),
       'solutions',
     ],
     'tsconfig.output.json',

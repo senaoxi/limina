@@ -31,7 +31,7 @@ async function workflow(): Promise<Workflow> {
   ) as Workflow;
 }
 describe('Limina CI product validation entry points', () => {
-  it('builds bootstrap tools before product artifacts and uses read-only quality commands', async () => {
+  it('builds the managed tools graph before product artifacts and uses read-only quality commands', async () => {
     const manifest = JSON.parse(
       await readFile(path.join(root, 'package.json'), 'utf8'),
     ) as { scripts: Record<string, string> };
@@ -39,7 +39,7 @@ describe('Limina CI product validation entry points', () => {
       'pnpm run build:tools && pnpm --filter limina run build && pnpm --filter limina-migrate run build',
     );
     expect(manifest.scripts['build:tools']).toBe(
-      'pnpm --filter @limina/gates run build && pnpm --filter @limina/build-tools run build',
+      'limina build packages/build-tools',
     );
     const quality = await readFile(
       path.join(root, '.github/actions/build-and-check/action.yml'),

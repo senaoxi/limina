@@ -436,13 +436,15 @@ A static build script can supply additional output mappings. For example, add th
 }
 ```
 
-The `<config>` path is resolved from the package directory. It must be a `JSON` file inside the workspace. Managed scripts must point at a Limina-managed config whose output build module exists. Raw package-script configs must use `--raw --preset <tsc|tsgo|vue-tsc>`, stay inside the owning package directory, and never point at generated `.limina` configs. Limina supports only direct static forms such as `limina build tsconfig.json`, `limina build tsconfig.dts.json --raw --preset tsgo`, `pnpm limina build tsconfig.json`, and `pnpm exec limina build tsconfig.json`. Dynamic Shell scripts such as `limina build $CONFIG` are reported as unsupported. Single-package support does not expand this parser's invocation syntax to npm, Yarn, or Bun wrappers; direct `limina build` remains available in those projects.
+Limina resolves the target from the package directory. With no target, it uses that package's `tsconfig.json`. Use a managed source config or aggregator that [can produce outputs](../cli.md#limina-build-target). A directory selects its `tsconfig.json`. Generated configs under `.limina` are invalid targets.
+
+The parser recognizes `limina build`, `pnpm limina build`, and `pnpm exec limina build` with at most one literal target and optional `--verbose`. It reports dynamic expressions such as `limina build $CONFIG` as unsupported. In npm, Yarn, or Bun projects, use the direct `limina build` form in the script.
 
 Package manifest fields such as `exports`, `main` and `bin`, scripts and plugins can supply entries. Check that Knip discovers each independent application or tool. A broad export pattern can still leave a file unreachable.
 
 Limina escapes literal filenames when it generates Knip project patterns. Knip also reads the original manifest and imports. With Knip 6.38, a source export such as `./src/[id].ts` can also match `src/i.ts`, and a relative import of `./!note.js` may leave `!note.ts` listed as unused. Check these paths directly before removing files.
 
-When package entries point at build artifacts, `Knip` may need a `tsconfig` with enough `rootDir` / `outDir` information to map those artifacts back to source files. In managed mode, declare that layout with `liminaOptions.outputs` on the source leaf and point a static `limina build <config>` package script at the managed source or aggregator config. For a package-local hand-authored build `tsconfig`, use `limina build <config> --raw --preset <checker>`.
+To map a built entry back to source, Knip needs the output layout. Set `rootDir` and `outDir` in `liminaOptions.outputs` on the source project.
 
 In this example, `package.json` exposes the built files, and the selected source tsconfig describes their source tree. `@example/utils` exposes:
 
@@ -471,8 +473,8 @@ Then the source leaf can describe the source-to-output layout:
 }
 ```
 
-With a matching source/output layout, `utils/dist/src/env.js` can correspond to `utils/src/env.ts`. Limina's managed artifact-to-source entries require a selected generated Knip config, a referenced generated output project with explicit `rootDir` / `outDir`, a manifest target inside that output root, and a candidate already in the owner's checked source module set. Directory options alone do not guarantee that every artifact entry becomes reachable; raw/default configs also depend on Knip's own resolution.
+With a matching source/output layout, `utils/dist/src/env.js` can correspond to `utils/src/env.ts`. Limina's managed artifact-to-source entries require a selected generated Knip config, a referenced generated output project with explicit `rootDir` / `outDir`, a manifest target inside that output root, and a candidate already in the owner's checked source module set. Directory options alone do not guarantee that every artifact entry becomes reachable.
 
 Together with the earlier `"build": "limina build tsconfig.json"` package script, this lets Limina select the config for package-entry analysis.
 
-If the derived `Knip tsconfig` does not clearly describe `outDir` / `rootDir`, `Knip` can see the `dist` entry but may not find the source module behind it. That source file may be reported as unused. Prefer fixing `liminaOptions.outputs` or using an explicit raw `limina build <config> --raw --preset <checker>` package-local config over adding tool-only package export conditions just to satisfy `Knip`.
+If Knip sees the `dist` entry but cannot find its source, it may report that source as unused. Check `liminaOptions.outputs` and the script target before changing package exports.

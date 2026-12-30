@@ -94,7 +94,6 @@ function createTestManifest(
       packageName: value,
       references: [...values],
       scripts: values.map((scriptValue) => ({
-        checker: 'tsc',
         command: scriptValue,
         configPath: scriptValue,
         mode: 'managed',

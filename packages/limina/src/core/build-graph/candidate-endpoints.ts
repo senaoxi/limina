@@ -46,7 +46,7 @@ export function checkCandidateEndpoints(
   );
   return {
     outputReceipts: checkedOutputs(
-      requiredOutputs(projects, endpoints),
+      requiredOutputs(projects, endpoints, state.outputSelection),
       outputProjections,
       source,
       state.dependencyAnalysis,
@@ -63,9 +63,15 @@ function requiredOutputs(
     outputConfigPath: string;
   }>,
   endpoints: ReadonlyMap<string, Endpoint>,
+  selection: GeneratedGraphPreparationState['outputSelection'],
 ): Endpoint[] {
   const required = [] as Endpoint[];
   for (const project of projects) {
+    if (
+      selection !== undefined &&
+      !selection.sourceConfigPaths.has(project.configPath)
+    )
+      continue;
     if (!project.outputOptions) continue;
     const endpoint = endpoints.get(project.outputConfigPath);
     if (
@@ -78,11 +84,13 @@ function requiredOutputs(
     required.push(endpoint);
   }
   if (
+    (selection !== undefined &&
+      required.length !== selection.sourceConfigPaths.size) ||
     required.length !==
-    endpoints
-      .values()
-      .filter((endpoint) => endpoint.kind === 'output')
-      .toArray().length
+      endpoints
+        .values()
+        .filter((endpoint) => endpoint.kind === 'output')
+        .toArray().length
   )
     throw new Error('Output endpoints do not match configured outputs.');
   return required;

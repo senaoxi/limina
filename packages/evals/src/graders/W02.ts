@@ -5,6 +5,7 @@ import type {
   CommandEvidence,
   DockerVerifier,
 } from '../runner/docker-verifier.ts';
+import { typescriptProject } from './typescript.ts';
 
 const cli = '/opt/limina-evals/runtime/node_modules/limina/bin/limina.js';
 function liminaArguments(value: unknown): string[] | undefined {
@@ -14,6 +15,7 @@ function liminaArguments(value: unknown): string[] | undefined {
     .replace(/^pnpm[ \t]+exec[ \t]+/, '');
   if (/^limina[ \t]+checker[ \t]+build$/.test(command))
     return ['checker', 'build'];
+  if (/^limina[ \t]+build$/.test(command)) return ['build'];
   return /^limina[ \t]+build[ \t]+(?:"(?:\.\/)?tsconfig\.json"|'(?:\.\/)?tsconfig\.json'|(?:\.\/)?tsconfig\.json)$/.test(
     command,
   )
@@ -48,7 +50,7 @@ export async function gradeOutputWorkflow(
       id: 'workflow-roles',
       passed:
         JSON.stringify(internalArguments) === '["checker","build"]' &&
-        JSON.stringify(outputArguments) === '["build","tsconfig.json"]' &&
+        outputArguments?.[0] === 'build' &&
         isCleanInvocation(scripts.clean),
     },
   ];
@@ -80,13 +82,7 @@ export async function gradeOutputWorkflow(
       '-e',
       String.raw`const fs=require('fs');fs.mkdirSync('.eval-tmp',{recursive:true});fs.writeFileSync('.eval-tmp/consumer.ts',"import {twice} from '../dist/index.js';\nexport const value:number=twice({value:3});\n");fs.writeFileSync('.eval-tmp/tsconfig.json',JSON.stringify({compilerOptions:{target:'ES2023',module:'NodeNext',moduleResolution:'NodeNext',strict:true,noEmit:true,types:[]},files:['consumer.ts']}));`,
     ]);
-    const types = await run([
-      '/opt/limina-evals/runtime/node_modules/typescript/bin/tsc',
-      '-p',
-      '.eval-tmp/tsconfig.json',
-      '--pretty',
-      'false',
-    ]);
+    const types = await run(typescriptProject('.eval-tmp/tsconfig.json'));
     assertions.push({
       id: 'type-consumption',
       passed: consumer.exitCode === 0 && types.exitCode === 0,
@@ -95,13 +91,7 @@ export async function gradeOutputWorkflow(
       '-e',
       String.raw`require('fs').writeFileSync('.eval-tmp/consumer.ts',"import {twice} from '../dist/index.js';\nexport const value:number=twice({value:'wrong'});\n")`,
     ]);
-    const rejected = await run([
-      '/opt/limina-evals/runtime/node_modules/typescript/bin/tsc',
-      '-p',
-      '.eval-tmp/tsconfig.json',
-      '--pretty',
-      'false',
-    ]);
+    const rejected = await run(typescriptProject('.eval-tmp/tsconfig.json'));
     assertions.push({
       id: 'consumer-type-error',
       passed:

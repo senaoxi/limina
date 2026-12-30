@@ -448,6 +448,7 @@ export class ExecutionAdmission {
     action: (
       recordWrites: () => void,
       releaseAtLaunch: () => void,
+      inputs: ReadonlySet<string>,
     ) => Promise<T>,
   ): Promise<T> {
     return this.#inputs.withManagedWrites(target, outputs, action);

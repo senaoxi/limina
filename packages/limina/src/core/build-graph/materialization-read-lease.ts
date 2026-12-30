@@ -21,13 +21,20 @@ export async function withMaterializedPlanReadLease<T>(
       'Artifact plan belongs to a different preflight generation.',
     );
   }
-  return withGeneratedArtifactReadLease(namespace, async () => {
-    const current = await readMaterializationStateSnapshot(namespace);
-    if (current.revision !== plan.desiredRevision) {
-      throw new Error(
-        'Generated-artifact revision changed after materialization; rerun the checker command.',
+  return withGeneratedArtifactReadLease(
+    namespace,
+    async () => {
+      const current = await readMaterializationStateSnapshot(
+        namespace,
+        plan.scope,
       );
-    }
-    return operation();
-  });
+      if (current.revision !== plan.desiredRevision) {
+        throw new Error(
+          'Generated-artifact revision changed after materialization; rerun the checker command.',
+        );
+      }
+      return operation();
+    },
+    { scope: plan.scope },
+  );
 }

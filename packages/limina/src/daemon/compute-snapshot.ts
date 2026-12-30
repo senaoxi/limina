@@ -51,6 +51,8 @@ import {
 import {
   type ArtifactChange,
   type ArtifactPlan,
+  type BuildArtifactScope,
+  createBuildArtifactScope,
   createRemoteArtifactPlan,
   createRevisionedArtifactPlan,
 } from '../domain/artifacts/plan';
@@ -60,6 +62,7 @@ import type { DetachedCachePublicationPayload } from '../preflight/analysis-cach
 import type { FactBinding } from './fact-manifest';
 
 export interface SerializedArtifactPlan {
+  readonly scope?: BuildArtifactScope;
   readonly baseOwnedPaths: readonly string[];
   readonly baseRevision: MaterializationRevision;
   readonly changes: readonly ArtifactChange[];
@@ -357,6 +360,7 @@ export function serializeArtifactPlan(
 ): SerializedArtifactPlan {
   if (shouldOmitArtifactContent) {
     return {
+      scope: plan.scope,
       baseOwnedPaths: [...plan.baseOwnedPaths],
       baseRevision: plan.baseRevision,
       changes: [],
@@ -366,6 +370,7 @@ export function serializeArtifactPlan(
     };
   }
   return {
+    scope: plan.scope,
     baseOwnedPaths: [...plan.baseOwnedPaths],
     baseRevision: plan.baseRevision,
     changes: plan.changes.map((change) =>
@@ -384,8 +389,25 @@ export function rehydrateArtifactPlan(
 ): ArtifactPlan {
   const resolveRelative = (relativePath: string) =>
     resolveArtifactNamespaceRelativePath(namespace, relativePath, 'strict');
+  const requested = serialized.scope;
+  const scope =
+    requested === undefined
+      ? undefined
+      : createBuildArtifactScope({
+          rootDir: namespace.configRootDir,
+          sourceConfigPath: requested.sourceConfigPath,
+          checkerName: requested.checkerName,
+        });
+  if (
+    requested &&
+    (scope?.key !== requested.key ||
+      scope?.directory !== requested.directory ||
+      scope?.sourceConfigPath !== requested.sourceConfigPath)
+  )
+    throw new Error('Invalid build artifact scope returned by daemon.');
   if (serialized.remote === true) {
     return createRemoteArtifactPlan(namespace, {
+      scope,
       baseOwnedPaths: serialized.baseOwnedPaths.map(resolveRelative),
       baseRevision: serialized.baseRevision,
       desiredRevision: serialized.desiredRevision,
@@ -393,6 +415,7 @@ export function rehydrateArtifactPlan(
     });
   }
   const plan = createRevisionedArtifactPlan(namespace, serialized.changes, {
+    scope,
     baseOwnedPaths: serialized.baseOwnedPaths.map(resolveRelative),
     baseRevision: serialized.baseRevision,
     ownedPaths: serialized.ownedPaths.map(resolveRelative),

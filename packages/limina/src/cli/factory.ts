@@ -2,9 +2,11 @@ import { cac } from 'cac';
 import type * as CliActions from './actions';
 import { isDaemonEnabled } from './daemon-policy';
 import { loadCliActions } from './load-actions';
+import { rejectUnknownBuildOptions } from './parse';
 import { registerCheckCommand } from './register/check';
 import { registerSetupCommands } from './register/setup';
 import type {
+  BuildFlags,
   CheckerFlags,
   GraphFlags,
   ProofFlags,
@@ -95,13 +97,30 @@ export function createLiminaCli(): ReturnType<typeof cac> {
       return (await loadCliActions()).runSourceAction(action, flags);
     });
   cli
-    .command('build <config>', 'Build user-facing artifacts')
-    .option('--preset <preset>', 'Build checker preset: tsc, vue-tsc, or tsgo')
-    .option('--raw', 'Run the selected checker directly against the config')
-    .option('-w, --watch', 'Watch input files and rebuild on changes')
-    .option('--verbose', 'Show full build issue details')
+    .command(
+      'build [target]',
+      'Build managed outputs for a target or ./tsconfig.json',
+    )
+    .option(
+      '--verbose',
+      'Keep completed build steps expanded and show full issue details',
+    )
     .allowUnknownOptions()
-    .action(lazyAction((actions) => actions.runBuildAction));
+    .action(async (target: string | undefined, flags: BuildFlags) => {
+      rejectUnknownBuildOptions(flags);
+      const { resolveOutputBuildTarget } = await import(
+        '../typecheck/build/config-path'
+      );
+      const configPath = resolveOutputBuildTarget(process.cwd(), target);
+      if (isDaemonEnabled())
+        return (await import('../daemon/commands')).runDaemonCommand({
+          name: 'build',
+          action: 'build',
+          configPath,
+          flags,
+        });
+      return (await loadCliActions()).runBuildAction(configPath, flags);
+    });
   cli
     .command(
       'checker <action> [config]',

@@ -100,6 +100,7 @@ export type {
 export { WorkspaceCore, type WorkspaceValidatedHandoff } from './workspace';
 
 export interface AnalysisProviderSetDependencies {
+  readonly outputBuildTarget?: string;
   readonly analysisCache?: NativeAnalysisCache;
   readonly producerHandoff?: ProducerHandoffContext;
   readonly subscriptionPlan?: SubscriptionPlan;
@@ -165,6 +166,7 @@ export class AnalysisProviderSet {
     this.packageArtifacts = new PackageArtifactProvider();
     this.workspace = new WorkspaceCore(options.config, options.metrics, {
       ...options.dependencies.workspace,
+      deferOutputFields: options.dependencies.outputBuildTarget !== undefined,
       runWithInputs: (operation) => {
         const cache = options.dependencies.analysisCache;
         return cache === undefined
@@ -198,6 +200,7 @@ export class AnalysisProviderSet {
       workspaceSourceBoundaryProvider: this.facts.getWorkspaceSourceBoundary,
     });
     this.ownership = new CoreOwnershipProvider({
+      outputBuildTarget: options.dependencies.outputBuildTarget,
       config: options.config,
       facts: this.facts,
       imports: this.imports,

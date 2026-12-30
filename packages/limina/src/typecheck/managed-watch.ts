@@ -4,8 +4,7 @@ import { hasTscWatchHandoff } from './managed/tsc-watch';
 import { ManagedWatchInputs } from './managed/watch-inputs';
 import { resolveTypecheckRunner } from './runner-shared';
 import type {
-  RunBuildOptions,
-  RunBuildResult,
+  RunCheckerBuildOptions,
   RunCheckerBuildResult,
 } from './runner-types';
 import type { TypecheckRunner } from './targets';
@@ -23,15 +22,14 @@ function reportWatchFailure(reason: string): void {
 }
 
 export async function runBuildWithWatch<
-  Options extends RunBuildOptions,
-  Result extends RunBuildResult | RunCheckerBuildResult,
+  Options extends RunCheckerBuildOptions,
+  Result extends RunCheckerBuildResult,
 >(
   options: Options & { preflight: LiminaPreflightManager },
   build: (options: Options) => Promise<Result>,
 ): Promise<Result> {
   if (
     !options.watch ||
-    options.raw ||
     options.runner ||
     options.providers ||
     options.tscCommand ||

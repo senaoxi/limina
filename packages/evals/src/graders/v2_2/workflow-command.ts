@@ -23,7 +23,7 @@ export function workflowCommand(value: unknown): string[] | undefined {
     return words;
   const prefix = words[0] === 'checker' && words[1] === 'build' ? 2 : 1;
   if (prefix === 1 && words[0] !== 'build') return undefined;
-  if (words.length === prefix) return prefix === 2 ? words : undefined;
+  if (words.length === prefix) return words;
   if (words.length !== prefix + 1) return undefined;
   const entry = words[prefix]!;
   const normalized = path.posix.normalize(entry);
