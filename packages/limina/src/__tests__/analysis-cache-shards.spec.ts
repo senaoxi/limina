@@ -94,7 +94,10 @@ import {
   freezeNativeData,
   isPublishedNativeData,
 } from '../domain/analysis/native-evidence-freeze';
-import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
+import {
+  ArtifactNamespaceContainmentError,
+  createLiminaArtifactNamespace,
+} from '../domain/artifacts/namespace';
 import { AnalysisCacheBlocks } from '../preflight/analysis-cache-blocks';
 import { AnalysisCacheStore } from '../preflight/analysis-cache-store';
 import {
@@ -1490,16 +1493,18 @@ it.each([
     const next = cache();
     next.projects.changed = createProjectRecord();
     next.contexts.changed = createContextRecord(file('vue', 'tsconfig.json'));
-    const rename = fs.renameSync;
+    const originalRename = fs.promises.rename;
     let attempts = 0;
-    const spy = vi.spyOn(fs, 'renameSync').mockImplementation((from, to) => {
-      if (String(to).endsWith('.src.liminainfo')) {
-        attempts++;
-        if (attempts === 1 || kind === 'persistent')
-          throw Object.assign(new Error('Block is busy'), { code });
-      }
-      rename(from, to);
-    });
+    const spy = vi
+      .spyOn(fs.promises, 'rename')
+      .mockImplementation(async (from, to) => {
+        if (String(to).endsWith('.src.liminainfo')) {
+          attempts++;
+          if (attempts === 1 || kind === 'persistent')
+            throw Object.assign(new Error('Block is busy'), { code });
+        }
+        return originalRename(from, to);
+      });
     syncBuiltinESMExports();
     try {
       await store.publish(next);
@@ -1547,16 +1552,16 @@ it('marks lastWriteFailed and rolls back newly written blocks when destination c
   const scopeB = file('b', 'tsconfig.json');
   const scopeC = file('c', 'tsconfig.json');
   const scopeCHash = analysisHash(scopeC);
-  const originalOpenSync = fs.openSync;
+  const originalOpen = fs.promises.open;
   const openSpy = vi
-    .spyOn(fs, 'openSync')
-    .mockImplementation((target, flags, mode) => {
+    .spyOn(fs.promises, 'open')
+    .mockImplementation(async (target, flags, mode) => {
       if (typeof target === 'string' && target.includes(scopeCHash)) {
         throw Object.assign(new Error('ENOSPC: no space left on device'), {
           code: 'ENOSPC',
         });
       }
-      return originalOpenSync(target, flags, mode);
+      return originalOpen(target, flags, mode);
     });
   syncBuiltinESMExports();
 
@@ -2591,4 +2596,112 @@ it('deep-clones plain values safely, avoids 8 KiB slab pinning for small retaine
   const second = stampedDigestFile(target);
   expect(second.hash).not.toBe(first.hash);
   expect(second.length).toBe(Buffer.byteLength('second-updated'));
+});
+
+it('rejects symlinked cache scopes, owner directories, and target block files during stage and concurrent publication', async () => {
+  const workspace = createFixture();
+  const externalRoot = mkdtempSync(path.join(tmpdir(), 'limina-shards-ext-'));
+  roots.push(externalRoot);
+
+  const scopeA = workspace.file('a', 'tsconfig.json');
+  const scopeB = workspace.file('b', 'tsconfig.json');
+  const seedCache = workspace.cache();
+  seedCache.projects.a = createProjectRecord();
+  seedCache.contexts.a = createContextRecord(scopeA);
+  seedCache.projects.b = createProjectRecord();
+  seedCache.contexts.b = createContextRecord(scopeB);
+  const publication = snapshotPublication(seedCache);
+
+  // 1. Symlinked scopes/ directory is rejected by stage, write, and writePreparedBlocks.
+  const linkedScopesDirectory = path.join(
+    workspace.options.namespace.rootDir,
+    'cache',
+    'linked-scopes',
+  );
+  mkdirSync(linkedScopesDirectory, { recursive: true });
+  symlinkSync(externalRoot, path.join(linkedScopesDirectory, 'scopes'), 'dir');
+  const linkedScopesBlocks = new AnalysisCacheBlocks(
+    workspace.options.namespace,
+    linkedScopesDirectory,
+  );
+  expect(() => linkedScopesBlocks.stage(publication)).toThrow(
+    ArtifactNamespaceContainmentError,
+  );
+  await expect(linkedScopesBlocks.write(publication)).rejects.toThrow(
+    ArtifactNamespaceContainmentError,
+  );
+  expect(readdirSync(externalRoot)).toEqual([]);
+
+  // 2. Symlinked scope owner directory is rejected by writePreparedBlocks without escaping.
+  const cleanDirectory = path.join(
+    workspace.options.namespace.rootDir,
+    'cache',
+    'clean-stage',
+  );
+  const cleanBlocks = new AnalysisCacheBlocks(
+    workspace.options.namespace,
+    cleanDirectory,
+  );
+  const staged = cleanBlocks.stage(publication);
+  expect(staged.blocks.size).toBe(3);
+
+  const linkedOwnerDirectory = path.join(
+    workspace.options.namespace.rootDir,
+    'cache',
+    'linked-owner',
+  );
+  mkdirSync(path.join(linkedOwnerDirectory, 'scopes'), { recursive: true });
+  symlinkSync(
+    externalRoot,
+    path.join(linkedOwnerDirectory, 'scopes', analysisHash(scopeA)),
+    'dir',
+  );
+  const linkedOwnerBlocks = new AnalysisCacheBlocks(
+    workspace.options.namespace,
+    linkedOwnerDirectory,
+  );
+  await expect(
+    linkedOwnerBlocks.writePreparedBlocks(staged.index, staged.blocks),
+  ).rejects.toThrow(ArtifactNamespaceContainmentError);
+  expect(readdirSync(externalRoot)).toEqual([]);
+
+  // 3. Symlinked target block file is rejected without modifying external file.
+  const externalBlock = path.join(externalRoot, 'outside.liminainfo');
+  writeFileSync(externalBlock, 'protected');
+  const linkedFileDirectory = path.join(
+    workspace.options.namespace.rootDir,
+    'cache',
+    'linked-file',
+  );
+  const scopeAReference = staged.index.storage.blocks.find(
+    (block) => block.scope === scopeA,
+  )!;
+  const linkedTargetFile = analysisBlockPath(
+    path.join(linkedFileDirectory, 'index.liminainfo'),
+    scopeAReference,
+  );
+  mkdirSync(path.dirname(linkedTargetFile), { recursive: true });
+  symlinkSync(externalBlock, linkedTargetFile);
+  const linkedFileBlocks = new AnalysisCacheBlocks(
+    workspace.options.namespace,
+    linkedFileDirectory,
+  );
+  await expect(
+    linkedFileBlocks.writePreparedBlocks(staged.index, staged.blocks),
+  ).rejects.toThrow(ArtifactNamespaceContainmentError);
+  expect(readFileSync(externalBlock, 'utf8')).toBe('protected');
+
+  // 4. Positive control: concurrent writePreparedBlocks writes all blocks, skips existing
+  // valid blocks on replay, and preserves them if a later batch fails and rolls back.
+  const firstWrite = await cleanBlocks.writePreparedBlocks(
+    staged.index,
+    staged.blocks,
+  );
+  expect(firstWrite.writtenPaths).toHaveLength(3);
+  const replayWrite = await cleanBlocks.writePreparedBlocks(
+    staged.index,
+    staged.blocks,
+  );
+  expect(replayWrite.writtenPaths).toHaveLength(0);
+  expect(replayWrite.writtenBytes).toBe(0);
 });

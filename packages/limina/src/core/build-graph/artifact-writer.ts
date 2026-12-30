@@ -1,5 +1,4 @@
 import { isPathInsideDirectory } from '#utils/path';
-import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import type { BoundArtifactByteSource } from '../../domain/artifacts/content';
 import type {
@@ -43,8 +42,19 @@ function createGeneratedArtifact(
   };
 }
 
+function isMissingFileError(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+}
+
 async function readExistingContent(filePath: string): Promise<string | null> {
-  return existsSync(filePath) ? readFile(filePath, 'utf8') : null;
+  try {
+    return await readFile(filePath, 'utf8');
+  } catch (error) {
+    if (isMissingFileError(error)) {
+      return null;
+    }
+    throw error;
+  }
 }
 
 async function getArtifactWriteStatus(options: {
@@ -150,13 +160,17 @@ export function stageGeneratedByteSource(options: {
 }): void {
   const { context, filePath, source, digest } = options;
   let status: 'create' | 'unchanged' | 'update';
-  if (existsSync(filePath)) {
+  try {
     status =
       artifactDigest(readArtifactBytes(filePath)) === digest
         ? 'unchanged'
         : 'update';
-  } else {
-    status = 'create';
+  } catch (error) {
+    if (isMissingFileError(error)) {
+      status = 'create';
+    } else {
+      throw error;
+    }
   }
   context.expectedFiles.add(filePath);
   context.files.set(filePath, '');

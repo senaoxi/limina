@@ -31,6 +31,9 @@ export interface AtomicWriteOptions {
   rename?: (from: string, to: string) => Promise<void>;
   retryDelaysMs?: readonly number[];
   serialize?: (value: unknown) => string;
+  skipEnsureParentDir?: boolean;
+  sync?: boolean;
+  verifiedAncestors?: ReadonlySet<string>;
   writePayload?: (handle: AtomicFileHandle) => Promise<void>;
   verifyTemporary?: (temporaryPath: string) => void;
   tempCreateAttempts?: number;
@@ -124,7 +127,10 @@ async function tryCreateTemporaryFile(
     await assertArtifactPathOperationSafe(
       context.atomicWrite.namespace,
       candidatePath,
-      { targetKind: 'file' },
+      {
+        targetKind: 'file',
+        verifiedAncestors: context.atomicWrite.options.verifiedAncestors,
+      },
     );
     const handle = await context.openTemp(candidatePath, 'wx');
     return { handle, tempPath: candidatePath };
@@ -229,7 +235,9 @@ async function writeAndCloseTemporaryFile(
   } else {
     await writePayload(handle);
   }
-  await syncFileHandle(handle);
+  if (context.options.sync !== false) {
+    await syncFileHandle(handle);
+  }
   await handle.close();
   state.handle = undefined;
 }
@@ -238,12 +246,20 @@ async function assertReplacementPathsSafe(
   context: AtomicWriteContext,
   temporaryPath: string,
 ): Promise<void> {
-  await assertArtifactPathOperationSafe(context.namespace, temporaryPath, {
-    targetKind: 'file',
-  });
-  await assertArtifactPathOperationSafe(context.namespace, context.targetPath, {
-    targetKind: 'file',
-  });
+  const safetyOptions = {
+    targetKind: 'file' as const,
+    verifiedAncestors: context.options.verifiedAncestors,
+  };
+  await assertArtifactPathOperationSafe(
+    context.namespace,
+    temporaryPath,
+    safetyOptions,
+  );
+  await assertArtifactPathOperationSafe(
+    context.namespace,
+    context.targetPath,
+    safetyOptions,
+  );
 }
 
 async function replaceTemporaryFile(
@@ -272,6 +288,7 @@ async function removeTemporaryFile(
 ): Promise<void> {
   await assertArtifactPathOperationSafe(context.namespace, temporaryPath, {
     targetKind: 'file',
+    verifiedAncestors: context.options.verifiedAncestors,
   });
 
   if (context.options.removeTemp !== undefined) {
@@ -325,7 +342,13 @@ export async function performAtomicJsonWrite(
   const state: AtomicWriteState = {};
 
   try {
-    await ensureArtifactParentDirectory(context.namespace, context.targetPath);
+    if (context.options.skipEnsureParentDir !== true) {
+      await ensureArtifactParentDirectory(
+        context.namespace,
+        context.targetPath,
+        { verifiedAncestors: context.options.verifiedAncestors },
+      );
+    }
     Object.assign(state, await createTemporaryFile(context));
     await writeAndCloseTemporaryFile(context, state);
     context.options.verifyTemporary?.(requireTemporaryPath(context, state));

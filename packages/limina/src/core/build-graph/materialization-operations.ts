@@ -9,6 +9,7 @@ import {
   type LiminaArtifactNamespace,
   resolveArtifactNamespaceRelativePath,
 } from '../../domain/artifacts/namespace';
+import { ensureArtifactParentDirectories } from '../../domain/artifacts/namespace-operation-safety';
 import type { ArtifactChange, ArtifactPlan } from '../../domain/artifacts/plan';
 import { reserveEvidenceBytes } from '../../utils/evidence-budget';
 import { readArtifactBytes } from './artifact-file-bytes';
@@ -81,32 +82,47 @@ async function applyDeleteChange(
   namespace: LiminaArtifactNamespace,
   change: Extract<ArtifactChange, { status: 'delete' }>,
   options: MaterializeGeneratedArtifactPlanOptions,
+  verifiedAncestors?: ReadonlySet<string>,
 ): Promise<void> {
   await assertArtifactPathOperationSafe(namespace, change.path, {
     metrics: options.metrics,
     phase: 'immediate',
     targetKind: 'file',
+    verifiedAncestors,
   });
   await options.beforeMutation?.(change);
   recordMutation(options, 'delete');
   await rm(change.path, { force: true });
 }
 
+interface ApplyWriteBatchOptions {
+  readonly skipEnsureParentDir?: boolean;
+  readonly sync: boolean;
+  readonly verifiedAncestors?: ReadonlySet<string>;
+}
+
 async function applyWriteChange(
   namespace: LiminaArtifactNamespace,
   change: Exclude<ArtifactChange, { status: 'delete' | 'unchanged' }>,
   options: MaterializeGeneratedArtifactPlanOptions,
+  batch: ApplyWriteBatchOptions,
 ): Promise<void> {
-  await ensureArtifactParentDirectory(namespace, change.artifact.path, {
-    metrics: options.metrics,
-  });
-  await assertArtifactPathOperationSafe(namespace, change.artifact.path, {
-    metrics: options.metrics,
-    phase: 'immediate',
-    targetKind: 'file',
-  });
+  if (batch.skipEnsureParentDir) {
+    await assertArtifactPathOperationSafe(namespace, change.artifact.path, {
+      metrics: options.metrics,
+      phase: 'immediate',
+      targetKind: 'file',
+      verifiedAncestors: batch.verifiedAncestors,
+    });
+  } else {
+    await ensureArtifactParentDirectory(namespace, change.artifact.path, {
+      metrics: options.metrics,
+      verifiedAncestors: batch.verifiedAncestors,
+    });
+  }
   await options.beforeMutation?.(change);
   recordMutation(options, change.status);
+  const canReuseParentSafety = options.beforeMutation === undefined;
   const { artifact } = change;
   const source = artifact.byteSource;
   if (source !== undefined) {
@@ -116,6 +132,11 @@ async function applyWriteChange(
       await performAtomicJsonWrite({
         namespace,
         options: {
+          skipEnsureParentDir: canReuseParentSafety,
+          sync: batch.sync,
+          ...(canReuseParentSafety && {
+            verifiedAncestors: batch.verifiedAncestors,
+          }),
           writePayload: async (handle) => {
             let bytes = 0;
             for (const chunk of source.chunks()) {
@@ -145,6 +166,11 @@ async function applyWriteChange(
         typeof artifact.content === 'string'
           ? artifact.content
           : Buffer.from(artifact.content).toString(),
+      skipEnsureParentDir: canReuseParentSafety,
+      sync: batch.sync,
+      ...(canReuseParentSafety && {
+        verifiedAncestors: batch.verifiedAncestors,
+      }),
     },
     targetPath: artifact.path,
     value: artifact.content,
@@ -197,19 +223,44 @@ export async function deleteNonTargetOwnedPaths(options: {
   targetOwnedPaths: ReadonlySet<string>;
   materialization: MaterializeGeneratedArtifactPlanOptions;
 }): Promise<void> {
+  const pendingDeletes: Extract<ArtifactChange, { status: 'delete' }>[] = [];
   for (const relativePath of options.ownedPathUniverse) {
     if (options.targetOwnedPaths.has(relativePath)) continue;
-    await applyDeleteChange(
+    pendingDeletes.push({
+      path: resolveArtifactNamespaceRelativePath(
+        options.namespace,
+        relativePath,
+      ),
+      status: 'delete',
+    });
+  }
+  if (pendingDeletes.length === 0) return;
+
+  if (
+    options.materialization.beforeMutation === undefined &&
+    pendingDeletes.length > 1
+  ) {
+    const verifiedAncestors = await ensureArtifactParentDirectories(
       options.namespace,
-      {
-        path: resolveArtifactNamespaceRelativePath(
-          options.namespace,
-          relativePath,
-        ),
-        status: 'delete',
-      },
-      options.materialization,
+      pendingDeletes.map((change) => change.path),
+      { createMissing: false },
     );
+    await runWithConcurrency(
+      pendingDeletes,
+      maxConcurrentArtifactWrites,
+      (change) =>
+        applyDeleteChange(
+          options.namespace,
+          change,
+          options.materialization,
+          verifiedAncestors,
+        ),
+    );
+    return;
+  }
+
+  for (const change of pendingDeletes) {
+    await applyDeleteChange(options.namespace, change, options.materialization);
   }
 }
 
@@ -252,8 +303,10 @@ async function runWithConcurrency<T>(
   limit: number,
   worker: (item: T) => Promise<void>,
 ): Promise<void> {
+  if (items.length === 0) return;
   let index = 0;
   let hasFailed = false;
+  let firstError: unknown;
   const runWorker = async () => {
     while (!hasFailed) {
       const current = index++;
@@ -261,14 +314,18 @@ async function runWithConcurrency<T>(
       try {
         await worker(items[current]!);
       } catch (error) {
-        hasFailed = true;
-        throw error;
+        if (!hasFailed) {
+          hasFailed = true;
+          firstError = error;
+        }
+        return;
       }
     }
   };
-  await Promise.all(
+  await Promise.allSettled(
     Array.from({ length: Math.min(limit, items.length) }, runWorker),
   );
+  if (hasFailed) throw firstError;
 }
 
 export async function writeTargetArtifacts(options: {
@@ -282,13 +339,28 @@ export async function writeTargetArtifacts(options: {
     (change): change is Exclude<ArtifactChange, { status: 'delete' }> =>
       shouldWriteChange({ ...options, change }),
   );
+  if (changes.length === 0) return;
+
+  const shouldSync = options.manifestOnly;
+  const hasBeforeMutation =
+    options.materialization.beforeMutation !== undefined;
+  const verifiedAncestors = hasBeforeMutation
+    ? undefined
+    : await ensureArtifactParentDirectories(
+        options.namespace,
+        changes.map((change) => change.artifact.path),
+      );
+  const batchOptions: ApplyWriteBatchOptions = {
+    skipEnsureParentDir: verifiedAncestors !== undefined,
+    sync: shouldSync,
+    verifiedAncestors,
+  };
+
   const plainChanges: Exclude<ArtifactChange, { status: 'delete' }>[] = [];
   const sequentialChanges: Exclude<ArtifactChange, { status: 'delete' }>[] = [];
   const seenPaths = new Set<string>();
   const canParallelize =
-    !options.manifestOnly &&
-    options.materialization.beforeMutation === undefined &&
-    changes.length > 1;
+    !options.manifestOnly && !hasBeforeMutation && changes.length > 1;
   if (canParallelize) {
     for (const change of changes) {
       if (
@@ -313,6 +385,7 @@ export async function writeTargetArtifacts(options: {
           options.namespace,
           asWriteChange(change),
           options.materialization,
+          batchOptions,
         ),
     );
   }
@@ -321,6 +394,7 @@ export async function writeTargetArtifacts(options: {
       options.namespace,
       asWriteChange(change),
       options.materialization,
+      batchOptions,
     );
   }
 }

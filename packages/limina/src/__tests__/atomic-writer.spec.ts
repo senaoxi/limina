@@ -5,6 +5,7 @@ import {
   readFile,
   rename,
   rm,
+  symlink,
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -17,6 +18,7 @@ import {
   writeJsonAtomically,
 } from '../check-reporting/atomic-writer';
 import {
+  ArtifactNamespaceContainmentError,
   createLiminaArtifactNamespace,
   resolveArtifactNamespacePath,
 } from '../domain/artifacts/namespace';
@@ -359,6 +361,72 @@ describe('atomic snapshot writer', () => {
       ).toBe(true);
       expect(removed).toHaveLength(1);
       expect(removed[0]).not.toBe(targetPath);
+    } finally {
+      await rm(rootDirectory, { force: true, recursive: true });
+    }
+  });
+
+  it('skips handle sync only when opt-out sync: false is set and still rejects symlinked temp files', async () => {
+    const events: string[] = [];
+    const rootDirectory = await mkdtemp(path.join(tmpdir(), 'limina-atomic-'));
+    const namespace = createLiminaArtifactNamespace({
+      generation: 0,
+      rootDir: rootDirectory,
+    });
+    const targetPath = resolveArtifactNamespacePath(
+      namespace,
+      'unsynced-target.json',
+    );
+    const temporaryPath = resolveArtifactNamespacePath(
+      namespace,
+      'unsynced-target.tmp',
+    );
+    const externalPath = path.join(rootDirectory, 'external.json');
+    await mkdir(namespace.rootDir, { recursive: true });
+    await writeFile(externalPath, 'external\n');
+
+    try {
+      await writeJsonAtomically(
+        namespace,
+        targetPath,
+        { ok: true },
+        {
+          createTempPath: () => temporaryPath,
+          openTemp: async (_temporaryPath, flags) => {
+            expect(flags).toBe('wx');
+            return {
+              close: async () => {
+                events.push('close');
+              },
+              sync: async () => {
+                events.push('sync');
+              },
+              writeFile: async () => {
+                events.push('write');
+              },
+            };
+          },
+          rename: async () => {
+            events.push('rename');
+          },
+          sync: false,
+        },
+      );
+      expect(events).toEqual(['write', 'close', 'rename']);
+
+      await symlink(externalPath, temporaryPath);
+      await expect(
+        writeJsonAtomically(
+          namespace,
+          targetPath,
+          { ok: false },
+          {
+            createTempPath: () => temporaryPath,
+            sync: false,
+          },
+        ),
+      ).rejects.toThrow(ArtifactNamespaceContainmentError);
+      expect(await readFile(externalPath, 'utf8')).toBe('external\n');
     } finally {
       await rm(rootDirectory, { force: true, recursive: true });
     }
