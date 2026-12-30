@@ -35,6 +35,7 @@ import {
 export class NativeProgramLoads {
   readonly #grants = new Map<string, string>();
   readonly #candidates = new Set<string>();
+  readonly #pathCandidates = new Set<string>();
   readonly #redirects = new Map<string, NativeReferenceObservation>();
   readonly #skipBuiltInLibraries: boolean;
   readonly #defaultLibraryDirectory: string;
@@ -150,10 +151,14 @@ export class NativeProgramLoads {
     );
   }
 
-  private redirect(file: string): ProjectReferenceRedirect | undefined | null {
+  private redirect(
+    file: string,
+    isPathSelection = false,
+  ): ProjectReferenceRedirect | undefined | null {
     if (!hasProjectReferences(this.project)) return undefined;
     const candidate = normalizeAbsolutePath(file);
     this.#candidates.add(candidate);
+    if (isPathSelection) this.#pathCandidates.add(candidate);
     const observation = this.#redirects.get(candidate);
     if (observation !== undefined || this.#referenceProgram === undefined)
       return selectionRedirect(observation);
@@ -170,6 +175,43 @@ export class NativeProgramLoads {
         .some((file) => program.getSourceFile(file) === undefined)
     );
   }
+
+  private isMissingRedirectOutput(
+    redirect: ProjectReferenceRedirect | undefined,
+  ): boolean {
+    return (
+      redirect?.availability === 'missing' &&
+      !this.project.virtualFiles?.has(redirect.declarationTarget)
+    );
+  }
+
+  private needsGrant(file: string | undefined): boolean {
+    return (
+      file !== undefined &&
+      !(
+        this.frontier.declarationScope === 'standalone' &&
+        this.isSkippedExternalDeclaration(file)
+      ) &&
+      this.canGrant(normalizeAbsolutePath(file))
+    );
+  }
+
+  private needsPassForObservedRedirect(
+    candidate: string,
+    observation: NativeReferenceObservation,
+  ): boolean {
+    if (observation.state !== 'observed') return false;
+    // Path selection recorded 'reference-map-unavailable' when the redirect map
+    // was not yet known; repeat so selectNativePath can probe real candidates.
+    if (this.#pathCandidates.has(candidate)) return true;
+    const redirect = observation.redirect;
+    return this.needsGrant(
+      this.isMissingRedirectOutput(redirect)
+        ? candidate
+        : physicalTarget(candidate, redirect),
+    );
+  }
+
   private completeRedirects(program: ts.Program): boolean {
     let hasPendingReferences = false;
     // Rebind to the current pass, including already known candidates. The map
@@ -178,7 +220,9 @@ export class NativeProgramLoads {
       const previous = this.#redirects.get(candidate);
       const current = this.observeRedirect(program, candidate);
       if (previous === undefined) {
-        hasPendingReferences = true;
+        if (this.needsPassForObservedRedirect(candidate, current)) {
+          hasPendingReferences = true;
+        }
       } else if (nativeFingerprint(previous) !== nativeFingerprint(current)) {
         throw new NativeObservationError(
           'input-drift',
@@ -212,7 +256,12 @@ export class NativeProgramLoads {
     file: string,
     redirect: ProjectReferenceRedirect | undefined | null,
   ): void {
-    if (redirect !== null) this.grant(physicalTarget(file, redirect));
+    if (redirect === null) return;
+    if (this.isMissingRedirectOutput(redirect)) {
+      this.grant(file);
+      return;
+    }
+    this.grant(physicalTarget(file, redirect));
   }
 
   private canGrant(target: string): boolean {
@@ -316,7 +365,7 @@ export class NativeProgramLoads {
         options: this.project.options,
         source,
         reference,
-        redirect: (candidate) => this.redirect(candidate),
+        redirect: (candidate) => this.redirect(candidate, true),
       });
       const requestId = requests.record({
         source,
@@ -336,6 +385,7 @@ export class NativeProgramLoads {
   finishPass(program: ts.Program, previousRevision: number): boolean {
     this.#referenceProgram = undefined;
     const hasPendingReferences = this.completeRedirects(program);
+    this.#pathCandidates.clear();
     this.frontier.identities.assertStable();
     const shouldRepeat =
       hasPendingReferences || this.hasLateGrant(program, previousRevision);

@@ -9,6 +9,7 @@ interface CommentImportInput {
   filePath: string;
   lineOffset?: number;
   getLineStarts: () => readonly number[];
+  sourceFile?: ts.SourceFile;
   sourceOffset?: number;
   sourceText: string;
   tsModule: typeof ts;
@@ -17,23 +18,33 @@ interface CommentImportInput {
 function collectReferenceDirectives(
   options: CommentImportInput,
 ): CollectedImportRecord[] {
-  const parsed = options.tsModule.preProcessFile(
-    options.sourceText,
-    false,
-    false,
-  );
+  let referencedFiles: readonly ts.FileReference[];
+  let typeReferenceDirectives: readonly ts.FileReference[];
   if (
-    parsed.referencedFiles.length === 0 &&
-    parsed.typeReferenceDirectives.length === 0
+    options.sourceFile !== undefined &&
+    options.sourceFile.text === options.sourceText
   ) {
+    referencedFiles = options.sourceFile.referencedFiles;
+    typeReferenceDirectives = options.sourceFile.typeReferenceDirectives;
+  } else {
+    if (!options.sourceText.includes('///')) return [];
+    const parsed = options.tsModule.preProcessFile(
+      options.sourceText,
+      false,
+      false,
+    );
+    referencedFiles = parsed.referencedFiles;
+    typeReferenceDirectives = parsed.typeReferenceDirectives;
+  }
+  if (referencedFiles.length === 0 && typeReferenceDirectives.length === 0) {
     return [];
   }
   const records: CollectedImportRecord[] = [];
   const lineOffset = options.lineOffset ?? 0;
   const sourceOffset = options.sourceOffset ?? 0;
   for (const [kind, references] of [
-    ['triple-slash-path', parsed.referencedFiles],
-    ['triple-slash-types', parsed.typeReferenceDirectives],
+    ['triple-slash-path', referencedFiles],
+    ['triple-slash-types', typeReferenceDirectives],
   ] as const) {
     for (const reference of references) {
       records.push(
@@ -71,43 +82,43 @@ interface CommentImportOptions {
   text: string;
 }
 
-function getTriviaKinds(tsModule: typeof ts): ReadonlySet<ts.SyntaxKind> {
-  return new Set([
-    tsModule.SyntaxKind.WhitespaceTrivia,
-    tsModule.SyntaxKind.NewLineTrivia,
-    tsModule.SyntaxKind.SingleLineCommentTrivia,
-    tsModule.SyntaxKind.MultiLineCommentTrivia,
-    tsModule.SyntaxKind.ShebangTrivia,
-    tsModule.SyntaxKind.ConflictMarkerTrivia,
-  ]);
+interface SyntaxKindSets {
+  readonly triviaKinds: ReadonlySet<ts.SyntaxKind>;
+  readonly commentKinds: ReadonlySet<ts.SyntaxKind>;
 }
 
-function getCommentKinds(tsModule: typeof ts): ReadonlySet<ts.SyntaxKind> {
-  return new Set([
-    tsModule.SyntaxKind.SingleLineCommentTrivia,
-    tsModule.SyntaxKind.MultiLineCommentTrivia,
-  ]);
-}
+const syntaxKindSetsCache = new WeakMap<typeof ts.SyntaxKind, SyntaxKindSets>();
 
-function getFirstNonTriviaStart(
-  sourceText: string,
-  tsModule: typeof ts,
-): number {
-  const triviaKinds = getTriviaKinds(tsModule);
-  const scanner = tsModule.createScanner(
-    tsModule.ScriptTarget.Latest,
-    false,
-    tsModule.LanguageVariant.Standard,
-    sourceText,
-  );
-  for (
-    let token = scanner.scan();
-    token !== tsModule.SyntaxKind.EndOfFileToken;
-    token = scanner.scan()
-  ) {
-    if (!triviaKinds.has(token)) return scanner.getTokenPos();
+function getSyntaxKindSets(tsModule: typeof ts): SyntaxKindSets {
+  const { SyntaxKind } = tsModule;
+  let sets = syntaxKindSetsCache.get(SyntaxKind);
+  if (sets === undefined) {
+    sets = {
+      triviaKinds: new Set([
+        SyntaxKind.WhitespaceTrivia,
+        SyntaxKind.NewLineTrivia,
+        SyntaxKind.SingleLineCommentTrivia,
+        SyntaxKind.MultiLineCommentTrivia,
+        SyntaxKind.ShebangTrivia,
+        SyntaxKind.ConflictMarkerTrivia,
+      ]),
+      commentKinds: new Set([
+        SyntaxKind.SingleLineCommentTrivia,
+        SyntaxKind.MultiLineCommentTrivia,
+      ]),
+    };
+    syntaxKindSetsCache.set(SyntaxKind, sets);
   }
-  return sourceText.length;
+  return sets;
+}
+
+function hasCommentPragmaCandidate(sourceText: string): boolean {
+  return (
+    sourceText.includes('import(') ||
+    sourceText.includes('@import') ||
+    sourceText.includes('@jsxImportSource') ||
+    sourceText.includes('-environment')
+  );
 }
 
 function getMatchedSpecifier(
@@ -255,7 +266,12 @@ function addEnvironmentCommentImport(
   });
 }
 
-function processCommentToken(options: CommentScanContext): void {
+function processCommentToken(
+  options: CommentScanContext,
+  isLeadingTrivia: boolean,
+): void {
+  const text = options.scanner.getTokenText();
+  if (!text.includes('import(') && !text.includes('@')) return;
   const commentStart = options.scanner.getTokenPos();
   const common = {
     commentStart,
@@ -264,17 +280,16 @@ function processCommentToken(options: CommentScanContext): void {
     getLineStarts: options.getLineStarts,
     records: options.records,
     sourceOffset: options.sourceOffset,
-    text: options.scanner.getTokenText(),
+    text,
   };
   addStandardCommentImports(common);
-  if (options.scanner.getTextPos() <= options.firstNonTriviaStart) {
+  if (isLeadingTrivia) {
     addEnvironmentCommentImport(common);
   }
 }
 
 interface CommentScanContext {
   filePath: string;
-  firstNonTriviaStart: number;
   lineOffset: number;
   getLineStarts: () => readonly number[];
   records: CollectedImportRecord[];
@@ -284,13 +299,18 @@ interface CommentScanContext {
 }
 
 function scanCommentTokens(context: CommentScanContext): void {
-  const commentKinds = getCommentKinds(context.tsModule);
+  const { triviaKinds, commentKinds } = getSyntaxKindSets(context.tsModule);
+  let hasSeenNonTrivia = false;
   for (
     let token = context.scanner.scan();
     token !== context.tsModule.SyntaxKind.EndOfFileToken;
     token = context.scanner.scan()
   ) {
-    if (commentKinds.has(token)) processCommentToken(context);
+    if (commentKinds.has(token)) {
+      processCommentToken(context, !hasSeenNonTrivia);
+    } else if (!triviaKinds.has(token)) {
+      hasSeenNonTrivia = true;
+    }
   }
 }
 
@@ -301,24 +321,27 @@ function getLineOffset(value: number | undefined): number {
 export function collectCommentImports(
   options: CommentImportInput,
 ): CollectedImportRecord[] {
-  const { tsModule } = options;
+  const { sourceText, tsModule } = options;
+  if (!sourceText.includes('//') && !sourceText.includes('/*')) return [];
   const records: CollectedImportRecord[] = [];
-  const scanner = tsModule.createScanner(
-    tsModule.ScriptTarget.Latest,
-    false,
-    tsModule.LanguageVariant.Standard,
-    options.sourceText,
-  );
-  scanCommentTokens({
-    filePath: options.filePath,
-    firstNonTriviaStart: getFirstNonTriviaStart(options.sourceText, tsModule),
-    lineOffset: getLineOffset(options.lineOffset),
-    getLineStarts: options.getLineStarts,
-    records,
-    scanner,
-    sourceOffset: getLineOffset(options.sourceOffset),
-    tsModule,
-  });
-  records.push(...collectReferenceDirectives(options));
+  if (hasCommentPragmaCandidate(sourceText)) {
+    const scanner = tsModule.createScanner(
+      tsModule.ScriptTarget.Latest,
+      false,
+      tsModule.LanguageVariant.Standard,
+      sourceText,
+    );
+    scanCommentTokens({
+      filePath: options.filePath,
+      lineOffset: getLineOffset(options.lineOffset),
+      getLineStarts: options.getLineStarts,
+      records,
+      scanner,
+      sourceOffset: getLineOffset(options.sourceOffset),
+      tsModule,
+    });
+  }
+  const directives = collectReferenceDirectives(options);
+  if (directives.length > 0) records.push(...directives);
   return records;
 }

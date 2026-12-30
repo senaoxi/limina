@@ -206,3 +206,38 @@ it('preserves distinct staged package types when the compiler folds file names',
     await f.cleanup();
   }
 });
+
+it('propagates cached physical package reads to subsequent EpochInputs scopes when hoisted', async () => {
+  const f = await fixture();
+  const read = vi.spyOn(ts.sys, 'readFile');
+  try {
+    const provider = { sourceConfig: f.path('tsconfig.json') };
+    const validate = createDeclarationPackageValidator(f.files);
+    const epochA = new EpochInputs();
+    const epochB = new EpochInputs();
+    epochA.collect(() => {
+      validate(provider, f.path('src/top.ts'), f.path('.limina/dts/top.d.ts'));
+    });
+    epochB.collect(() => {
+      validate(provider, f.path('src/top.ts'), f.path('.limina/dts/top.d.ts'));
+    });
+    expect(
+      read.mock.calls.filter(
+        ([filePath]) => filePath === f.path('package.json'),
+      ),
+    ).toHaveLength(1);
+    await writeFile(
+      f.path('package.json'),
+      '{"private":true,"type":"commonjs"}',
+    );
+    await expect(epochA.assertStable()).rejects.toThrow(
+      'Analysis input changed during analysis',
+    );
+    await expect(epochB.assertStable()).rejects.toThrow(
+      'Analysis input changed during analysis',
+    );
+  } finally {
+    read.mockRestore();
+    await f.cleanup();
+  }
+});

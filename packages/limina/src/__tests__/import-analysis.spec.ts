@@ -7,6 +7,8 @@ import {
 import { rm } from 'node:fs/promises';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
+import { collectCommentImports } from '../core/import-analysis/comment-imports';
+import { createLineStartsGetter } from '../core/import-analysis/records';
 import { collectRequireImportsFromSourceFile } from '../core/import-analysis/require-bindings';
 import {
   collectTypeScriptImports,
@@ -1097,6 +1099,87 @@ describe('import analysis', () => {
         token: "'pkg'",
         start: 56,
         end: 61,
+      },
+    ]);
+  });
+
+  it('skips scanner and preProcessFile for sources without comments and reuses SourceFile triple-slash directives', () => {
+    const createScanner = vi.fn(ts.createScanner);
+    const preProcessFile = vi.fn(ts.preProcessFile);
+    const tsModule = {
+      ...ts,
+      createScanner,
+      preProcessFile,
+    } as unknown as typeof ts;
+
+    const plainSource =
+      "import { a } from './a.js';\nexport const x = a + 1;\n";
+    expect(
+      collectCommentImports({
+        filePath: '/virtual/plain.ts',
+        sourceText: plainSource,
+        getLineStarts: createLineStartsGetter(plainSource),
+        tsModule,
+      }),
+    ).toEqual([]);
+    expect(createScanner).not.toHaveBeenCalled();
+    expect(preProcessFile).not.toHaveBeenCalled();
+
+    const directiveText = [
+      '/// <reference path="./ambient.d.ts" />',
+      '/// <reference types="vitest" />',
+      '// @vitest-environment edge-runtime',
+      'import { a } from "./a.js";',
+      '// @jest-environment jsdom',
+      'export const x = a;',
+    ].join('\r\n');
+    const sourceFile = ts.createSourceFile(
+      '/virtual/directives.ts',
+      directiveText,
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TS,
+    );
+    const fromFile = collectTypeScriptSourceFileImports({
+      filePath: sourceFile.fileName,
+      sourceFile,
+      tsModule,
+    });
+    expect(preProcessFile).not.toHaveBeenCalled();
+    // Single-pass comment scan replaces the prior double-scanner pass.
+    expect(createScanner).toHaveBeenCalledTimes(1);
+    expect(
+      fromFile.map((record) => ({
+        kind: record.kind,
+        line: record.line,
+        specifier: record.specifier,
+        ...(record.kind !== 'environment-pragma' && {
+          token: tokenSlice(directiveText, record),
+        }),
+      })),
+    ).toEqual([
+      {
+        kind: 'triple-slash-path',
+        line: 1,
+        specifier: './ambient.d.ts',
+        token: '"./ambient.d.ts"',
+      },
+      {
+        kind: 'triple-slash-types',
+        line: 2,
+        specifier: 'vitest',
+        token: '"vitest"',
+      },
+      {
+        kind: 'environment-pragma',
+        line: 3,
+        specifier: '@edge-runtime/vm',
+      },
+      {
+        kind: 'static',
+        line: 4,
+        specifier: './a.js',
+        token: '"./a.js"',
       },
     ]);
   });

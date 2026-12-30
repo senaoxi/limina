@@ -100,7 +100,9 @@ export function createNativeSemanticContext(
           cache,
         ),
         metrics,
-        profileRole: 'type-evidence' as const,
+        ...(project.declarationContextValidation === undefined && {
+          profileRole: 'type-evidence' as const,
+        }),
       };
       budget = reserveProgram(
         input.project.fileNames,

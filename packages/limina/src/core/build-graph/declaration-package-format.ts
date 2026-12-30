@@ -3,6 +3,7 @@ import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import ts from 'typescript';
+import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { DeclarationObservationUnavailable } from '../declaration-governance/candidate';
 import { observedResolutionHost } from '../typescript-semantic/observed-resolution-host';
 import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
@@ -109,6 +110,7 @@ function packageLookups(
   const options = { moduleResolution: compiler.ModuleResolutionKind.NodeNext };
   return {
     host,
+    reads: new EpochInputs(),
     source: createPackageFormatReader(compiler, provider.sourceConfig, options),
     output: createPackageFormatReader(compiler, provider.sourceConfig, options),
   };
@@ -141,11 +143,21 @@ export function createDeclarationPackageValidator(
     )
       ? `${sourceFile}.d.ts`
       : sourceFile;
-    const expected = lookups.source(sourceProbe, lookups.host);
-    const actual = lookups.output(
-      outputFile,
-      withVirtualResolutionFiles(lookups.host, undefined, [outputFile]),
-    );
+    let expected: ts.ResolutionMode;
+    let actual: ts.ResolutionMode;
+    try {
+      expected = lookups.reads.collect(() =>
+        lookups.source(sourceProbe, lookups.host),
+      );
+      actual = lookups.reads.collect(() =>
+        lookups.output(
+          outputFile,
+          withVirtualResolutionFiles(lookups.host, undefined, [outputFile]),
+        ),
+      );
+    } finally {
+      lookups.reads.publish();
+    }
     if (expected === undefined || actual !== expected)
       throw new DeclarationObservationUnavailable(
         `Compiler reference output changes package format: ${sourceFile}; output: ${outputFile}`,

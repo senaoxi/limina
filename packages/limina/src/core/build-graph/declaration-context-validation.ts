@@ -195,12 +195,15 @@ export async function validateDeclarationContexts(
           );
         const coverage = input.coverage;
         const projects = readProjects(input, executionReceipts);
+        const fileKeysByConfig = indexFileKeysByConfig(input.targets);
+        const memos = createValidationMemos(input, selectedRoots);
         const sources = projectionSources(input.analysis);
         const inactive = new Set(input.analysis.inactiveDeclarationRequests);
         const scope = createDeclarationValidationScope({
           decisions,
           evidence: input.analysis.declarationEvidence ?? [],
-          fileKey: (file, config) => fileKey(input, file, config),
+          fileKey: (file, config) =>
+            (fileKeysByConfig.get(config) ?? compilerFileKey)(file),
         });
         const slots: DeferredValidationSlot[] = [];
         const vueJobs: VueCandidateProcessJob<unknown>[] = [];
@@ -238,6 +241,7 @@ export async function validateDeclarationContexts(
             const moduleSources = moduleSourcesForProject(
               project,
               sources.get(project.sourceConfig) ?? [],
+              memos,
             );
             const targetSignature =
               (input.handoffProofs !== undefined ||
@@ -247,16 +251,14 @@ export async function validateDeclarationContexts(
                     project,
                     closure: closure.members,
                     coverage,
-                    files: input.files,
                     packageFiles,
                     applicable,
                     implementations,
-                    selectedRoots,
-                    evidence: input.analysis.declarationEvidence ?? [],
                     moduleSources,
                     inactive,
                     requiresMappingReceipt,
                     requiresPluginObservation,
+                    memos,
                   })
                 : undefined;
             const reusedProof =
@@ -429,6 +431,7 @@ export async function validateDeclarationContexts(
                     implementations,
                     selectedRoots,
                     replaySources,
+                    memos,
                   ),
                 );
                 if (prepared.kind === 'vue-async') {
@@ -709,6 +712,7 @@ function declarationReplaySources(
 function moduleSourcesForProject(
   project: CandidateProject,
   sources: readonly ProjectionSource[],
+  memos: ValidationMemos,
 ): readonly ProjectionSource[] {
   const relevant = sources.filter(({ entry, context }) =>
     canContainModuleProjectionInputs(entry, context.id),
@@ -726,22 +730,149 @@ function moduleSourcesForProject(
     prior.roots.every(
       (file, index) => file === project.parsed.fileNames[index],
     ) &&
-    prior.optionsVersion ===
-      analysisHash(effectiveCompilerOptions(project.parsed.options));
+    prior.optionsVersion === analysisHash(memos.effectiveOptions(project));
   return hasEquivalentOutput ? [] : relevant;
 }
 
-function fileKey(
+function indexFileKeysByConfig(
+  targets: readonly DeclarationValidationTarget[],
+): ReadonlyMap<string, (file: string) => string> {
+  const indexed = new Map<string, (file: string) => string>();
+  for (const target of targets) {
+    if (indexed.has(target.sourceConfig)) continue;
+    const identity = target.executionIdentity;
+    indexed.set(
+      target.sourceConfig,
+      identity === undefined
+        ? compilerFileKey
+        : vueCompilerPathPolicy(identity).key,
+    );
+  }
+  return indexed;
+}
+
+interface ValidationMemos {
+  readonly validateFormat: ReturnType<typeof createDeclarationPackageValidator>;
+  effectiveOptions(
+    member: CandidateProject,
+  ): ReturnType<typeof effectiveCompilerOptions>;
+  memberInputFingerprint(member: CandidateProject): string;
+  memberClosureSignature(member: CandidateProject): string;
+  selectedRootsSignature(sourceConfig: string): string;
+  evidenceSignatures(closureSources: ReadonlySet<string>): readonly string[];
+}
+
+function createValidationMemos(
   input: DeclarationValidationInput,
-  file: string,
-  config: string,
-): string {
-  const identity = input.targets.find(
-    (target) => target.sourceConfig === config,
-  )?.executionIdentity;
-  return identity === undefined
-    ? compilerFileKey(file)
-    : vueCompilerPathPolicy(identity).key(file);
+  selectedRoots: ReadonlyMap<string, readonly DeclarationContextDecision[]>,
+): ValidationMemos {
+  const validateFormat = createDeclarationPackageValidator(input.files);
+  const optionsByMember = new Map<
+    CandidateProject,
+    ReturnType<typeof effectiveCompilerOptions>
+  >();
+  const inputFingerprints = new Map<CandidateProject, string>();
+  const closureSignatures = new Map<CandidateProject, string>();
+  const selectedRootSignatures = new Map<string, string>();
+  const evidence = input.analysis.declarationEvidence ?? [];
+  interface IndexedEvidence {
+    readonly index: number;
+    readonly item: (typeof evidence)[number];
+    hash?: string;
+  }
+  const evidenceBySourceConfig = new Map<string, IndexedEvidence[]>();
+  for (const [index, item] of evidence.entries()) {
+    const entries = evidenceBySourceConfig.get(item.sourceConfig);
+    const entry: IndexedEvidence = { index, item };
+    if (entries === undefined)
+      evidenceBySourceConfig.set(item.sourceConfig, [entry]);
+    else entries.push(entry);
+  }
+
+  const effectiveOptions = (member: CandidateProject) => {
+    let cached = optionsByMember.get(member);
+    if (cached === undefined) {
+      cached = effectiveCompilerOptions(member.parsed.options);
+      optionsByMember.set(member, cached);
+    }
+    return cached;
+  };
+
+  return {
+    validateFormat,
+    effectiveOptions,
+    memberInputFingerprint(member) {
+      let cached = inputFingerprints.get(member);
+      if (cached === undefined) {
+        cached = nativeFingerprint([
+          member.generatedConfig,
+          effectiveOptions(member),
+          member.parsed.fileNames,
+          member.parsed.projectReferences,
+        ]);
+        inputFingerprints.set(member, cached);
+      }
+      return cached;
+    },
+    memberClosureSignature(member) {
+      let cached = closureSignatures.get(member);
+      if (cached === undefined) {
+        cached = analysisHash({
+          sourceConfig: member.sourceConfig,
+          generatedConfig: member.generatedConfig,
+          checker: member.checker,
+          preset: member.preset ?? null,
+          stagedContent: input.files.get(member.generatedConfig) ?? null,
+          options: effectiveOptions(member),
+          fileNames: member.parsed.fileNames,
+          projectReferences: member.parsed.projectReferences ?? null,
+          vueIdentity:
+            member.executionIdentity === undefined
+              ? null
+              : {
+                  toolchainPaths: member.executionIdentity.toolchain.paths,
+                  versions: member.executionIdentity.toolchain.versions,
+                  configClosure: member.executionIdentity.configClosure,
+                  vueOptions: member.executionIdentity.vueOptions,
+                },
+        });
+        closureSignatures.set(member, cached);
+      }
+      return cached;
+    },
+    selectedRootsSignature(sourceConfig) {
+      let cached = selectedRootSignatures.get(sourceConfig);
+      if (cached === undefined) {
+        cached = analysisHash([
+          sourceConfig,
+          selectedRoots.get(sourceConfig) ?? [],
+        ]);
+        selectedRootSignatures.set(sourceConfig, cached);
+      }
+      return cached;
+    },
+    evidenceSignatures(closureSources) {
+      const matched: IndexedEvidence[] = [];
+      for (const sourceConfig of closureSources) {
+        const entries = evidenceBySourceConfig.get(sourceConfig);
+        if (entries !== undefined) matched.push(...entries);
+      }
+      if (matched.length > 1)
+        matched.sort((left, right) => left.index - right.index);
+      // Restored and live file identities can enumerate physical fields in
+      // different orders. Keep declaration and request order in the proof.
+      return matched.map((entry) => {
+        entry.hash ??= analysisHash({
+          ...entry.item,
+          declarations: entry.item.declarations.map((declaration) => ({
+            ...declaration,
+            file: nativeFingerprint(declaration.file),
+          })),
+        });
+        return entry.hash;
+      });
+    },
+  };
 }
 
 function expectedContexts(
@@ -751,15 +882,18 @@ function expectedContexts(
 ): Map<string, CandidateProject> {
   const expected = new Map<string, CandidateProject>();
   const spellings = new Map<string, string>();
+  const closureBySourceConfig = new Map<string, CandidateProject>();
+  for (const candidate of closure) {
+    if (!closureBySourceConfig.has(candidate.sourceConfig))
+      closureBySourceConfig.set(candidate.sourceConfig, candidate);
+  }
   for (const decision of decisions) {
     const selection = decision.selection;
     if (selection.state !== 'selected' && selection.state !== 'local')
       throw new DeclarationObservationUnavailable(
         `${decision.consumerConfig}: ${decision.file.lexicalPath}: ${selection.reason}`,
       );
-    const owner = closure.find(
-      (candidate) => candidate.sourceConfig === selection.config,
-    );
+    const owner = closureBySourceConfig.get(selection.config);
     if (owner === undefined)
       throw new DeclarationContextConflict(
         `Missing declaration context provider: ${selection.config}`,
@@ -820,6 +954,7 @@ function prepareProjectValidation(
   implementations: readonly { file: string; provider: string }[],
   selectedRoots: ReadonlyMap<string, readonly DeclarationContextDecision[]>,
   replaySources: ReadonlyMap<string, ProjectionSource>,
+  memos: ValidationMemos,
 ): PreparedProjectValidation {
   const key = project.executionIdentity
     ? vueCompilerPathPolicy(project.executionIdentity).key
@@ -871,43 +1006,86 @@ function prepareProjectValidation(
     ...candidate.declarations,
     ...(candidate.referenceInputs ?? []),
   ];
-  const mapped = new Map(
-    requiredFiles.map((file) => [file, referenceMap?.lookup(file)]),
-  );
+  const declarationCache =
+    input.moduleProjectionCache?.files === input.files
+      ? input.moduleProjectionCache
+      : undefined;
+  const effectiveOptions = memos.effectiveOptions(project);
   let observation: DeclarationCandidateObservation | undefined;
+  let precomputedIdentity: string | undefined;
+  let hasAttemptedRestore = false;
+  // Check the declaration-candidate cache before attempting native declaration
+  // replay so warm runs avoid doomed replay work on cached candidates.
   if (
+    preset !== 'vue-tsc' &&
+    declarationCache !== undefined &&
+    declarationCache.overlayIdentity !== undefined &&
+    candidate.declarations.length > 0 &&
+    !declarationCache.analysis.inputs.toolchainChanged
+  ) {
+    const previous =
+      declarationCache.analysis.declarationCandidates.readPrevious(
+        candidate.generatedConfig,
+        candidate.sourceConfig,
+      );
+    if (previous !== undefined) {
+      hasAttemptedRestore = true;
+      precomputedIdentity = nativeDeclarationCandidateIdentity(
+        candidate,
+        declarationCache.overlayIdentity,
+        effectiveOptions,
+      );
+      observation = restoreNativeDeclarationCandidateFromRecord(
+        candidate,
+        declarationCache,
+        precomputedIdentity,
+        previous,
+      );
+      if (observation !== undefined && referenceMap !== undefined) {
+        for (const file of requiredFiles)
+          referenceMap.assertOrderingQualified(file);
+      }
+    }
+  }
+  if (
+    observation === undefined &&
     referenceMap &&
-    mapped.values().every((mapping) => mapping?.qualified) &&
     !hasVueCandidatePlugins(project.executionIdentity)
   ) {
-    const replay =
-      candidate.declarations.length === 0
-        ? { sources: [], requests: [], mappings: [] }
-        : replayNativeDeclarationRequests({
-            candidate,
-            seeds,
-            selected,
-            nativeEvidence: replaySources,
-            lookupMapping: referenceMap.lookup,
-            fileKey: key,
-          });
-    if (replay) {
-      for (const mapping of replay.mappings) mapped.set(mapping.file, mapping);
-      observation = {
-        ...replay,
-        mappings: mapped
-          .values()
-          .filter((mapping) => mapping !== undefined)
-          .toArray(),
-        authority: referenceMap.authority,
-        compilerVersion: referenceMap.compilerVersion,
-        contextId: nativeFingerprint([
-          referenceMap.authority,
-          project.generatedConfig,
-          replay.requests,
-          [...mapped],
-        ]),
-      };
+    const mapped = new Map(
+      requiredFiles.map((file) => [file, referenceMap.lookup(file)]),
+    );
+    if (mapped.values().every((mapping) => mapping?.qualified)) {
+      const replay =
+        candidate.declarations.length === 0
+          ? { sources: [], requests: [], mappings: [] }
+          : replayNativeDeclarationRequests({
+              candidate,
+              seeds,
+              selected,
+              nativeEvidence: replaySources,
+              lookupMapping: referenceMap.lookup,
+              fileKey: key,
+            });
+      if (replay) {
+        for (const mapping of replay.mappings)
+          mapped.set(mapping.file, mapping);
+        observation = {
+          ...replay,
+          mappings: mapped
+            .values()
+            .filter((mapping) => mapping !== undefined)
+            .toArray(),
+          authority: referenceMap.authority,
+          compilerVersion: referenceMap.compilerVersion,
+          contextId: nativeFingerprint([
+            referenceMap.authority,
+            project.generatedConfig,
+            replay.requests,
+            [...mapped],
+          ]),
+        };
+      }
     }
   }
   const finish = (
@@ -922,6 +1100,7 @@ function prepareProjectValidation(
       implementations,
       input,
       key,
+      memos,
       observation: resolvedObservation,
       project,
       referenceMap,
@@ -934,13 +1113,13 @@ function prepareProjectValidation(
       job: prepareVueDeclarationCandidateJob(
         candidate,
         project.executionInputs,
-        input.moduleProjectionCache?.files === input.files &&
+        declarationCache !== undefined &&
           closure.every(
             (member) =>
               member.executionIdentity &&
               !hasVueCandidatePlugins(member.executionIdentity),
           )
-          ? input.moduleProjectionCache
+          ? declarationCache
           : undefined,
       ),
       finish,
@@ -952,9 +1131,12 @@ function prepareProjectValidation(
       observation ??
         observeOrRestoreNativeDeclarationCandidate(
           candidate,
-          input.moduleProjectionCache?.files === input.files
-            ? input.moduleProjectionCache
-            : undefined,
+          declarationCache,
+          {
+            effectiveOptions,
+            precomputedIdentity,
+            skipRestore: hasAttemptedRestore,
+          },
         ),
     ),
   };
@@ -977,6 +1159,9 @@ function isDeclarationCandidateObservation(
 function nativeDeclarationCandidateIdentity(
   candidate: DeclarationCandidateInput,
   overlayIdentity: string,
+  effectiveOptions: ReturnType<
+    typeof effectiveCompilerOptions
+  > = effectiveCompilerOptions(candidate.parsed.options),
 ): string {
   return analysisHash([
     'native-declaration-candidate-v1',
@@ -985,7 +1170,7 @@ function nativeDeclarationCandidateIdentity(
     candidate.checker,
     candidate.sourceConfig,
     candidate.generatedConfig,
-    effectiveCompilerOptions(candidate.parsed.options),
+    effectiveOptions,
     candidate.parsed.fileNames,
     candidate.parsed.projectReferences ?? [],
     candidate.declarations,
@@ -997,17 +1182,17 @@ function nativeDeclarationCandidateIdentity(
   ]);
 }
 
-function tryRestoreNativeDeclarationCandidate(
+function restoreNativeDeclarationCandidateFromRecord(
   candidate: DeclarationCandidateInput,
   cache: ModuleProjectionCache,
   identity: string,
+  previous: NonNullable<
+    ReturnType<
+      ModuleProjectionCache['analysis']['declarationCandidates']['readPrevious']
+    >
+  >,
 ): DeclarationCandidateObservation | undefined {
-  const previous = cache.analysis.declarationCandidates.readPrevious(
-    candidate.generatedConfig,
-    candidate.sourceConfig,
-  );
-  if (previous === undefined || previous.identity !== identity)
-    return undefined;
+  if (previous.identity !== identity) return undefined;
   let parsed: unknown;
   try {
     parsed = JSON.parse(previous.data);
@@ -1031,9 +1216,33 @@ function tryRestoreNativeDeclarationCandidate(
   return parsed;
 }
 
+function tryRestoreNativeDeclarationCandidate(
+  candidate: DeclarationCandidateInput,
+  cache: ModuleProjectionCache,
+  identity: string,
+): DeclarationCandidateObservation | undefined {
+  const previous = cache.analysis.declarationCandidates.readPrevious(
+    candidate.generatedConfig,
+    candidate.sourceConfig,
+  );
+  return previous === undefined
+    ? undefined
+    : restoreNativeDeclarationCandidateFromRecord(
+        candidate,
+        cache,
+        identity,
+        previous,
+      );
+}
+
 function observeOrRestoreNativeDeclarationCandidate(
   candidate: DeclarationCandidateInput,
   cache: ModuleProjectionCache | undefined,
+  options?: {
+    effectiveOptions?: ReturnType<typeof effectiveCompilerOptions>;
+    precomputedIdentity?: string;
+    skipRestore?: boolean;
+  },
 ): DeclarationCandidateObservation {
   if (
     cache === undefined ||
@@ -1041,16 +1250,21 @@ function observeOrRestoreNativeDeclarationCandidate(
     cache.analysis.inputs.toolchainChanged
   )
     return observeNativeDeclarationCandidate(candidate);
-  const identity = nativeDeclarationCandidateIdentity(
-    candidate,
-    cache.overlayIdentity,
-  );
-  const restored = tryRestoreNativeDeclarationCandidate(
-    candidate,
-    cache,
-    identity,
-  );
-  if (restored !== undefined) return restored;
+  const identity =
+    options?.precomputedIdentity ??
+    nativeDeclarationCandidateIdentity(
+      candidate,
+      cache.overlayIdentity,
+      options?.effectiveOptions,
+    );
+  if (options?.skipRestore !== true) {
+    const restored = tryRestoreNativeDeclarationCandidate(
+      candidate,
+      cache,
+      identity,
+    );
+    if (restored !== undefined) return restored;
+  }
   const candidateReads = new EpochInputs(cache.analysis.inputs);
   const computed = candidateReads.collect(() =>
     observeNativeDeclarationCandidate(candidate),
@@ -1092,6 +1306,7 @@ function finishProjectValidation(options: {
   implementations: readonly { file: string; provider: string }[];
   input: DeclarationValidationInput;
   key: (file: string) => string;
+  memos: ValidationMemos;
   observation: DeclarationCandidateObservation;
   project: CandidateProject;
   referenceMap: ReturnType<typeof createNativeCandidateReferenceMap>;
@@ -1105,8 +1320,8 @@ function finishProjectValidation(options: {
     evidence,
     expected,
     implementations,
-    input,
     key,
+    memos,
     observation,
     project,
     referenceMap,
@@ -1114,17 +1329,29 @@ function finishProjectValidation(options: {
     selected,
   } = options;
   validateImplementationMappings(implementations, closure, observation);
-  const validateFormat = createDeclarationPackageValidator(input.files);
+  const validateFormat = memos.validateFormat;
+  const closureByGeneratedConfig = new Map<string, CandidateProject>();
+  for (const member of closure) {
+    if (!closureByGeneratedConfig.has(member.generatedConfig))
+      closureByGeneratedConfig.set(member.generatedConfig, member);
+  }
+  const mappingsByKey = new Map<
+    string,
+    DeclarationCandidateObservation['mappings'][number]
+  >();
   for (const mapping of observation.mappings) {
+    const mappingKey = key(mapping.file);
+    if (!mappingsByKey.has(mappingKey)) mappingsByKey.set(mappingKey, mapping);
     if (
       !mapping.qualified ||
       mapping.declarationOutput === null ||
       isDeclarationFile(mapping.file)
     )
       continue;
-    const provider = closure.find(
-      (member) => member.generatedConfig === mapping.referenceConfig,
-    );
+    const provider =
+      mapping.referenceConfig == null
+        ? undefined
+        : closureByGeneratedConfig.get(mapping.referenceConfig);
     if (provider === undefined || !provider.parsed.options.emitDeclarationOnly)
       continue;
     validateFormat(provider, mapping.file, mapping.declarationOutput);
@@ -1142,9 +1369,7 @@ function finishProjectValidation(options: {
       );
   }
   const mappings = [...expected].map(([file, owner]) => {
-    const mapping = observation.mappings.find(
-      (item) => key(item.file) === key(file),
-    );
+    const mapping = mappingsByKey.get(key(file));
     if (!mapping?.qualified)
       throw new DeclarationObservationUnavailable(
         `Checker cannot qualify declaration input mapping: ${file}`,
@@ -1170,6 +1395,7 @@ function finishProjectValidation(options: {
     fileKey: key,
     evidence,
     referenceMap,
+    validateFormat,
   });
   const seen = new Set(mappings.map((mapping) => key(mapping.file)));
   for (const mapping of reached)
@@ -1183,12 +1409,7 @@ function finishProjectValidation(options: {
     checker: project.checker,
     compilerVersion: observation.compilerVersion,
     inputFingerprint: nativeFingerprint(
-      closure.map((member) => [
-        member.generatedConfig,
-        effectiveCompilerOptions(member.parsed.options),
-        member.parsed.fileNames,
-        member.parsed.projectReferences,
-      ]),
+      closure.map((member) => memos.memberInputFingerprint(member)),
     ),
     decisionsFingerprint: nativeFingerprint(decisions),
     mappings,
@@ -1201,31 +1422,27 @@ function declarationTargetSignature(options: {
   project: CandidateProject;
   closure: readonly CandidateProject[];
   coverage: SourceConfigCoverageIndex;
-  files: ReadonlyMap<string, string>;
   packageFiles: ReadonlyMap<string, string>;
   applicable: readonly DeclarationContextDecision[];
   implementations: readonly { file: string; provider: string }[];
-  selectedRoots: ReadonlyMap<string, readonly DeclarationContextDecision[]>;
-  evidence: NonNullable<DependencyAnalysisResult['declarationEvidence']>;
   moduleSources: readonly ProjectionSource[];
   inactive: ReadonlySet<string>;
   requiresMappingReceipt: boolean;
   requiresPluginObservation: boolean;
+  memos: ValidationMemos;
 }): string {
   const {
     project,
     closure,
     coverage,
-    files,
     packageFiles,
     applicable,
     implementations,
-    selectedRoots,
-    evidence,
     moduleSources,
     inactive,
     requiresMappingReceipt,
     requiresPluginObservation,
+    memos,
   } = options;
   const closureSources = new Set(closure.map((member) => member.sourceConfig));
   return analysisHash({
@@ -1238,43 +1455,14 @@ function declarationTargetSignature(options: {
     requiresMappingReceipt,
     requiresPluginObservation,
     outputProjection: project.outputProjection ?? null,
-    closure: closure.map((member) => ({
-      sourceConfig: member.sourceConfig,
-      generatedConfig: member.generatedConfig,
-      checker: member.checker,
-      preset: member.preset ?? null,
-      stagedContent: files.get(member.generatedConfig) ?? null,
-      options: effectiveCompilerOptions(member.parsed.options),
-      fileNames: member.parsed.fileNames,
-      projectReferences: member.parsed.projectReferences ?? null,
-      vueIdentity:
-        member.executionIdentity === undefined
-          ? null
-          : {
-              toolchainPaths: member.executionIdentity.toolchain.paths,
-              versions: member.executionIdentity.toolchain.versions,
-              configClosure: member.executionIdentity.configClosure,
-              vueOptions: member.executionIdentity.vueOptions,
-            },
-    })),
+    closure: closure.map((member) => memos.memberClosureSignature(member)),
     packageFiles: [...packageFiles],
     applicable,
     implementations,
-    selectedRoots: closure.map((member) => [
-      member.sourceConfig,
-      selectedRoots.get(member.sourceConfig) ?? [],
-    ]),
-    // Restored and live file identities can enumerate physical fields in
-    // different orders. Keep declaration and request order in the proof.
-    evidence: evidence
-      .filter((item) => closureSources.has(item.sourceConfig))
-      .map((item) => ({
-        ...item,
-        declarations: item.declarations.map((declaration) => ({
-          ...declaration,
-          file: nativeFingerprint(declaration.file),
-        })),
-      })),
+    selectedRoots: closure.map((member) =>
+      memos.selectedRootsSignature(member.sourceConfig),
+    ),
+    evidence: memos.evidenceSignatures(closureSources),
     moduleSources:
       moduleSources.length === 0
         ? null

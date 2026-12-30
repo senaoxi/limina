@@ -16,6 +16,8 @@ import { occurrenceKey } from '../core/analysis-cache/semantic-state';
 import { parseAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
 import { analyzeProjectDependencies } from '../core/build-graph/prepare';
 import { SourceConfigDiscovery } from '../core/build-graph/source-config-discovery';
+import { observeNativeDeclarationCandidate } from '../core/declaration-governance/native-candidate';
+import { createBoundedTypeScriptSemanticContext } from '../core/typescript-semantic';
 import { projectNativeDeclarationClosure } from '../core/typescript-semantic/native-closure';
 import { createNativeDependencyContext } from '../core/typescript-semantic/native-context-factory';
 import { NativeDependencyContext } from '../core/typescript-semantic/native-dependency-context';
@@ -2158,5 +2160,141 @@ describe('built-in lib.*.d.ts and unmanaged node_modules .d.ts skipping in bound
       fixture.path('node_modules/@typescript/lib-dom/index.d.ts'),
     );
     expect(loadedFiles).toContain(fixture.path('src/lib.custom.d.ts'));
+  });
+
+  it('skips bundled compiler lib.*.d.ts in declaration-candidate contexts while preserving TypeEvidence lib loading', async () => {
+    const fixture = await createManagedFixture({
+      'package.json': JSON.stringify({
+        name: 'decl-candidate-libs',
+        private: true,
+        type: 'module',
+      }),
+      'tsconfig.json': projectConfig(['src/index.ts', 'src/types.d.ts'], {
+        composite: true,
+        declaration: true,
+        emitDeclarationOnly: true,
+        outDir: 'dist',
+        rootDir: 'src',
+        lib: ['ES2022'],
+        types: [],
+      }),
+      'src/types.d.ts': 'export interface Widget { id: string; }\n',
+      'src/index.ts':
+        "import type { Widget } from './types.js';\nexport const widget: Widget = { id: 'ok' };\n",
+    });
+    const configPath = fixture.path('tsconfig.json');
+    const parsed = fixture.parse();
+    const coverage = collectCoverage(fixture, ['tsconfig.json'], {
+      discovery: 'closed',
+    });
+    const defaultLibraryDirectory = normalizeAbsolutePath(
+      path.dirname(ts.getDefaultLibFilePath(parsed.options)),
+    );
+    const isBundledCompilerLibrary = (fileName: string) =>
+      normalizeAbsolutePath(fileName).startsWith(`${defaultLibraryDirectory}/`);
+
+    const observation = observeNativeDeclarationCandidate({
+      sourceConfig: configPath,
+      generatedConfig: configPath,
+      checker: 'tsc',
+      parsed,
+      files: new Map(),
+      coverage,
+      roots: parsed.fileNames,
+      configs: [configPath],
+      declarations: [fixture.path('src/types.d.ts')],
+      requiresDelegationProof: false,
+    });
+    const candidateFiles = observation.sources.map((source) => source.file);
+    expect(candidateFiles.filter(isBundledCompilerLibrary)).toEqual([]);
+    expect(candidateFiles).toContain(fixture.path('src/types.d.ts'));
+    expect(candidateFiles).toContain(fixture.path('src/index.ts'));
+
+    const typeEvidence = createBoundedTypeScriptSemanticContext({
+      configPath,
+      fileNames: parsed.fileNames,
+      options: parsed.options,
+      workspaceSourceBoundary: createWorkspaceSourceBoundary(
+        parsed.fileNames,
+        undefined,
+        coverage,
+      ),
+    });
+    try {
+      const typeEvidenceFiles = typeEvidence.program
+        .getSourceFiles()
+        .map((source) => normalizeAbsolutePath(source.fileName));
+      expect(
+        typeEvidenceFiles.filter(isBundledCompilerLibrary).length,
+      ).toBeGreaterThan(0);
+    } finally {
+      typeEvidence.dispose();
+    }
+  });
+
+  it('skips redundant Pass 2 when observed redirects grant no unloaded file and still repeats when an uncovered output .d.ts exists', async () => {
+    const referenceOptions = {
+      composite: true,
+      declaration: true,
+      noLib: true,
+      types: [],
+      outDir: './out',
+    };
+    const countPasses = async (files: Record<string, string>) => {
+      let programCount = 0;
+      const createProgram: typeof ts.createProgram = (
+        ...callArguments: unknown[]
+      ) => {
+        programCount++;
+        return Reflect.apply(ts.createProgram, ts, callArguments) as ts.Program;
+      };
+      const result = await setup(files, {
+        extraConfigs: ['provider.json'],
+        compiler: { ...ts, createProgram },
+      });
+      return { ...result, programCount };
+    };
+
+    const missingOutput = await countPasses({
+      'tsconfig.json': minimalConfig(['main.ts'], {}, ['./provider.json']),
+      'main.ts':
+        'import { value } from "./provider.js"; export const x = value;',
+      'provider.json': projectConfig(['provider.ts'], referenceOptions),
+      'provider.ts': 'export const value = 1;',
+    });
+    expect(missingOutput.programCount).toBe(1);
+    expect(missingOutput.adapter.snapshot.failures).toEqual([]);
+    expect(
+      missingOutput.adapter.references.get(
+        missingOutput.fixture.path('provider.ts'),
+      ),
+    ).toMatchObject({
+      state: 'observed',
+      referenceConfig: missingOutput.fixture.path('provider.json'),
+      redirect: {
+        declarationTarget: missingOutput.fixture.path('out/provider.d.ts'),
+        availability: 'missing',
+      },
+    });
+    expect(
+      missingOutput.adapter.snapshot.obligations.some(
+        (obligation) =>
+          summarizeCompilationObligation(obligation) === 'already-satisfied',
+      ),
+    ).toBe(true);
+
+    const presentOutput = await countPasses({
+      'tsconfig.json': minimalConfig(['main.ts'], {}, ['./provider.json']),
+      'main.ts':
+        'import { value } from "./provider.js"; export const x = value;',
+      'provider.json': projectConfig(['provider.ts'], referenceOptions),
+      'provider.ts': 'export const value = 1;',
+      'out/provider.d.ts': 'export declare const value: number;',
+    });
+    expect(presentOutput.programCount).toBe(2);
+    expect(presentOutput.adapter.snapshot.failures).toEqual([]);
+    expect(getNormalizedSourceFiles(presentOutput.adapter)).toContain(
+      presentOutput.fixture.path('out/provider.d.ts'),
+    );
   });
 });

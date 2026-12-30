@@ -47,14 +47,22 @@ export function getSourceFileKind(
   tsModule: typeof ts = ts,
 ): ts.ScriptKind {
   if (isTypeScriptJsonSourcePath(filePath)) return tsModule.ScriptKind.JSON;
-  const scriptKinds = new Map<string, ts.ScriptKind>([
-    ['.cjs', tsModule.ScriptKind.JS],
-    ['.js', tsModule.ScriptKind.JS],
-    ['.jsx', tsModule.ScriptKind.JSX],
-    ['.mjs', tsModule.ScriptKind.JS],
-    ['.tsx', tsModule.ScriptKind.TSX],
-  ]);
-  return scriptKinds.get(getFileExtension(filePath)) ?? tsModule.ScriptKind.TS;
+  switch (getFileExtension(filePath)) {
+    case '.cjs':
+    case '.js':
+    case '.mjs': {
+      return tsModule.ScriptKind.JS;
+    }
+    case '.jsx': {
+      return tsModule.ScriptKind.JSX;
+    }
+    case '.tsx': {
+      return tsModule.ScriptKind.TSX;
+    }
+    default: {
+      return tsModule.ScriptKind.TS;
+    }
+  }
 }
 
 function createAddImport(options: {
@@ -126,7 +134,11 @@ function collectTypeScriptImportsFromSourceFile(
     tsModule: options.tsModule,
   });
   if (options.includeCommentImports) {
-    const comments = collectCommentImports({ ...options, getLineStarts });
+    const comments = collectCommentImports({
+      ...options,
+      sourceFile: options.sourceFile,
+      getLineStarts,
+    });
     return [...imports, ...requires, ...comments];
   }
   return [...imports, ...requires];
