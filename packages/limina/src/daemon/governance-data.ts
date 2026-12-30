@@ -258,20 +258,23 @@ export function captureStamps(
   files: Iterable<string>,
   previous?: ReadonlyMap<string, string>,
   readLstat: typeof liveLstat = liveLstat,
+  sharedDirectoryStamps?: Map<string, string>,
 ): Map<string, string> {
   const stamps = new Map<string, string>();
   for (const file of files) {
     const normalized = normalizeAbsolutePath(file);
     if (stamps.has(normalized)) continue;
-    const prior = previous?.get(normalized);
-    stamps.set(
+    const prior =
+      previous?.get(normalized) ?? sharedDirectoryStamps?.get(normalized);
+    const stamp = statStamp(
       normalized,
-      statStamp(
-        normalized,
-        prior?.startsWith('d:') ? prior : undefined,
-        readLstat,
-      ),
+      prior?.startsWith('d:') ? prior : undefined,
+      readLstat,
     );
+    stamps.set(normalized, stamp);
+    if (sharedDirectoryStamps !== undefined && stamp.startsWith('d:')) {
+      sharedDirectoryStamps.set(normalized, stamp);
+    }
   }
   return stamps;
 }
@@ -481,6 +484,7 @@ export async function buildProofCoverageEntry(options: {
   readonly root: string;
   readonly snapshot?: ComputedSnapshot;
   readonly previous?: ReadonlyMap<string, string>;
+  readonly directoryStamps?: Map<string, string>;
   readonly baseline?: ProofInputs['membership'];
   readonly canReuseConfigReads?: boolean;
 }): Promise<{
@@ -521,6 +525,8 @@ export async function buildProofCoverageEntry(options: {
   const stamps = captureStamps(
     addObservedParentDirectories(observed, root),
     options.previous,
+    undefined,
+    options.directoryStamps,
   );
   // Direct membership does not consume source text. Retain inode checks
   // (including atomic replacement) without invalidating on an in-place edit.
@@ -575,8 +581,10 @@ export async function buildSourceDirectory(options: {
   readonly activeSnapshot: ComputedSnapshot;
   readonly baseObservedPaths: ReadonlySet<string>;
   readonly diagnostics: SourceRoutesData['diagnostics'];
+  readonly directoryStamps?: Map<string, string>;
   readonly graphVersion: number;
   readonly graphRoute: NonNullable<PrepareResponse['graphRoute']>;
+  readonly previous?: ReadonlyMap<string, string>;
   readonly root: string;
   readonly workspaceLookup: WorkspaceLookupIndex;
   readonly workspacePathIndex: WorkspaceRegionPathIndex;
@@ -731,7 +739,12 @@ export async function buildSourceDirectory(options: {
       }),
     },
     slices,
-    stamps: captureStamps(addObservedParentDirectories(observed, root)),
+    stamps: captureStamps(
+      addObservedParentDirectories(observed, root),
+      options.previous,
+      undefined,
+      options.directoryStamps,
+    ),
   };
 }
 
@@ -836,10 +849,12 @@ function safeConfigDigest(filePath: string): string | null {
 
 export async function buildSourceKnipPlanEntry(options: {
   readonly activeSnapshot: ComputedSnapshot;
+  readonly directoryStamps?: Map<string, string>;
   readonly graphOnly: ReadonlySet<string>;
   readonly baseObservedPaths: ReadonlySet<string>;
   readonly entries?: readonly SourceProjectEntry[];
   readonly graphRoute: NonNullable<PrepareResponse['graphRoute']>;
+  readonly previous?: ReadonlyMap<string, string>;
   readonly root: string;
   readonly workspaceLookup: WorkspaceLookupIndex;
   readonly workspacePathIndex: WorkspaceRegionPathIndex;
@@ -1010,13 +1025,14 @@ export async function buildSourceKnipPlanEntry(options: {
   const missingProbes = new Set<string>();
   const stamps = captureStamps(
     addObservedParentDirectories(baseObservedPaths.union(observed), root),
-    undefined,
+    options.previous,
     (file) => {
       const stat = liveLstat(file);
       if (!stat && options.graphOnly.has(file) && !observed.has(file))
         missingProbes.add(file);
       return stat;
     },
+    options.directoryStamps,
   );
   const trace = currentIncrementalTrace();
   const started = trace?.now();

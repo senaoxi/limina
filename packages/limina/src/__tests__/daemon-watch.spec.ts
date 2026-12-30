@@ -2232,3 +2232,141 @@ it('reuses unchanged subscriptions across non-forced config resets on Windows an
       Object.defineProperty(process, 'platform', originalPlatform);
   }
 });
+
+it('closes all anchor subscriptions without leaking when WatchInputs.flush aborts mid-flight', async () => {
+  const { file, session } = await fixture();
+  session.close();
+  await vi.waitFor(() => expect(streams.size).toBe(0));
+  const anchorDirectories: string[] = [];
+  for (let index = 0; index < 12; index += 1) {
+    const directory = file('external-anchors', `dir-${index}`);
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(path.join(directory, 'base.json'), '{}');
+    anchorDirectories.push(directory);
+  }
+
+  let openedCount = 0;
+  let isActive = true;
+  const watches = new DirectoryWatches({
+    change() {},
+    lost() {},
+    unknown() {},
+  });
+  native.anchor = async () => {
+    openedCount += 1;
+    const current = openedCount;
+    await new Promise((resolve) => {
+      setTimeout(resolve, current === 3 ? 5 : 20);
+    });
+    if (current === 3) {
+      isActive = false;
+    }
+    return { unsubscribe: async () => {} };
+  };
+
+  try {
+    const inputs = new WatchInputs(watches);
+    for (const directory of anchorDirectories) {
+      inputs.observe(
+        file('external-anchors', path.basename(directory), 'base.json'),
+      );
+    }
+    await expect(inputs.flush(() => isActive)).rejects.toThrow(
+      'Analysis input changed',
+    );
+    watches.close();
+    await vi.waitFor(() => expect(streams.size).toBe(0));
+    expect(watches.anchorCount).toBe(0);
+  } finally {
+    watches.close();
+    session.close();
+  }
+});
+
+it('reuses shared directory stamps in captureStamps while preserving custom readLstat and detecting directory changes', async () => {
+  const { file, sourceDirectory } = await fixture();
+  const missingProbe = file('project', 'src', 'absent-probe.ts');
+  const sharedDirectoryStamps = new Map<string, string>();
+  const missingObservedFirst: string[] = [];
+  const missingObservedSecond: string[] = [];
+
+  const first = captureStamps(
+    [sourceDirectory, missingProbe],
+    undefined,
+    (targetPath) => {
+      const stat = lstatSync(targetPath, {
+        bigint: true,
+        throwIfNoEntry: false,
+      });
+      if (!stat) missingObservedFirst.push(targetPath);
+      return stat;
+    },
+    sharedDirectoryStamps,
+  );
+  const second = captureStamps(
+    [sourceDirectory, missingProbe],
+    undefined,
+    (targetPath) => {
+      const stat = lstatSync(targetPath, {
+        bigint: true,
+        throwIfNoEntry: false,
+      });
+      if (!stat) missingObservedSecond.push(targetPath);
+      return stat;
+    },
+    sharedDirectoryStamps,
+  );
+
+  expect(missingObservedFirst).toEqual([missingProbe]);
+  expect(missingObservedSecond).toEqual([missingProbe]);
+  expect(second.get(sourceDirectory)).toBe(first.get(sourceDirectory));
+
+  writeFileSync(file('project', 'src', 'added.ts'), 'export const added = 1;');
+  const third = captureStamps(
+    [sourceDirectory],
+    undefined,
+    undefined,
+    sharedDirectoryStamps,
+  );
+  expect(third.get(sourceDirectory)).not.toBe(first.get(sourceDirectory));
+});
+
+it('revalidates unchanged sources across refresh and reset without redundant digestFile reads while detecting edits and replacements', async () => {
+  const { file, root, session, source } = await fixture();
+  const extraSource = file('project', 'src', 'extra.ts');
+  writeFileSync(extraSource, 'export const extra = 1;');
+  session.observeSources([source, extraSource]);
+
+  const digestSpy = vi.spyOn(fileDigest, 'digestFile');
+  try {
+    const refreshBatch = session.beginBatch(true);
+    session.observeSources([source, extraSource]);
+    refreshBatch.discard();
+    expect(digestSpy).not.toHaveBeenCalled();
+
+    session.resetForConfigChange();
+    session.bindWorkspaceInputs(root);
+    session.observeSources([source, extraSource]);
+    expect(digestSpy).not.toHaveBeenCalled();
+
+    const saved = lstatSync(extraSource);
+    writeFileSync(extraSource, 'export const extra = 2;');
+    utimesSync(extraSource, saved.atime, saved.mtime);
+    const sameMtimeBatch = session.beginBatch(true);
+    session.observeSources([source, extraSource]);
+    sameMtimeBatch.discard();
+    expect(digestSpy).toHaveBeenCalledWith(extraSource);
+
+    digestSpy.mockClear();
+    const replacement = file('project', 'replacement.ts');
+    writeFileSync(replacement, 'export const extra = 2;');
+    renameSync(replacement, extraSource);
+    session.resetForConfigChange();
+    session.bindWorkspaceInputs(root);
+    session.observeSources([source, extraSource]);
+    expect(digestSpy).toHaveBeenCalledWith(extraSource);
+    expect(session.matchesOrdinarySource(extraSource)).toBe(true);
+  } finally {
+    digestSpy.mockRestore();
+  }
+});

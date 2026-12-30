@@ -4,12 +4,43 @@ import { type ChildProcess, execFile } from 'node:child_process';
 
 const unsampled = 512 * 1024 ** 2;
 const minimum = process.platform === 'win32' ? unsampled : 128 * 1024 ** 2;
+const initialSampleDelayMs = 250;
+const steadySampleDelayMs = 1000;
 const groups = new Map<number, (bytes: number) => void>();
-const state = { isSampling: false };
+const state: {
+  isSampling: boolean;
+  sampleCount: number;
+  timer: ReturnType<typeof setTimeout> | undefined;
+} = {
+  isSampling: false,
+  sampleCount: 0,
+  timer: undefined,
+};
 
-function sample() {
+function stopSampling(): void {
+  if (state.timer !== undefined) {
+    clearTimeout(state.timer);
+    state.timer = undefined;
+  }
+  state.isSampling = false;
+  state.sampleCount = 0;
+}
+
+function scheduleNextSample(): void {
   if (groups.size === 0) {
-    state.isSampling = false;
+    stopSampling();
+    return;
+  }
+  const delay =
+    state.sampleCount === 0 ? initialSampleDelayMs : steadySampleDelayMs;
+  state.timer = setTimeout(sample, delay);
+  state.timer.unref();
+}
+
+function sample(): void {
+  state.timer = undefined;
+  if (groups.size === 0) {
+    stopSampling();
     return;
   }
   const selected = new Map(groups);
@@ -30,7 +61,8 @@ function sample() {
       for (const [pid, report] of selected)
         if (groups.get(pid) === report)
           report(error ? unsampled : (sizes.get(pid) ?? 0));
-      setTimeout(sample, 250).unref();
+      state.sampleCount += 1;
+      scheduleNextSample();
     },
   );
 }
@@ -55,8 +87,9 @@ export function reserveProcessTree(
     }
   };
   const forget = () => {
-    if (group !== undefined && groups.get(group) === report)
-      groups.delete(group);
+    if (group === undefined || groups.get(group) !== report) return;
+    groups.delete(group);
+    if (groups.size === 0) stopSampling();
   };
   return {
     signal:
@@ -70,7 +103,8 @@ export function reserveProcessTree(
       groups.set(group, report);
       if (state.isSampling) return;
       state.isSampling = true;
-      setTimeout(sample, 250).unref();
+      state.sampleCount = 0;
+      scheduleNextSample();
     },
     release() {
       forget();

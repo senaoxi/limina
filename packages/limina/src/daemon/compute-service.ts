@@ -558,6 +558,7 @@ function collectSnapshotStamps(
   root: string,
   extraPaths?: Iterable<string>,
   previous?: ReadonlyMap<string, string>,
+  directoryStamps?: Map<string, string>,
 ): Map<string, string> {
   const { config, graph, workspaceContext, workspacePackages } = snapshot;
   const ownedArtifacts = collectOwnedArtifactPaths(snapshot);
@@ -630,6 +631,8 @@ function collectSnapshotStamps(
   return captureStamps(
     addObservedParentDirectories(files, root, true),
     previous,
+    undefined,
+    directoryStamps,
   );
 }
 
@@ -1354,6 +1357,8 @@ export class DaemonComputeService {
     }
   >();
   #hardBoundaryCache: CachedHardBoundary | undefined;
+  readonly #directoryStamps = new Map<string, string>();
+  #directoryStampsVersion: number | undefined;
   #boundConfigHash: string | undefined;
   #boundConfig: ResolvedLiminaConfig | undefined;
   #boundConfigBuffer: Buffer | undefined;
@@ -1383,6 +1388,23 @@ export class DaemonComputeService {
       run: (binding, signal, attempt) =>
         this.#runBatch(binding, signal, attempt),
     });
+  }
+
+  #sharedDirectoryStamps(): Map<string, string> {
+    if (this.#session.isDegraded) {
+      this.#directoryStamps.clear();
+      this.#directoryStampsVersion = undefined;
+      return new Map<string, string>();
+    }
+    const version = this.#session.changes.version;
+    if (
+      this.#directoryStampsVersion !== version ||
+      this.#directoryStamps.size > 32_768
+    ) {
+      this.#directoryStamps.clear();
+      this.#directoryStampsVersion = version;
+    }
+    return this.#directoryStamps;
   }
 
   #scheduleDerivedGraphTextWarm(): void {
@@ -1724,6 +1746,7 @@ export class DaemonComputeService {
           )
         : undefined;
     const previous = this.#preparedSnapshotCache.get(snapshot.graph.purpose);
+    const sharedDirectoryStamps = this.#sharedDirectoryStamps();
     const baseline: CachedAnalysisSnapshot = {
       batch: true,
       changeVersion: snapshot.changeVersion,
@@ -1736,6 +1759,7 @@ export class DaemonComputeService {
         this.#root,
         producerBaseline?.inputs.keys(),
         changes.contentOnly ? previous?.stamps : undefined,
+        sharedDirectoryStamps,
       ),
       storeRevision: readPhysicalRevision(snapshot.storePath),
     };
@@ -1781,6 +1805,8 @@ export class DaemonComputeService {
         stagedWrites,
       ),
       this.#latestData.get('derived-reference-graph')?.stamps,
+      undefined,
+      sharedDirectoryStamps,
     );
     const runtimeChecks = this.#session.isDegraded
       ? undefined
@@ -3350,6 +3376,8 @@ export class DaemonComputeService {
       const stamps = captureStamps(
         addObservedParentDirectories(filtered, this.#root),
         this.#hardBoundaryCache?.stamps,
+        undefined,
+        this.#sharedDirectoryStamps(),
       );
       const validation = validateUserTsconfigGraph(config, userGraph);
       if (canCache) {
@@ -3640,6 +3668,7 @@ export class DaemonComputeService {
                     root: this.#root,
                     snapshot,
                     previous: existing?.stamps,
+                    directoryStamps: this.#sharedDirectoryStamps(),
                     canReuseConfigReads,
                     baseline:
                       options?.isCacheEnabled === false
@@ -3945,7 +3974,12 @@ export class DaemonComputeService {
             activeSnapshot.generation !== this.#session.cache.generation
           )
             await assertObservedGraphInputsStable(activeSnapshot.graph);
-          stamps = captureStamps(baseObservedPaths, cachedDerived?.stamps);
+          stamps = captureStamps(
+            baseObservedPaths,
+            cachedDerived?.stamps,
+            undefined,
+            this.#sharedDirectoryStamps(),
+          );
         }
         const changeVersion = this.#session.changes.version;
         const derivedStartUs = govCollector?.now();
@@ -4030,6 +4064,7 @@ export class DaemonComputeService {
           buildSourceKnipPlanEntry({
             activeSnapshot,
             baseObservedPaths,
+            directoryStamps: this.#sharedDirectoryStamps(),
             graphOnly: graphOnly!,
             entries: preparation?.entries,
             graphRoute,
@@ -4066,6 +4101,7 @@ export class DaemonComputeService {
         buildSourceDirectory({
           activeSnapshot,
           baseObservedPaths,
+          directoryStamps: this.#sharedDirectoryStamps(),
           graphVersion,
           diagnostics: projectRouteDiagnostics(graphRoute),
           graphRoute,
@@ -4763,6 +4799,8 @@ export class DaemonComputeService {
     this.#taskMemo.clear();
     this.#knipGovernance.resetAll(this.#session.changes.version);
     this.#latestData.clear();
+    this.#directoryStamps.clear();
+    this.#directoryStampsVersion = undefined;
     this.#sourceProjectFactsCache.clear();
     this.#hardBoundaryCache = undefined;
     this.#projects = undefined;
@@ -4971,6 +5009,8 @@ export class DaemonComputeService {
     const proof = this.#latestData.get('proof-coverage');
     const proofDirectories = this.#directoryHistory(proof);
     this.#latestData.clear();
+    this.#directoryStamps.clear();
+    this.#directoryStampsVersion = undefined;
     this.#sourceProjectFactsCache.clear();
     this.#hardBoundaryCache = undefined;
     this.#projects = undefined;
@@ -5959,6 +5999,8 @@ export class DaemonComputeService {
         computed,
         this.#root,
         producerBaseline?.inputs.keys(),
+        this.#preparedSnapshotCache.get(computed.graph.purpose)?.stamps,
+        this.#sharedDirectoryStamps(),
       );
       if (this.#session.changes.version === computed.changeVersion) {
         this.#setPreparedSnapshotCache({
@@ -6164,7 +6206,13 @@ export class DaemonComputeService {
           ...receipt.declarations.map((entry) => entry.outputFile),
           ...mirrorPaths,
         ];
-        const stamps = collectSnapshotStamps(computed, this.#root, extraPaths);
+        const stamps = collectSnapshotStamps(
+          computed,
+          this.#root,
+          extraPaths,
+          undefined,
+          this.#sharedDirectoryStamps(),
+        );
         if (this.#session.changes.version === beforeVersion) {
           this.#setConsumerSnapshotCache({
             changeVersion: beforeVersion,

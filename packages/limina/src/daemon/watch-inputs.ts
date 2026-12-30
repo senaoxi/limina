@@ -15,7 +15,10 @@ import type { SourceLinks } from './source-links';
 export interface SourceIdentity {
   readonly binding: string;
   readonly hash: string;
+  readonly stamp?: string;
 }
+
+const flushAnchorConcurrency = 64;
 
 function isMissing(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException).code;
@@ -278,20 +281,93 @@ export class WatchInputs {
 
   async flush(isActive: () => boolean): Promise<void> {
     if (this.#deferSubscriptions) return;
-    for (const directory of this.#pending) {
-      // Even a cut's descriptor is covered by the top-level stream.
-      if (!this.scope?.plan.rootFor(directory)) {
+    while (this.#pending.size > 0) {
+      const directoriesToOpen: {
+        directory: string;
+        names: Set<string>;
+        sourceNames: Set<string>;
+      }[] = [];
+
+      for (const directory of this.#pending) {
+        // Even a cut's descriptor is covered by the top-level stream.
+        if (this.scope?.plan.rootFor(directory)) {
+          this.#pending.delete(directory);
+          continue;
+        }
+        const sourceNames = this.#anchorNames.get(directory)!;
+        directoriesToOpen.push({
+          directory,
+          names: new Set(sourceNames),
+          sourceNames,
+        });
+      }
+
+      if (directoriesToOpen.length === 0) return;
+
+      if (directoriesToOpen.length === 1) {
+        const { directory, names, sourceNames } = directoriesToOpen[0]!;
         const tree = await this.#watches.open(
           {
             root: directory,
             kind: 'anchor',
-            names: this.#anchorNames.get(directory)!,
+            names,
           },
           isActive,
         );
         this.trees.anchors.set(directory, tree);
+        if (sourceNames.size === names.size) {
+          this.#pending.delete(directory);
+        }
+        continue;
       }
-      this.#pending.delete(directory);
+
+      let nextIndex = 0;
+      let active = 0;
+      let failure: { error: unknown } | undefined;
+      const isStillActive = (): boolean => failure === undefined && isActive();
+      const completed = Promise.withResolvers<void>();
+
+      const runOne = async (
+        item: (typeof directoriesToOpen)[number],
+      ): Promise<void> => {
+        try {
+          const tree = await this.#watches.open(
+            {
+              root: item.directory,
+              kind: 'anchor',
+              names: item.names,
+            },
+            isStillActive,
+          );
+          this.trees.anchors.set(item.directory, tree);
+          if (item.sourceNames.size === item.names.size) {
+            this.#pending.delete(item.directory);
+          }
+        } catch (error) {
+          failure ??= { error };
+        } finally {
+          active -= 1;
+          schedule();
+        }
+      };
+
+      const schedule = (): void => {
+        if (failure === undefined) {
+          while (active < flushAnchorConcurrency) {
+            const item = directoriesToOpen[nextIndex];
+            if (item === undefined) break;
+            nextIndex += 1;
+            active += 1;
+            runOne(item);
+          }
+        }
+        if (active > 0) return;
+        if (failure === undefined) completed.resolve();
+        else completed.reject(failure.error);
+      };
+
+      schedule();
+      await completed.promise;
     }
   }
 

@@ -19,8 +19,27 @@ import {
 Per-snapshot-pass memo; never retained across separate capture rounds.
 */
 export interface LogicalChainMemo {
+  readonly pendingAuthorities?: Map<string, Promise<void>>;
+  readonly pendingDirectories?: Map<string, Promise<boolean>>;
   readonly verifiedAuthorities: Set<string>;
   readonly verifiedDirectories: Map<string, boolean>;
+}
+
+export interface ObservedLeafStats {
+  readonly stats: FileSystemStats | undefined;
+}
+
+const cachedAuthorityFingerprints = new WeakMap<MutationAuthority, string>();
+
+export function getCachedAuthorityFingerprint(
+  authority: MutationAuthority,
+): string {
+  let fingerprint = cachedAuthorityFingerprints.get(authority);
+  if (fingerprint === undefined) {
+    fingerprint = authorityFingerprint(authority);
+    cachedAuthorityFingerprints.set(authority, fingerprint);
+  }
+  return fingerprint;
 }
 
 function assertAuthorityTargetContained(
@@ -114,15 +133,15 @@ function assertExistingSegment(options: {
   assertRegularFile(options.path, options.stats);
 }
 
-async function isInspectLogicalSegment(options: {
+async function inspectLogicalSegment(options: {
   cursor: string;
   final: boolean;
   targetKind: 'directory' | 'file';
-}): Promise<boolean> {
+}): Promise<{ missing: boolean; stats: FileSystemStats | undefined }> {
   const stats = await lstatIfPresent(options.cursor);
 
   if (stats === undefined) {
-    return true;
+    return { missing: true, stats: undefined };
   }
 
   assertExistingSegment({
@@ -131,11 +150,38 @@ async function isInspectLogicalSegment(options: {
     stats,
     targetKind: options.targetKind,
   });
-  return false;
+  return { missing: false, stats };
 }
 
 function getRelativePathSegments(relativePath: string): string[] {
   return relativePath === '' ? [] : relativePath.split(path.sep);
+}
+
+async function verifyAuthorityMemoized(
+  authority: MutationAuthority,
+  memo: LogicalChainMemo,
+): Promise<void> {
+  const fingerprint = getCachedAuthorityFingerprint(authority);
+  if (memo.verifiedAuthorities.has(fingerprint)) return;
+
+  const pending = memo.pendingAuthorities?.get(fingerprint);
+  if (pending !== undefined) {
+    await pending;
+    return;
+  }
+
+  const verification = (async () => {
+    await assertAuthorityIdentityCurrent(authority);
+    memo.verifiedAuthorities.add(fingerprint);
+  })();
+  memo.pendingAuthorities?.set(fingerprint, verification);
+  try {
+    await verification;
+  } finally {
+    if (memo.pendingAuthorities?.get(fingerprint) === verification) {
+      memo.pendingAuthorities.delete(fingerprint);
+    }
+  }
 }
 
 async function assertLogicalSegmentsSafe(options: {
@@ -143,10 +189,13 @@ async function assertLogicalSegmentsSafe(options: {
   memo?: LogicalChainMemo;
   relativePath: string;
   targetKind: 'directory' | 'file';
-}): Promise<void> {
+}): Promise<ObservedLeafStats | undefined> {
   const segments = getRelativePathSegments(options.relativePath);
+  if (segments.length === 0) return undefined;
+
   let cursor = options.authority.trustedBaseLogicalPath;
   let isMissingAncestor = false;
+  let leafStats: ObservedLeafStats | undefined;
 
   for (const [index, segment] of segments.entries()) {
     cursor = path.join(cursor, segment);
@@ -161,18 +210,61 @@ async function assertLogicalSegmentsSafe(options: {
       const cached = options.memo.verifiedDirectories.get(cursor);
       if (cached !== undefined) {
         isMissingAncestor = !cached;
+        if (isFinal && isMissingAncestor) {
+          leafStats = { stats: undefined };
+        }
         continue;
       }
+      const pending = options.memo.pendingDirectories?.get(cursor);
+      if (pending !== undefined) {
+        isMissingAncestor = await pending;
+        if (isFinal && isMissingAncestor) {
+          leafStats = { stats: undefined };
+        }
+        continue;
+      }
+
+      const directoryPath = cursor;
+      const memo = options.memo;
+      let inspectedStats: FileSystemStats | undefined;
+      const verification = (async () => {
+        const inspected = await inspectLogicalSegment({
+          cursor: directoryPath,
+          final: isFinal,
+          targetKind: options.targetKind,
+        });
+        inspectedStats = inspected.stats;
+        memo.verifiedDirectories.set(directoryPath, !inspected.missing);
+        return inspected.missing;
+      })();
+      memo.pendingDirectories?.set(directoryPath, verification);
+      try {
+        isMissingAncestor = await verification;
+      } finally {
+        if (memo.pendingDirectories?.get(directoryPath) === verification) {
+          memo.pendingDirectories.delete(directoryPath);
+        }
+      }
+      if (isFinal) {
+        leafStats = { stats: inspectedStats };
+      }
+      continue;
     }
-    isMissingAncestor = await isInspectLogicalSegment({
+
+    const inspected = await inspectLogicalSegment({
       cursor,
       final: isFinal,
       targetKind: options.targetKind,
     });
-    if (isDirectorySegment && options.memo !== undefined) {
-      options.memo.verifiedDirectories.set(cursor, !isMissingAncestor);
+    isMissingAncestor = inspected.missing;
+    if (isFinal) {
+      leafStats = { stats: inspected.stats };
     }
   }
+
+  return isMissingAncestor && leafStats === undefined
+    ? { stats: undefined }
+    : leafStats;
 }
 
 function assertProjectedPathContained(
@@ -227,15 +319,11 @@ export async function assertLogicalChainSafe(options: {
   memo?: LogicalChainMemo;
   targetPath: string;
   targetKind: 'directory' | 'file';
-}): Promise<void> {
+}): Promise<ObservedLeafStats | undefined> {
   if (options.memo === undefined) {
     await assertAuthorityIdentityCurrent(options.authority);
   } else {
-    const fingerprint = authorityFingerprint(options.authority);
-    if (!options.memo.verifiedAuthorities.has(fingerprint)) {
-      await assertAuthorityIdentityCurrent(options.authority);
-      options.memo.verifiedAuthorities.add(fingerprint);
-    }
+    await verifyAuthorityMemoized(options.authority, options.memo);
   }
   const targetPath = normalizeAbsolutePath(options.targetPath);
   assertAuthorityTargetContained(options.authority, targetPath);
@@ -244,11 +332,12 @@ export async function assertLogicalChainSafe(options: {
     options.authority,
     targetPath,
   );
-  await assertLogicalSegmentsSafe({
+  const leafStats = await assertLogicalSegmentsSafe({
     authority: options.authority,
     memo: options.memo,
     relativePath,
     targetKind: options.targetKind,
   });
   assertCanonicalTargetContained(options.authority, targetPath);
+  return leafStats;
 }

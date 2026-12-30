@@ -12,10 +12,11 @@ import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import type { WorkspaceRegionPathIndex } from '../core/workspace/validated-context';
 import type { CheckCounter } from '../execution/stats';
 import { hashGovernanceInput } from '../governance/digests';
+import { getResolvedPackageName } from '../governance/import-resolution';
 import type { SourceImportInput } from '../governance/source-imports';
 import { addBarePackageImportProblems } from './bare-package-imports';
 import type { SourceFinding } from './findings';
-import { authorityInputs, denyInputs } from './import-evidence';
+import { authorityInputs, projectDenySelection } from './import-evidence';
 import { checkRegion, checkRelativeImport } from './import-record-validation';
 import { addPackageImportProblem } from './package-import-validator';
 import { addResourceModuleProblems } from './resource-module-findings';
@@ -38,6 +39,28 @@ export interface SourceImportOptions {
   runtimeModuleRules: CompiledRuntimeModuleRules;
   sourceRules: NormalizedSourceRules;
   workspaceLookup: WorkspaceLookupIndex;
+}
+
+const denySelectionCache = new WeakMap<
+  NormalizedSourceRules,
+  Map<string, [string, string[]] | null>
+>();
+
+function getCachedProjectDenySelection(
+  sourceRules: NormalizedSourceRules,
+  configPath: string,
+): [string, string[]] | null {
+  let byConfig = denySelectionCache.get(sourceRules);
+  if (byConfig === undefined) {
+    byConfig = new Map();
+    denySelectionCache.set(sourceRules, byConfig);
+  }
+  let selection = byConfig.get(configPath);
+  if (selection === undefined) {
+    selection = projectDenySelection(sourceRules, configPath);
+    byConfig.set(configPath, selection);
+  }
+  return selection;
 }
 
 export function hasEvaluatedImport(options: {
@@ -78,14 +101,21 @@ export function hasEvaluatedImport(options: {
     evaluate();
     if (next && digest && findings.length === before) next[rule] = digest;
   }
-  const rules =
+  const denySelection =
     base.sourceRules.rules.length > 0
-      ? denyInputs(base, project.resolverConfigPath, resolvedFilePath)
-      : undefined;
-  if (rules)
+      ? getCachedProjectDenySelection(
+          base.sourceRules,
+          project.resolverConfigPath,
+        )
+      : null;
+  if (denySelection !== null)
     check(
       'rules',
-      () => rules,
+      () => [
+        denySelection,
+        resolvedFilePath &&
+          getResolvedPackageName(resolvedFilePath, base.workspaceLookup),
+      ],
       () =>
         addDeniedDependencyImportProblems({
           ...input,

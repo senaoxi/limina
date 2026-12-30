@@ -7,6 +7,7 @@ import type { ManagedCheckerWriterScope } from '#utils/mutation/checker-writers'
 import { toRelativePath } from '#utils/path';
 import type { TypecheckTarget } from '../targets';
 import { invalidateStaleBuildInfo } from './build-info';
+import { withTargetLeafConfigPass } from './config';
 import { proveManagedCheckerMutationContext } from './proof';
 import {
   ManagedCheckerEmitBoundaryError,
@@ -17,24 +18,26 @@ import {
 async function collectInitialProofs(
   options: ManagedMutationCoordinatorOptions,
 ): Promise<Map<TypecheckTarget['id'], ProvenManagedCheckerMutationContext>> {
-  const proofs = new Map<
-    TypecheckTarget['id'],
-    ProvenManagedCheckerMutationContext
-  >();
-  for (const target of options.targets) {
-    proofs.set(
-      target.id,
-      await proveManagedCheckerMutationContext({
-        artifactNamespace: options.artifactNamespace,
-        checkers: options.checkers,
-        generatedGraph: options.generatedGraph,
-        projectRootDir: options.config.rootDir,
-        target,
-        workspaceContext: options.workspaceContext,
-      }),
-    );
-  }
-  return proofs;
+  return withTargetLeafConfigPass(options.generatedGraph, async () => {
+    const proofs = new Map<
+      TypecheckTarget['id'],
+      ProvenManagedCheckerMutationContext
+    >();
+    for (const target of options.targets) {
+      proofs.set(
+        target.id,
+        await proveManagedCheckerMutationContext({
+          artifactNamespace: options.artifactNamespace,
+          checkers: options.checkers,
+          generatedGraph: options.generatedGraph,
+          projectRootDir: options.config.rootDir,
+          target,
+          workspaceContext: options.workspaceContext,
+        }),
+      );
+    }
+    return proofs;
+  });
 }
 
 function getAllMutationTargets(
@@ -154,17 +157,23 @@ export class ManagedCheckerMutationCoordinator {
     targets: readonly TypecheckTarget[],
     authorize?: () => Promise<void>,
   ): Promise<void> {
-    const layerProofs: ProvenManagedCheckerMutationContext[] = [];
-    for (const target of targets) {
-      const current = await this.#prove(target);
-      assertMatchingProof({
-        current,
-        expected: this.#initialProofs.get(target.id),
-        message: `Managed checker emit proof drifted before provider layer: ${toRelativePath(this.#options.config.rootDir, target.configPath)}.`,
-      });
-      this.#layerProofs.set(target.id, current);
-      layerProofs.push(current);
-    }
+    const layerProofs = await withTargetLeafConfigPass(
+      this.#options.generatedGraph,
+      async () => {
+        const proofs: ProvenManagedCheckerMutationContext[] = [];
+        for (const target of targets) {
+          const current = await this.#prove(target);
+          assertMatchingProof({
+            current,
+            expected: this.#initialProofs.get(target.id),
+            message: `Managed checker emit proof drifted before provider layer: ${toRelativePath(this.#options.config.rootDir, target.configPath)}.`,
+          });
+          this.#layerProofs.set(target.id, current);
+          proofs.push(current);
+        }
+        return proofs;
+      },
+    );
     const layerSnapshot = await preflightMutationBoundary(
       layerProofs.flatMap((proof) => proof.mutationTargets),
       layerProofs.length === 1 ? this.#initialBoundaryFingerprint : undefined,

@@ -5,6 +5,10 @@ import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { LiminaPreflightManager } from '../preflight';
 import { executeCheckerBuildTargets } from '../typecheck/checker/build-execution';
+import {
+  collectTargetLeafConfigs,
+  withTargetLeafConfigPass,
+} from '../typecheck/managed/config';
 import { ManagedCheckerMutationCoordinator } from '../typecheck/managed/coordinator';
 import { proveManagedCheckerMutationContext } from '../typecheck/managed/proof';
 import {
@@ -577,6 +581,74 @@ describe('managed checker mutation proof', () => {
       await expect(
         coordinator.beforeTargetRun(target),
       ).resolves.toBeUndefined();
+    } finally {
+      manager.dispose();
+      await fixture.cleanup();
+    }
+  });
+
+  it('invalidates cached include directory scans when a nested source file is added', async () => {
+    const fixture = await createFixture();
+    const { manager } = await prepareManagedTarget(fixture);
+    const graph = manager.getMaterializedGraph()!;
+    const includeConfigPath = normalizeAbsolutePath(
+      path.join(
+        fixture.rootDir,
+        '.limina/tsconfig/checkers/tsc/projects/include-cache/tsconfig.dts.json',
+      ),
+    );
+    const relativeSourceGlob = toPortableRelativePath(
+      path.dirname(includeConfigPath),
+      path.join(fixture.rootDir, 'packages/app/src'),
+    );
+    const includeConfigText = JSON.stringify({
+      compilerOptions: {
+        composite: true,
+        declaration: true,
+        noLib: true,
+        types: [],
+      },
+      include: [`${relativeSourceGlob}/**/*.ts`],
+    });
+    try {
+      await writeText(includeConfigPath, includeConfigText);
+      const includeGraph = {
+        ...graph,
+        dtsToSource: new Map([
+          ['tsc', new Map([[includeConfigPath, fixture.sourceConfigPath]])],
+        ]),
+        generatedFiles: new Map([[includeConfigPath, includeConfigText]]),
+      };
+
+      const initial = withTargetLeafConfigPass(includeGraph, () =>
+        collectTargetLeafConfigs({
+          graph: includeGraph,
+          rootConfigPath: includeConfigPath,
+        }),
+      );
+      expect(
+        initial.parsedProofs.get(includeConfigPath)?.parsed.fileNames,
+      ).toHaveLength(1);
+
+      const unchanged = collectTargetLeafConfigs({
+        graph: includeGraph,
+        rootConfigPath: includeConfigPath,
+      });
+      expect(
+        unchanged.parsedProofs.get(includeConfigPath)?.parsed.fileNames,
+      ).toEqual(initial.parsedProofs.get(includeConfigPath)?.parsed.fileNames);
+
+      await writeText(
+        path.join(fixture.rootDir, 'packages/app/src/nested/extra.ts'),
+        'export const extra = 2;\n',
+      );
+      const updated = collectTargetLeafConfigs({
+        graph: includeGraph,
+        rootConfigPath: includeConfigPath,
+      });
+      expect(
+        updated.parsedProofs.get(includeConfigPath)?.parsed.fileNames,
+      ).toHaveLength(2);
     } finally {
       manager.dispose();
       await fixture.cleanup();

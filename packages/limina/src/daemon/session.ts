@@ -1,7 +1,8 @@
-import { digestFile } from '#utils/file-digest';
+import { formatConfigFileStamp } from '#utils/config-file-stamp';
+import { digestFile, verifiedCheckFileDigest } from '#utils/file-digest';
 import { isInsideNodeModules, normalizeAbsolutePath } from '#utils/path';
 import { ResidentAnalysis } from '#utils/resident-analysis';
-import { lstatSync, realpathSync, statSync } from 'node:fs';
+import { type BigIntStats, lstatSync, realpathSync, statSync } from 'node:fs';
 import path from 'pathe';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import {
@@ -34,26 +35,41 @@ function isRootAvailable(logical: string): boolean {
   }
 }
 
-function ordinaryObservation(file: string): SourceObservation | undefined {
-  if (
-    !/\.(?:tsx?|mts|cts|vue|astro|svelte)$/u.test(file) ||
-    /\.d\.(?:ts|mts|cts)$/u.test(file)
-  )
-    return undefined;
+function isOrdinarySourceFile(file: string): boolean {
+  return (
+    /\.(?:tsx?|mts|cts|vue|astro|svelte)$/u.test(file) &&
+    !/\.d\.(?:ts|mts|cts)$/u.test(file)
+  );
+}
+
+function sourceBinding(stat: BigIntStats): string {
+  return [
+    stat.dev,
+    stat.ino,
+    stat.birthtimeNs,
+    stat.mode,
+    stat.uid,
+    stat.gid,
+  ].join('/');
+}
+
+function ordinaryObservation(
+  file: string,
+  canReuseCheckDigest = false,
+): SourceObservation | undefined {
+  if (!isOrdinarySourceFile(file)) return undefined;
   try {
     const before = lstatSync(file, { bigint: true, throwIfNoEntry: false });
     if (!before?.isFile() || before.nlink !== 1n || !before.ino)
       return undefined;
-    const { hash } = digestFile(file);
+    const binding = sourceBinding(before);
+    const stamp = formatConfigFileStamp(before);
+    const reusedHash =
+      canReuseCheckDigest && stamp !== undefined
+        ? verifiedCheckFileDigest(file, stamp)
+        : undefined;
+    const hash = reusedHash ?? digestFile(file).hash;
     const after = lstatSync(file, { bigint: true, throwIfNoEntry: false });
-    const binding = [
-      before.dev,
-      before.ino,
-      before.birthtimeNs,
-      before.mode,
-      before.uid,
-      before.gid,
-    ].join('/');
     if (
       !after?.isFile() ||
       after.nlink !== 1n ||
@@ -68,7 +84,7 @@ function ordinaryObservation(file: string): SourceObservation | undefined {
     // A concurrent write can race the digest without changing source ownership.
     // Keep that binding, but never use the unstable bytes as content evidence.
     return after.mtimeNs === before.mtimeNs && after.ctimeNs === before.ctimeNs
-      ? { binding, hash }
+      ? { binding, hash, ...(stamp !== undefined && { stamp }) }
       : { binding };
   } catch {
     return undefined;
@@ -78,13 +94,38 @@ function ordinaryObservation(file: string): SourceObservation | undefined {
 function ordinaryIdentity(
   file: string,
   expectedBinding?: string,
+  canReuseCheckDigest = false,
 ): SourceIdentity | undefined {
-  const observation = ordinaryObservation(file);
+  const observation = ordinaryObservation(file, canReuseCheckDigest);
   return observation?.hash === undefined ||
     (expectedBinding !== undefined && observation.binding !== expectedBinding)
     ? undefined
     : observation;
 }
+
+function revalidateOrdinaryIdentity(
+  file: string,
+  prior: SourceIdentity | undefined,
+  canReuseCheckDigest = false,
+): SourceIdentity | undefined {
+  if (prior?.stamp !== undefined && isOrdinarySourceFile(file)) {
+    try {
+      const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      if (!stat?.isFile() || stat.nlink !== 1n || !stat.ino) return undefined;
+      if (
+        sourceBinding(stat) === prior.binding &&
+        formatConfigFileStamp(stat) === prior.stamp
+      ) {
+        return prior;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  return ordinaryIdentity(file, undefined, canReuseCheckDigest);
+}
+
+const maxKnownSourceIdentities = 65_536;
 
 // Publication, mutation and new receipts independently qualify their inputs.
 export class WorkspaceSession {
@@ -108,6 +149,7 @@ export class WorkspaceSession {
   #notifications?: CommandNotifications;
   #root?: string;
   #clientInputs = new Set<string>();
+  readonly #knownIdentities = new Map<string, SourceIdentity>();
   readonly #latest = new Map<string, SourceObservation | undefined>();
   readonly #missing = new Map<string, NodeJS.Timeout>();
   #sourceRetry?: NodeJS.Timeout;
@@ -125,6 +167,17 @@ export class WorkspaceSession {
 
   get #writing(): WatchInputs {
     return this.#draft ?? this.#current;
+  }
+
+  #rememberIdentity(file: string, identity: SourceIdentity): void {
+    if (identity.stamp === undefined) return;
+    if (
+      this.#knownIdentities.size >= maxKnownSourceIdentities &&
+      !this.#knownIdentities.has(file)
+    ) {
+      this.#knownIdentities.clear();
+    }
+    this.#knownIdentities.set(file, identity);
   }
 
   #lost(directory: string): void {
@@ -639,6 +692,11 @@ export class WorkspaceSession {
           prior?.binding === known.binding &&
           kind !== 'deleted';
         this.#latest.set(file, next);
+        if (next?.hash !== undefined && next.stamp !== undefined) {
+          this.#rememberIdentity(file, next);
+        } else {
+          this.#knownIdentities.delete(file);
+        }
       }
       this.cache.invalidate(file, true);
       this.changes.record(
@@ -673,6 +731,7 @@ export class WorkspaceSession {
       // A second write can share the first write's timestamps. Once a
       // replay disproves the bytes, only the binding may reach a retry.
       this.#latest.set(file, { binding: expected.binding });
+      this.#knownIdentities.delete(file);
       return false;
     });
   }
@@ -808,18 +867,34 @@ export class WorkspaceSession {
         continue;
       }
       if (links?.has(file)) continue;
-      const latest = this.#latest.get(file);
+      const hasLatest = this.#latest.has(file);
+      const latest = hasLatest ? this.#latest.get(file) : undefined;
+      const existing = plan.identities.get(file) ?? previous.get(file);
+      const known = hasLatest
+        ? latest?.hash === undefined
+          ? undefined
+          : latest
+        : (existing ?? this.#knownIdentities.get(file));
       const identity =
         plan.shouldRefresh ||
         (this.#detached.size > 0 && this.#detached.has(path.dirname(file)))
-          ? ordinaryIdentity(file)
-          : this.#latest.has(file)
+          ? hasLatest && latest?.hash === undefined
+            ? ordinaryIdentity(file)
+            : revalidateOrdinaryIdentity(file, known, true)
+          : hasLatest
             ? latest &&
               (latest.hash === undefined
                 ? ordinaryIdentity(file, latest.binding)
                 : latest)
-            : (previous.get(file) ?? ordinaryIdentity(file));
-      if (identity) identities.set(file, identity);
+            : (existing ?? revalidateOrdinaryIdentity(file, known, true));
+      if (identity) {
+        identities.set(file, identity);
+        if (identity.stamp !== undefined) {
+          this.#rememberIdentity(file, identity);
+        }
+      } else {
+        this.#knownIdentities.delete(file);
+      }
     }
     if (!this.#draft && (links?.size || plan.sourceLinks)) {
       links?.verify();
@@ -870,6 +945,7 @@ export class WorkspaceSession {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#knownIdentities.clear();
     this.#clear();
   }
 

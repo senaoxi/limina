@@ -167,9 +167,13 @@ async function captureExistingNodeIdentity(options: {
 
 export async function captureNodeIdentity(options: {
   authority: MutationAuthority;
+  observedStats?: { readonly stats: FileSystemStats | undefined };
   path: string;
 }): Promise<MutationNodeIdentity> {
-  const stats = await lstatIfPresent(options.path);
+  const stats =
+    options.observedStats === undefined
+      ? await lstatIfPresent(options.path)
+      : options.observedStats.stats;
   return stats === undefined
     ? createMissingIdentity(options)
     : captureExistingNodeIdentity({ ...options, stats });

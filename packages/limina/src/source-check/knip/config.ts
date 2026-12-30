@@ -1,4 +1,5 @@
 import type { WorkspacePackage } from '#core/workspace/actions';
+import { compareCodeUnits } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
 import { escapePath } from 'tinyglobby';
 import {
@@ -20,37 +21,35 @@ import type {
   KnipWorkspaceConfig,
 } from './types';
 
-function getIgnoredDependencyName(options: {
-  dependencyKey: string;
-  ownerIdentity: PackageOwnerIdentity;
-}): string | null {
-  const [importerName, dependencyName] = options.dependencyKey.split('\0', 2);
-  if (importerName !== options.ownerIdentity) {
-    return null;
-  }
+function groupIgnoredDependenciesByOwner(
+  ignoredKeys: ReadonlySet<string>,
+): Map<string, string[]> {
+  const grouped = new Map<string, string[]>();
 
-  return dependencyName === undefined ? null : dependencyName;
-}
-
-function getIgnoredDependenciesForPackage(options: {
-  ignoredKeys: ReadonlySet<string>;
-  ownerIdentity: PackageOwnerIdentity;
-}): string[] {
-  const dependencies: string[] = [];
-
-  for (const dependencyKey of options.ignoredKeys) {
-    const dependencyName = getIgnoredDependencyName({
-      dependencyKey,
-      ownerIdentity: options.ownerIdentity,
-    });
-    if (dependencyName !== null) {
-      dependencies.push(dependencyName);
+  for (const dependencyKey of ignoredKeys) {
+    const firstSeparator = dependencyKey.indexOf('\0');
+    if (firstSeparator === -1) continue;
+    const ownerIdentity = dependencyKey.slice(0, firstSeparator);
+    const secondSeparator = dependencyKey.indexOf('\0', firstSeparator + 1);
+    const dependencyName =
+      secondSeparator === -1
+        ? dependencyKey.slice(firstSeparator + 1)
+        : dependencyKey.slice(firstSeparator + 1, secondSeparator);
+    const existing = grouped.get(ownerIdentity);
+    if (existing === undefined) {
+      grouped.set(ownerIdentity, [dependencyName]);
+    } else {
+      existing.push(dependencyName);
     }
   }
 
-  return dependencies.sort(
-    (left, right) => Number(left > right) - Number(left < right),
-  );
+  for (const dependencies of grouped.values()) {
+    if (dependencies.length > 1) {
+      dependencies.sort(compareCodeUnits);
+    }
+  }
+
+  return grouped;
 }
 
 const literalProjectFile = /^((?:[\w-]+\/)*)([\w-]+(?:\.[\w-]+)+)$/u;
@@ -233,6 +232,9 @@ export function createKnipConfigForSourceAnalysis(options: {
 
   const isSingleWorkspace = seenKeys.size <= 1;
   const hasConfiguredMap = options.configuredFieldsByOwner !== undefined;
+  const ignoredDependenciesByOwner = groupIgnoredDependenciesByOwner(
+    options.ignoredKeys,
+  );
   const workspaces: Record<string, KnipWorkspaceConfig> = {};
 
   for (const key of orderedKeys) {
@@ -248,13 +250,12 @@ export function createKnipConfigForSourceAnalysis(options: {
     );
     const workspace: KnipWorkspaceConfig =
       userWorkspace === undefined ? {} : { ...userWorkspace };
-    const liminaIgnoredDependencies =
+    const groupedIgnored =
       ownerIdentity === undefined
-        ? []
-        : getIgnoredDependenciesForPackage({
-            ignoredKeys: options.ignoredKeys,
-            ownerIdentity,
-          });
+        ? undefined
+        : ignoredDependenciesByOwner.get(ownerIdentity);
+    const liminaIgnoredDependencies =
+      groupedIgnored === undefined ? [] : groupedIgnored.slice();
 
     applyIgnoreDependencies({
       configured,

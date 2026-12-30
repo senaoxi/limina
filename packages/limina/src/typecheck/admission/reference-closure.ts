@@ -57,10 +57,21 @@ function addBuildIdentities(
         role: buildReferenceKind(isLeaf, module.kind),
       });
 }
+const cachedProjectIdentities = new WeakMap<
+  PreparedTsconfigGraph,
+  Map<string, MappedProject>
+>();
+const cachedReferenceAliases = new WeakMap<
+  PreparedTsconfigGraph,
+  Map<string, string[]>
+>();
+
 function projectIdentities(
   graph: PreparedTsconfigGraph,
 ): Map<string, MappedProject> {
-  const identities = new Map<string, MappedProject>();
+  let identities = cachedProjectIdentities.get(graph);
+  if (identities !== undefined) return identities;
+  identities = new Map<string, MappedProject>();
   addBuildIdentities(identities, graph.sourceToBuild, false);
   addBuildIdentities(identities, graph.configToOutputBuild, true);
   for (const [checkerName, sources] of graph.sourceToDts)
@@ -71,6 +82,7 @@ function projectIdentities(
         isLeaf: true,
         role: 'declaration',
       });
+  cachedProjectIdentities.set(graph, identities);
   return identities;
 }
 function frameworkSource(
@@ -133,8 +145,10 @@ function svelteCheckClosure(
   graph: PreparedTsconfigGraph,
   source: GovernedSourceUnit,
 ): ExecutionReferenceClosure {
-  const identities = projectIdentities(graph);
-  const aliases = referenceAliases(graph);
+  const identities = new Map(projectIdentities(graph));
+  const aliases = new Map(
+    [...referenceAliases(graph)].map(([key, values]) => [key, values.slice()]),
+  );
   for (const units of graph.governedSources.values())
     for (const unit of units.values())
       if (unit.checkConfigPath !== undefined) {
@@ -267,10 +281,13 @@ function nativeClosure(options: {
   };
   for (const file of physical.configPaths) addConfigInputs(context, file);
   const receipts = options.graph.libraryProjections ?? [];
-  for (const receipt of receipts)
-    if (physical.configPaths.includes(receipt.generatedConfig))
-      for (const file of libraryProjectionFiles(receipt).keys())
-        result.inputs.add(file);
+  if (receipts.length > 0) {
+    const configPathSet = new Set(physical.configPaths);
+    for (const receipt of receipts)
+      if (configPathSet.has(receipt.generatedConfig))
+        for (const file of libraryProjectionFiles(receipt).keys())
+          result.inputs.add(file);
+  }
   for (const edge of physical.references) addReference(context, edge);
   return result;
 }
@@ -414,10 +431,13 @@ function containerReferenceKind(kind: string): ReferenceIdentity['kind'] {
 }
 
 function referenceAliases(graph: PreparedTsconfigGraph): Map<string, string[]> {
-  const aliases = new Map<string, string[]>();
+  let aliases = cachedReferenceAliases.get(graph);
+  if (aliases !== undefined) return aliases;
+  aliases = new Map<string, string[]>();
   for (const projects of graph.sourceToDts.values())
     for (const [source, declaration] of projects)
       appendAlias(aliases, source, declaration);
+  cachedReferenceAliases.set(graph, aliases);
   return aliases;
 }
 

@@ -193,6 +193,67 @@ describe('mutation boundary', () => {
       await fixture.cleanup();
     }
   });
+
+  it('drains concurrent direct file targets before reporting a sibling error', async () => {
+    const fixture = await createFixture();
+    const directory = fixture.path('out');
+    const readable = fixture.path('out', 'a-readable.d.ts');
+    const denied = fixture.path('out', 'b-denied.d.ts');
+    const reading = Promise.withResolvers<void>();
+    const finishReading = Promise.withResolvers<void>();
+    const failed = Promise.withResolvers<void>();
+    const error = Object.assign(new Error('Cannot open sibling target'), {
+      code: 'EACCES',
+    });
+
+    try {
+      await mkdir(directory);
+      await writeFile(readable, 'export {};');
+      await writeFile(denied, 'export {};');
+      const authority = await createExplicitMutationAuthority({
+        logicalMutationRoot: directory,
+        scope: 'directory',
+        trustedBasePath: fixture.rootDir,
+      });
+      filesystem.beforeOpen = async (filePath) => {
+        const portablePath = toPortablePath(filePath);
+        if (portablePath === toPortablePath(readable)) {
+          reading.resolve();
+          await finishReading.promise;
+          return;
+        }
+        if (portablePath !== toPortablePath(denied)) return;
+        await reading.promise;
+        failed.resolve();
+        throw error;
+      };
+      const settled = (async () => {
+        try {
+          await preflightMutationBoundary([
+            { authority, kind: 'file', path: readable },
+            { authority, kind: 'file', path: denied },
+          ]);
+        } catch (error_) {
+          return error_;
+        }
+        return 'accepted';
+      })();
+
+      try {
+        await failed.promise;
+        await expect(
+          Promise.race([settled, setImmediate('pending')]),
+        ).resolves.toBe('pending');
+      } finally {
+        finishReading.resolve();
+        await settled;
+      }
+      expect(await settled).toBe(error);
+    } finally {
+      filesystem.beforeOpen = undefined;
+      await fixture.cleanup();
+    }
+  });
 });
 
 describe('mutation boundary file identity', () => {
@@ -325,6 +386,48 @@ describe('mutation boundary file identity', () => {
         'drifted after preflight',
       );
       await unlink(hardlinkPath);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('detects content drift and symlink replacement across a multi-file batch', async () => {
+    const fixture = await createFixture();
+    const outputDirectory = fixture.path('out');
+    const externalMarker = fixture.path('external-marker.txt');
+    await mkdir(outputDirectory, { recursive: true });
+    await writeFile(externalMarker, 'external\n');
+    const authority = await createExplicitMutationAuthority({
+      logicalMutationRoot: outputDirectory,
+      scope: 'directory',
+      trustedBasePath: fixture.rootDir,
+    });
+    const filePaths: string[] = [];
+    for (let index = 0; index < 40; index += 1) {
+      const filePath = fixture.path('out', `entry-${index}.d.ts`);
+      await writeFile(filePath, `export declare const v${index}: number;\n`);
+      filePaths.push(filePath);
+    }
+    const targets = filePaths.map((filePath) => ({
+      authority,
+      kind: 'file' as const,
+      path: filePath,
+    }));
+
+    try {
+      const snapshot = await preflightMutationBoundary(targets);
+      await expect(recheckMutationBoundary(snapshot)).resolves.toBeUndefined();
+
+      await writeFile(filePaths[25]!, 'export declare const v25: string;\n');
+      await expect(recheckMutationBoundary(snapshot)).rejects.toThrow(
+        'drifted after preflight',
+      );
+
+      await unlink(filePaths[12]!);
+      await symlink(externalMarker, filePaths[12]!);
+      await expect(preflightMutationBoundary(targets)).rejects.toThrow(
+        'symbolic link or junction',
+      );
     } finally {
       await fixture.cleanup();
     }

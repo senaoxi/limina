@@ -6,6 +6,7 @@ import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { getPackageOwnerIdentity } from '../core/workspace/owner-identity';
 import { collectValidatedWorkspaceContext } from '../core/workspace/validated-context';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import {
@@ -18,6 +19,7 @@ import {
   resolveKnipPackageCacheDirectory,
   withKnipPackageCache,
 } from '../source-check/knip/cache-location';
+import { createKnipConfigForSourceAnalysis } from '../source-check/knip/config';
 import { createTemporaryDirectory } from './helpers/fixture-files';
 import { createFixturePathResolver } from './helpers/path';
 
@@ -427,6 +429,48 @@ describe('collectKnipSourceIssues', () => {
       expect(third).toEqual(first);
       expect(existsSync(sentinel)).toBe(false);
       expect((await readdir(cacheDirectory)).length).toBeGreaterThan(0);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('groups ignored dependency keys per package owner deterministically', async () => {
+    const fixture = await createKnipFixture({
+      'pnpm-workspace.yaml': 'packages:\n  - packages/*\n',
+      'packages/alpha/package.json': '{"name":"@fixture/alpha"}',
+      'packages/beta/package.json': '{"name":"@fixture/beta"}',
+    });
+    try {
+      const alphaOwner = getPackageOwnerIdentity(
+        fixture.workspaceContext,
+        fixture.path('packages/alpha'),
+      );
+      const betaOwner = getPackageOwnerIdentity(
+        fixture.workspaceContext,
+        fixture.path('packages/beta'),
+      );
+      const ignoredKeys = new Set([
+        `${alphaOwner}\0zeta`,
+        `${alphaOwner}\0alpha\0extra`,
+        `${betaOwner}\0only-beta`,
+        'unmatched-owner\0ignored',
+        'malformed-without-separator',
+      ]);
+      const knipConfig = createKnipConfigForSourceAnalysis({
+        ignoredKeys,
+        ownerProjects: [],
+        rootDir: fixture.path(),
+        workspaceContext: fixture.workspaceContext,
+        workspacePackages: fixture.workspacePackages,
+      });
+
+      expect(
+        knipConfig.workspaces?.['packages/alpha']?.ignoreDependencies,
+      ).toEqual(['alpha', 'zeta']);
+      expect(
+        knipConfig.workspaces?.['packages/beta']?.ignoreDependencies,
+      ).toEqual(['only-beta']);
+      expect(knipConfig.workspaces?.['.']?.ignoreDependencies).toEqual([]);
     } finally {
       await fixture.cleanup();
     }
