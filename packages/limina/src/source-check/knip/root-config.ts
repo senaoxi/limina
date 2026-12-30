@@ -442,36 +442,68 @@ function mergeTopLevelRootIgnores(
   return merged as KnipWorkspaceConfig;
 }
 
+interface CompiledRawWorkspaces {
+  readonly exact: ReadonlyMap<string, KnipWorkspaceConfig>;
+  readonly globs: readonly {
+    readonly match: (value: string) => boolean;
+    readonly value: KnipWorkspaceConfig;
+  }[];
+  readonly keyCount: number;
+}
+
+const compiledRawWorkspacesCache = new WeakMap<
+  Readonly<Record<string, unknown>>,
+  CompiledRawWorkspaces
+>();
+
+function getCompiledRawWorkspaces(
+  rawWorkspaces: Readonly<Record<string, unknown>>,
+): CompiledRawWorkspaces {
+  const keys = Object.keys(rawWorkspaces);
+  const cached = compiledRawWorkspacesCache.get(rawWorkspaces);
+  if (cached !== undefined && cached.keyCount === keys.length) return cached;
+  const exact = new Map<string, KnipWorkspaceConfig>();
+  const globCandidates: { normalized: string; value: KnipWorkspaceConfig }[] =
+    [];
+  for (const rawKey of keys) {
+    const value = rawWorkspaces[rawKey];
+    if (!isPlainRecord(value)) continue;
+    const normalized = normalizeWorkspacePattern(rawKey);
+    if (!exact.has(normalized)) {
+      exact.set(normalized, value as KnipWorkspaceConfig);
+    }
+    if (isGlobPattern(normalized)) {
+      globCandidates.push({ normalized, value: value as KnipWorkspaceConfig });
+    }
+  }
+  globCandidates.sort((left, right) =>
+    compareWorkspacePatternSpecificity(right.normalized, left.normalized),
+  );
+  const compiled: CompiledRawWorkspaces = {
+    exact,
+    globs: globCandidates.map((candidate) => ({
+      match: picomatch(candidate.normalized),
+      value: candidate.value,
+    })),
+    keyCount: keys.length,
+  };
+  compiledRawWorkspacesCache.set(rawWorkspaces, compiled);
+  return compiled;
+}
+
 function matchRawWorkspaceEntry(
   rawWorkspaces: Readonly<Record<string, unknown>>,
   workspaceKey: string,
 ): KnipWorkspaceConfig | undefined {
   const normalizedTarget = normalizeWorkspacePattern(workspaceKey);
-  const candidates = Object.entries(rawWorkspaces)
-    .filter((entry): entry is [string, KnipWorkspaceConfig] =>
-      isPlainRecord(entry[1]),
-    )
-    .map(([rawKey, value]) => ({
-      normalized: normalizeWorkspacePattern(rawKey),
-      value,
-    }));
-
-  const exact = candidates.find(
-    (candidate) => candidate.normalized === normalizedTarget,
-  );
+  const compiled = getCompiledRawWorkspaces(rawWorkspaces);
+  const exact = compiled.exact.get(normalizedTarget);
   if (exact !== undefined) {
-    return { ...exact.value };
+    return { ...exact };
   }
-
-  const matched = candidates
-    .filter((candidate) => isGlobPattern(candidate.normalized))
-    .sort((left, right) =>
-      compareWorkspacePatternSpecificity(right.normalized, left.normalized),
-    )
-    .find((candidate) =>
-      picomatch.isMatch(normalizedTarget, candidate.normalized),
-    );
-
+  const matched = compiled.globs.find((candidate) =>
+    candidate.match(normalizedTarget),
+  );
   return matched === undefined ? undefined : { ...matched.value };
 }
 

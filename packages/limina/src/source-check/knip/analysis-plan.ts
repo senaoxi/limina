@@ -266,6 +266,11 @@ function prepareConfig(options: PlanOptions) {
     declarations,
   );
   for (const key of ignoredKeys) ignored.add(key);
+  const ignoredNamesByWorkspace = new Map<string, Set<string>>();
+  const dirtyWorkspaces = new Map<
+    string,
+    NonNullable<typeof effective.workspaces>[string]
+  >();
   for (const declaration of declarations) {
     const { importer, importerIdentity, dependencyName } = declaration;
     const workspace = toRelativePath(
@@ -274,14 +279,23 @@ function prepareConfig(options: PlanOptions) {
     );
     const fields = effective.workspaces?.[workspace];
     if (!fields) continue;
+    let nameSet = ignoredNamesByWorkspace.get(workspace);
+    if (nameSet === undefined) {
+      nameSet = new Set(fields.ignoreDependencies);
+      ignoredNamesByWorkspace.set(workspace, nameSet);
+    }
     const key = createWorkspaceDependencyKey(importerIdentity, dependencyName);
-    const names = fields.ignoreDependencies ?? [];
-    if (names.includes(dependencyName)) ignored.add(key);
-    if (ignored.has(key) && !names.includes(dependencyName))
-      fields.ignoreDependencies = uniqueSortedStrings([
-        ...names,
-        dependencyName,
-      ]);
+    if (nameSet.has(dependencyName)) {
+      ignored.add(key);
+    } else if (ignored.has(key)) {
+      nameSet.add(dependencyName);
+      dirtyWorkspaces.set(workspace, fields);
+    }
+  }
+  for (const [workspace, fields] of dirtyWorkspaces) {
+    fields.ignoreDependencies = uniqueSortedStrings(
+      ignoredNamesByWorkspace.get(workspace)!,
+    );
   }
   return {
     effective,
@@ -407,9 +421,11 @@ export function createKnipAnalysisPlan(
     const configs = target.modules.flatMap((set) =>
       set.projects.map((p) => p.configPath),
     );
+    const referenceSet =
+      group.references === undefined ? undefined : new Set(group.references);
     if (
       (group.tsConfigFile && !group.references?.length) ||
-      configs.some((file) => !group.references?.includes(file))
+      configs.some((file) => !referenceSet?.has(file))
     ) {
       throw new Error(
         `Missing Knip analysis group for ${target.workspace} (${configs.join(', ')}). Regenerate the graph and check the package Source Config references.`,
