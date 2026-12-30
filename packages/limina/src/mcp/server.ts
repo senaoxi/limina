@@ -3,66 +3,25 @@ import { resolveExecutionConfigLocation } from '#config/loader-paths';
 import { resolveGovernanceRoot } from '#utils/workspace-root';
 import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { Worker } from 'node:worker_threads';
 import { z } from 'zod';
 import {
   readStandaloneIssueInvocation,
   toCheckIssueSnapshot,
 } from '../check-reporting/snapshot';
 import { queryLatestCheckAttempt } from '../check-reporting/snapshot/check-attempt-query';
-import type { CommandResult, GovernanceCommand } from '../cli/invocation';
+import type { GovernanceCommand } from '../cli/invocation';
 import { parseConfigLoader } from '../cli/parse';
 import type { GlobalFlags } from '../cli/types';
 import { resolveInternalProcessEntry } from '../execution/internal-process-entry';
+import { McpWorkerPool } from './worker-pool';
 
-interface Binding {
-  root: string;
-  configPath: string;
-  flags: GlobalFlags;
-}
-
-async function runTool(
-  binding: Binding,
-  command: GovernanceCommand,
-  signal: AbortSignal,
-): Promise<CommandResult> {
-  signal.throwIfAborted();
-  const entry = resolveInternalProcessEntry({
+function resolveMcpWorkerEntry() {
+  return resolveInternalProcessEntry({
     moduleUrl: import.meta.url,
     sourceFileName: 'worker.ts',
     bundleFileName: 'mcp-worker.js',
     sourceLoader: 'direct',
   });
-  if (!entry) throw new Error('MCP configuration worker is unavailable.');
-  // Keep user module caches, console output and config side effects out of
-  // the stdio server. An opaque config can execute here without reevaluation.
-  const worker = new Worker(entry.args.at(-1)!, {
-    execArgv: entry.args.slice(0, -1),
-    workerData: { ...binding, command },
-    stdout: true,
-    stderr: true,
-  });
-  worker.stdout.resume();
-  worker.stderr.pipe(process.stderr, { end: false });
-  let grace: NodeJS.Timeout | undefined;
-  const cancel = () => {
-    worker.postMessage('cancel');
-    grace = setTimeout(() => worker.terminate(), 5000).unref();
-  };
-  signal.addEventListener('abort', cancel, { once: true });
-  try {
-    return await new Promise<CommandResult>((resolve, reject) => {
-      worker.once('message', resolve);
-      worker.once('error', reject);
-      worker.once('exit', (code) =>
-        reject(new Error(`MCP configuration worker exited: ${code}`)),
-      );
-    });
-  } finally {
-    clearTimeout(grace);
-    signal.removeEventListener('abort', cancel);
-    await worker.terminate();
-  }
 }
 
 async function queryIssues(root: string, invocation?: string) {
@@ -139,7 +98,14 @@ export async function serveMcp(flags: GlobalFlags): Promise<void> {
   };
   const version = createRequire(import.meta.url)('limina/package.json').version;
   const connection = new AbortController();
-  process.stdin.once('end', () => connection.abort());
+  const abortConnection = () => connection.abort();
+  process.stdin.once('end', abortConnection);
+  process.stdin.once('close', abortConnection);
+  const workerEntry = resolveMcpWorkerEntry();
+  const workerPool = workerEntry
+    ? new McpWorkerPool(workerEntry, connection.signal)
+    : undefined;
+  workerPool?.warmStandby();
   serveStdio(() => {
     const server = new McpServer(
       { name: 'limina', version },
@@ -148,7 +114,9 @@ export async function serveMcp(flags: GlobalFlags): Promise<void> {
     const execute = (command: GovernanceCommand, request: AbortSignal) => {
       const signal = AbortSignal.any([request, connection.signal]);
       return answer(async () => {
-        const result = await runTool(binding, command, signal);
+        if (!workerPool)
+          throw new Error('MCP configuration worker is unavailable.');
+        const result = await workerPool.run(binding, command, signal);
         return {
           status: result.aborted
             ? 'aborted'
