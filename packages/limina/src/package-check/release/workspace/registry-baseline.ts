@@ -260,29 +260,45 @@ function resolveBaselineFromMetadata(options: {
     : resolveBaselineArtifact({ ...options, baselineVersion });
 }
 
+export function resolveWorkspaceRegistryBaselineFromMetadataResult(options: {
+  authority: EffectiveRegistryAuthority;
+  context: WorkspaceRegistryContext;
+  result: RegistryMetadataResult;
+}): WorkspaceRegistryBaseline | null {
+  const registryUrl = resolveReleaseRegistryMetadataUrl(
+    options.context.dependencyName,
+    options.authority,
+  );
+  const resolvedContext: ResolvedRegistryContext = {
+    ...options.context,
+    authority: options.authority,
+  };
+  const metadata = resolveMetadataResult({
+    context: resolvedContext,
+    result: options.result,
+  });
+  if (metadata === null) return null;
+  return resolveBaselineFromMetadata({
+    context: resolvedContext,
+    metadata,
+    registryUrl,
+  });
+}
+
 export async function resolveWorkspaceRegistryBaseline(
   context: WorkspaceRegistryContext,
 ): Promise<WorkspaceRegistryBaseline | null> {
   const authority = resolveAuthority(context);
   if (authority === null) return null;
-  const registryUrl = resolveReleaseRegistryMetadataUrl(
-    context.dependencyName,
-    authority,
-  );
   const result = await fetchRegistryPackageMetadata(
     context.dependencyName,
     context.state,
     authority,
   );
-  const metadata = resolveMetadataResult({
-    context: { ...context, authority },
+  return resolveWorkspaceRegistryBaselineFromMetadataResult({
+    authority,
+    context,
     result,
-  });
-  if (metadata === null) return null;
-  return resolveBaselineFromMetadata({
-    context: { ...context, authority },
-    metadata,
-    registryUrl,
   });
 }
 

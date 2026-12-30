@@ -14,8 +14,10 @@ import type {
 } from '../consistency/types';
 import { CONTENT_HASH_DIFF_KINDS } from '../consistency/types';
 import {
+  buildWorkspacePackageOutputComparison,
   compareLocalWorkspacePackageOutputToBaseline,
   createRegistryComparisonFailure,
+  type WorkspacePackageRawDiffComparison,
 } from '../content-hash/compare';
 import { formatContentHashComparisonReport } from '../content-hash/report';
 import type { ReleaseIgnoredContentHashDiffGroup } from '../findings/facts';
@@ -32,6 +34,33 @@ export interface WorkspaceComparisonContext {
   workspacePackage: NamedWorkspacePackage;
 }
 
+export function reportWorkspaceComparisonError(
+  context: WorkspaceComparisonContext,
+  error: unknown,
+): void {
+  const failure = createRegistryComparisonFailure({
+    baselineTag: context.baseline.baselineTag,
+    baselineVersion: context.baseline.baselineVersion,
+    dependencyName: context.dependencyName,
+    error,
+    importerName: context.importerName,
+    integrityResult: context.baseline.integrityResult,
+    registryUrl: context.baseline.registryUrl,
+    tarballUrl: context.baseline.tarballUrl,
+  });
+  addRegistryFinding(context.state, {
+    facts: failure.facts,
+    filePath: context.sourceManifestPath,
+    message: `${formatDependencyLocation(context)}: ${[
+      `unable to compare local package output for ${context.dependencyName}`,
+      `against npm ${context.baseline.baselineTag} ${context.dependencyName}@${context.baseline.baselineVersion}:`,
+      failure.errorMessage,
+    ].join(' ')}`,
+    packageManifestPath: context.sourceManifestPath,
+    packageName: context.dependencyName,
+  });
+}
+
 async function compareWorkspaceOutput(
   context: WorkspaceComparisonContext,
 ): Promise<WorkspacePackageOutputComparison | null> {
@@ -39,37 +68,19 @@ async function compareWorkspaceOutput(
     return await compareLocalWorkspacePackageOutputToBaseline({
       authority: context.baseline.authority,
       baselineVersion: context.baseline.baselineVersion,
+      concurrencyLimit: context.state.dependencyConcurrency,
       config: context.config,
       dependencyName: context.dependencyName,
       expectedShasum: context.baseline.integrityResult.expectedShasum,
       ignoreRules: context.ignoreRules,
       integrity: context.baseline.integrityResult.integrity,
       packageArtifacts: context.state.packageArtifacts,
+      sharedCache: context.state.sharedCache,
       tarballUrl: context.baseline.tarballUrl,
       workspacePackage: context.workspacePackage,
     });
   } catch (error) {
-    const failure = createRegistryComparisonFailure({
-      baselineTag: context.baseline.baselineTag,
-      baselineVersion: context.baseline.baselineVersion,
-      dependencyName: context.dependencyName,
-      error,
-      importerName: context.importerName,
-      integrityResult: context.baseline.integrityResult,
-      registryUrl: context.baseline.registryUrl,
-      tarballUrl: context.baseline.tarballUrl,
-    });
-    addRegistryFinding(context.state, {
-      facts: failure.facts,
-      filePath: context.sourceManifestPath,
-      message: `${formatDependencyLocation(context)}: ${[
-        `unable to compare local package output for ${context.dependencyName}`,
-        `against npm ${context.baseline.baselineTag} ${context.dependencyName}@${context.baseline.baselineVersion}:`,
-        failure.errorMessage,
-      ].join(' ')}`,
-      packageManifestPath: context.sourceManifestPath,
-      packageName: context.dependencyName,
-    });
+    reportWorkspaceComparisonError(context, error);
     return null;
   }
 }
@@ -141,22 +152,44 @@ function addContentDiffFinding(options: {
   });
 }
 
+export function reportWorkspacePackageComparison(options: {
+  comparison: WorkspacePackageOutputComparison;
+  context: WorkspaceComparisonContext;
+}): void {
+  const report = formatContentHashComparisonReport({
+    baselineTag: options.context.baseline.baselineTag,
+    baselineVersion: options.context.baseline.baselineVersion,
+    comparison: options.comparison,
+    dependencyName: options.context.dependencyName,
+    importerName: options.context.importerName,
+    localVersionFallback: options.context.workspacePackage.manifest.version,
+  });
+  if (!options.comparison.matchesBaseline) {
+    addContentDiffFinding({
+      comparison: options.comparison,
+      context: options.context,
+      report,
+    });
+    return;
+  }
+  ReleaseLogger.info(report);
+}
+
+export function reportWorkspacePackageRawComparison(options: {
+  context: WorkspaceComparisonContext;
+  rawComparison: WorkspacePackageRawDiffComparison;
+}): void {
+  const comparison = buildWorkspacePackageOutputComparison({
+    ignoreRules: options.context.ignoreRules,
+    rawComparison: options.rawComparison,
+  });
+  reportWorkspacePackageComparison({ comparison, context: options.context });
+}
+
 export async function compareWorkspacePackageRelease(
   context: WorkspaceComparisonContext,
 ): Promise<void> {
   const comparison = await compareWorkspaceOutput(context);
   if (comparison === null) return;
-  const report = formatContentHashComparisonReport({
-    baselineTag: context.baseline.baselineTag,
-    baselineVersion: context.baseline.baselineVersion,
-    comparison,
-    dependencyName: context.dependencyName,
-    importerName: context.importerName,
-    localVersionFallback: context.workspacePackage.manifest.version,
-  });
-  if (!comparison.matchesBaseline) {
-    addContentDiffFinding({ comparison, context, report });
-    return;
-  }
-  ReleaseLogger.info(report);
+  reportWorkspacePackageComparison({ comparison, context });
 }

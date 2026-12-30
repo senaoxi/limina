@@ -9,7 +9,7 @@ function parseJavaScript(source: string, fileName: string): ts.SourceFile {
     fileName,
     source,
     ts.ScriptTarget.Latest,
-    true,
+    false,
     ts.ScriptKind.JS,
   ) as ParsedJavaScript;
   if (!Array.isArray(file.parseDiagnostics)) {
@@ -29,51 +29,34 @@ function parseJavaScript(source: string, fileName: string): ts.SourceFile {
   return file;
 }
 
-function isDirective(source: string, comment: ts.CommentRange): boolean {
-  const end =
-    comment.kind === ts.SyntaxKind.MultiLineCommentTrivia
-      ? comment.end - 2
-      : comment.end;
-  return /^\s*#\s*sourceMappingURL\s*=/u.test(
-    source.slice(comment.pos + 2, end),
-  );
-}
-
-function hasDirectiveAt(source: string, position: number): boolean {
-  const leading = ts.getLeadingCommentRanges(source, position) ?? [];
-  const trailing = ts.getTrailingCommentRanges(source, position) ?? [];
-  return [...leading, ...trailing].some((comment) =>
-    isDirective(source, comment),
-  );
-}
-
-function isInspectPosition(
+function isDirective(
   source: string,
-  position: number,
-  seen: Set<number>,
+  kind:
+    | ts.SyntaxKind.MultiLineCommentTrivia
+    | ts.SyntaxKind.SingleLineCommentTrivia,
+  pos: number,
+  end: number,
 ): boolean {
-  if (seen.has(position)) return false;
-  seen.add(position);
-  return hasDirectiveAt(source, position);
+  const bodyEnd = kind === ts.SyntaxKind.MultiLineCommentTrivia ? end - 2 : end;
+  return /^\s*#\s*sourceMappingURL\s*=/u.test(source.slice(pos + 2, bodyEnd));
 }
 
-function isInspectNode(
-  source: string,
-  node: ts.Node,
-  seen: Set<number>,
-): boolean {
-  return (
-    isInspectPosition(source, node.pos, seen) ||
-    isInspectPosition(source, node.end, seen)
-  );
-}
-
-function enqueueChildren(
-  node: ts.Node,
-  file: ts.SourceFile,
-  pending: ts.Node[],
-): void {
-  for (const child of node.getChildren(file)) pending.push(child);
+function collectScannerDisambiguationStarts(file: ts.SourceFile): {
+  regexStarts: Set<number>;
+  templateTailStarts: Set<number>;
+} {
+  const regexStarts = new Set<number>();
+  const templateTailStarts = new Set<number>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isRegularExpressionLiteral(node)) {
+      regexStarts.add(node.getStart(file));
+    } else if (ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
+      templateTailStarts.add(node.getStart(file));
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(file);
+  return { regexStarts, templateTailStarts };
 }
 
 export function hasSourceMappingUrlDirective(
@@ -81,11 +64,38 @@ export function hasSourceMappingUrlDirective(
   fileName: string,
 ): boolean {
   const file = parseJavaScript(source, fileName);
-  const pending: ts.Node[] = [file];
-  const seen = new Set<number>();
-  for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
-    if (isInspectNode(source, node, seen)) return true;
-    enqueueChildren(node, file, pending);
+  if (!source.includes('sourceMappingURL')) return false;
+
+  const { regexStarts, templateTailStarts } =
+    collectScannerDisambiguationStarts(file);
+  const scanner = ts.createScanner(
+    ts.ScriptTarget.Latest,
+    false,
+    ts.LanguageVariant.Standard,
+    source,
+  );
+  let token = scanner.scan();
+  while (token !== ts.SyntaxKind.EndOfFileToken) {
+    if (
+      (token === ts.SyntaxKind.SingleLineCommentTrivia ||
+        token === ts.SyntaxKind.MultiLineCommentTrivia) &&
+      isDirective(source, token, scanner.getTokenPos(), scanner.getTextPos())
+    ) {
+      return true;
+    }
+    if (
+      (token === ts.SyntaxKind.SlashToken ||
+        token === ts.SyntaxKind.SlashEqualsToken) &&
+      regexStarts.has(scanner.getTokenPos())
+    ) {
+      scanner.reScanSlashToken();
+    } else if (
+      token === ts.SyntaxKind.CloseBraceToken &&
+      templateTailStarts.has(scanner.getTokenPos())
+    ) {
+      scanner.reScanTemplateToken(false);
+    }
+    token = scanner.scan();
   }
   return false;
 }

@@ -1429,6 +1429,47 @@ describe('auditPublishedPackageBoundaries', () => {
     );
   });
 
+  it('audits createRequire aliases, escaped require syntax, comments, and regex/template prefixes soundly', async () => {
+    await withOutputPackage(
+      {
+        'node/chunks/alias-comment.mjs': [
+          "import { createRequire as makeReq } from 'node:module';",
+          'const local = /* comment */ makeReq(import.meta.url);',
+          "local('../../../escaped-alias.cjs');",
+          "function shadowed() { const local = () => null; local('../../../shadowed-alias.cjs'); }",
+          'void shadowed;',
+        ].join('\n'),
+        'node/chunks/alias-resolve.mjs': [
+          "import { createRequire as makeReq } from 'node:module';",
+          'const local = makeReq(import.meta.url);',
+          "local /* c */ . /* c */ resolve('../../../escaped-alias-resolve.cjs');",
+        ].join('\n'),
+        'node/chunks/escaped-ident.mjs':
+          "requir\\u0065('../../../escaped-ident.cjs');\n",
+        'node/chunks/escaped-spec.mjs':
+          "require('\\u002e\\u002e/\\u002e\\u002e/\\u002e\\u002e/escaped-spec.cjs');\n",
+        'node/chunks/regex-and-template.mjs': [
+          "const regexWithQuote = /'/;",
+          "const templateWithQuote = `${1}'`;",
+          'void [regexWithQuote, templateWithQuote];',
+          "require('../../../after-regex-and-template.cjs');",
+        ].join('\n'),
+      },
+      async (package_) => {
+        const issues = await auditPublishedPackageBoundaries({
+          outDir: package_.outDir,
+        });
+        expect(issues.map(({ specifier }) => specifier)).toEqual([
+          '../../../escaped-alias.cjs',
+          '../../../escaped-alias-resolve.cjs',
+          '../../../escaped-ident.cjs',
+          '../../../escaped-spec.cjs',
+          '../../../after-regex-and-template.cjs',
+        ]);
+      },
+    );
+  });
+
   it('audits literal dynamic imports and reexports without treating template globs as packages', async () => {
     await withOutputPackage(
       {
@@ -3582,6 +3623,56 @@ describe('runPackageCheck and runReleaseCheck', () => {
       });
     },
   );
+
+  it('preserves deterministic publint -> attw -> boundary issue ordering when checks complete out of order', async () => {
+    await withOutputPackage(
+      { 'index.js': "import 'node:fs';\n" },
+      async (package_) => {
+        const issues: LiminaCheckIssue[] = [];
+        packageCheckMocks.publintMessages = [
+          { code: 'PUBLINT_SLOW_RULE', type: 'error' },
+        ];
+        packageCheckMocks.attwProblems = [
+          {
+            implementationFileName: 'index.js',
+            kind: 'FalseCJS',
+            typesFileName: 'index.d.ts',
+          },
+        ];
+        const { publint } = await import('publint');
+        const { checkPackage } = await import('@arethetypeswrong/core');
+        const originalPublint = vi.mocked(publint).getMockImplementation()!;
+        const originalAttw = vi.mocked(checkPackage).getMockImplementation()!;
+        vi.mocked(publint).mockImplementationOnce(async (options) => {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          return originalPublint(options);
+        });
+        vi.mocked(checkPackage).mockImplementationOnce(
+          async (package__, options) => {
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            return originalAttw(package__, options);
+          },
+        );
+
+        await expect(
+          runPackageCheck({
+            config: createConfig(package_.rootDir, [
+              { name: '@example/pkg', outDir: package_.outDir },
+            ]),
+            deferSnapshot: true,
+            issues,
+            report: { defer: true },
+          }),
+        ).resolves.toBe(false);
+
+        expect(issues.map((issue) => issue.code)).toEqual([
+          'LIMINA_PACKAGE_PUBLINT',
+          'LIMINA_PACKAGE_ATTW',
+          'LIMINA_PACKAGE_BOUNDARY',
+        ]);
+      },
+    );
+  });
 
   it('passes publint object config to publint', async () => {
     await withOutputPackage(

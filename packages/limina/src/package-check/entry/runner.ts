@@ -1,6 +1,7 @@
 import type { PackageAttwProfile, PackageEntry } from '#config/runner';
 import { toRelativePath } from '#utils/path';
 import path from 'pathe';
+import type { LiminaCheckIssue } from '../../check-reporting/snapshot';
 import { formatErrorMessage, PackageLogger } from '../../logger';
 import { runAttwCheck } from '../attw-check';
 import { isRunBoundaryCheck } from '../boundary-check';
@@ -29,6 +30,11 @@ interface EntryExecutionState {
   skippedToolCount: number;
 }
 
+interface ToolCheckOutcome {
+  readonly issues: LiminaCheckIssue[];
+  readonly result: PackageToolCheckResult | null;
+}
+
 function createEntryExecutionState(): EntryExecutionState {
   return {
     checkedToolCount: 0,
@@ -47,6 +53,18 @@ function applyToolResult(
   }
   state.checkedToolCount += 1;
   if (result === 'failed') state.passed = false;
+}
+
+function applyToolOutcome(options: {
+  issueSink: LiminaCheckIssue[] | undefined;
+  outcome: ToolCheckOutcome;
+  state: EntryExecutionState;
+}): void {
+  if (options.outcome.result === null) return;
+  applyToolResult(options.state, options.outcome.result);
+  if (options.issueSink !== undefined && options.outcome.issues.length > 0) {
+    options.issueSink.push(...options.outcome.issues);
+  }
 }
 
 function requireTarball(state: EntryExecutionState): Buffer {
@@ -136,20 +154,29 @@ function getToolDepth(options: EntryToolOptions): number {
   return (options.runOptions.flowDepth ?? 0) + 1;
 }
 
-async function runPublint(options: EntryToolOptions): Promise<void> {
-  if (!isEnabled(options, 'publint')) return;
+function createToolIssueSink(
+  runOptions: RunPackageCheckEntryOptions,
+): LiminaCheckIssue[] | undefined {
+  return runOptions.issueSink === undefined ? undefined : [];
+}
+
+async function runPublint(
+  options: EntryToolOptions,
+): Promise<ToolCheckOutcome> {
+  if (!isEnabled(options, 'publint')) return { issues: [], result: null };
+  const issues = createToolIssueSink(options.runOptions);
   const result = await runPublintCheck({
     config: getPackagePublintCheckConfig(options.entry),
     flow: options.runOptions.flow,
     flowDepth: getToolDepth(options),
-    issueSink: options.runOptions.issueSink,
+    issueSink: issues,
     label: options.runOptions.label,
     packageManifestPath: options.manifestPath,
     packageName: options.manifest.name,
     rootDir: options.runOptions.config.rootDir,
     tarball: requireTarball(options.state),
   });
-  applyToolResult(options.state, result);
+  return { issues: issues ?? [], result };
 }
 
 function getAttwProfile(options: {
@@ -162,18 +189,19 @@ function getAttwProfile(options: {
     : options.configuredProfile;
 }
 
-async function runAttw(options: EntryToolOptions): Promise<void> {
-  if (!isEnabled(options, 'attw')) return;
+async function runAttw(options: EntryToolOptions): Promise<ToolCheckOutcome> {
+  if (!isEnabled(options, 'attw')) return { issues: [], result: null };
   const config = getPackageAttwCheckConfig(options.entry);
   const profile = getAttwProfile({
     configuredProfile: config.profile,
     requestedProfile: options.runOptions.attwProfile,
   });
+  const issues = createToolIssueSink(options.runOptions);
   const result = await runAttwCheck({
     config,
     flow: options.runOptions.flow,
     flowDepth: getToolDepth(options),
-    issueSink: options.runOptions.issueSink,
+    issueSink: issues,
     label: options.runOptions.label,
     packageManifestPath: options.manifestPath,
     packageName: options.manifest.name,
@@ -181,16 +209,19 @@ async function runAttw(options: EntryToolOptions): Promise<void> {
     rootDir: options.runOptions.config.rootDir,
     tarball: requireTarball(options.state),
   });
-  applyToolResult(options.state, result);
+  return { issues: issues ?? [], result };
 }
 
-async function runBoundary(options: EntryToolOptions): Promise<void> {
-  if (!isEnabled(options, 'boundary')) return;
+async function runBoundary(
+  options: EntryToolOptions,
+): Promise<ToolCheckOutcome> {
+  if (!isEnabled(options, 'boundary')) return { issues: [], result: null };
+  const issues = createToolIssueSink(options.runOptions);
   const isPassed = await isRunBoundaryCheck({
     checkOptions: {
       flow: options.runOptions.flow,
       flowDepth: getToolDepth(options),
-      issueSink: options.runOptions.issueSink,
+      issueSink: issues,
       packageManifestPath: options.manifestPath,
       packageName: options.manifest.name,
       rootDir: options.runOptions.config.rootDir,
@@ -198,13 +229,27 @@ async function runBoundary(options: EntryToolOptions): Promise<void> {
     label: options.runOptions.label,
     target: { ...options.entry.boundary, outDir: options.entry.outDir },
   });
-  applyToolResult(options.state, isPassed ? 'passed' : 'failed');
+  return { issues: issues ?? [], result: isPassed ? 'passed' : 'failed' };
 }
 
-async function runEntryTools(options: EntryToolOptions): Promise<void> {
-  await runPublint(options);
-  await runAttw(options);
-  await runBoundary(options);
+async function runTarballTools(options: EntryToolOptions): Promise<{
+  attw: ToolCheckOutcome;
+  publint: ToolCheckOutcome;
+}> {
+  options.state.packedDist = await prepareEntryTarball({
+    entry: options.entry,
+    runOptions: options.runOptions,
+  });
+  const [publintSettled, attwSettled] = await Promise.allSettled([
+    runPublint(options),
+    runAttw(options),
+  ]);
+  if (publintSettled.status === 'rejected') throw publintSettled.reason;
+  if (attwSettled.status === 'rejected') throw attwSettled.reason;
+  return {
+    attw: attwSettled.value,
+    publint: publintSettled.value,
+  };
 }
 
 type EntryTask = ReturnType<
@@ -285,15 +330,37 @@ async function executeEntry(options: {
     outputPackageJsonPath: options.manifestPath,
     runOptions: options.runOptions,
   });
-  options.state.packedDist = await prepareEntryTarball({
-    entry: options.entry,
-    runOptions: options.runOptions,
-  });
-  await runEntryTools({
+  const toolOptions: EntryToolOptions = {
     entry: options.entry,
     manifest,
     manifestPath: options.manifestPath,
     runOptions: options.runOptions,
+    state: options.state,
+  };
+  // Boundary inspection reads files directly from disk and does not need the
+  // packed tarball; overlap it with tarball packing and publint/attw checks,
+  // then flush issues in deterministic publint -> attw -> boundary order.
+  const [tarballSettled, boundarySettled] = await Promise.allSettled([
+    runTarballTools(toolOptions),
+    runBoundary(toolOptions),
+  ]);
+  if (tarballSettled.status === 'rejected') throw tarballSettled.reason;
+  if (boundarySettled.status === 'rejected') throw boundarySettled.reason;
+
+  const issueSink = options.runOptions.issueSink;
+  applyToolOutcome({
+    issueSink,
+    outcome: tarballSettled.value.publint,
+    state: options.state,
+  });
+  applyToolOutcome({
+    issueSink,
+    outcome: tarballSettled.value.attw,
+    state: options.state,
+  });
+  applyToolOutcome({
+    issueSink,
+    outcome: boundarySettled.value,
     state: options.state,
   });
 }

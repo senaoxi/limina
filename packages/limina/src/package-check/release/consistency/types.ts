@@ -8,6 +8,7 @@ import type {
 import type { ReleaseContentHashFileDiff } from '../findings/facts';
 import type { ReleaseFinding } from '../findings/types';
 import type { ReleaseRegistryConfig } from '../registry/authority';
+import type { ReleaseCheckSharedCache } from './shared-cache';
 
 export interface PublishDependencyEntry {
   dependencyName: string;
@@ -59,8 +60,8 @@ export const CONTENT_HASH_DIFF_KINDS = [
 export type ContentHashDiffKind = (typeof CONTENT_HASH_DIFF_KINDS)[number];
 
 export interface PackedArtifactContent {
-  filesByPath: Map<string, PackedPackageContentFile>;
-  packageVersion: string | null;
+  readonly filesByPath: ReadonlyMap<string, PackedPackageContentFile>;
+  readonly packageVersion: string | null;
 }
 
 export type ContentHashDiff = ReleaseContentHashFileDiff;
@@ -182,11 +183,13 @@ export interface DirectWorkspaceDependency {
 export interface ReleaseConsistencyState {
   registryConfiguration: ReleaseRegistryConfig;
   changedPackageNames: Set<string>;
+  dependencyConcurrency?: number;
   directWorkspaceDependencies: DirectWorkspaceDependency[];
   edges: Map<string, Set<string>>;
   findings: ReleaseFinding[];
   packageArtifacts?: PackageArtifactProvider;
   registryMetadataCache: Map<string, RegistryMetadataResult>;
+  sharedCache?: ReleaseCheckSharedCache;
   unpublishedPackageNames: Set<string>;
   visitedPackages: Set<string>;
 }

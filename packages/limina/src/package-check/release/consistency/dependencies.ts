@@ -3,6 +3,10 @@ import {
   type PackageManifest,
 } from '#core/workspace/actions';
 import type { ReleaseRegistryConfig } from '../registry/authority';
+import {
+  createReleaseCheckSharedCache,
+  type ReleaseCheckSharedCache,
+} from './shared-cache';
 import type {
   PackageDependencyEntry,
   PackageDependencySectionName,
@@ -18,15 +22,19 @@ export function isLinkDependencySpecifier(specifier: string): boolean {
 export function createReleaseConsistencyState(
   registryConfig: ReleaseRegistryConfig,
   packageArtifacts?: ReleaseConsistencyState['packageArtifacts'],
+  sharedCache: ReleaseCheckSharedCache = createReleaseCheckSharedCache(),
+  dependencyConcurrency?: number,
 ): ReleaseConsistencyState {
   return {
     registryConfiguration: registryConfig,
     changedPackageNames: new Set<string>(),
+    dependencyConcurrency,
     directWorkspaceDependencies: [],
     edges: new Map<string, Set<string>>(),
     findings: [],
     packageArtifacts,
     registryMetadataCache: new Map(),
+    sharedCache,
     unpublishedPackageNames: new Set<string>(),
     visitedPackages: new Set<string>(),
   };
