@@ -432,6 +432,71 @@ describe('mutation boundary file identity', () => {
       await fixture.cleanup();
     }
   });
+
+  it('captures disjoint and nested recursive directories concurrently while authenticating every authority', async () => {
+    const fixture = await createFixture();
+    const outA = fixture.path('out/pkg-a');
+    const outANested = fixture.path('out/pkg-a/nested');
+    const outB = fixture.path('out/pkg-b');
+    await mkdir(outANested, { recursive: true });
+    await mkdir(outB, { recursive: true });
+    await writeFile(path.join(outA, 'index.d.ts'), 'export const a = 1;\n');
+    await writeFile(
+      path.join(outANested, 'sub.d.ts'),
+      'export const sub = 1;\n',
+    );
+    await writeFile(path.join(outB, 'index.d.ts'), 'export const b = 1;\n');
+
+    const authA = await createExplicitMutationAuthority({
+      logicalMutationRoot: outA,
+      scope: 'directory',
+      trustedBasePath: fixture.rootDir,
+    });
+    const authANested = await createExplicitMutationAuthority({
+      logicalMutationRoot: outANested,
+      scope: 'directory',
+      trustedBasePath: fixture.rootDir,
+    });
+    const authB = await createExplicitMutationAuthority({
+      logicalMutationRoot: outB,
+      scope: 'directory',
+      trustedBasePath: fixture.rootDir,
+    });
+
+    try {
+      const snapshot = await preflightMutationBoundary([
+        { authority: authA, kind: 'directory', path: outA, recursive: true },
+        {
+          authority: authANested,
+          kind: 'directory',
+          path: outANested,
+          recursive: true,
+        },
+        { authority: authB, kind: 'directory', path: outB, recursive: true },
+      ]);
+      await expect(recheckMutationBoundary(snapshot)).resolves.toBeUndefined();
+
+      // A forged authority sharing the same trusted base must still be rejected.
+      const forged = { ...authB };
+      await expect(
+        preflightMutationBoundary([
+          { authority: authA, kind: 'directory', path: outA, recursive: true },
+          { authority: forged, kind: 'directory', path: outB, recursive: true },
+        ]),
+      ).rejects.toThrow('Unauthenticated filesystem mutation authority');
+
+      // Modifying a file inside a nested recursive directory must trigger drift.
+      await writeFile(
+        path.join(outANested, 'sub.d.ts'),
+        'export const sub = 2;\n',
+      );
+      await expect(recheckMutationBoundary(snapshot)).rejects.toThrow(
+        'drifted after preflight',
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  });
 });
 
 describe('mutation boundary mechanical anchors', () => {

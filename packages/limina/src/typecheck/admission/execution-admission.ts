@@ -334,11 +334,14 @@ export class ExecutionAdmission {
         // then reread the inputs after any asynchronous verifier has returned.
         const value = await prepare(async (effect) => {
           const decision = await this.#assess(target, closure);
-          await this.#currentInputs(target, true);
+          const refreshed = await this.#currentInputs(target, true);
           refusal = decision;
           assertNoRefusal(refusal);
           return withExecutionPermit(binding, (permit) => {
-            assertExecutionPermit(permit, this.#permitBinding(target, stage));
+            assertExecutionPermit(
+              permit,
+              this.#permitBinding(target, stage, refreshed),
+            );
             isStarted = true;
             return effect();
           });

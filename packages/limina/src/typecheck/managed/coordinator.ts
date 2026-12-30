@@ -19,24 +19,23 @@ async function collectInitialProofs(
   options: ManagedMutationCoordinatorOptions,
 ): Promise<Map<TypecheckTarget['id'], ProvenManagedCheckerMutationContext>> {
   return withTargetLeafConfigPass(options.generatedGraph, async () => {
-    const proofs = new Map<
-      TypecheckTarget['id'],
-      ProvenManagedCheckerMutationContext
-    >();
-    for (const target of options.targets) {
-      proofs.set(
-        target.id,
-        await proveManagedCheckerMutationContext({
-          artifactNamespace: options.artifactNamespace,
-          checkers: options.checkers,
-          generatedGraph: options.generatedGraph,
-          projectRootDir: options.config.rootDir,
-          target,
-          workspaceContext: options.workspaceContext,
-        }),
-      );
-    }
-    return proofs;
+    const entries = await Promise.all(
+      options.targets.map(
+        async (target) =>
+          [
+            target.id,
+            await proveManagedCheckerMutationContext({
+              artifactNamespace: options.artifactNamespace,
+              checkers: options.checkers,
+              generatedGraph: options.generatedGraph,
+              projectRootDir: options.config.rootDir,
+              target,
+              workspaceContext: options.workspaceContext,
+            }),
+          ] as const,
+      ),
+    );
+    return new Map(entries);
   });
 }
 
@@ -112,7 +111,8 @@ export class ManagedCheckerMutationCoordinator {
     proofs: readonly ProvenManagedCheckerMutationContext[],
     previousFingerprint?: string,
   ): Promise<void> {
-    for (const proof of proofs) {
+    if (proofs.length === 1) {
+      const proof = proofs[0]!;
       this.#layerSnapshots.set(
         proof.targetId,
         await preflightMutationBoundary(
@@ -120,6 +120,22 @@ export class ManagedCheckerMutationCoordinator {
           previousFingerprint,
         ),
       );
+      return;
+    }
+    const snapshots = await Promise.all(
+      proofs.map(
+        async (proof) =>
+          [
+            proof.targetId,
+            await preflightMutationBoundary(
+              proof.mutationTargets,
+              previousFingerprint,
+            ),
+          ] as const,
+      ),
+    );
+    for (const [targetId, snapshot] of snapshots) {
+      this.#layerSnapshots.set(targetId, snapshot);
     }
   }
 

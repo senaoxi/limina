@@ -88,6 +88,7 @@ interface CachedClosureNode {
 export interface TargetLeafConfigPassCache {
   readonly graph: PreparedTsconfigGraph;
   readonly identityCache: Map<string, ConfigDependencyIdentity>;
+  readonly implementationFingerprints: Map<string, string>;
   readonly nodes: Map<string, CachedClosureNode>;
 }
 
@@ -112,9 +113,27 @@ export function withTargetLeafConfigPass<T>(
   const pass: TargetLeafConfigPassCache = {
     graph,
     identityCache: new Map(),
+    implementationFingerprints: new Map(),
     nodes: new Map(),
   };
   return activePasses.run(pass, operation);
+}
+
+export function getOrComputePassImplementationFingerprint(
+  graph: PreparedTsconfigGraph,
+  key: string,
+  compute: () => string,
+): string {
+  const pass = activePasses.getStore();
+  if (pass === undefined || pass.graph !== graph) {
+    return compute();
+  }
+  let cached = pass.implementationFingerprints.get(key);
+  if (cached === undefined) {
+    cached = compute();
+    pass.implementationFingerprints.set(key, cached);
+  }
+  return cached;
 }
 
 function getGraphCache(graph: PreparedTsconfigGraph): GraphConfigCache {

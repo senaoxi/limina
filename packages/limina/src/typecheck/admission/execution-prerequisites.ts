@@ -3,7 +3,6 @@ import type {
   PreparedTsconfigGraph,
 } from '#core/build-graph/runner';
 import { appendRecords } from '#utils/collections';
-import { getRemoteGraphExecutionInputData } from '../../core/analysis-cache/execution-inputs';
 import { resolveCheckerBuildConcurrency } from '../../execution/config';
 import { runPool } from '../../execution/pool';
 import {
@@ -12,6 +11,7 @@ import {
 } from '../build/output-copy';
 import type { executeCheckerBuildTargets } from '../checker/build-execution';
 import { coveredOutputDescriptors } from '../managed-build-copy';
+import { withTargetLeafConfigPass } from '../managed/config';
 import { ManagedCheckerMutationCoordinator } from '../managed/coordinator';
 import type { TypecheckTarget } from '../targets';
 import type { ExecutionAdmission } from './execution-admission';
@@ -68,17 +68,17 @@ async function producerOutputs(
   options: BuildOptions,
   admission: ExecutionAdmission,
 ): Promise<Map<TypecheckTarget, ProducerProof>> {
-  const proofs = await runPool<TypecheckTarget, ProducerProof | null>({
-    concurrency: getRemoteGraphExecutionInputData(admission.graph)
-      ? resolveCheckerBuildConcurrency({
-          config: options.config,
-          itemCount: options.targets.length,
-        })
-      : 1,
-    items: options.targets,
-    run: (target) => proveProducer(options, admission, target),
-    onError: () => null,
-  });
+  const proofs = await withTargetLeafConfigPass(admission.graph, () =>
+    runPool<TypecheckTarget, ProducerProof | null>({
+      concurrency: resolveCheckerBuildConcurrency({
+        config: options.config,
+        itemCount: options.targets.length,
+      }),
+      items: options.targets,
+      run: (target) => proveProducer(options, admission, target),
+      onError: () => null,
+    }),
+  );
   const outputs = new Map<TypecheckTarget, ProducerProof>();
   for (const [index, proof] of proofs.entries()) {
     if (proof !== null) outputs.set(options.targets[index]!, proof);

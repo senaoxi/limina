@@ -41,17 +41,33 @@ function hasMissingOutput(outputPaths: readonly string[]): boolean {
   return outputPaths.some((outputPath) => !existsSync(outputPath));
 }
 
+function indexFileBoundaryTargets(
+  targets: readonly MutationBoundaryTarget[],
+): Map<string, MutationBoundaryTarget> {
+  const byPath = new Map<string, MutationBoundaryTarget>();
+  for (const target of targets) {
+    if (target.kind === 'file' && target.authority.scope === 'file') {
+      byPath.set(target.path, target);
+    }
+  }
+  return byPath;
+}
+
 export function findBuildInfoBoundaryTarget(
   buildInfoPath: string,
   targets: readonly MutationBoundaryTarget[],
+  indexedFileTargets?: ReadonlyMap<string, MutationBoundaryTarget>,
 ): MutationBoundaryTarget {
-  const boundaryTarget = targets.findLast((target) => {
-    return (
-      target.kind === 'file' &&
-      target.authority.scope === 'file' &&
-      target.path === buildInfoPath
-    );
-  });
+  const boundaryTarget =
+    indexedFileTargets === undefined
+      ? targets.findLast((target) => {
+          return (
+            target.kind === 'file' &&
+            target.authority.scope === 'file' &&
+            target.path === buildInfoPath
+          );
+        })
+      : indexedFileTargets.get(buildInfoPath);
   if (boundaryTarget !== undefined) return boundaryTarget;
   throw new ManagedCheckerEmitBoundaryError(
     `Managed checker build info has no authenticated mutation target: ${buildInfoPath}.`,
@@ -63,6 +79,7 @@ function addStaleBuildInfoTargets(
   targetsByPath: Map<string, MutationBoundaryTarget>,
   refreshProducers: ReadonlySet<string>,
 ): void {
+  let indexedFileTargets: Map<string, MutationBoundaryTarget> | undefined;
   for (const buildState of proof.buildStateProofs) {
     const buildInfoPath = buildState.tsBuildInfoPath;
     if (buildInfoPath === undefined || !existsSync(buildInfoPath)) continue;
@@ -71,9 +88,14 @@ function addStaleBuildInfoTargets(
       !hasMissingOutput(buildState.outputPaths)
     )
       continue;
+    indexedFileTargets ??= indexFileBoundaryTargets(proof.mutationTargets);
     targetsByPath.set(
       buildInfoPath,
-      findBuildInfoBoundaryTarget(buildInfoPath, proof.mutationTargets),
+      findBuildInfoBoundaryTarget(
+        buildInfoPath,
+        proof.mutationTargets,
+        indexedFileTargets,
+      ),
     );
   }
 }

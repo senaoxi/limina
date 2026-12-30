@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { BigIntStats as FileSystemStats } from 'node:fs';
-import { open, opendir } from 'node:fs/promises';
-import path from 'pathe';
+import { open, readdir } from 'node:fs/promises';
+import { normalizedJoinChild } from '../path';
 import {
   lstatIfPresent,
   projectedCanonicalPath,
@@ -182,20 +182,18 @@ export async function captureNodeIdentity(options: {
 const snapshotEntryConcurrency = 16;
 
 async function readDirectoryEntryPaths(rootPath: string): Promise<string[]> {
-  const entryPaths: string[] = [];
-  const directory = await opendir(rootPath);
-  for await (const entry of directory) {
-    entryPaths.push(path.join(rootPath, entry.name));
-  }
-  return entryPaths;
+  const names = await readdir(rootPath);
+  return names.map((name) => normalizedJoinChild(rootPath, name));
 }
 
 export async function walkDirectorySubtree(options: {
   authority: MutationAuthority;
+  concurrency?: number;
   entries: Map<string, MutationNodeIdentity>;
   rootPath: string;
   verifiedDirectories: Map<string, boolean>;
 }): Promise<void> {
+  const entryConcurrency = options.concurrency ?? snapshotEntryConcurrency;
   const pendingEntries = await readDirectoryEntryPaths(options.rootPath);
   const completed = Promise.withResolvers<void>();
   let nextEntry = 0;
@@ -223,7 +221,7 @@ export async function walkDirectorySubtree(options: {
   }
 
   function schedule(): void {
-    while (failure === undefined && active < snapshotEntryConcurrency) {
+    while (failure === undefined && active < entryConcurrency) {
       const entryPath = pendingEntries[nextEntry];
       if (entryPath === undefined) break;
       nextEntry += 1;

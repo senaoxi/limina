@@ -5,7 +5,10 @@ import ts from 'typescript';
 import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-context';
 import type { LiminaArtifactNamespace } from '../../domain/artifacts/namespace';
 import type { TypecheckTarget } from '../targets';
-import { collectTargetLeafConfigs } from './config';
+import {
+  collectTargetLeafConfigs,
+  getOrComputePassImplementationFingerprint,
+} from './config';
 import { getCheckerImplementationFingerprint, hashValue } from './identity';
 import { proveLeafMutation } from './leaf';
 import {
@@ -166,6 +169,46 @@ function createCombinedProof(options: {
   };
 }
 
+function indexDeclarationOutputsByConfig(
+  generatedGraph: PreparedTsconfigGraph,
+): Map<string, string[]> | undefined {
+  if (
+    generatedGraph.purpose !== 'producer-build' ||
+    generatedGraph.declarationOutputs === undefined ||
+    generatedGraph.declarationOutputs.length === 0
+  ) {
+    return undefined;
+  }
+  const outputsByConfig = new Map<string, string[]>();
+  for (const output of generatedGraph.declarationOutputs) {
+    const bucket = outputsByConfig.get(output.generatedConfig);
+    if (bucket === undefined) {
+      outputsByConfig.set(output.generatedConfig, [output.outputFile]);
+    } else {
+      bucket.push(output.outputFile);
+    }
+  }
+  return outputsByConfig;
+}
+
+function implementationFingerprintCacheKey(options: {
+  checker: ResolvedCheckerConfig;
+  projectRootDir: string;
+  target: TypecheckTarget;
+}): string {
+  const dependencyRequirements = options.target.dependencyRequirements?.map(
+    (requirement) => requirement.packageName,
+  );
+  return JSON.stringify([
+    options.checker.name,
+    options.target.checkerFamily ?? null,
+    options.target.command,
+    options.target.args,
+    options.target.dependencyRootDir ?? options.projectRootDir,
+    dependencyRequirements ?? null,
+  ]);
+}
+
 export async function proveManagedCheckerMutationContext(options: {
   artifactNamespace: LiminaArtifactNamespace;
   checkers: readonly ResolvedCheckerConfig[];
@@ -179,11 +222,21 @@ export async function proveManagedCheckerMutationContext(options: {
     rootConfigPath: options.target.configPath,
   });
   const checker = checkerForTarget(options);
-  const checkerImplementationFingerprint = getCheckerImplementationFingerprint({
-    checker,
-    projectRootDir: options.projectRootDir,
-    target: options.target,
-  });
+  const checkerImplementationFingerprint =
+    getOrComputePassImplementationFingerprint(
+      options.generatedGraph,
+      implementationFingerprintCacheKey({
+        checker,
+        projectRootDir: options.projectRootDir,
+        target: options.target,
+      }),
+      () =>
+        getCheckerImplementationFingerprint({
+          checker,
+          projectRootDir: options.projectRootDir,
+          target: options.target,
+        }),
+    );
   if (closure.leafPaths.length === 0) {
     return createEmptyProof({
       checker,
@@ -201,6 +254,9 @@ export async function proveManagedCheckerMutationContext(options: {
       );
     return { configPath, classification };
   });
+  const declarationOutputsByConfig = indexDeclarationOutputsByConfig(
+    options.generatedGraph,
+  );
   const leafProofs = await Promise.all(
     leaves.map(({ configPath, classification }) => {
       return proveLeafMutation({
@@ -211,9 +267,10 @@ export async function proveManagedCheckerMutationContext(options: {
         parsedProof: closure.parsedProofs.get(configPath),
         expectedDeclarationOutputs:
           options.generatedGraph.purpose === 'producer-build'
-            ? options.generatedGraph.declarationOutputs
-                ?.filter((output) => output.generatedConfig === configPath)
-                .map((output) => output.outputFile)
+            ? (declarationOutputsByConfig?.get(configPath) ??
+              (options.generatedGraph.declarationOutputs === undefined
+                ? undefined
+                : []))
             : undefined,
         projectRootDir: options.projectRootDir,
         workspaceContext: options.workspaceContext,

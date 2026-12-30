@@ -1,14 +1,16 @@
 import type { BigIntStats as FileSystemStats } from 'node:fs';
 import path from 'pathe';
-import { normalizeAbsolutePath } from '../path';
+import { normalizeAbsolutePath, normalizedJoinChild } from '../path';
 import {
   assertAuthorityIdentityCurrent,
+  assertMutationAuthority,
   authorityFingerprint,
 } from './authority-base';
 import {
   isInsideOrEqual,
   lstatIfPresent,
   projectedCanonicalPath,
+  stableJson,
 } from './boundary-shared';
 import {
   type MutationAuthority,
@@ -30,6 +32,7 @@ export interface ObservedLeafStats {
 }
 
 const cachedAuthorityFingerprints = new WeakMap<MutationAuthority, string>();
+const cachedTrustedBaseFingerprints = new WeakMap<MutationAuthority, string>();
 
 export function getCachedAuthorityFingerprint(
   authority: MutationAuthority,
@@ -38,6 +41,18 @@ export function getCachedAuthorityFingerprint(
   if (fingerprint === undefined) {
     fingerprint = authorityFingerprint(authority);
     cachedAuthorityFingerprints.set(authority, fingerprint);
+  }
+  return fingerprint;
+}
+
+function getCachedTrustedBaseFingerprint(authority: MutationAuthority): string {
+  let fingerprint = cachedTrustedBaseFingerprints.get(authority);
+  if (fingerprint === undefined) {
+    fingerprint = stableJson({
+      trustedBaseIdentity: authority.trustedBaseIdentity,
+      trustedBaseLogicalPath: authority.trustedBaseLogicalPath,
+    });
+    cachedTrustedBaseFingerprints.set(authority, fingerprint);
   }
   return fingerprint;
 }
@@ -161,7 +176,8 @@ async function verifyAuthorityMemoized(
   authority: MutationAuthority,
   memo: LogicalChainMemo,
 ): Promise<void> {
-  const fingerprint = getCachedAuthorityFingerprint(authority);
+  assertMutationAuthority(authority);
+  const fingerprint = getCachedTrustedBaseFingerprint(authority);
   if (memo.verifiedAuthorities.has(fingerprint)) return;
 
   const pending = memo.pendingAuthorities?.get(fingerprint);
@@ -198,7 +214,7 @@ async function assertLogicalSegmentsSafe(options: {
   let leafStats: ObservedLeafStats | undefined;
 
   for (const [index, segment] of segments.entries()) {
-    cursor = path.join(cursor, segment);
+    cursor = normalizedJoinChild(cursor, segment);
 
     if (isMissingAncestor) continue;
     const isFinal = index === segments.length - 1;

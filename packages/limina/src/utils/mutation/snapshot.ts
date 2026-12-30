@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import { compareCodeUnits } from '../collections';
-import { normalizeAbsolutePath, normalizedParentDirectory } from '../path';
+import {
+  isPathInsideDirectory,
+  normalizeAbsolutePath,
+  normalizedParentDirectory,
+} from '../path';
 import { assertMutationAuthority } from './authority-base';
 import {
   assertLogicalChainSafe,
@@ -98,6 +102,7 @@ function shouldWalkTarget(
 async function captureTarget(
   target: MutationBoundaryTarget,
   state: SnapshotState,
+  entryConcurrency?: number,
 ): Promise<void> {
   assertMutationAuthority(target.authority);
   const fingerprint = getCachedAuthorityFingerprint(target.authority);
@@ -130,6 +135,7 @@ async function captureTarget(
   if (!shouldWalkTarget(target, identity)) return;
   await walkDirectorySubtree({
     authority: target.authority,
+    ...(entryConcurrency !== undefined && { concurrency: entryConcurrency }),
     entries: state.entries,
     rootPath: target.path,
     verifiedDirectories: state.chainMemo.verifiedDirectories,
@@ -184,17 +190,24 @@ function createSnapshotFingerprint(options: {
 }
 
 const snapshotTargetConcurrency = 16;
+const recursiveTargetConcurrency = 4;
+const sharedRecursiveEntryConcurrency = 8;
 
 async function captureTargetsBounded(
   targets: readonly MutationBoundaryTarget[],
   state: SnapshotState,
+  options?: {
+    readonly concurrency?: number;
+    readonly entryConcurrency?: number;
+  },
 ): Promise<void> {
   if (targets.length === 0) return;
   if (targets.length === 1) {
-    await captureTarget(targets[0]!, state);
+    await captureTarget(targets[0]!, state, options?.entryConcurrency);
     return;
   }
 
+  const concurrency = options?.concurrency ?? snapshotTargetConcurrency;
   const completed = Promise.withResolvers<void>();
   let nextIndex = 0;
   let active = 0;
@@ -202,7 +215,7 @@ async function captureTargetsBounded(
 
   async function runOne(target: MutationBoundaryTarget): Promise<void> {
     try {
-      await captureTarget(target, state);
+      await captureTarget(target, state, options?.entryConcurrency);
     } catch (error) {
       failure ??= { error };
     } finally {
@@ -213,7 +226,7 @@ async function captureTargetsBounded(
 
   function schedule(): void {
     if (failure === undefined) {
-      while (active < snapshotTargetConcurrency) {
+      while (active < concurrency) {
         const target = targets[nextIndex];
         if (target === undefined) break;
         nextIndex += 1;
@@ -256,7 +269,28 @@ async function captureBoundarySnapshot(
     }
   }
 
+  const topLevelRecursiveTargets: MutationBoundaryTarget[] = [];
+  const nestedRecursiveTargets: MutationBoundaryTarget[] = [];
   for (const target of recursiveTargets) {
+    if (
+      topLevelRecursiveTargets.some((parent) =>
+        isPathInsideDirectory(target.path, parent.path),
+      )
+    ) {
+      nestedRecursiveTargets.push(target);
+    } else {
+      topLevelRecursiveTargets.push(target);
+    }
+  }
+
+  await captureTargetsBounded(topLevelRecursiveTargets, state, {
+    concurrency: recursiveTargetConcurrency,
+    entryConcurrency:
+      topLevelRecursiveTargets.length > 1
+        ? sharedRecursiveEntryConcurrency
+        : undefined,
+  });
+  for (const target of nestedRecursiveTargets) {
     await captureTarget(target, state);
   }
   await captureTargetsBounded(directTargets, state);
