@@ -70,29 +70,51 @@ const frameworkExtraExtensions: readonly ts.FileExtensionInfo[] = [
   },
 ];
 
+interface UserGraphReadCache {
+  readonly exists: Map<string, boolean>;
+  readonly text: Map<string, string | null>;
+}
+
 function isExistingFile(
   filePath: string,
   virtualFiles?: ReadonlyMap<string, string>,
+  cache?: UserGraphReadCache,
 ): boolean {
   if (virtualFiles?.has(filePath)) return true;
+  const cached = cache?.exists.get(filePath);
+  if (cached !== undefined) return cached;
+  let isFile: boolean;
   try {
-    return statSync(filePath).isFile();
+    isFile = statSync(filePath).isFile();
   } catch {
-    return false;
+    isFile = false;
   }
+  cache?.exists.set(filePath, isFile);
+  return isFile;
 }
 
 function readText(
   filePath: string,
   virtualFiles?: ReadonlyMap<string, string>,
+  cache?: UserGraphReadCache,
 ): string | undefined {
   const virtual = virtualFiles?.get(filePath);
   if (virtual !== undefined) return virtual;
-  try {
-    return readFileSync(filePath, 'utf8');
-  } catch {
-    return undefined;
+  if (cache !== undefined) {
+    const cached = cache.text.get(filePath);
+    if (cached !== undefined) return cached ?? undefined;
   }
+  let text: string | undefined;
+  try {
+    text = readFileSync(filePath, 'utf8');
+  } catch {
+    text = undefined;
+  }
+  if (cache !== undefined) {
+    cache.text.set(filePath, text ?? null);
+    if (text !== undefined) cache.exists.set(filePath, true);
+  }
+  return text;
 }
 
 function isFastPathEmptySolution(configObject: JsonObject): boolean {
@@ -105,6 +127,7 @@ function isFastPathEmptySolution(configObject: JsonObject): boolean {
 }
 
 function inspectTsconfigSemantics(options: {
+  cache: UserGraphReadCache;
   configObject: JsonObject;
   configPath: string;
   needFileCount: boolean;
@@ -114,7 +137,8 @@ function inspectTsconfigSemantics(options: {
   extendedSourceFiles: string[];
   unresolvedExtends: string[];
 } {
-  const { configObject, configPath, needFileCount, virtualFiles } = options;
+  const { cache, configObject, configPath, needFileCount, virtualFiles } =
+    options;
   const hasExtends = Object.hasOwn(configObject, 'extends');
   if (!hasExtends && !needFileCount) {
     return {
@@ -131,7 +155,7 @@ function inspectTsconfigSemantics(options: {
     };
   }
   const sourceFile = ts.readJsonConfigFile(configPath, (filePath) =>
-    readText(normalizeAbsolutePath(filePath), virtualFiles),
+    readText(normalizeAbsolutePath(filePath), virtualFiles, cache),
   );
   // An ancestor can resolve via .json while the exact name is still absent.
   // Keep the compiler's failed probes at every depth for Daemon invalidation.
@@ -139,7 +163,7 @@ function inspectTsconfigSemantics(options: {
   const host: ts.ParseConfigHost = {
     fileExists(filePath) {
       const file = normalizeAbsolutePath(filePath);
-      const isFile = isExistingFile(file, virtualFiles);
+      const isFile = isExistingFile(file, virtualFiles, cache);
       if (!isFile) unresolvedSet.add(file);
       return isFile;
     },
@@ -154,7 +178,7 @@ function inspectTsconfigSemantics(options: {
           )
       : () => [],
     readFile: (filePath) =>
-      readText(normalizeAbsolutePath(filePath), virtualFiles),
+      readText(normalizeAbsolutePath(filePath), virtualFiles, cache),
     useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames,
   };
   const parsed = ts.parseJsonSourceFileConfigFileContent(
@@ -186,6 +210,10 @@ export function collectUserTsconfigGraph(
 ): UserTsconfigGraph {
   const { config, isInActivatedRegion } = options;
   const virtualFiles = config.virtualFiles;
+  const readCache: UserGraphReadCache = {
+    exists: new Map(),
+    text: new Map(),
+  };
   const queue = [
     ...new Set(options.entryConfigPaths.map(normalizeAbsolutePath)),
   ].sort(compareCodeUnits);
@@ -210,6 +238,7 @@ export function collectUserTsconfigGraph(
     const hasReferences = Object.hasOwn(configObject, 'references');
     const isDefault = isDefaultTsconfigPath(configPath);
     const semantics = inspectTsconfigSemantics({
+      cache: readCache,
       configObject,
       configPath,
       needFileCount: isDefault && hasReferences,
@@ -233,7 +262,7 @@ export function collectUserTsconfigGraph(
     const edges: UserTsconfigReferenceEdge[] = rawReferences.references.map(
       (reference) => {
         const resolvedPath = normalizeAbsolutePath(reference.resolvedPath);
-        const isExists = isExistingFile(resolvedPath, virtualFiles);
+        const isExists = isExistingFile(resolvedPath, virtualFiles, readCache);
         const isLiminaArtifact = isLiminaArtifactPath(
           resolvedPath,
           config.rootDir,

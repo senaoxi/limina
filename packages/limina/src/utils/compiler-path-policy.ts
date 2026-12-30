@@ -1,4 +1,5 @@
 import type ts from 'typescript';
+import { isNormalizedPosixAbsolutePath } from './path';
 
 export type PathHost = Pick<
   ts.CompilerHost,
@@ -27,7 +28,9 @@ export function compilerPathPolicy(
   const directory = host.getCurrentDirectory();
   const canonicalize = host.getCanonicalFileName;
   const key = (file: string) =>
-    (compiler as PathCompiler).toPath(file, directory, canonicalize);
+    isNormalizedPosixAbsolutePath(file)
+      ? canonicalize(file)
+      : (compiler as PathCompiler).toPath(file, directory, canonicalize);
   return {
     key,
     identity: JSON.stringify([
