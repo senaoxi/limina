@@ -3,6 +3,7 @@ import type { ProjectedCompilationPrerequisite } from './compilation-prerequisit
 import {
   type CompilationReferenceIdentity,
   projectionConsumers,
+  projectionDtsSources,
   projections,
 } from './compilation-projection';
 import { selectProviderIdentity } from './provider-selection';
@@ -13,6 +14,39 @@ interface ProviderInput {
   target: string;
   files: readonly string[];
 }
+
+interface SourceDtsIndex {
+  readonly byConfigPath: ReadonlyMap<string, readonly GovernedSourceUnit[]>;
+  readonly length: number;
+}
+
+const sourceDtsIndexes = new WeakMap<
+  readonly GovernedSourceUnit[],
+  SourceDtsIndex
+>();
+
+function dtsCandidatesForTarget(
+  sources: readonly GovernedSourceUnit[],
+  target: string,
+): readonly GovernedSourceUnit[] {
+  let index = sourceDtsIndexes.get(sources);
+  if (index === undefined || index.length !== sources.length) {
+    const byConfigPath = new Map<string, GovernedSourceUnit[]>();
+    for (const unit of sources) {
+      if (!('dtsConfigPath' in unit.buildProjection)) continue;
+      const bucket = byConfigPath.get(unit.configPath);
+      if (bucket === undefined) {
+        byConfigPath.set(unit.configPath, [unit]);
+      } else {
+        bucket.push(unit);
+      }
+    }
+    index = { byConfigPath, length: sources.length };
+    sourceDtsIndexes.set(sources, index);
+  }
+  return index.byConfigPath.get(target) ?? [];
+}
+
 function providerIdentity(unit: GovernedSourceUnit) {
   return {
     checkerName: unit.primaryCheckerName,
@@ -21,25 +55,33 @@ function providerIdentity(unit: GovernedSourceUnit) {
     unit,
   };
 }
-export function projectedProvider(
+
+function selectProjectedProviderFromCandidates(
   source: GovernedSourceUnit,
-  input: ProviderInput,
+  candidates: readonly GovernedSourceUnit[],
+  files: readonly string[],
 ): GovernedSourceUnit | undefined {
-  const candidates = input.sources.filter(
-    (unit) =>
-      unit.configPath === input.target &&
-      'dtsConfigPath' in unit.buildProjection,
-  );
   const local = candidates.find(
     (unit) => unit.primaryCheckerName === source.primaryCheckerName,
   );
   if (local !== undefined) return local;
   const selected = selectProviderIdentity({
     consumerProject: providerIdentity(source),
-    providerSourceFilePaths: input.files,
+    providerSourceFilePaths: files,
     targetProjects: candidates.map(providerIdentity),
   });
   return selected.kind === 'selected' ? selected.project.unit : undefined;
+}
+
+export function projectedProvider(
+  source: GovernedSourceUnit,
+  input: ProviderInput,
+): GovernedSourceUnit | undefined {
+  return selectProjectedProviderFromCandidates(
+    source,
+    dtsCandidatesForTarget(input.sources, input.target),
+    input.files,
+  );
 }
 interface ReferenceBinding {
   source: GovernedSourceUnit;
@@ -51,16 +93,16 @@ function hasMatchingReference(
   reference: CompilationReferenceIdentity,
   binding: ReferenceBinding,
 ): boolean {
-  return [
-    ['declaration', 'output'].includes(reference.kind),
-    reference.from.checkerName === binding.source.primaryCheckerName,
-    reference.to.checkerName === binding.provider.primaryCheckerName,
-    reference.from.sourceConfigPath === binding.source.configPath,
-    reference.to.sourceConfigPath === binding.provider.configPath,
-    reference.kind === 'output' ||
+  return (
+    (reference.kind === 'declaration' || reference.kind === 'output') &&
+    reference.from.checkerName === binding.source.primaryCheckerName &&
+    reference.to.checkerName === binding.provider.primaryCheckerName &&
+    reference.from.sourceConfigPath === binding.source.configPath &&
+    reference.to.sourceConfigPath === binding.provider.configPath &&
+    (reference.kind === 'output' ||
       (reference.fromConfigPath === binding.from &&
-        reference.toConfigPath === binding.to),
-  ].every(Boolean);
+        reference.toConfigPath === binding.to))
+  );
 }
 type Prerequisite = Pick<
   ProjectedCompilationPrerequisite,
@@ -73,11 +115,11 @@ function hasDeclarationReference(
   prerequisite: Prerequisite,
   references: readonly CompilationReferenceIdentity[] | undefined,
 ): boolean {
-  const provider = projectedProvider(source, {
-    sources: projections.get(candidate)!.sources,
-    target: prerequisite.obligation.targetConfigId!,
-    files: prerequisite.targetIdentities.map((target) => target.lexicalPath),
-  });
+  const provider = selectProjectedProviderFromCandidates(
+    source,
+    projectionDtsSources(candidate, prerequisite.obligation.targetConfigId!),
+    prerequisite.targetIdentities.map((target) => target.lexicalPath),
+  );
   if (
     !provider ||
     !('dtsConfigPath' in source.buildProjection) ||

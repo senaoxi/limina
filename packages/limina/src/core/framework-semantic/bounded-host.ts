@@ -81,9 +81,9 @@ function seedCheckerInputs(
   admission: TypeScriptInclusionLedger,
 ): number {
   const files = options.host.getScriptFileNames();
+  const projectFiles = new Set(options.project.fileNames);
   for (const file of files) {
-    if (!options.project.fileNames.includes(file))
-      admission.addTypeReference(file);
+    if (!projectFiles.has(file)) admission.addTypeReference(file);
   }
   return files.length;
 }

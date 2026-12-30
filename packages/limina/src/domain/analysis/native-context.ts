@@ -86,11 +86,12 @@ function hasSameContext(
   a: NativeEvidenceContext,
   b: NativeEvidenceContext,
 ): boolean {
-  const ids = [a.id, a.epoch, a.collectionId];
-  const expected = [b.id, b.epoch, b.collectionId];
   return (
-    ids.every((id, index) => id === expected[index]) &&
-    hasSameContextMeaning(a, b)
+    a === b ||
+    (a.id === b.id &&
+      a.epoch === b.epoch &&
+      a.collectionId === b.collectionId &&
+      hasSameContextMeaning(a, b))
   );
 }
 
@@ -98,22 +99,26 @@ function hasSameContextMeaning(
   a: NativeEvidenceContext,
   b: NativeEvidenceContext,
 ): boolean {
-  return [
-    a.authority.phase === b.authority.phase,
-    hasSameInputs(a.inputs, b.inputs),
-    authorityFamily(a) === authorityFamily(b),
-    hasSameSelectionEvidence(a.authority, b.authority),
-  ].every(Boolean);
+  return (
+    a.authority.phase === b.authority.phase &&
+    hasSameInputs(a.inputs, b.inputs) &&
+    authorityFamily(a) === authorityFamily(b) &&
+    hasSameSelectionEvidence(a.authority, b.authority)
+  );
 }
 
 function hasSameSelectionEvidence(
   a: NativeEvidenceContext['authority'],
   b: NativeEvidenceContext['authority'],
 ): boolean {
-  return (
-    JSON.stringify(selectionEvidence(a)) ===
-    JSON.stringify(selectionEvidence(b))
-  );
+  const left = selectionEvidence(a);
+  const right = selectionEvidence(b);
+  if (left === right) return true;
+  if (left.length !== right.length) return false;
+  for (const [index, value] of left.entries()) {
+    if (value !== right[index]) return false;
+  }
+  return true;
 }
 function selectionEvidence(
   authority: NativeEvidenceContext['authority'],

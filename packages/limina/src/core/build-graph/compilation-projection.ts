@@ -26,6 +26,107 @@ const sealed = new WeakMap<
   Readonly<CompilationProjection>
 >();
 
+interface ProjectionIndex {
+  readonly consumersLength: number;
+  readonly consumersRef: CompilationProjection['consumers'];
+  readonly consumerKeys: ReadonlySet<string> | undefined;
+  readonly contextsById: ReadonlyMap<string, NativeEvidenceContext>;
+  readonly contextsLength: number;
+  readonly contextsRef: readonly NativeEvidenceContext[];
+  readonly dtsSourcesByConfigPath: ReadonlyMap<
+    string,
+    readonly GovernedSourceUnit[]
+  >;
+  readonly sourcesByConfigPath: ReadonlyMap<
+    string,
+    readonly GovernedSourceUnit[]
+  >;
+  readonly sourcesLength: number;
+  readonly sourcesRef: readonly GovernedSourceUnit[];
+  readonly supplementsLength: number;
+  readonly supplementsRef: CompilationProjection['supplements'];
+  readonly supplementsSet: ReadonlySet<SupplementalAssessment> | undefined;
+}
+
+const projectionIndexes = new WeakMap<CompilationProjection, ProjectionIndex>();
+
+function consumerKey(sourceConfigPath: string, checkerName: string): string {
+  return `${sourceConfigPath}\0${checkerName}`;
+}
+
+function getProjectionIndex(
+  projection: Readonly<CompilationProjection>,
+): ProjectionIndex {
+  const existing = projectionIndexes.get(projection);
+  const consumersLength = projection.consumers?.length ?? -1;
+  const supplementsLength = projection.supplements?.length ?? -1;
+  if (
+    existing !== undefined &&
+    existing.sourcesRef === projection.sources &&
+    existing.sourcesLength === projection.sources.length &&
+    existing.contextsRef === projection.contexts &&
+    existing.contextsLength === projection.contexts.length &&
+    existing.consumersRef === projection.consumers &&
+    existing.consumersLength === consumersLength &&
+    existing.supplementsRef === projection.supplements &&
+    existing.supplementsLength === supplementsLength
+  ) {
+    return existing;
+  }
+  const sourcesByConfigPath = new Map<string, GovernedSourceUnit[]>();
+  const dtsSourcesByConfigPath = new Map<string, GovernedSourceUnit[]>();
+  for (const source of projection.sources) {
+    const group = sourcesByConfigPath.get(source.configPath);
+    if (group === undefined) {
+      sourcesByConfigPath.set(source.configPath, [source]);
+    } else {
+      group.push(source);
+    }
+    if (!('dtsConfigPath' in source.buildProjection)) continue;
+    const dtsGroup = dtsSourcesByConfigPath.get(source.configPath);
+    if (dtsGroup === undefined) {
+      dtsSourcesByConfigPath.set(source.configPath, [source]);
+    } else {
+      dtsGroup.push(source);
+    }
+  }
+  const contextsById = new Map<string, NativeEvidenceContext>();
+  for (const context of projection.contexts) {
+    if (!contextsById.has(context.id)) {
+      contextsById.set(context.id, context);
+    }
+  }
+  const consumerKeys =
+    projection.consumers === undefined
+      ? undefined
+      : new Set(
+          projection.consumers.map((consumer) =>
+            consumerKey(consumer.sourceConfigPath, consumer.checkerName),
+          ),
+        );
+  const supplementsSet =
+    projection.supplements === undefined
+      ? undefined
+      : new Set(projection.supplements);
+  const built: ProjectionIndex = {
+    consumersLength,
+    consumersRef: projection.consumers,
+    consumerKeys,
+    contextsById,
+    contextsLength: projection.contexts.length,
+    contextsRef: projection.contexts,
+    dtsSourcesByConfigPath,
+    sourcesByConfigPath,
+    sourcesLength: projection.sources.length,
+    sourcesRef: projection.sources,
+    supplementsLength,
+    supplementsRef: projection.supplements,
+    supplementsSet,
+  };
+  projectionIndexes.set(projection, built);
+  return built;
+}
+
 interface CompilationProjectionLookup {
   get(
     candidate: CandidateBuildPlan,
@@ -77,10 +178,11 @@ export function bindCurrentCompilationContexts(
 ): void {
   if (candidate === undefined) return;
   const projection = drafts.get(candidate);
-  if (projection !== undefined)
-    projection.contexts = contexts.filter(
-      (context) => context.authority.phase === 'locked',
-    );
+  if (projection === undefined) return;
+  projection.contexts = contexts.filter(
+    (context) => context.authority.phase === 'locked',
+  );
+  projectionIndexes.delete(projection);
 }
 export function bindExecutionCompilationProjection(
   from: CandidateBuildPlan,
@@ -90,30 +192,54 @@ export function bindExecutionCompilationProjection(
   const projection = projections.get(from);
   if (projection !== undefined) drafts.set(to, { ...projection, ...input });
 }
-function hasConsumer(
-  projection: CompilationProjection,
-  source: GovernedSourceUnit,
+
+export function projectionContext(
+  candidate: CandidateBuildPlan,
+  contextId: string,
+): NativeEvidenceContext | undefined {
+  const projection = projections.get(candidate);
+  return projection === undefined
+    ? undefined
+    : getProjectionIndex(projection).contextsById.get(contextId);
+}
+
+export function projectionDtsSources(
+  candidate: CandidateBuildPlan,
+  config: string,
+): readonly GovernedSourceUnit[] {
+  const projection = projections.get(candidate);
+  return projection === undefined
+    ? []
+    : (getProjectionIndex(projection).dtsSourcesByConfigPath.get(config) ?? []);
+}
+
+export function hasProjectionSupplement(
+  candidate: CandidateBuildPlan,
+  assessment: SupplementalAssessment,
 ): boolean {
+  const projection = projections.get(candidate);
   return (
-    projection.consumers === undefined ||
-    projection.consumers.some((consumer) =>
-      [
-        consumer.sourceConfigPath === source.configPath,
-        consumer.checkerName === source.primaryCheckerName,
-      ].every(Boolean),
-    )
+    projection !== undefined &&
+    (getProjectionIndex(projection).supplementsSet?.has(assessment) ?? false)
   );
 }
+
 export function projectionConsumers(
   candidate: CandidateBuildPlan,
   config: string,
 ): GovernedSourceUnit[] {
   const projection = projections.get(candidate);
-  return projection === undefined
-    ? []
-    : projection.sources.filter(
-        (source) =>
-          source.configPath === config && hasConsumer(projection, source),
+  if (projection === undefined) return [];
+  const index = getProjectionIndex(projection);
+  const matchingSources = index.sourcesByConfigPath.get(config);
+  if (matchingSources === undefined) return [];
+  const consumers = index.consumerKeys;
+  return consumers === undefined
+    ? [...matchingSources]
+    : matchingSources.filter((source) =>
+        consumers.has(
+          consumerKey(source.configPath, source.primaryCheckerName),
+        ),
       );
 }
 
@@ -123,5 +249,7 @@ export function bindSupplementalCompilationContexts(
 ): void {
   const projection =
     candidate === undefined ? undefined : drafts.get(candidate);
-  if (projection !== undefined) projection.supplements = supplements;
+  if (projection === undefined) return;
+  projection.supplements = supplements;
+  projectionIndexes.delete(projection);
 }

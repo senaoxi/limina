@@ -14,25 +14,28 @@ export function implementationReferenceInputs(
   edges: readonly GeneratedDependencyEdge[],
 ): Map<string, ReferenceInput[]> {
   const inputs = new Map<string, ReferenceInput[]>();
+  const seenByConfig = new Map<string, Set<string>>();
   for (const edge of edges) {
     if (
       edge.kind !== 'declaration-provider' ||
       isDeclarationFile(edge.resolvedFilePath)
     )
       continue;
-    const entries = inputs.get(edge.fromConfigPath) ?? [];
-    if (
-      entries.every(
-        (entry) =>
-          entry.file !== edge.resolvedFilePath ||
-          entry.provider !== edge.toConfigPath,
-      )
-    )
-      entries.push({
-        file: edge.resolvedFilePath,
-        provider: edge.toConfigPath,
-      });
-    inputs.set(edge.fromConfigPath, entries);
+    let entries = inputs.get(edge.fromConfigPath);
+    let seen = seenByConfig.get(edge.fromConfigPath);
+    if (entries === undefined || seen === undefined) {
+      entries = [];
+      seen = new Set<string>();
+      inputs.set(edge.fromConfigPath, entries);
+      seenByConfig.set(edge.fromConfigPath, seen);
+    }
+    const key = `${edge.resolvedFilePath}\0${edge.toConfigPath}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    entries.push({
+      file: edge.resolvedFilePath,
+      provider: edge.toConfigPath,
+    });
   }
   return inputs;
 }
@@ -42,13 +45,28 @@ export function validateImplementationMappings(
   closure: readonly { sourceConfig: string; generatedConfig: string }[],
   observation: DeclarationCandidateObservation,
 ): void {
+  if (inputs.length === 0) return;
+  const closureBySource = new Map<
+    string,
+    { sourceConfig: string; generatedConfig: string }
+  >();
+  for (const project of closure) {
+    if (!closureBySource.has(project.sourceConfig)) {
+      closureBySource.set(project.sourceConfig, project);
+    }
+  }
+  const mappingByFile = new Map<
+    string,
+    DeclarationCandidateObservation['mappings'][number]
+  >();
+  for (const item of observation.mappings) {
+    if (!mappingByFile.has(item.file)) {
+      mappingByFile.set(item.file, item);
+    }
+  }
   for (const input of inputs) {
-    const provider = closure.find(
-      (project) => project.sourceConfig === input.provider,
-    );
-    const mapping = observation.mappings.find(
-      (item) => item.file === input.file,
-    );
+    const provider = closureBySource.get(input.provider);
+    const mapping = mappingByFile.get(input.file);
     if (
       !provider ||
       !mapping?.qualified ||
