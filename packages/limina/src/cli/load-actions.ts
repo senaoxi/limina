@@ -1,5 +1,4 @@
 import { enableCompileCache } from 'node:module';
-import type * as CliActions from './actions';
 
 export function enableCliCompileCache(): void {
   // Node handles explicit directories at startup. Retrying a failed one on
@@ -8,7 +7,7 @@ export function enableCliCompileCache(): void {
     enableCompileCache();
 }
 
-export function loadCliActions(): Promise<typeof CliActions> {
+export function loadCliModule<T>(load: () => Promise<T>): Promise<T> {
   enableCliCompileCache();
-  return import('./actions');
+  return load();
 }

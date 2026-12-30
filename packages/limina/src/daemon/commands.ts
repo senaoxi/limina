@@ -1,12 +1,9 @@
-import { effectiveConfigVersion } from '#config/analysis-version';
 import type { ResolvedLiminaConfig } from '#config/runner';
-import { loadCliConfig } from '../cli/command-runtime';
-import { closeCliFlow, createCliFlow, standaloneFlow } from '../cli/flow';
+import { loadConfiguredCheck } from '../cli/governance-actions';
 import type {
   GovernanceCommand,
   PreinitializedCliFlow,
 } from '../cli/invocation';
-import { loadCliActions } from '../cli/load-actions';
 import { observeCliPhase } from '../cli/profiling';
 import type { GlobalFlags } from '../cli/types';
 import { locateCheckIssueWorkspace } from '../cli/workspace-locator';
@@ -29,10 +26,11 @@ export async function runDaemonAction(
   return manage(rootDir, action, flags.json === true);
 }
 
-function canPrepareBuildPipelineInDaemon(
+async function isCanPrepareBuildPipelineInDaemon(
   config: ResolvedLiminaConfig,
   pipeline: string,
-): boolean {
+): Promise<boolean> {
+  const { effectiveConfigVersion } = await import('#config/analysis-version');
   if (effectiveConfigVersion(config) === undefined) return false;
   const { pipelines } = config;
   if (!pipelines || !Object.hasOwn(pipelines, pipeline)) return false;
@@ -42,12 +40,13 @@ function canPrepareBuildPipelineInDaemon(
   );
 }
 
-function createPreinitializedCheckFlow(
+async function createPreinitializedCheckFlow(
   command: GovernanceCommand,
-): PreinitializedCliFlow | undefined {
+): Promise<PreinitializedCliFlow | undefined> {
   if (!isSupportsInteractiveTerminal(process.env, process.stdout)) {
     return undefined;
   }
+  const { createCliFlow, standaloneFlow } = await import('../cli/flow');
   let labels: readonly string[];
   let title: string;
   if (command.name === 'check') {
@@ -91,15 +90,16 @@ export async function runDaemonCommand(
         ? 'check'
         : 'build'
       : command.name;
+  const { loadCliConfig } = await import('../cli/command-runtime');
   const config = await loadCliConfig(command.flags, configCommand);
   if (
     command.name === 'check' &&
     command.pipeline !== undefined &&
-    !canPrepareBuildPipelineInDaemon(config, command.pipeline)
+    !(await isCanPrepareBuildPipelineInDaemon(config, command.pipeline))
   ) {
-    const { runConfiguredCheck } = await observeCliPhase(
+    const runConfiguredCheck = await observeCliPhase(
       'cli.check-load',
-      loadCliActions,
+      loadConfiguredCheck,
     );
     await runConfiguredCheck({
       config,
@@ -113,7 +113,7 @@ export async function runDaemonCommand(
   const cancel = () => controller.abort();
   process.once('SIGINT', cancel);
   process.once('SIGTERM', cancel);
-  const preinitializedFlow = createPreinitializedCheckFlow(command);
+  const preinitializedFlow = await createPreinitializedCheckFlow(command);
   let isAborted = false;
   try {
     const result = await dispatch({
@@ -130,6 +130,7 @@ export async function runDaemonCommand(
     process.off('SIGINT', cancel);
     process.off('SIGTERM', cancel);
     if (preinitializedFlow !== undefined && !preinitializedFlow.adopted) {
+      const { closeCliFlow } = await import('../cli/flow');
       const status =
         isAborted || controller.signal.aborted ? 'aborted' : 'failed';
       await closeCliFlow(

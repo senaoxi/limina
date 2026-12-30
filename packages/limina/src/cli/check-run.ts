@@ -1,6 +1,8 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { withCheckFileDigests } from '#utils/file-digest';
 import { normalizeAbsolutePathIdentity } from '#utils/path';
 import { shouldUseColor } from '#utils/reporting';
+import { withRawSourceConfigCache } from '#utils/source-config-text';
 import {
   currentProfile,
   observeWork,
@@ -44,7 +46,7 @@ import {
 } from './invocation';
 import { createGlobalQueryContext } from './issue-inventory';
 import { createSourceIssueReportOptions, parseRepeatedStrings } from './parse';
-import { observeCliPhase } from './profiling';
+import { observeActiveCliPhase } from './profiling-runtime';
 import type { CheckFlags } from './types';
 
 interface CheckRunState {
@@ -131,7 +133,7 @@ async function observeExpectedProfileRuntime(): Promise<void> {
   if (profile === undefined) return;
   const expectations = readProfileRuntimeExpectations();
   if (expectations === undefined) return;
-  const runtime = await observeCliPhase('profile.runtime-identity', () =>
+  const runtime = await observeActiveCliPhase('profile.runtime-identity', () =>
     qualifyProfileRuntime(expectations),
   );
   profile.runtime({ entry: runtime.entryKind, treeHash: runtime.treeHash });
@@ -311,6 +313,16 @@ async function createExecutionContext(options: {
     preflight.dispose();
     throw error;
   }
+}
+
+export function runCliConfiguredCheck(options: {
+  config?: ResolvedLiminaConfig;
+  flags: CheckFlags;
+  pipeline: string | undefined;
+}): Promise<void> {
+  return withCheckFileDigests(() =>
+    withRawSourceConfigCache(() => runConfiguredCheck(options)),
+  );
 }
 
 export async function runConfiguredCheck(options: {

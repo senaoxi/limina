@@ -2,19 +2,19 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import { withRequestSignal } from '#utils/request-signal';
 import type { FlowRenderer } from '../flow/reporter/types';
 import {
+  loadConfiguredCheck,
+  runCheckerAction,
+  runGraphAction,
+  runProofAction,
+  runSourceAction,
+} from './governance-actions';
+import {
   type CommandResult,
   type GovernanceCommand,
   type PreinitializedCliFlow,
   withInvocation,
 } from './invocation';
-import { enableCliCompileCache } from './load-actions';
 import { observeCliPhase } from './profiling';
-
-// Standalone-only commands do not need to stay loaded for the session.
-function loadGovernanceActions() {
-  enableCliCompileCache();
-  return import('./governance-actions');
-}
 
 export function executeGovernance(
   command: GovernanceCommand,
@@ -35,14 +35,14 @@ export function executeGovernance(
   return withRequestSignal(signal, () =>
     withInvocation(invocation, async () => {
       signal.throwIfAborted();
-      const actions =
-        command.name === 'check'
-          ? await observeCliPhase('cli.check-load', loadGovernanceActions)
-          : await loadGovernanceActions();
-      signal.throwIfAborted();
       switch (command.name) {
         case 'check': {
-          await actions.runConfiguredCheck({
+          const runConfiguredCheck = await observeCliPhase(
+            'cli.check-load',
+            loadConfiguredCheck,
+          );
+          signal.throwIfAborted();
+          await runConfiguredCheck({
             config,
             flags: command.flags,
             pipeline: command.pipeline,
@@ -54,7 +54,7 @@ export function executeGovernance(
           break;
         }
         case 'checker': {
-          await actions.runCheckerAction(
+          await runCheckerAction(
             command.action,
             command.configPath,
             command.flags,
@@ -62,15 +62,15 @@ export function executeGovernance(
           break;
         }
         case 'graph': {
-          await actions.runGraphAction(command.action, command.flags);
+          await runGraphAction(command.action, command.flags);
           break;
         }
         case 'source': {
-          await actions.runSourceAction(command.action, command.flags);
+          await runSourceAction(command.action, command.flags);
           break;
         }
         case 'proof': {
-          await actions.runProofAction(command.action, command.flags);
+          await runProofAction(command.action, command.flags);
           break;
         }
       }

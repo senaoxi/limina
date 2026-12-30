@@ -1,4 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { withRawSourceConfigCache } from '#utils/source-config-text';
 import path from 'pathe';
 import { currentProfile } from '../../application/analysis/observability';
 import {
@@ -73,7 +74,7 @@ async function runGraphExportAction(flags: GraphFlags): Promise<void> {
   }
 }
 
-export async function runGraphAction(
+async function executeGraphAction(
   action: string,
   flags: GraphFlags,
 ): Promise<void> {
@@ -100,4 +101,11 @@ export async function runGraphAction(
       return isPassed;
     },
   });
+}
+
+export function runGraphAction(
+  action: string,
+  flags: GraphFlags,
+): Promise<void> {
+  return withRawSourceConfigCache(() => executeGraphAction(action, flags));
 }

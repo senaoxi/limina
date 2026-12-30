@@ -12,7 +12,10 @@ import {
 } from '../check-reporting/standalone-invocation-command';
 import { currentInvocation } from './invocation';
 import { parseConfigLoader } from './parse';
-import { bindCliProfileRoot, observeCliPhase } from './profiling';
+import {
+  bindActiveCliProfileRoot,
+  observeActiveCliPhase,
+} from './profiling-runtime';
 import type { GlobalFlags } from './types';
 
 export interface StandaloneCommandContext {
@@ -52,8 +55,8 @@ async function loadObservedConfig(
   if (!observer) return loadConfig(options);
   const trace = currentIncrementalTrace();
   const started = trace?.now();
-  const loaded = observeCliPhase('cli.config-load', () =>
-    loadConfig(options, bindCliProfileRoot),
+  const loaded = observeActiveCliPhase('cli.config-load', () =>
+    loadConfig(options, bindActiveCliProfileRoot),
   );
   if (!trace) return loaded;
   try {

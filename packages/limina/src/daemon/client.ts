@@ -2,38 +2,13 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import { spawn } from 'node:child_process';
 import { createConnection } from 'node:net';
 import path from 'pathe';
-import { currentClientGovernanceCollector } from '../application/analysis/daemon-governance-profile';
-import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
-import { currentProfile } from '../application/analysis/observability';
 import { daemonDisabledReason } from '../cli/daemon-policy';
-import { executeGovernance } from '../cli/governance';
 import type {
   CommandResult,
   GovernanceCommand,
   PreinitializedCliFlow,
 } from '../cli/invocation';
-import { planCapabilitySubscriptions } from '../core/facts/subscription';
-import { publishVerdict } from '../governance/verdict-store';
-import { planPipelineSubscriptions } from '../pipeline/steps';
-import {
-  ConfigObservation,
-  prepareDaemonConfigTransfer,
-} from '../preflight/config-observation';
-import {
-  DaemonComputeDisconnectedError,
-  DaemonGovernanceAbortedError,
-  type DaemonSessionContext,
-  withDaemonSession,
-} from '../preflight/daemon-bridge';
-import {
-  commandCapabilitiesForPrepare,
-  DaemonComputeClient,
-} from './compute-client';
-import {
-  rehydratePreparedGraph,
-  rehydrateValidatedWorkspace,
-  replayDaemonProfileTelemetry,
-} from './compute-snapshot';
+import type { DaemonSessionContext } from '../preflight/daemon-bridge';
 import {
   callerIdentity,
   clientRuntimeHello,
@@ -54,7 +29,6 @@ import {
   messages,
   send,
 } from './protocol';
-import { DaemonTelemetryCollector } from './telemetry';
 
 function start(
   location: Endpoint,
@@ -220,7 +194,10 @@ async function restart(
 ): Promise<void> {
   // Only the live owner can issue a handoff. Start through the normal client
   // and endpoint lease, then qualify the transferred data in the new process.
-  const connection = await ready(location);
+  const [connection, { DaemonComputeClient }] = await Promise.all([
+    ready(location),
+    import('./compute-client'),
+  ]);
   const client = new DaemonComputeClient(
     connection.socket,
     connection.input,
@@ -307,9 +284,20 @@ export async function dispatch(options: {
   signal: AbortSignal;
 }): Promise<CommandResult> {
   const { command, config, preinitializedFlow, signal, structured } = options;
+  const [
+    {
+      currentClientGovernanceCollector,
+      currentIncrementalTrace,
+      currentProfile,
+    },
+    { ConfigObservation, prepareDaemonConfigTransfer },
+  ] = await Promise.all([
+    import('../cli/profiling-runtime'),
+    import('../preflight/config-observation'),
+  ]);
   const profile = currentProfile();
   const governanceCollector = currentClientGovernanceCollector();
-  const local = (failure: EndpointFailure) => {
+  const local = async (failure: EndpointFailure) => {
     governanceCollector?.recordDaemonFallback(failure.stage, failure.code);
     currentIncrementalTrace()?.emit({
       kind: 'daemon-fallback',
@@ -322,6 +310,7 @@ export async function dispatch(options: {
       'calls',
       1,
     );
+    const { executeGovernance } = await import('../cli/governance');
     return executeGovernance(
       command,
       config,
@@ -360,6 +349,32 @@ export async function dispatch(options: {
   );
   profile?.metric('daemon.connect', ['invocation'], 'us', connectUs);
   profile?.metric('daemon.config', ['invocation'], 'us', options.configUs);
+  let loaded;
+  try {
+    loaded = await Promise.all([
+      import('./compute-client'),
+      import('./compute-snapshot'),
+      import('./telemetry'),
+      import('../preflight/daemon-bridge'),
+    ]);
+  } catch (error) {
+    connection.socket.destroy();
+    throw error;
+  }
+  const [
+    { commandCapabilitiesForPrepare, DaemonComputeClient },
+    {
+      rehydratePreparedGraph,
+      rehydrateValidatedWorkspace,
+      replayDaemonProfileTelemetry,
+    },
+    { DaemonTelemetryCollector },
+    {
+      DaemonComputeDisconnectedError,
+      DaemonGovernanceAbortedError,
+      withDaemonSession,
+    },
+  ] = loaded;
   const telemetryCollector = new DaemonTelemetryCollector({
     connectDurationMs: connection.connectDurationMs,
     spawnDurationMs: connection.spawnDurationMs,
@@ -416,13 +431,18 @@ export async function dispatch(options: {
       }
       const capabilities =
         command.name === 'check'
-          ? planPipelineSubscriptions(config, command.pipeline)
+          ? (await import('../pipeline/steps')).planPipelineSubscriptions(
+              config,
+              command.pipeline,
+            )
           : undefined;
       if (capabilities) session.subscriptionPlan = capabilities;
       if (governanceCollector !== undefined) {
         const effectivePlan =
           capabilities ??
-          planCapabilitySubscriptions(commandCapabilitiesForPrepare(command));
+          (
+            await import('../core/facts/subscription')
+          ).planCapabilitySubscriptions(commandCapabilitiesForPrepare(command));
         governanceCollector.setSubscriptions(
           effectivePlan.capabilities,
           effectivePlan.products,
@@ -468,6 +488,7 @@ export async function dispatch(options: {
       client.close();
       return local(endpointFailure('queue', error));
     }
+    const { executeGovernance } = await import('../cli/governance');
     const result = await withDaemonSession(session, () =>
       executeGovernance(
         command,
@@ -478,7 +499,12 @@ export async function dispatch(options: {
         preinitializedFlow,
       ),
     );
-    if (completion.state === 'published' && !client.isClosed) {
+    if (
+      completion.state === 'published' &&
+      !client.isClosed &&
+      completion.verdicts.length > 0
+    ) {
+      const { publishVerdict } = await import('../governance/verdict-store');
       for (const { namespace, file, baseline, bytes } of completion.verdicts) {
         await publishVerdict({ namespace }, file, baseline, bytes);
       }

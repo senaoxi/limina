@@ -2664,6 +2664,84 @@ registerHooks({
     });
   });
 
+  it('keeps fast daemon management and machine issue queries free of compiler and human-box loads', async () => {
+    await withIssueCliFixture(async ({ rootDir }) => {
+      const hook = path.join(rootDir, 'block-heavy-fast-path-modules.mjs');
+      await writeFile(
+        hook,
+        [
+          "import { registerHooks } from 'node:module';",
+          "const blocked = new Set(['typescript', 'string-width', 'boxen']);",
+          'registerHooks({',
+          '  resolve(specifier, context, nextResolve) {',
+          "    const normalized = specifier.replaceAll('\\\\', '/');",
+          '    for (const name of blocked) {',
+          '      if (',
+          '        normalized === name ||',
+          '        normalized.startsWith(`${name}/`) ||',
+          '        normalized.includes(`/node_modules/${name}/`)',
+          '      ) {',
+          '        throw new Error(`unexpected eager load: ${name}`);',
+          '      }',
+          '    }',
+          '    return nextResolve(specifier, context);',
+          '  },',
+          '});',
+        ].join('\n'),
+      );
+      await writeText(
+        path.join(rootDir, '.limina/check/last-run.json'),
+        stringifyConfig({
+          command: 'limina check',
+          createdAt: '2026-06-21T00:00:00.000Z',
+          issues: [
+            {
+              code: 'LIMINA_SOURCE_UNUSED_MODULE',
+              filePath: 'packages/app/src/unused.ts',
+              packageName: '@example/app',
+              reason: 'The module is unused.',
+              summary: 'Unused source module.',
+              task: 'source:check',
+              title: 'Unused source module',
+            },
+          ],
+          status: 'completed',
+          version: CHECK_ISSUE_SNAPSHOT_VERSION,
+        }),
+      );
+      const run = (...arguments_: string[]) =>
+        runCli({
+          args: arguments_,
+          cwd: rootDir,
+          env: { NODE_OPTIONS: `--import=${pathToFileURL(hook).href}` },
+        });
+
+      const status = await run('daemon', 'status', '--json');
+      expect(JSON.parse(status.stdout)).toMatchObject({ running: false });
+
+      const stop = await run('daemon', 'stop');
+      expect(stop.stdout).toContain('Limina daemon stopped');
+
+      const jsonQuery = await run('check', '--issues', '--format', 'json');
+      expect(JSON.parse(jsonQuery.stdout)).toMatchObject({
+        command: 'limina check',
+        issueCount: 1,
+      });
+
+      const ndjsonQuery = await run('check', '--issues', '--format', 'ndjson');
+      expect(ndjsonQuery.stdout.trim().split('\n')).toHaveLength(1);
+
+      // Negative control: human formatting exercises the deferred boxen/string-width import.
+      await expect(
+        run('check', '--issues', '--limit', '1'),
+      ).rejects.toMatchObject({
+        stderr: expect.stringMatching(
+          /unexpected eager load: (?:boxen|string-width)/u,
+        ),
+      });
+    });
+  });
+
   it('reports missing and invalid check issue inventory requests', async () => {
     await withIssueCliFixture(async ({ cliPath, rootDir }) => {
       const result = await runCli({

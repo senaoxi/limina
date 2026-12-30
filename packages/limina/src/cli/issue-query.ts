@@ -1,21 +1,28 @@
 import { shouldUseColor } from '#utils/reporting';
+import { isLiminaCheckIssueCode } from '../check-reporting/codes';
 import {
-  type CheckIssueInventoryFilters,
-  type CheckIssueInventoryFormat,
-  type CheckIssueSnapshot,
-  formatCheckIssueSnapshotInventory,
   readStandaloneIssueInvocation,
   type StandaloneIssueInvocationSnapshot,
   toCheckIssueInventoryInvocationMetadata,
   toCheckIssueSnapshot,
-} from '../check-reporting/snapshot';
+} from '../check-reporting/invocation-snapshot';
 import {
   type CheckAttemptQueryResult,
   queryLatestCheckAttempt,
 } from '../check-reporting/snapshot/check-attempt-query';
+import { filterInventoryIssues } from '../check-reporting/snapshot/inventory/filters';
+import {
+  formatJsonInventory,
+  formatNdjsonInventory,
+} from '../check-reporting/snapshot/inventory/machine';
+import type {
+  CheckIssueInventoryFilters,
+  CheckIssueInventoryFormat,
+  CheckIssueInventoryInvocationMetadata,
+  CheckIssueSnapshot,
+} from '../check-reporting/snapshot/types';
 import {
   assertHumanIssueInventoryLimit,
-  assertKnownCheckRuleCodes,
   createGlobalQueryContext,
   parseIssueInventoryFormat,
   parseIssueInventoryLimit,
@@ -28,6 +35,20 @@ import { locateCheckIssueWorkspace } from './workspace-locator';
 interface InventoryInput {
   invocation?: StandaloneIssueInvocationSnapshot;
   snapshot: CheckIssueSnapshot | null;
+}
+
+function assertKnownCheckRuleCodes(rules: string[] | undefined): void {
+  if (rules === undefined) return;
+  const unknown = rules.filter((rule) => !isLiminaCheckIssueCode(rule));
+  if (unknown.length === 0) return;
+  const label = unknown.length > 1 ? 'codes' : 'code';
+  const quoted = unknown.map((rule) => `"${rule}"`).join(', ');
+  throw new Error(
+    [
+      `Unknown check --rule ${label} ${quoted}.`,
+      'Run `limina check --issues --rule --help` to see supported rule codes.',
+    ].join('\n'),
+  );
 }
 
 function createInventoryFilters(flags: CheckFlags): CheckIssueInventoryFilters {
@@ -83,6 +104,39 @@ function formatUnavailableInventory(options: {
     : JSON.stringify({ ...status, type: 'inventory-status' });
 }
 
+function formatMachineIssueInventory(options: {
+  filters: CheckIssueInventoryFilters;
+  format: 'json' | 'ndjson';
+  invocation?: CheckIssueInventoryInvocationMetadata;
+  rootDir: string;
+  snapshot: CheckIssueSnapshot | null;
+}): string {
+  const { snapshot } = options;
+  if (snapshot?.status !== 'completed') {
+    return options.format === 'json'
+      ? formatJsonInventory({
+          filteredIssues: [],
+          filters: options.filters,
+          invocation: options.invocation,
+          snapshot,
+        })
+      : '';
+  }
+  const filteredIssues = filterInventoryIssues({
+    filters: options.filters,
+    issues: snapshot.issues,
+    rootDir: options.rootDir,
+  });
+  return options.format === 'ndjson'
+    ? formatNdjsonInventory(filteredIssues)
+    : formatJsonInventory({
+        filteredIssues,
+        filters: options.filters,
+        invocation: options.invocation,
+        snapshot,
+      });
+}
+
 export async function showIssueInventory(flags: CheckFlags): Promise<void> {
   const format = parseIssueInventoryFormat(flags.format) ?? 'human';
   const isLimitExplicit = flags.limit !== undefined;
@@ -102,32 +156,36 @@ export async function showIssueInventory(flags: CheckFlags): Promise<void> {
     rootDir,
     snapshot,
   };
-  const output = formatCheckIssueSnapshotInventory(
-    format === 'human'
-      ? {
-          ...common,
-          color: shouldUseColor(),
-          format,
-          presentation: resolveIssueInventoryPresentation({
-            filters,
-            hasInvocation: invocation !== undefined,
-            limit,
-            limitExplicit: isLimitExplicit,
-            verbose: flags.verbose === true,
-          }),
-          queryContext: {
-            effectiveFormat: format,
-            filters,
-            global: createGlobalQueryContext(flags, configPath),
-            ...(flags.invocation !== undefined && {
-              invocationId: flags.invocation,
-            }),
-            limit,
-            limitExplicit: isLimitExplicit,
-            verbose: flags.verbose === true,
-          },
-        }
-      : { ...common, filters, format },
-  );
+  let output: string;
+  if (format === 'human') {
+    const { formatCheckIssueSnapshotInventory } = await import(
+      '../check-reporting/snapshot/inventory'
+    );
+    output = formatCheckIssueSnapshotInventory({
+      ...common,
+      color: shouldUseColor(),
+      format,
+      presentation: resolveIssueInventoryPresentation({
+        filters,
+        hasInvocation: invocation !== undefined,
+        limit,
+        limitExplicit: isLimitExplicit,
+        verbose: flags.verbose === true,
+      }),
+      queryContext: {
+        effectiveFormat: format,
+        filters,
+        global: createGlobalQueryContext(flags, configPath),
+        ...(flags.invocation !== undefined && {
+          invocationId: flags.invocation,
+        }),
+        limit,
+        limitExplicit: isLimitExplicit,
+        verbose: flags.verbose === true,
+      },
+    });
+  } else {
+    output = formatMachineIssueInventory({ ...common, filters, format });
+  }
   process.stdout.write(`${output}\n`);
 }

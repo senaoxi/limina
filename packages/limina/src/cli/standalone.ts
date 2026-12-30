@@ -4,7 +4,6 @@ import type {
   LiminaCommand,
   ResolvedLiminaConfig,
 } from '#config/runner';
-import { planCapabilitySubscriptions } from '#core';
 import { shouldUseColor } from '#utils/reporting';
 import { requestSignal } from '#utils/request-signal';
 import { currentProfile } from '../application/analysis/observability';
@@ -33,6 +32,7 @@ import {
   formatCheckRunSummaryHuman,
   type StandaloneSummaryDomain,
 } from '../check-reporting/summary';
+import { planCapabilitySubscriptions } from '../core/facts/subscription';
 import {
   createTaskProgressReporter,
   type TaskProgressReporter,

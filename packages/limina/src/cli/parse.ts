@@ -12,14 +12,6 @@ import type {
   SourceIssueSelectionFlags,
 } from './types';
 
-export {
-  assertHumanIssueInventoryLimit,
-  assertKnownCheckRuleCodes,
-  assertStandaloneIssuesFlag,
-  parseIssueInventoryFormat,
-  parseIssueInventoryLimit,
-  resolveIssueInventoryPresentation,
-} from './issue-inventory';
 const BUILD_OPTIONS = new Set([
   '--',
   'config',

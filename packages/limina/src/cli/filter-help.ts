@@ -8,7 +8,7 @@ import {
 import {
   type CheckIssueSnapshot,
   LIMINA_CHECK_TASK_NAMES,
-} from '../check-reporting/snapshot';
+} from '../check-reporting/snapshot/types';
 import {
   parseCheckIssueFilterHelpKind,
   readArgvOptionValue,

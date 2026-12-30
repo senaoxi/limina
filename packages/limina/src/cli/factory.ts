@@ -1,28 +1,26 @@
 import { cac } from 'cac';
-import type * as CliActions from './actions';
 import { isDaemonEnabled } from './daemon-policy';
-import { loadCliActions } from './load-actions';
-import { rejectUnknownBuildOptions } from './parse';
+import {
+  runBuildAction,
+  runGraphAction,
+  runProofAction,
+  runSourceAction,
+} from './governance-actions';
+import { loadCliModule } from './load-actions';
 import { registerCheckCommand } from './register/check';
 import { registerSetupCommands } from './register/setup';
 import type {
   BuildFlags,
   CheckerFlags,
+  CheckFlags,
   GraphFlags,
+  PackageFlags,
   ProofFlags,
   SourceFlags,
 } from './types';
 
 function isGraphAction(value: string): value is 'check' | 'prepare' | 'export' {
   return ['check', 'prepare', 'export'].includes(value);
-}
-function lazyAction<Inputs extends unknown[]>(
-  select: (actions: typeof CliActions) => (...inputs: Inputs) => Promise<void>,
-): (...inputs: Inputs) => Promise<void> {
-  return async (...inputs) => {
-    const action = select(await loadCliActions());
-    await action(...inputs);
-  };
 }
 
 export function createLiminaCli(): ReturnType<typeof cac> {
@@ -66,7 +64,7 @@ export function createLiminaCli(): ReturnType<typeof cac> {
           action,
           flags,
         });
-      return (await loadCliActions()).runGraphAction(action, flags);
+      return runGraphAction(action, flags);
     });
   cli
     .command('proof <action>', 'Check root typecheck coverage proof')
@@ -78,7 +76,7 @@ export function createLiminaCli(): ReturnType<typeof cac> {
           action,
           flags,
         });
-      return (await loadCliActions()).runProofAction(action, flags);
+      return runProofAction(action, flags);
     });
   cli
     .command('source <action>', 'Check source package boundaries')
@@ -94,7 +92,7 @@ export function createLiminaCli(): ReturnType<typeof cac> {
           action,
           flags,
         });
-      return (await loadCliActions()).runSourceAction(action, flags);
+      return runSourceAction(action, flags);
     });
   cli
     .command(
@@ -107,7 +105,7 @@ export function createLiminaCli(): ReturnType<typeof cac> {
     )
     .allowUnknownOptions()
     .action(async (target: string | undefined, flags: BuildFlags) => {
-      rejectUnknownBuildOptions(flags);
+      (await import('./parse')).rejectUnknownBuildOptions(flags);
       const { resolveOutputBuildTarget } = await import(
         '../typecheck/build/config-path'
       );
@@ -119,7 +117,7 @@ export function createLiminaCli(): ReturnType<typeof cac> {
           configPath,
           flags,
         });
-      return (await loadCliActions()).runBuildAction(configPath, flags);
+      return runBuildAction(configPath, flags);
     });
   cli
     .command(
@@ -149,11 +147,9 @@ export function createLiminaCli(): ReturnType<typeof cac> {
             flags,
           });
         }
-        return (await loadCliActions()).runCheckerAction(
-          action,
-          configPath,
-          flags,
-        );
+        return (
+          await loadCliModule(() => import('./register/checker'))
+        ).runCheckerAction(action, configPath, flags);
       },
     );
   cli
@@ -162,11 +158,19 @@ export function createLiminaCli(): ReturnType<typeof cac> {
     .option('--tool <tool>', 'Run one package check tool')
     .option('--attw-profile <profile>', 'Override the configured ATTW profile')
     .option('--verbose', 'Show full package check issue details')
-    .action(lazyAction((actions) => actions.runPackageAction));
+    .action(async (action: string, flags: PackageFlags) =>
+      (
+        await loadCliModule(() => import('./register/package'))
+      ).runPackageAction(action, flags),
+    );
   cli
     .command('release <action>', 'Check package release readiness')
     .option('-p, --package <name>', 'Run one release check package entry')
     .option('--verbose', 'Show full release check issue details')
-    .action(lazyAction((actions) => actions.runReleaseAction));
+    .action(async (action: string, flags: CheckFlags) =>
+      (
+        await loadCliModule(() => import('./register/release'))
+      ).runReleaseAction(action, flags),
+    );
   return cli;
 }

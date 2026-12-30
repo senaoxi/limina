@@ -1,12 +1,11 @@
 import { isRunPackageCheck } from '../../commands/package';
-import { runReleaseCheck } from '../../commands/release';
 import {
   parsePackageAttwProfile,
   parsePackageTool,
   parseRepeatedStrings,
 } from '../parse';
 import { runStandaloneCommand } from '../standalone';
-import type { CheckFlags, PackageFlags } from '../types';
+import type { PackageFlags } from '../types';
 
 export async function runPackageAction(
   action: string,
@@ -27,27 +26,6 @@ export async function runPackageAction(
         cwd: process.cwd(),
         packageNames: parseRepeatedStrings(flags.package),
         tool: parsePackageTool(flags.tool),
-      }),
-  });
-}
-
-export async function runReleaseAction(
-  action: string,
-  flags: CheckFlags,
-): Promise<void> {
-  if (action !== 'check')
-    throw new Error(`Unknown release action "${action}". Expected check.`);
-  await runStandaloneCommand({
-    domain: 'release',
-    task: 'release:check',
-    title: 'Release check',
-    flags,
-    run: (config, options) =>
-      runReleaseCheck({
-        ...options,
-        config,
-        cwd: process.cwd(),
-        packageNames: parseRepeatedStrings(flags.package),
       }),
   });
 }

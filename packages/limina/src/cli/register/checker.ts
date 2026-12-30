@@ -1,3 +1,5 @@
+import { withCheckFileDigests } from '#utils/file-digest';
+import { withRawSourceConfigCache } from '#utils/source-config-text';
 import { runCheckerBuild, runCheckerTypecheck } from '../../commands/typecheck';
 import {
   getCheckerWatchFlag,
@@ -43,6 +45,16 @@ function validateCheckerFlags(
       'checker typecheck does not accept --watch; rerun it after source config, parser package, generated type, or framework source changes.',
     );
   }
+}
+
+export function runCliCheckerAction(
+  action: string,
+  configPath: string | undefined,
+  flags: CheckerFlags,
+): Promise<void> {
+  return withCheckFileDigests(() =>
+    withRawSourceConfigCache(() => runCheckerAction(action, configPath, flags)),
+  );
 }
 
 export async function runCheckerAction(

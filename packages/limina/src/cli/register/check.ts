@@ -1,7 +1,7 @@
 import type { cac } from 'cac';
 import { isDaemonEnabled } from '../daemon-policy';
-import { loadCliActions } from '../load-actions';
-import { assertStandaloneIssuesFlag } from '../parse';
+import { loadConfiguredCheck } from '../governance-actions';
+import { assertStandaloneIssuesFlag } from '../issue-inventory';
 import { observeCliPhase } from '../profiling';
 import type { CheckFlags } from '../types';
 
@@ -79,9 +79,9 @@ async function runCheckAction(
     });
     return;
   }
-  const { runConfiguredCheck } = await observeCliPhase(
+  const runConfiguredCheck = await observeCliPhase(
     'cli.check-load',
-    loadCliActions,
+    loadConfiguredCheck,
   );
   await runConfiguredCheck({ flags, pipeline });
 }
