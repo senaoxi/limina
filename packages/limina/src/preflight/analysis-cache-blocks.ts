@@ -845,9 +845,9 @@ export class AnalysisCacheBlocks {
     );
     const blocks = captureProjectBlocks(
       snapshot,
-      (block, rows) => {
+      (block, rows, sharedCoverage) => {
         const { reference, bytes } = block;
-        if (rows) staged?.capture(block, rows);
+        if (rows) staged?.capture(block, rows, sharedCoverage);
         if (
           !hasScopesDirectory ||
           !this.#hasContentScopedSync(reference, scopesDirectory, verified)
@@ -857,6 +857,7 @@ export class AnalysisCacheBlocks {
         return reference;
       },
       remembered,
+      { shareCoverageIndexes: true },
     );
     if (remembered)
       currentProfile()?.metric(
@@ -1000,20 +1001,25 @@ export class AnalysisCacheBlocks {
         : undefined;
     try {
       const captured: EncodedBlock[] = [];
-      const blocks = captureProjectBlocks(snapshot, (block, rows) => {
-        const { reference, bytes } = block;
-        if (rows) staged?.capture(block, rows);
-        if (proposal !== undefined) {
-          proposal.storage.blocks.push({
-            scope: reference.scope,
-            kind: reference.kind,
-            digest: analysisBlockDigest(bytes),
-            bytes: bytes.length,
-          });
-        }
-        captured.push({ reference, bytes });
-        return reference;
-      });
+      const blocks = captureProjectBlocks(
+        snapshot,
+        (block, rows, sharedCoverage) => {
+          const { reference, bytes } = block;
+          if (rows) staged?.capture(block, rows, sharedCoverage);
+          if (proposal !== undefined) {
+            proposal.storage.blocks.push({
+              scope: reference.scope,
+              kind: reference.kind,
+              digest: analysisBlockDigest(bytes),
+              bytes: bytes.length,
+            });
+          }
+          captured.push({ reference, bytes });
+          return reference;
+        },
+        undefined,
+        { shareCoverageIndexes: true },
+      );
       const scopesDirectory = this.#scopesDirectory();
       const didScopesExistInitially = await hasSafePrefixAsync(
         this.#namespace,

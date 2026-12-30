@@ -4,6 +4,7 @@ import {
   residentSnapshotRoom,
 } from '#utils/evidence-budget';
 import { copyOwnedBuffer } from '#utils/values';
+import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import { withNativeFingerprintRecords } from '../typescript-semantic/native-file-identity';
 import { readAnalysisRecord } from './analysis-record-origin';
 import {
@@ -43,6 +44,7 @@ import {
   analysisBlockReader,
   type AnalysisBlockReadFilter,
   type AnalysisBlockReference,
+  createSharedCoverageIndexReader,
   emptyRecords,
   snapshotGroups,
   type SnapshotRecordGroups,
@@ -267,11 +269,24 @@ export function openStoredAnalysisSnapshot(
     source.facts.map((block) => [analysisBlockKey(block), block]),
   );
   const coverageInternScope = createCoverageIndexInternScope();
+  const sharedCoverageHolder: {
+    indexes?: ReadonlyMap<string, SourceConfigCoverageIndex>;
+  } = {};
+  const coverageReader = createSharedCoverageIndexReader(
+    () => sharedCoverageHolder.indexes,
+  );
   const load = (key: PageKey): SnapshotRecordGroups => {
     const block = blocks.get(key)!;
     return withCoverageIndexInterning(coverageInternScope, () =>
       source.withVerifiedBlock(block, (bytes) =>
-        readVerifiedRecords(block, bytes),
+        readVerifiedRecords(block, bytes, {
+          coverageReader,
+          ...(block.kind === 'ledger' && {
+            onSharedCoverageIndexes: (indexes) => {
+              sharedCoverageHolder.indexes = indexes;
+            },
+          }),
+        }),
       ),
     );
   };
@@ -317,7 +332,14 @@ export function openStoredAnalysisSnapshot(
       }
       return built;
     });
-    registerStoredSourceScopeSummaries(snapshot, summaries, readCapturedBytes);
+    registerStoredSourceScopeSummaries(
+      snapshot,
+      summaries,
+      readCapturedBytes,
+      sharedCoverageHolder.indexes === undefined
+        ? undefined
+        : new Set(sharedCoverageHolder.indexes.keys()),
+    );
     if (startup !== undefined)
       options?.captureStartup?.({
         snapshot,

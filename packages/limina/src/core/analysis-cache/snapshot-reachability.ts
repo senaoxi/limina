@@ -409,6 +409,7 @@ export function currentSnapshotScopes(
         block: { reference: summary.block, bytes },
         emittedInputs: summary.shardInputs,
         emittedFiles: summary.shardFiles,
+        coverageIndexes: summary.coverageIndexes,
       };
     },
     readScope(scope, exclude?: SnapshotLedgerExclude) {

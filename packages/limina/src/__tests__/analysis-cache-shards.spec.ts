@@ -79,6 +79,7 @@ import {
   type AnalysisBlockReference,
   type AnalysisSnapshotIndex,
   captureProjectBlocks,
+  captureSourceUpdate,
   checkBlockDigest,
   emptyRecords,
   encodeAnalysisBlocks,
@@ -87,6 +88,7 @@ import {
   readAnalysisBlocks,
 } from '../core/analysis-cache/snapshot-shards';
 import { VUE_ANALYSIS_ADAPTER } from '../core/analysis-cache/vue-identity';
+import { nativeHostContract } from '../core/typescript-semantic/compiler-path-key';
 import { nativeFingerprint } from '../core/typescript-semantic/native-file-identity';
 import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
 import { NATIVE_EVIDENCE_VERSION } from '../domain/analysis/native-evidence';
@@ -1811,7 +1813,7 @@ function nativeContextRecord(projectConfig: string, sourceFile: string) {
               typescriptVersion: ts.version,
               typescriptImplementation: 'typescript',
               toolchain: 'typescript',
-              hostContract: 'case-sensitive',
+              hostContract: nativeHostContract(),
               roots: 'r1',
               options: 'o1',
               rawReferences: 'ref1',
@@ -2749,4 +2751,411 @@ it('rejects symlinked cache scopes, owner directories, and target block files du
       linkedFileBlocks.read(scopeAReference, 'read-block'),
     ),
   ).toThrow(ArtifactNamespaceContainmentError);
+});
+
+it('deduplicates shared coverageIndexes into ledger.ci with fail-closed validation, resident restore, and incremental updates', () => {
+  const { file } = createFixture();
+  const scopes = ['a', 'b', 'c'].map((name) => file(name, 'tsconfig.json'));
+  const makeCoverageIndex = (memberPath: string) => ({
+    inputVersion: 'cov-v1',
+    universe: {
+      id: 'u1',
+      revision: 'r1',
+      inputVersion: 'cov-v1',
+      selectionEvidenceId: 'sel-1',
+      scopeFingerprint: 'scope-1',
+      sourceConfigIds: scopes,
+      discovery: 'closed' as const,
+    },
+    configurations: [
+      {
+        configId: scopes[0]!,
+        inputVersion: 'cov-v1',
+        state: 'enumerated' as const,
+        evidenceId: 'proof-1',
+        complete: true,
+        members: [
+          {
+            lexicalPath: memberPath,
+            physical: {
+              state: 'unavailable' as const,
+              reason: 'fixture',
+            },
+          },
+        ],
+      },
+    ],
+  });
+  const sharedCoverage = makeCoverageIndex(file('a', 'index.ts'));
+  const distinctCoverage = makeCoverageIndex(file('c', 'other.ts'));
+  const sharedDigest = nativeFingerprint(sharedCoverage);
+  const distinctDigest = nativeFingerprint(distinctCoverage);
+
+  const makeValidNativeContext = (
+    scope: string,
+    coverageIndex: ReturnType<typeof makeCoverageIndex>,
+  ) => {
+    const context = nativeContextRecord(scope, file('src', 'index.ts'));
+    const baseContext = context.native!.snapshot.contexts[0]!;
+    const inputs = {
+      typescriptVersion: ts.version,
+      typescriptImplementation: 'typescript',
+      toolchain: 'typescript',
+      hostContract: nativeHostContract(),
+      config: scope,
+      roots: nativeFingerprint([]),
+      options: nativeFingerprint({}),
+      rawReferences: nativeFingerprint([]),
+      coverage: nativeFingerprint(coverageIndex),
+      sourceVersion: 'sv-1',
+      compilationScope: 'source-options',
+    };
+    const authority = baseContext.authority;
+    context.project = {
+      ...context.project,
+      admissionMode: 'coverage-bounded',
+    };
+    context.native!.snapshot = {
+      ...context.native!.snapshot,
+      contexts: [
+        {
+          ...baseContext,
+          id: nativeFingerprint([
+            inputs,
+            baseContext.epoch,
+            baseContext.collectionId,
+            authority,
+          ]),
+          inputs,
+        },
+      ],
+      coverageIndexes: [coverageIndex],
+    };
+    context.native!.inventory = {
+      ...context.native!.inventory,
+      members: [],
+    };
+    return context;
+  };
+
+  const snapshot = emptySnapshot('fixture', 'fixture-config');
+  for (const [index, scope] of scopes.entries()) {
+    const coverageIndex = index === 2 ? distinctCoverage : sharedCoverage;
+    snapshot.projects[scope] = createProjectRecord([]);
+    snapshot.contexts[scope] = makeValidNativeContext(scope, coverageIndex);
+  }
+
+  const encoded = [...encodeAnalysisBlocks(snapshot)];
+  const ledgerBlock = encoded.find(
+    (block) => block.reference.kind === 'ledger',
+  )!;
+  const sourceBlocks = encoded.filter(
+    (block) => block.reference.kind === 'src',
+  );
+  expect(sourceBlocks).toHaveLength(3);
+
+  const ledgerPayload = decodeShardContainer(
+    ledgerBlock.bytes,
+  ) as ShardPayloadV6;
+  expect(Object.keys(ledgerPayload.ci ?? {}).sort(compareCodeUnits)).toEqual(
+    [sharedDigest, distinctDigest].sort(compareCodeUnits),
+  );
+  for (const block of sourceBlocks) {
+    const payload = decodeShardContainer(block.bytes) as ShardPayloadV6;
+    expect(payload.ci).toBeUndefined();
+    const rawContext = Object.values(payload.g.contexts ?? {})[0] as {
+      native?: { snapshot?: { coverageIndexes?: unknown[] } };
+    };
+    const expectedDigest =
+      block.reference.scope === scopes[2] ? distinctDigest : sharedDigest;
+    expect(rawContext.native?.snapshot?.coverageIndexes).toEqual([
+      expectedDigest,
+    ]);
+  }
+
+  const blockMap = new Map(
+    encoded.map((block) => [block.reference.digest, block.bytes]),
+  );
+  const index: AnalysisSnapshotIndex = {
+    header: snapshot.header,
+    configModules: snapshot.configModules,
+    storage: {
+      version: ANALYSIS_STORAGE,
+      blocks: encoded.map((block) => block.reference),
+    },
+  };
+
+  // Full decode via readAnalysisBlocks and paged open via openStoredAnalysisSnapshot.
+  const restored = parseAnalysisSnapshot(
+    readAnalysisBlocks(index, (reference) => blockMap.get(reference.digest)!),
+    'fixture',
+    'fixture-config',
+  );
+  assert(restored);
+  expect(
+    restored.contexts[scopes[0]!]!.native!.snapshot.coverageIndexes,
+  ).toEqual([sharedCoverage]);
+  expect(
+    restored.contexts[scopes[2]!]!.native!.snapshot.coverageIndexes,
+  ).toEqual([distinctCoverage]);
+
+  const opened = openStoredAnalysisSnapshot(
+    index,
+    (reference) => blockMap.get(reference.digest)!,
+    'fixture',
+    'fixture-config',
+  );
+  assert(opened);
+  const covA =
+    opened.contexts[scopes[0]!]!.native!.snapshot.coverageIndexes[0]!;
+  const covB =
+    opened.contexts[scopes[1]!]!.native!.snapshot.coverageIndexes[0]!;
+  const covC =
+    opened.contexts[scopes[2]!]!.native!.snapshot.coverageIndexes[0]!;
+  expect(covB).toBe(covA);
+  expect(covC).not.toBe(covA);
+  expect(isPublishedNativeData(covA)).toBe(true);
+  expect(covC).toEqual(distinctCoverage);
+
+  // ResidentAnalysis memory-restore of staged ledger still supplies sharedCoverage.
+  const resident = new ResidentAnalysis(() => {});
+  const stagedBlocks = resident.run(() => {
+    const publication = stageResidentPublication()!;
+    try {
+      const captured = captureProjectBlocks(
+        {
+          projectScopes: scopes,
+          readScope(scope) {
+            const rows = emptyRecords();
+            if (scope === null) return rows;
+            rows.projects[scope] = snapshot.projects[scope]!;
+            rows.contexts[scope] = snapshot.contexts[scope]!;
+            return rows;
+          },
+        },
+        (block, rows, sharedIndexes) => {
+          if (rows) publication.capture(block, rows, sharedIndexes);
+          return block;
+        },
+        undefined,
+        { shareCoverageIndexes: true },
+      );
+      publication.commit();
+      return captured;
+    } finally {
+      publication.close();
+    }
+  }, 'publication');
+  const stagedMap = new Map(
+    stagedBlocks.map((block) => [block.reference.digest, block.bytes]),
+  );
+  const stagedIndex: AnalysisSnapshotIndex = {
+    header: snapshot.header,
+    configModules: snapshot.configModules,
+    storage: {
+      version: ANALYSIS_STORAGE,
+      blocks: stagedBlocks.map((block) => block.reference),
+    },
+  };
+  const residentOpened = resident.run(() =>
+    openStoredAnalysisSnapshot(
+      stagedIndex,
+      (reference) => stagedMap.get(reference.digest)!,
+      'fixture',
+      'fixture-config',
+    ),
+  );
+  assert(residentOpened);
+  expect(
+    residentOpened.contexts[scopes[0]!]!.native!.snapshot.coverageIndexes[0],
+  ).toEqual(sharedCoverage);
+  expect(
+    residentOpened.contexts[scopes[1]!]!.native!.snapshot.coverageIndexes[0],
+  ).toBe(
+    residentOpened.contexts[scopes[0]!]!.native!.snapshot.coverageIndexes[0],
+  );
+
+  // Fail-closed: tampered digest in ledger.ci must be rejected.
+  const tamperedLedgerPayload = structuredClone(ledgerPayload);
+  tamperedLedgerPayload.ci = {
+    ...tamperedLedgerPayload.ci,
+    [sharedDigest]: tamperedLedgerPayload.ci![distinctDigest],
+  };
+  const tamperedLedgerBytes = encodeShardContainer(tamperedLedgerPayload);
+  const tamperedLedgerReference: AnalysisBlockReference = {
+    scope: null,
+    kind: 'ledger',
+    digest: analysisBlockDigest(tamperedLedgerBytes),
+    bytes: tamperedLedgerBytes.length,
+  };
+  const tamperedBlocks = new Map(blockMap);
+  tamperedBlocks.set(tamperedLedgerReference.digest, tamperedLedgerBytes);
+  const tamperedIndex: AnalysisSnapshotIndex = {
+    ...index,
+    storage: {
+      version: ANALYSIS_STORAGE,
+      blocks: [
+        tamperedLedgerReference,
+        ...sourceBlocks.map((block) => block.reference),
+      ],
+    },
+  };
+  expect(() =>
+    readAnalysisBlocks(
+      tamperedIndex,
+      (reference) => tamperedBlocks.get(reference.digest)!,
+    ),
+  ).toThrow('Shared coverage index digest mismatch.');
+  expect(() =>
+    openStoredAnalysisSnapshot(
+      tamperedIndex,
+      (reference) => tamperedBlocks.get(reference.digest)!,
+      'fixture',
+      'fixture-config',
+    ),
+  ).toThrow('Shared coverage index digest mismatch.');
+
+  // Fail-closed: missing digest reference in ledger.ci must be rejected.
+  const missingLedgerPayload = structuredClone(ledgerPayload);
+  delete missingLedgerPayload.ci![sharedDigest];
+  const missingLedgerBytes = encodeShardContainer(missingLedgerPayload);
+  const missingLedgerReference: AnalysisBlockReference = {
+    scope: null,
+    kind: 'ledger',
+    digest: analysisBlockDigest(missingLedgerBytes),
+    bytes: missingLedgerBytes.length,
+  };
+  const missingBlocks = new Map(blockMap);
+  missingBlocks.set(missingLedgerReference.digest, missingLedgerBytes);
+  const missingIndex: AnalysisSnapshotIndex = {
+    ...index,
+    storage: {
+      version: ANALYSIS_STORAGE,
+      blocks: [
+        missingLedgerReference,
+        ...sourceBlocks.map((block) => block.reference),
+      ],
+    },
+  };
+  expect(() =>
+    readAnalysisBlocks(
+      missingIndex,
+      (reference) => missingBlocks.get(reference.digest)!,
+    ),
+  ).toThrow('Missing shared coverage index reference.');
+
+  // Fail-closed: ci table on a non-ledger src shard must be rejected.
+  const sourceWithCiPayload = structuredClone(
+    decodeShardContainer(sourceBlocks[0]!.bytes) as ShardPayloadV6,
+  );
+  sourceWithCiPayload.ci = ledgerPayload.ci;
+  expect(() =>
+    decodeShardPayload(sourceWithCiPayload, {
+      scope: scopes[0]!,
+      kind: 'src',
+    }),
+  ).toThrow('Invalid shared coverage index table.');
+
+  // Incremental captureSourceUpdate uses digest ref for known digests and
+  // falls back to inline encoding for an unseen coverage digest.
+  const knownDigests = new Set([sharedDigest, distinctDigest]);
+  const updatedKnown = captureSourceUpdate(
+    {
+      projectScopes: [scopes[0]!],
+      readScope() {
+        const rows = emptyRecords();
+        rows.projects[scopes[0]!] = snapshot.projects[scopes[0]!]!;
+        rows.contexts[scopes[0]!] = snapshot.contexts[scopes[0]!]!;
+        return rows;
+      },
+    },
+    scopes[0]!,
+    restored,
+    knownDigests,
+  )!;
+  const knownPayload = decodeShardContainer(
+    updatedKnown.bytes,
+  ) as ShardPayloadV6;
+  expect(
+    (
+      Object.values(knownPayload.g.contexts ?? {})[0] as {
+        native?: { snapshot?: { coverageIndexes?: unknown[] } };
+      }
+    ).native?.snapshot?.coverageIndexes,
+  ).toEqual([sharedDigest]);
+
+  const unseenCoverage = makeCoverageIndex(file('a', 'updated.ts'));
+  const updatedUnseenContext = makeValidNativeContext(
+    scopes[0]!,
+    unseenCoverage,
+  );
+  const updatedUnseen = captureSourceUpdate(
+    {
+      projectScopes: [scopes[0]!],
+      readScope() {
+        const rows = emptyRecords();
+        rows.projects[scopes[0]!] = snapshot.projects[scopes[0]!]!;
+        rows.contexts[scopes[0]!] = updatedUnseenContext;
+        return rows;
+      },
+    },
+    scopes[0]!,
+    restored,
+    knownDigests,
+  )!;
+  const unseenPayload = decodeShardContainer(
+    updatedUnseen.bytes,
+  ) as ShardPayloadV6;
+  const rawUnseenCoverage = (
+    Object.values(unseenPayload.g.contexts ?? {})[0] as {
+      native?: { snapshot?: { coverageIndexes?: unknown[] } };
+    }
+  ).native?.snapshot?.coverageIndexes?.[0];
+  expect(typeof rawUnseenCoverage).toBe('object');
+
+  // Reusing an untouched src block preserves its coverageIndex in the new ledger.ci.
+  const reusedBlock = sourceBlocks[0]!;
+  const republished = captureProjectBlocks(
+    {
+      projectScopes: [scopes[0]!],
+      readScope() {
+        return emptyRecords();
+      },
+      readUntouchedSrcBlock(scope) {
+        return scope === scopes[0]!
+          ? {
+              block: reusedBlock,
+              emittedInputs: [],
+              emittedFiles: [],
+              coverageIndexes: [sharedCoverage],
+            }
+          : undefined;
+      },
+    },
+    (block) => block,
+    undefined,
+    { shareCoverageIndexes: true },
+  );
+  const republishedMap = new Map(
+    republished.map((block) => [block.reference.digest, block.bytes]),
+  );
+  const republishedIndex: AnalysisSnapshotIndex = {
+    header: snapshot.header,
+    configModules: snapshot.configModules,
+    storage: {
+      version: ANALYSIS_STORAGE,
+      blocks: republished.map((block) => block.reference),
+    },
+  };
+  const reopenedAfterReuse = openStoredAnalysisSnapshot(
+    republishedIndex,
+    (reference) => republishedMap.get(reference.digest)!,
+    'fixture',
+    'fixture-config',
+  );
+  assert(reopenedAfterReuse);
+  expect(
+    reopenedAfterReuse.contexts[scopes[0]!]!.native!.snapshot
+      .coverageIndexes[0],
+  ).toEqual(sharedCoverage);
 });

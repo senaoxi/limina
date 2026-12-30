@@ -39,6 +39,7 @@ import {
   checkBlockDigest,
   type EncodedBlock,
 } from '../core/analysis-cache/snapshot-shards';
+import { storedSourceScopeSummaries } from '../core/analysis-cache/stored-scope-summary';
 import {
   assertArtifactPathOperationSafe,
   type LiminaArtifactNamespace,
@@ -699,7 +700,12 @@ export class AnalysisCacheStore {
     for (const block of current) {
       if (block.scope && retire.has(block.scope)) continue;
       if (block.kind === 'src' && block.scope && scopes.has(block.scope)) {
-        const next = captureSourceUpdate(publication, block.scope, previous);
+        const next = captureSourceUpdate(
+          publication,
+          block.scope,
+          previous,
+          storedSourceScopeSummaries(previous)?.sharedCoverageDigests,
+        );
         if (!next) return undefined;
         count++;
         references.push(next.reference);
@@ -826,25 +832,30 @@ export class AnalysisCacheStore {
       const previous = resident.borrow<MemoryCandidate>(this.#candidateKey());
       const bytes = new Map<string, Buffer>();
       let written = 0;
-      const scopes = captureProjectScopes(snapshot, (block, rows) => {
-        if (!inherited.has(block.reference.digest)) {
-          // Previously owned bytes are immutable. A matching digest is
-          // sufficient for storage sharing, never for input admission.
-          const existing = previous?.blocks.get(block.reference.digest);
-          if (existing && existing.length === block.reference.bytes) {
-            checkBlockDigest(block.reference, existing);
-            bytes.set(block.reference.digest, existing);
-            return block.reference;
+      const scopes = captureProjectScopes(
+        snapshot,
+        (block, rows, sharedCoverage) => {
+          if (!inherited.has(block.reference.digest)) {
+            // Previously owned bytes are immutable. A matching digest is
+            // sufficient for storage sharing, never for input admission.
+            const existing = previous?.blocks.get(block.reference.digest);
+            if (existing && existing.length === block.reference.bytes) {
+              checkBlockDigest(block.reference, existing);
+              bytes.set(block.reference.digest, existing);
+              return block.reference;
+            }
+            written += block.bytes.length;
+            const release = resident.reserveStaging(block.bytes.length);
+            if (!release) throw new Error('Resident delta generation changed.');
+            reservations.push(release);
+            bytes.set(block.reference.digest, copyOwnedBuffer(block.bytes));
+            if (rows) staged?.capture(block, rows, sharedCoverage);
           }
-          written += block.bytes.length;
-          const release = resident.reserveStaging(block.bytes.length);
-          if (!release) throw new Error('Resident delta generation changed.');
-          reservations.push(release);
-          bytes.set(block.reference.digest, copyOwnedBuffer(block.bytes));
-          if (rows) staged?.capture(block, rows);
-        }
-        return block.reference;
-      });
+          return block.reference;
+        },
+        undefined,
+        { shareCoverageIndexes: true },
+      );
       const batch = activeProjectBatch();
       const signal = requestSignal();
       let step = scopes.next();

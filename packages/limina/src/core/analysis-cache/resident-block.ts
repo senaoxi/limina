@@ -7,21 +7,25 @@ import {
 } from '#utils/resident-analysis';
 import { isDeepStrictEqual } from 'node:util';
 import { currentProfile } from '../../application/analysis/observability';
+import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
 import { freezeOwnedNativeData } from '../../domain/analysis/native-evidence-freeze';
 import { profileSnapshot } from './profile-decisions';
 import { detachResidentData } from './resident-data';
 import { storedProjectReferences } from './shard-codec';
 import { inspectShardContainerHeader } from './shard-container';
+import type { SharedCoverageIndexReader } from './shard-native-codec';
 import {
   parseStoredSnapshotRecords,
   sealResidentRecords,
 } from './snapshot-schema';
 import {
   type AnalysisBlockReference,
+  createSharedCoverageIndexReader,
   decodeCheckedBlock,
   type EncodedBlock,
   type SnapshotRecordGroups,
+  validateSharedCoverageIndexes,
 } from './snapshot-shards';
 import { hasValidSnapshotRecords } from './snapshot-validation';
 
@@ -29,6 +33,10 @@ import { hasValidSnapshotRecords } from './snapshot-validation';
 // or another scope are rechecked against that request's selected pages.
 const templates = new WeakMap<SnapshotRecordGroups, SnapshotRecordGroups>();
 const selfContained = new WeakSet<SnapshotRecordGroups>();
+const ledgerCoverageByTemplate = new WeakMap<
+  SnapshotRecordGroups,
+  ReadonlyMap<string, SourceConfigCoverageIndex>
+>();
 
 export function hasValidLocalRecords(
   rows: SnapshotRecordGroups,
@@ -152,16 +160,23 @@ function planBlock<T extends object>(bytes: Buffer, rows: T) {
     : undefined;
 }
 
-function planPublication(block: EncodedBlock, rows: SnapshotRecordGroups) {
+function planPublication(
+  block: EncodedBlock,
+  rows: SnapshotRecordGroups,
+  sharedCoverage?: ReadonlyMap<string, SourceConfigCoverageIndex>,
+) {
   const raw = inspectShardContainerHeader(block.bytes).rawByteLength;
   // The encoder interns equal Vue queries that were distinct objects in the
   // producer. For large tables use precisely the sharing a disk reader sees.
+  const coverageReader =
+    sharedCoverage === undefined
+      ? undefined
+      : createSharedCoverageIndexReader(() => sharedCoverage);
   const compact =
     raw >= 512 * 1024 && Object.keys(rows.vueContexts).length > 0
-      ? (decodeCheckedBlock(
-          block.reference,
-          block.bytes,
-        ) as SnapshotRecordGroups)
+      ? (decodeCheckedBlock(block.reference, block.bytes, {
+          coverageReader,
+        }) as SnapshotRecordGroups)
       : rows;
   return planBlock(block.bytes, compact);
 }
@@ -187,7 +202,11 @@ export class ResidentPublication {
     this.#resident = resident;
   }
 
-  capture(block: EncodedBlock, rows: SnapshotRecordGroups): void {
+  capture(
+    block: EncodedBlock,
+    rows: SnapshotRecordGroups,
+    sharedCoverage?: ReadonlyMap<string, SourceConfigCoverageIndex>,
+  ): void {
     const key = blockKey(block.reference);
     // The encoder has already established the content digest. An identical
     // template needs neither a second staging reservation nor a fresh copy.
@@ -198,7 +217,7 @@ export class ResidentPublication {
     let plan: ReturnType<typeof planPublication>;
     try {
       plan = profileSnapshot('snapshot.stage-data', () =>
-        planPublication(block, rows),
+        planPublication(block, rows, sharedCoverage),
       );
     } catch {
       return;
@@ -244,9 +263,20 @@ export class ResidentPublication {
         for (const occurrence of importer.occurrences)
           omitUndefinedFields(occurrence);
       }
+      const prepared = prepareTemplate(copy, this.#resident);
+      if (
+        sharedCoverage !== undefined &&
+        sharedCoverage.size > 0 &&
+        block.reference.kind === 'ledger'
+      ) {
+        ledgerCoverageByTemplate.set(
+          prepared,
+          validateSharedCoverageIndexes(sharedCoverage),
+        );
+      }
       this.#staged.push({
         key,
-        rows: prepareTemplate(copy, this.#resident),
+        rows: prepared,
         size,
         release,
       });
@@ -281,28 +311,47 @@ export class ResidentPublication {
   }
 }
 
+export interface ReadVerifiedRecordsOptions {
+  readonly coverageReader?: SharedCoverageIndexReader;
+  readonly onSharedCoverageIndexes?: (
+    indexes: ReadonlyMap<string, SourceConfigCoverageIndex>,
+  ) => void;
+}
+
 function decodeRecords(
   block: AnalysisBlockReference,
   bytes: Buffer,
   shouldRetain = false,
+  options?: ReadVerifiedRecordsOptions,
 ) {
+  const sharedHolder: {
+    validated?: ReadonlyMap<string, SourceConfigCoverageIndex>;
+  } = {};
   const value = profileSnapshot('snapshot.decode', () =>
-    decodeCheckedBlock(block, bytes),
+    decodeCheckedBlock(block, bytes, {
+      coverageReader: options?.coverageReader,
+      onSharedCoverageIndexes: (raw) => {
+        const validated = validateSharedCoverageIndexes(raw);
+        sharedHolder.validated = validated;
+        options?.onSharedCoverageIndexes?.(validated);
+      },
+    }),
   );
   const plan = shouldRetain ? planBlock(bytes, value) : undefined;
   const rows = profileSnapshot('snapshot.schema', () =>
     parseStoredSnapshotRecords(plan?.copy ?? value),
   );
-  return { rows, size: plan?.size };
+  return { rows, size: plan?.size, sharedCoverage: sharedHolder.validated };
 }
 
 // Called only after verifying the requested physical block and its digest.
 export function readVerifiedRecords(
   block: AnalysisBlockReference,
   bytes: Buffer,
+  options?: ReadVerifiedRecordsOptions,
 ): SnapshotRecordGroups {
   const resident = residentAnalysis();
-  if (!resident) return decodeRecords(block, bytes).rows;
+  if (!resident) return decodeRecords(block, bytes, false, options).rows;
   const key = blockKey(block);
   const previous = resident.borrow<SnapshotRecordGroups>(key);
   if (previous) {
@@ -312,14 +361,23 @@ export function readVerifiedRecords(
       'calls',
       1,
     );
+    const shared = ledgerCoverageByTemplate.get(previous);
+    if (shared !== undefined) options?.onSharedCoverageIndexes?.(shared);
     return profileSnapshot('daemon.memory-restore', () =>
       requestRecords(previous),
     );
   }
-  const { rows, size } = decodeRecords(block, bytes, true);
+  const { rows, size, sharedCoverage } = decodeRecords(
+    block,
+    bytes,
+    true,
+    options,
+  );
   currentProfile()?.metric('daemon.decoded-blocks', ['invocation'], 'calls', 1);
   if (size === undefined) return rows;
   const sealed = sealTemplate(rows, resident);
+  if (sharedCoverage !== undefined)
+    ledgerCoverageByTemplate.set(sealed, sharedCoverage);
   resident.retain(
     key,
     sealed,

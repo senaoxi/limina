@@ -5,18 +5,24 @@ import { workflowMode } from '#utils/workflow-mode';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
+import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import type { FileDependencyFacts } from '../typescript-semantic/file-dependency-facts';
+import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 import type {
   AnalysisInput,
   AnalysisSnapshot,
   InputDependency,
 } from './contracts';
+import { parseImmutableFast } from './immutable-schema';
+import { nativeCoverageIndexSchema } from './native-proof-schema';
 import { requiresPriorBinding } from './physical-entry';
 import { profileSnapshot } from './profile-decisions';
 import {
   type AnalysisBlockKind,
   decodeShardPayload,
+  type DecodeShardPayloadOptions,
   encodeShardPayload,
+  type EncodeShardPayloadOptions,
   SHARD_PAYLOAD_GROUPS,
 } from './shard-codec';
 import {
@@ -24,6 +30,10 @@ import {
   encodeShardContainer,
   SHARD_STORAGE_VERSION,
 } from './shard-container';
+import type {
+  SharedCoverageIndexReader,
+  SharedCoverageIndexWriter,
+} from './shard-native-codec';
 
 export type SnapshotRecordGroups = Omit<
   AnalysisSnapshot,
@@ -38,6 +48,7 @@ export interface ReusableSourceBlock {
   readonly block: EncodedBlock;
   readonly emittedInputs: Iterable<string>;
   readonly emittedFiles: Iterable<string>;
+  readonly coverageIndexes?: readonly SourceConfigCoverageIndex[];
 }
 // One snapshot per capture. Read each project before the global ledger.
 export interface SnapshotScopes {
@@ -318,15 +329,81 @@ function partition(snapshot: AnalysisSnapshot): Map<string | null, Records> {
   return blocks;
 }
 
+function createSharedCoverageIndexWriter(): {
+  readonly writer: SharedCoverageIndexWriter;
+  readonly indexes: Map<string, SourceConfigCoverageIndex>;
+} {
+  const indexes = new Map<string, SourceConfigCoverageIndex>();
+  const digests = new WeakMap<SourceConfigCoverageIndex, string>();
+  return {
+    indexes,
+    writer: {
+      intern(index: SourceConfigCoverageIndex): string {
+        let digest = digests.get(index);
+        if (digest === undefined) {
+          digest = nativeFingerprint(index);
+          digests.set(index, digest);
+        }
+        if (!indexes.has(digest)) indexes.set(digest, index);
+        return digest;
+      },
+    },
+  };
+}
+
+function collectRecordCoverageIndexes(
+  rows: Records,
+  writer: SharedCoverageIndexWriter,
+): void {
+  for (const context of Object.values(rows.contexts)) {
+    const list = context?.native?.snapshot?.coverageIndexes;
+    if (!Array.isArray(list)) continue;
+    for (const index of list) writer.intern(index);
+  }
+}
+
+export function validateSharedCoverageIndexes(
+  raw: ReadonlyMap<string, SourceConfigCoverageIndex>,
+): ReadonlyMap<string, SourceConfigCoverageIndex> {
+  const validated = new Map<string, SourceConfigCoverageIndex>();
+  for (const [digest, rawIndex] of raw) {
+    let parsed = parseImmutableFast(nativeCoverageIndexSchema, rawIndex);
+    if (parsed === undefined) {
+      const checked = nativeCoverageIndexSchema.safeParse(rawIndex);
+      if (!checked.success) throw new Error('Invalid shared coverage index.');
+      parsed = checked.data;
+    }
+    if (nativeFingerprint(parsed) !== digest)
+      throw new Error('Shared coverage index digest mismatch.');
+    validated.set(digest, parsed);
+  }
+  return validated;
+}
+
+export function createSharedCoverageIndexReader(
+  indexes: () => ReadonlyMap<string, SourceConfigCoverageIndex> | undefined,
+): SharedCoverageIndexReader {
+  return {
+    resolve(digest: string): SourceConfigCoverageIndex {
+      const resolved = indexes()?.get(digest);
+      if (resolved === undefined)
+        throw new Error('Missing shared coverage index reference.');
+      return resolved;
+    },
+  };
+}
+
 function encodeShard(
   scope: string | null,
   kind: AnalysisBlockKind,
   records: Records,
+  options?: EncodeShardPayloadOptions,
 ): EncodedBlock {
   const payload = encodeShardPayload(
     scope,
     kind,
     records as unknown as Record<string, Record<string, unknown>>,
+    options,
   );
   const bytes = encodeShardContainer(payload);
   return {
@@ -435,17 +512,28 @@ function filterLedgerRecords(
   return filtered;
 }
 
+export interface CaptureProjectBlocksOptions {
+  readonly shareCoverageIndexes?: boolean;
+}
+
 /**
- * Encodes each project scope into self-contained `src` and optional `proj`
- * shards, streaming one project at a time before emitting the lightweight
- * global `ledger` shard. Returns captured items in `[ledger, ...projects]` order.
+ * Encodes each project scope into `src` and optional `proj` shards, streaming
+ * one project at a time before emitting the lightweight global `ledger` shard.
+ * When `shareCoverageIndexes` is enabled, workspace-wide `coverageIndexes` are
+ * deduplicated once into `ledger.ci` and referenced by SHA-256 digest from
+ * `src` shards. Returns captured items in `[ledger, ...projects]` order.
  */
 export function captureProjectBlocks<T>(
   source: SnapshotScopes,
-  capture: (block: EncodedBlock, rows?: SnapshotRecordGroups) => T,
+  capture: (
+    block: EncodedBlock,
+    rows?: SnapshotRecordGroups,
+    sharedCoverageIndexes?: ReadonlyMap<string, SourceConfigCoverageIndex>,
+  ) => T,
   remembered?: readonly EncodedBlock[],
+  options?: CaptureProjectBlocksOptions,
 ): T[] {
-  const scopes = captureProjectScopes(source, capture, remembered);
+  const scopes = captureProjectScopes(source, capture, remembered, options);
   let step = scopes.next();
   while (!step.done) step = scopes.next();
   return step.value;
@@ -455,12 +543,20 @@ export function captureProjectBlocks<T>(
 // between complete scopes without exposing a partial index.
 export function* captureProjectScopes<T>(
   source: SnapshotScopes,
-  capture: (block: EncodedBlock, rows?: SnapshotRecordGroups) => T,
+  capture: (
+    block: EncodedBlock,
+    rows?: SnapshotRecordGroups,
+    sharedCoverageIndexes?: ReadonlyMap<string, SourceConfigCoverageIndex>,
+  ) => T,
   remembered?: readonly EncodedBlock[],
+  options?: CaptureProjectBlocksOptions,
 ): Generator<string, T[]> {
   const emittedInputs = new Set<string>();
   const emittedFiles = new Set<string>();
   const capturedProjects: T[] = [];
+  const sharedCoverage = options?.shareCoverageIndexes
+    ? createSharedCoverageIndexWriter()
+    : undefined;
   function captureRows(
     scope: string | null,
     kind: AnalysisBlockKind,
@@ -468,17 +564,45 @@ export function* captureProjectScopes<T>(
   ) {
     const saved =
       remembered?.[scope === null ? 0 : capturedProjects.length + 1];
-    const block =
-      saved?.reference.scope === scope && saved.reference.kind === kind
-        ? saved
-        : encodeShard(scope, kind, rows);
-    return capture(block, rows);
+    let block: EncodedBlock;
+    if (saved?.reference.scope === scope && saved.reference.kind === kind) {
+      if (kind === 'src' && sharedCoverage !== undefined)
+        collectRecordCoverageIndexes(rows, sharedCoverage.writer);
+      block = saved;
+    } else {
+      block = encodeShard(
+        scope,
+        kind,
+        rows,
+        sharedCoverage === undefined
+          ? undefined
+          : kind === 'ledger'
+            ? { sharedCoverageIndexes: sharedCoverage.indexes }
+            : kind === 'src'
+              ? { coverageWriter: sharedCoverage.writer }
+              : undefined,
+      );
+    }
+    return capture(
+      block,
+      rows,
+      sharedCoverage !== undefined && sharedCoverage.indexes.size > 0
+        ? sharedCoverage.indexes
+        : undefined,
+    );
   }
   for (const scope of source.projectScopes) {
     const reused = source.readUntouchedSrcBlock?.(scope);
     if (reused !== undefined) {
       for (const id of reused.emittedInputs) emittedInputs.add(id);
       for (const file of reused.emittedFiles) emittedFiles.add(file);
+      if (
+        sharedCoverage !== undefined &&
+        reused.coverageIndexes !== undefined
+      ) {
+        for (const index of reused.coverageIndexes)
+          sharedCoverage.writer.intern(index);
+      }
       capturedProjects.push(capture(reused.block));
       const projRows = source.readProjScope?.(scope);
       if (projRows !== undefined && hasAnyGroup(projRows, PROJ_GROUPS)) {
@@ -529,6 +653,7 @@ export function captureSourceUpdate(
   source: SnapshotScopes,
   scope: string,
   previous: AnalysisSnapshot,
+  sharedCoverageDigests?: ReadonlySet<string>,
 ): EncodedBlock | undefined {
   const rows = source.readScope(scope);
   // A content edit does not reparse the configuration. Preserve the
@@ -536,7 +661,26 @@ export function captureSourceUpdate(
   const config = previous.sourceConfigs[scope];
   if (config) rows.sourceConfigs = { [scope]: config };
   const { src } = splitProjectShard(source, scope, rows, new Set(), new Set());
-  return src && encodeShard(scope, 'src', src);
+  if (src === undefined) return undefined;
+  let coverageWriter: SharedCoverageIndexWriter | undefined;
+  if (sharedCoverageDigests !== undefined && sharedCoverageDigests.size > 0) {
+    const candidate = createSharedCoverageIndexWriter();
+    collectRecordCoverageIndexes(src, candidate.writer);
+    if (
+      candidate.indexes.size > 0 &&
+      candidate.indexes
+        .keys()
+        .every((digest) => sharedCoverageDigests.has(digest))
+    ) {
+      coverageWriter = candidate.writer;
+    }
+  }
+  return encodeShard(
+    scope,
+    'src',
+    src,
+    coverageWriter === undefined ? undefined : { coverageWriter },
+  );
 }
 
 export function* encodeAnalysisBlocks(
@@ -566,11 +710,16 @@ export function* encodeScopedAnalysisBlocks(
     workflowMode() === 'active' ? reserveEvidenceBytes('buffer', 0) : undefined;
   let size = 0;
   try {
-    const captured = captureProjectBlocks(source, (block) => {
-      size += block.bytes.length;
-      reservation?.resize(size);
-      return block;
-    });
+    const captured = captureProjectBlocks(
+      source,
+      (block) => {
+        size += block.bytes.length;
+        reservation?.resize(size);
+        return block;
+      },
+      undefined,
+      { shareCoverageIndexes: true },
+    );
     for (const block of captured) {
       yield block;
       size -= block.bytes.length;
@@ -634,9 +783,14 @@ export function checkBlockDigest(
 export function decodeCheckedBlock(
   block: AnalysisBlockReference,
   bytes: Buffer,
+  options?: DecodeShardPayloadOptions,
 ): Record<string, unknown> {
   const raw = decodeShardContainer(bytes);
-  return decodeShardPayload(raw, { scope: block.scope, kind: block.kind });
+  return decodeShardPayload(
+    raw,
+    { scope: block.scope, kind: block.kind },
+    options,
+  );
 }
 
 export interface AnalysisBlockReadFilter {
@@ -650,7 +804,30 @@ export function readAnalysisBlocks(
 ): unknown {
   const source = analysisBlockReader(value, read, options);
   const records = emptyRecords();
-  for (const block of source.facts) mergeRecords(records, source.read(block));
+  const state: {
+    sharedCoverage?: ReadonlyMap<string, SourceConfigCoverageIndex>;
+  } = {};
+  const coverageReader = createSharedCoverageIndexReader(
+    () => state.sharedCoverage,
+  );
+  const ledger = source.facts.find((block) => block.kind === 'ledger');
+  if (ledger !== undefined) {
+    const ledgerRecords = source.withVerifiedBlock(ledger, (bytes) =>
+      decodeCheckedBlock(ledger, bytes, {
+        onSharedCoverageIndexes: (raw) => {
+          state.sharedCoverage = validateSharedCoverageIndexes(raw);
+        },
+      }),
+    );
+    mergeRecords(records, ledgerRecords);
+  }
+  for (const block of source.facts) {
+    if (block === ledger) continue;
+    const blockRecords = source.withVerifiedBlock(block, (bytes) =>
+      decodeCheckedBlock(block, bytes, { coverageReader }),
+    );
+    mergeRecords(records, blockRecords);
+  }
   return {
     header: source.root.header,
     configModules: source.root.configModules,
