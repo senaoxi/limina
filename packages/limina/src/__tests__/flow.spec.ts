@@ -1247,4 +1247,81 @@ describe('LiminaFlowReporter', () => {
       '✕    source check (2.97s)\n',
     );
   });
+
+  it('coalesces rapid process-renderer snapshots and flushes synchronously on lifecycle boundaries', async () => {
+    vi.useFakeTimers();
+    try {
+      const events: string[] = [];
+      const snapshots: unknown[] = [];
+      const mockRenderer = {
+        active: true,
+        close: vi.fn(async (snapshot: unknown) => {
+          events.push('close');
+          snapshots.push(snapshot);
+          return true;
+        }),
+        ready: Promise.resolve(true),
+        resume: vi.fn((snapshot: unknown) => {
+          events.push('resume');
+          snapshots.push(snapshot);
+        }),
+        sendSnapshot: vi.fn((snapshot: unknown) => {
+          events.push('snapshot');
+          snapshots.push(snapshot);
+        }),
+        suspend: vi.fn(async () => {
+          events.push('suspend');
+          return true;
+        }),
+        writeOutput: vi.fn(() => {
+          events.push('output');
+        }),
+      };
+      const flow = new LiminaFlowReporter({
+        env: {},
+        forceTty: true,
+        renderer: mockRenderer,
+      });
+
+      flow.intro('limina check');
+      expect(mockRenderer.sendSnapshot).toHaveBeenCalledTimes(1);
+
+      const root = flow.tree('default check');
+      const children = root.children(['a', 'b', 'c', 'd']);
+      root.start();
+      for (const child of children) {
+        child.start();
+        child.pass(undefined, { elapsedTimeMs: 1 });
+      }
+      expect(mockRenderer.sendSnapshot).toHaveBeenCalledTimes(1);
+
+      vi.advanceTimersByTime(16);
+      expect(mockRenderer.sendSnapshot).toHaveBeenCalledTimes(2);
+
+      const task = flow.start('nested task', { collapseOnSuccess: false });
+      expect(mockRenderer.sendSnapshot).toHaveBeenCalledTimes(2);
+      flow.writeOutput('stream output\n');
+      expect(events.slice(-2)).toEqual(['snapshot', 'output']);
+      expect(mockRenderer.sendSnapshot).toHaveBeenCalledTimes(3);
+
+      task.info('before pause');
+      await task.pause();
+      expect(events.slice(-2)).toEqual(['snapshot', 'suspend']);
+
+      task.resume();
+      expect(events.at(-1)).toBe('resume');
+
+      root.pass(undefined, { elapsedTimeMs: 10 });
+      flow.outro('limina check passed');
+      expect(events.at(-1)).toBe('snapshot');
+
+      await flow.close();
+      expect(events.at(-1)).toBe('close');
+      const totalCalls = mockRenderer.sendSnapshot.mock.calls.length;
+      vi.advanceTimersByTime(100);
+      expect(mockRenderer.sendSnapshot).toHaveBeenCalledTimes(totalCalls);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

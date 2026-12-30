@@ -529,4 +529,45 @@ describe('check issue inventory presentation', () => {
       'task "checker:check" has no issues in the last snapshot.',
     );
   });
+
+  it('preserves exact canonical ordering across skewed root causes, escaped titles, and multi-digit line numbers', () => {
+    const heavyIssues = Array.from({ length: 6 }, (_, index) =>
+      createLiminaCheckIssue({
+        code: LIMINA_CHECK_ISSUE_CODES.sourceCheckFailed,
+        locations: [
+          {
+            filePath: `packages/pkg-${index % 2}/src/index.ts`,
+            label: 'src',
+            line: index === 0 ? 10 : index === 1 ? 2 : index + 1,
+          },
+        ],
+        packageName: `@example/pkg-${index % 2}`,
+        reason: 'heavy failure',
+        rootDir: '/repo',
+        task: 'source:check',
+        title: 'Heavy "quoted" \\ root',
+      }),
+    );
+    const singleIssue = createIssue({
+      code: LIMINA_CHECK_ISSUE_CODES.sourceOwnerInvalid,
+      filePath: '/repo/packages/other/src/a.ts',
+      packageName: '@example/other',
+      title: 'Small root',
+    });
+
+    const forward = selectInventoryIssues([...heavyIssues, singleIssue], null);
+    const reversed = selectInventoryIssues(
+      [...heavyIssues, singleIssue].toReversed(),
+      null,
+    );
+
+    expect(forward.map((issue) => issue.id)).toEqual(
+      reversed.map((issue) => issue.id),
+    );
+    expect(forward).toHaveLength(7);
+    expect(forward[0]!.code).toBe(LIMINA_CHECK_ISSUE_CODES.sourceCheckFailed);
+    expect(forward[1]!.code).toBe(LIMINA_CHECK_ISSUE_CODES.sourceOwnerInvalid);
+    // In JSON canonical location-key order, line 10 ("10") precedes line 2 ("2").
+    expect(forward[0]!.locations?.[0]?.line).toBe(10);
+  });
 });

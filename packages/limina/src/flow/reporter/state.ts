@@ -24,6 +24,7 @@ import type {
 } from './types';
 
 const FLOW_RENDERER_TEST_ROWS_ENV = 'LIMINA_FLOW_RENDERER_TEST_ROWS';
+const PROCESS_SNAPSHOT_COALESCE_MS = 16;
 
 function createDefaultOutput(stdout: FlowWriteStream): FlowOutput {
   return {
@@ -172,6 +173,7 @@ export function createFlowReporterState(options: {
     clack: resolveClack(options.reporterOptions),
     env: environment,
     hasInteractiveTree: false,
+    hasSentProcessSnapshot: false,
     inlineResizeTimer: undefined,
     interactive: isInteractive,
     interactiveHistory: [],
@@ -181,6 +183,8 @@ export function createFlowReporterState(options: {
     outroMessage: undefined,
     output: resolveOutput({ reporterOptions: options.reporterOptions, stdout }),
     processRenderer,
+    processSnapshotDirty: false,
+    processSnapshotTimer: undefined,
     processTransientHistory: [],
     reservedTopRows,
     restoreResizeListener: undefined,
@@ -262,10 +266,13 @@ export function createRenderSnapshot(
   const dimensions = getTerminalDimensions(state);
   return {
     ...getCompactModeField(state.statusOnly),
-    entries: [
-      ...state.interactiveHistory,
-      ...state.processTransientHistory.map(({ entry }) => entry),
-    ],
+    entries:
+      state.processTransientHistory.length === 0
+        ? [...state.interactiveHistory]
+        : [
+            ...state.interactiveHistory,
+            ...state.processTransientHistory.map(({ entry }) => entry),
+          ],
     ...getLiveFooterField(state),
     ...getOutroField(state.outroMessage),
     ...getTerminalDimensionField(dimensions),
@@ -273,9 +280,76 @@ export function createRenderSnapshot(
   };
 }
 
-export function isSendProcessSnapshot(state: FlowReporterState): boolean {
-  if (state.processRenderer?.active !== true) return false;
+export function createInlineRenderSnapshotView(
+  state: FlowReporterState,
+): FlowRenderSnapshot {
+  const dimensions = getTerminalDimensions(state);
+  return {
+    ...getCompactModeField(state.statusOnly),
+    entries:
+      state.processTransientHistory.length === 0
+        ? state.interactiveHistory
+        : [
+            ...state.interactiveHistory,
+            ...state.processTransientHistory.map(({ entry }) => entry),
+          ],
+    ...getLiveFooterField(state),
+    ...getOutroField(state.outroMessage),
+    ...getTerminalDimensionField(dimensions),
+    treeRoots: state.treeRoots,
+  };
+}
+
+export function cancelPendingProcessSnapshot(state: FlowReporterState): void {
+  if (state.processSnapshotTimer !== undefined) {
+    clearTimeout(state.processSnapshotTimer);
+    state.processSnapshotTimer = undefined;
+  }
+  state.processSnapshotDirty = false;
+}
+
+export function isSendProcessSnapshotNow(state: FlowReporterState): boolean {
+  if (state.processRenderer?.active !== true) {
+    cancelPendingProcessSnapshot(state);
+    return false;
+  }
+  cancelPendingProcessSnapshot(state);
+  state.hasSentProcessSnapshot = true;
   state.processRenderer.sendSnapshot(createRenderSnapshot(state));
+  return true;
+}
+
+export function flushPendingProcessSnapshot(state: FlowReporterState): void {
+  if (state.processRenderer?.active !== true) {
+    cancelPendingProcessSnapshot(state);
+    return;
+  }
+  const isDirty = state.processSnapshotDirty;
+  cancelPendingProcessSnapshot(state);
+  if (!isDirty) return;
+  state.hasSentProcessSnapshot = true;
+  state.processRenderer.sendSnapshot(createRenderSnapshot(state));
+}
+
+export function isSendProcessSnapshot(state: FlowReporterState): boolean {
+  if (state.processRenderer?.active !== true) {
+    cancelPendingProcessSnapshot(state);
+    return false;
+  }
+  if (!state.hasSentProcessSnapshot) {
+    return isSendProcessSnapshotNow(state);
+  }
+  state.processSnapshotDirty = true;
+  if (state.processSnapshotTimer === undefined) {
+    state.processSnapshotTimer = setTimeout(() => {
+      state.processSnapshotTimer = undefined;
+      if (!state.processSnapshotDirty) return;
+      state.processSnapshotDirty = false;
+      if (state.processRenderer?.active !== true) return;
+      state.processRenderer.sendSnapshot(createRenderSnapshot(state));
+    }, PROCESS_SNAPSHOT_COALESCE_MS);
+    state.processSnapshotTimer.unref?.();
+  }
   return true;
 }
 

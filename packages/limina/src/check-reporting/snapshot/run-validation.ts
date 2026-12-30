@@ -11,7 +11,6 @@ import type {
 import {
   CHECKER_TARGET_ID_PATTERN,
   hasOnlyKeys,
-  isAllValid,
   isFiniteNonNegativeNumber,
   isKnownIssueTask,
   isLiminaCheckDaemonAnalysisMode,
@@ -31,7 +30,7 @@ import {
   isRecord,
 } from './validation-shared';
 
-const CHECK_ITEM_STATISTIC_KEYS = [
+const CHECK_ITEM_STATISTIC_KEYS = new Set([
   'checksPassed',
   'checksTotal',
   'durationMs',
@@ -40,11 +39,21 @@ const CHECK_ITEM_STATISTIC_KEYS = [
   'name',
   'status',
   'unit',
-] as const;
+]);
 
-const PHASE_ITEM_KEYS = ['durationMs', 'itemKind', 'name', 'status'] as const;
+const CHECKER_TARGET_CHECK_ITEM_KEYS = new Set([
+  ...CHECK_ITEM_STATISTIC_KEYS,
+  'blockedBy',
+  'commandDurationMs',
+  'id',
+]);
 
-const TASK_DAEMON_KEYS = [
+const BLOCKED_BY_KEYS = new Set(['id', 'label']);
+const CHECKER_TARGET_BLOCKER_KEYS = new Set(['id', 'name']);
+
+const PHASE_ITEM_KEYS = new Set(['durationMs', 'itemKind', 'name', 'status']);
+
+const TASK_DAEMON_KEYS = new Set([
   'bytes',
   'cachedRules',
   'calls',
@@ -52,9 +61,9 @@ const TASK_DAEMON_KEYS = [
   'ipcDurationMs',
   'totalRules',
   'workDurationMs',
-] as const;
+]);
 
-const RUN_DAEMON_KEYS = [
+const RUN_DAEMON_KEYS = new Set([
   'analysisDurationMs',
   'analysisMode',
   'bindDurationMs',
@@ -72,9 +81,9 @@ const RUN_DAEMON_KEYS = [
   'spawned',
   'totalProjects',
   'workDurationMs',
-] as const;
+]);
 
-const TASK_KEYS = [
+const TASK_KEYS = new Set([
   'blockedBy',
   'checkItems',
   'checksPassed',
@@ -90,9 +99,9 @@ const TASK_KEYS = [
   'reason',
   'startedAt',
   'state',
-] as const;
+]);
 
-const RUN_KEYS = [
+const RUN_KEYS = new Set([
   'blockedBy',
   'cachePublishDurationMs',
   'command',
@@ -105,7 +114,7 @@ const RUN_KEYS = [
   'result',
   'startedAt',
   'tasks',
-] as const;
+]);
 
 export function isLiminaCheckTaskDaemonSummary(
   value: unknown,
@@ -113,92 +122,90 @@ export function isLiminaCheckTaskDaemonSummary(
   if (!isRecord(value)) return false;
   const cached = value.cachedRules;
   const total = value.totalRules;
-  const hasConsistentRules =
-    !isNonNegativeInteger(cached) ||
-    !isNonNegativeInteger(total) ||
-    cached <= total;
-  return isAllValid([
-    hasOnlyKeys(value, TASK_DAEMON_KEYS),
-    isNonNegativeInteger(value.calls),
-    isNonNegativeInteger(value.bytes),
-    isFiniteNonNegativeNumber(value.ipcDurationMs),
-    isFiniteNonNegativeNumber(value.codecDurationMs),
-    isFiniteNonNegativeNumber(value.workDurationMs),
-    isOptionalNonNegativeInteger(cached),
-    isOptionalNonNegativeInteger(total),
-    hasConsistentRules,
-  ]);
+  return (
+    hasOnlyKeys(value, TASK_DAEMON_KEYS) &&
+    isNonNegativeInteger(value.calls) &&
+    isNonNegativeInteger(value.bytes) &&
+    isFiniteNonNegativeNumber(value.ipcDurationMs) &&
+    isFiniteNonNegativeNumber(value.codecDurationMs) &&
+    isFiniteNonNegativeNumber(value.workDurationMs) &&
+    isOptionalNonNegativeInteger(cached) &&
+    isOptionalNonNegativeInteger(total) &&
+    (!isNonNegativeInteger(cached) ||
+      !isNonNegativeInteger(total) ||
+      cached <= total)
+  );
 }
 
 export function isLiminaCheckRunDaemonSummary(
   value: unknown,
 ): value is LiminaCheckRunDaemonSummary {
-  if (!isRecord(value)) return false;
-  return isAllValid([
-    hasOnlyKeys(value, RUN_DAEMON_KEYS),
-    typeof value.spawned === 'boolean',
-    value.spawned === true || value.spawnDurationMs === undefined,
-    isOptionalFiniteNonNegativeNumber(value.spawnDurationMs),
-    isLiminaCheckDaemonAnalysisMode(value.analysisMode),
-    isFiniteNonNegativeNumber(value.connectDurationMs),
-    isFiniteNonNegativeNumber(value.queueDurationMs),
-    isFiniteNonNegativeNumber(value.bindDurationMs),
-    isFiniteNonNegativeNumber(value.analysisDurationMs),
-    isOptionalFiniteNonNegativeNumber(value.consumerPrepareDurationMs),
-    isNonNegativeInteger(value.ipcCalls),
-    isNonNegativeInteger(value.ipcBytes),
-    isFiniteNonNegativeNumber(value.ipcDurationMs),
-    isFiniteNonNegativeNumber(value.ipcCodecDurationMs),
-    isFiniteNonNegativeNumber(value.workDurationMs),
-    isOptionalNonNegativeInteger(value.changedFiles),
-    isOptionalNonNegativeInteger(value.rebuiltProjects),
-    isOptionalNonNegativeInteger(value.reusedProjects),
-    isOptionalNonNegativeInteger(value.totalProjects),
-  ]);
+  return (
+    isRecord(value) &&
+    hasOnlyKeys(value, RUN_DAEMON_KEYS) &&
+    typeof value.spawned === 'boolean' &&
+    (value.spawned || value.spawnDurationMs === undefined) &&
+    isOptionalFiniteNonNegativeNumber(value.spawnDurationMs) &&
+    isLiminaCheckDaemonAnalysisMode(value.analysisMode) &&
+    isFiniteNonNegativeNumber(value.connectDurationMs) &&
+    isFiniteNonNegativeNumber(value.queueDurationMs) &&
+    isFiniteNonNegativeNumber(value.bindDurationMs) &&
+    isFiniteNonNegativeNumber(value.analysisDurationMs) &&
+    isOptionalFiniteNonNegativeNumber(value.consumerPrepareDurationMs) &&
+    isNonNegativeInteger(value.ipcCalls) &&
+    isNonNegativeInteger(value.ipcBytes) &&
+    isFiniteNonNegativeNumber(value.ipcDurationMs) &&
+    isFiniteNonNegativeNumber(value.ipcCodecDurationMs) &&
+    isFiniteNonNegativeNumber(value.workDurationMs) &&
+    isOptionalNonNegativeInteger(value.changedFiles) &&
+    isOptionalNonNegativeInteger(value.rebuiltProjects) &&
+    isOptionalNonNegativeInteger(value.reusedProjects) &&
+    isOptionalNonNegativeInteger(value.totalProjects)
+  );
 }
 
 export function isLiminaCheckRunBlockedBy(
   value: unknown,
 ): value is LiminaCheckRunBlockedBy {
-  if (!isRecord(value)) return false;
-  return isAllValid([
-    hasOnlyKeys(value, ['id', 'label']),
-    isNonEmptyString(value.id),
-    isNonEmptyString(value.label),
-  ]);
+  return (
+    isRecord(value) &&
+    hasOnlyKeys(value, BLOCKED_BY_KEYS) &&
+    isNonEmptyString(value.id) &&
+    isNonEmptyString(value.label)
+  );
 }
 
 function hasValidCheckItemStatistics(value: Record<string, unknown>): boolean {
-  return isAllValid([
-    isNonEmptyString(value.name),
-    isLiminaCheckRunCheckItemStatus(value.status),
-    isOptionalFiniteNonNegativeNumber(value.checksPassed),
-    isOptionalFiniteNonNegativeNumber(value.checksTotal),
-    isOptionalFiniteNonNegativeNumber(value.durationMs),
-    isOptionalFiniteNonNegativeNumber(value.issues),
-    isOptionalLiminaCheckItemUnit(value.unit),
-  ]);
+  return (
+    isNonEmptyString(value.name) &&
+    isLiminaCheckRunCheckItemStatus(value.status) &&
+    isOptionalFiniteNonNegativeNumber(value.checksPassed) &&
+    isOptionalFiniteNonNegativeNumber(value.checksTotal) &&
+    isOptionalFiniteNonNegativeNumber(value.durationMs) &&
+    isOptionalFiniteNonNegativeNumber(value.issues) &&
+    isOptionalLiminaCheckItemUnit(value.unit)
+  );
 }
 
 function isCheckerTargetBlocker(value: unknown): value is {
   id: string;
   name: string;
 } {
-  if (!isRecord(value)) return false;
-  const isValidId =
-    typeof value.id === 'string' && CHECKER_TARGET_ID_PATTERN.test(value.id);
-  return isAllValid([
-    hasOnlyKeys(value, ['id', 'name']),
-    isNonEmptyString(value.name),
-    isValidId,
-  ]);
+  return (
+    isRecord(value) &&
+    hasOnlyKeys(value, CHECKER_TARGET_BLOCKER_KEYS) &&
+    isNonEmptyString(value.name) &&
+    typeof value.id === 'string' &&
+    CHECKER_TARGET_ID_PATTERN.test(value.id)
+  );
 }
 
 function hasBlockedTargetEntries(value: unknown): boolean {
-  return (
-    Array.isArray(value) &&
-    isAllValid([value.length > 0, value.every(isCheckerTargetBlocker)])
-  );
+  if (!Array.isArray(value) || value.length === 0) return false;
+  for (const entry of value) {
+    if (!isCheckerTargetBlocker(entry)) return false;
+  }
+  return true;
 }
 
 function hasValidCheckerTargetBlockers(
@@ -224,29 +231,22 @@ function hasCheckerTargetId(value: Record<string, unknown>): boolean {
 function isCheckerTargetCheckItem(
   value: Record<string, unknown>,
 ): value is Record<string, unknown> & CheckerTargetCheckItemSnapshot {
-  if (value.itemKind !== 'checker-target') return false;
-  return isAllValid([
-    hasOnlyKeys(value, [
-      ...CHECK_ITEM_STATISTIC_KEYS,
-      'blockedBy',
-      'commandDurationMs',
-      'id',
-    ]),
-    isOptionalFiniteNonNegativeNumber(value.commandDurationMs),
-    hasCheckerTargetId(value),
-    hasValidCheckerTargetBlockers(value),
-  ]);
+  return (
+    value.itemKind === 'checker-target' &&
+    hasOnlyKeys(value, CHECKER_TARGET_CHECK_ITEM_KEYS) &&
+    isOptionalFiniteNonNegativeNumber(value.commandDurationMs) &&
+    hasCheckerTargetId(value) &&
+    hasValidCheckerTargetBlockers(value)
+  );
 }
 
 function isExecutionPhaseItem(value: Record<string, unknown>): boolean {
   return (
     value.itemKind === 'phase' &&
-    isAllValid([
-      hasOnlyKeys(value, PHASE_ITEM_KEYS),
-      isNonEmptyString(value.name),
-      isLiminaCheckRunPhaseStatus(value.status),
-      isOptionalFiniteNonNegativeNumber(value.durationMs),
-    ])
+    hasOnlyKeys(value, PHASE_ITEM_KEYS) &&
+    isNonEmptyString(value.name) &&
+    isLiminaCheckRunPhaseStatus(value.status) &&
+    isOptionalFiniteNonNegativeNumber(value.durationMs)
   );
 }
 
@@ -271,13 +271,13 @@ function hasKnownTask(value: Record<string, unknown>): boolean {
 }
 
 function hasValidTaskIdentity(value: Record<string, unknown>): boolean {
-  return isAllValid([
-    isNonEmptyString(value.id),
-    isNonEmptyString(value.label),
-    hasKnownTask(value),
-    isLiminaCheckRunTaskKind(value.kind),
-    isLiminaCheckRunTaskStatus(value.state),
-  ]);
+  return (
+    isNonEmptyString(value.id) &&
+    isNonEmptyString(value.label) &&
+    hasKnownTask(value) &&
+    isLiminaCheckRunTaskKind(value.kind) &&
+    isLiminaCheckRunTaskStatus(value.state)
+  );
 }
 
 function hasValidTaskGeneration(value: Record<string, unknown>): boolean {
@@ -285,74 +285,77 @@ function hasValidTaskGeneration(value: Record<string, unknown>): boolean {
 }
 
 function hasValidTaskTiming(value: Record<string, unknown>): boolean {
-  return [value.startedAt, value.completedAt, value.reason].every(
-    isOptionalString,
+  return (
+    isOptionalString(value.startedAt) &&
+    isOptionalString(value.completedAt) &&
+    isOptionalString(value.reason)
   );
 }
 
 function hasValidTaskStatistics(value: Record<string, unknown>): boolean {
-  return [value.checksPassed, value.checksTotal, value.durationMs].every(
-    isOptionalFiniteNonNegativeNumber,
+  return (
+    isOptionalFiniteNonNegativeNumber(value.checksPassed) &&
+    isOptionalFiniteNonNegativeNumber(value.checksTotal) &&
+    isOptionalFiniteNonNegativeNumber(value.durationMs)
   );
 }
 
 export function isLiminaCheckRunTaskSummary(
   value: unknown,
 ): value is LiminaCheckRunTaskSummary {
-  if (!isRecord(value)) return false;
-  return isAllValid([
-    hasOnlyKeys(value, TASK_KEYS),
-    hasValidTaskIdentity(value),
-    hasValidTaskGeneration(value),
-    hasValidTaskTiming(value),
-    hasValidTaskStatistics(value),
-    isOptionalArray(value.checkItems, isLiminaCheckRunCheckItemSummary),
-    isOptionalRecord(value.blockedBy, isLiminaCheckRunBlockedBy),
-    isOptionalRecord(value.daemon, isLiminaCheckTaskDaemonSummary),
-  ]);
+  return (
+    isRecord(value) &&
+    hasOnlyKeys(value, TASK_KEYS) &&
+    hasValidTaskIdentity(value) &&
+    hasValidTaskGeneration(value) &&
+    hasValidTaskTiming(value) &&
+    hasValidTaskStatistics(value) &&
+    isOptionalArray(value.checkItems, isLiminaCheckRunCheckItemSummary) &&
+    isOptionalRecord(value.blockedBy, isLiminaCheckRunBlockedBy) &&
+    isOptionalRecord(value.daemon, isLiminaCheckTaskDaemonSummary)
+  );
 }
 
 function hasValidRunIdentity(value: Record<string, unknown>): boolean {
-  return isAllValid([
-    typeof value.command === 'string',
-    typeof value.createdAt === 'string',
-    isLiminaCheckRunResult(value.result),
-  ]);
+  return (
+    typeof value.command === 'string' &&
+    typeof value.createdAt === 'string' &&
+    isLiminaCheckRunResult(value.result)
+  );
 }
 
 function hasValidRunTiming(value: Record<string, unknown>): boolean {
-  return isAllValid([
-    isOptionalString(value.startedAt),
-    isOptionalString(value.completedAt),
-    isOptionalFiniteNonNegativeNumber(value.durationMs),
-    isOptionalFiniteNonNegativeNumber(value.cachePublishDurationMs),
-  ]);
+  return (
+    isOptionalString(value.startedAt) &&
+    isOptionalString(value.completedAt) &&
+    isOptionalFiniteNonNegativeNumber(value.durationMs) &&
+    isOptionalFiniteNonNegativeNumber(value.cachePublishDurationMs)
+  );
 }
 
 function hasValidRunMetadata(value: Record<string, unknown>): boolean {
-  return isAllValid([
-    isOptionalString(value.configPath),
-    isOptionalString(value.pipeline),
-  ]);
+  return isOptionalString(value.configPath) && isOptionalString(value.pipeline);
 }
 
 function hasValidRunTasks(value: Record<string, unknown>): boolean {
-  return (
-    Array.isArray(value.tasks) && value.tasks.every(isLiminaCheckRunTaskSummary)
-  );
+  if (!Array.isArray(value.tasks)) return false;
+  for (const task of value.tasks) {
+    if (!isLiminaCheckRunTaskSummary(task)) return false;
+  }
+  return true;
 }
 
 export function isLiminaCheckRunSummary(
   value: unknown,
 ): value is LiminaCheckRunSummary {
-  if (!isRecord(value)) return false;
-  return isAllValid([
-    hasOnlyKeys(value, RUN_KEYS),
-    hasValidRunIdentity(value),
-    hasValidRunTasks(value),
-    hasValidRunTiming(value),
-    hasValidRunMetadata(value),
-    isOptionalRecord(value.blockedBy, isLiminaCheckRunBlockedBy),
-    isOptionalRecord(value.daemon, isLiminaCheckRunDaemonSummary),
-  ]);
+  return (
+    isRecord(value) &&
+    hasOnlyKeys(value, RUN_KEYS) &&
+    hasValidRunIdentity(value) &&
+    hasValidRunTasks(value) &&
+    hasValidRunTiming(value) &&
+    hasValidRunMetadata(value) &&
+    isOptionalRecord(value.blockedBy, isLiminaCheckRunBlockedBy) &&
+    isOptionalRecord(value.daemon, isLiminaCheckRunDaemonSummary)
+  );
 }

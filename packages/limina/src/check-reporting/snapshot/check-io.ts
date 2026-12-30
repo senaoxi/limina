@@ -273,12 +273,22 @@ function validateParsedCheckSnapshot(
     : getOwnedSnapshot(parsed);
 }
 
+export function parseCheckIssueSnapshotText(
+  rawSnapshot: string,
+): CheckIssueSnapshot | null {
+  try {
+    const parsed = JSON.parse(rawSnapshot) as unknown;
+    return validateParsedCheckSnapshot(parsed);
+  } catch {
+    return null;
+  }
+}
+
 async function parseCheckIssueSnapshot(
   snapshotPath: string,
 ): Promise<CheckIssueSnapshot | null> {
   try {
-    const parsed = JSON.parse(await readFile(snapshotPath, 'utf8')) as unknown;
-    return validateParsedCheckSnapshot(parsed);
+    return parseCheckIssueSnapshotText(await readFile(snapshotPath, 'utf8'));
   } catch {
     return null;
   }

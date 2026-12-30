@@ -19,7 +19,12 @@ const definitions: readonly LiminaCheckIssueRuleDefinition[] = [
 ];
 
 export const LIMINA_CHECK_ISSUE_RULE_METADATA: Readonly<
-  Record<LiminaCheckIssueCode, LiminaCheckIssueRuleDefinition>
-> = Object.fromEntries(
-  definitions.map((definition) => [definition.code, definition]),
-) as Record<LiminaCheckIssueCode, LiminaCheckIssueRuleDefinition>;
+  Record<LiminaCheckIssueCode, Readonly<LiminaCheckIssueRuleDefinition>>
+> = Object.freeze(
+  Object.fromEntries(
+    definitions.map((definition) => [
+      definition.code,
+      Object.freeze({ ...definition }),
+    ]),
+  ) as Record<LiminaCheckIssueCode, Readonly<LiminaCheckIssueRuleDefinition>>,
+);

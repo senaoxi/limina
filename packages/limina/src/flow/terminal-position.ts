@@ -44,6 +44,161 @@ export function stripTerminalControlSequences(text: string): string {
 
 const ESC_CODE = 0x1b;
 const BEL_CODE = 0x07;
+const CSI_OPEN_CODE = 0x5b;
+const LF_CODE = 0x0a;
+const CR_CODE = 0x0d;
+
+function isFastSingleWidthCodeUnit(code: number): boolean {
+  if (code >= 0x20 && code <= 0x7e) return true;
+  if (code >= 0x28_00 && code <= 0x28_ff) return true;
+  if (code >= 0x25_00 && code <= 0x25_7f) return true;
+  switch (code) {
+    case 0xb7:
+    case 0x20_26:
+    case 0x20_3a:
+    case 0x22_98:
+    case 0x25_b2:
+    case 0x25_c6:
+    case 0x25_c7:
+    case 0x25_cb:
+    case 0x25_cf:
+    case 0x27_15: {
+      return true;
+    }
+    default: {
+      return false;
+    }
+  }
+}
+
+function readFastCsiSequenceLength(text: string, startIndex: number): number {
+  if (text.codePointAt(startIndex + 1) !== CSI_OPEN_CODE) return 0;
+  let index = startIndex + 2;
+  const length = text.length;
+  while (index < length) {
+    const code = text.codePointAt(index)!;
+    if (code >= 0x40 && code <= 0x7e) return index - startIndex + 1;
+    if (code < 0x20 || code > 0x3f) return 0;
+    index += 1;
+  }
+  return 0;
+}
+
+function advanceSingleWidthRun(
+  position: TerminalPosition,
+  runWidth: number,
+  columns: number,
+): void {
+  if (runWidth <= 0) return;
+  const total = position.column + runWidth;
+  const wraps = Math.floor((total - 1) / columns);
+  position.rowsAdvanced += wraps;
+  position.column = total - wraps * columns;
+}
+
+function tryFastAdvanceTerminalPosition(
+  text: string,
+  normalizedColumns: number,
+  initialColumn: number,
+): TerminalPosition | null {
+  const length = text.length;
+  const position: TerminalPosition = { column: 0, rowsAdvanced: 0 };
+  if (initialColumn > 0) {
+    advanceColumns(position, initialColumn, normalizedColumns);
+  }
+  let runWidth = 0;
+
+  for (let index = 0; index < length; index += 1) {
+    const code = text.codePointAt(index)!;
+    if (isFastSingleWidthCodeUnit(code)) {
+      runWidth += 1;
+      continue;
+    }
+    if (code === ESC_CODE) {
+      const csiLength = readFastCsiSequenceLength(text, index);
+      if (csiLength === 0) return null;
+      index += csiLength - 1;
+      continue;
+    }
+    if (code === LF_CODE) {
+      if (runWidth > 0) {
+        advanceSingleWidthRun(position, runWidth, normalizedColumns);
+        runWidth = 0;
+      }
+      position.rowsAdvanced += 1;
+      position.column = 0;
+      continue;
+    }
+    if (code === CR_CODE) {
+      continue;
+    }
+    return null;
+  }
+
+  if (runWidth > 0) {
+    advanceSingleWidthRun(position, runWidth, normalizedColumns);
+  }
+  return position;
+}
+
+function tryFastClampTerminalLine(text: string, limit: number): string | null {
+  const length = text.length;
+  const targetWidth = limit - 1;
+  let visibleWidth = 0;
+  let hasAnsi = false;
+  let overflowStartIndex = -1;
+  let hasAnsiBeforeOverflow = false;
+  let hasLineControlBeforeOverflow = false;
+
+  for (let index = 0; index < length; index += 1) {
+    const code = text.codePointAt(index)!;
+    if (isFastSingleWidthCodeUnit(code)) {
+      if (overflowStartIndex === -1 && visibleWidth === targetWidth) {
+        overflowStartIndex = index;
+        hasAnsiBeforeOverflow = hasAnsi;
+      }
+      visibleWidth += 1;
+      continue;
+    }
+    if (code === ESC_CODE) {
+      const csiLength = readFastCsiSequenceLength(text, index);
+      if (csiLength === 0) return null;
+      hasAnsi = true;
+      index += csiLength - 1;
+      continue;
+    }
+    if (code === LF_CODE) {
+      if (overflowStartIndex === -1) {
+        if (visibleWidth === targetWidth) {
+          overflowStartIndex = index;
+          hasAnsiBeforeOverflow = hasAnsi;
+        } else {
+          hasLineControlBeforeOverflow = true;
+        }
+      }
+      visibleWidth += 1;
+      continue;
+    }
+    if (code === CR_CODE) {
+      if (overflowStartIndex === -1) {
+        hasLineControlBeforeOverflow = true;
+      }
+      continue;
+    }
+    return null;
+  }
+
+  if (visibleWidth <= limit) return text;
+  if (limit === 1) return '…';
+
+  const prefix = hasLineControlBeforeOverflow
+    ? text
+        .slice(0, overflowStartIndex)
+        .replaceAll('\r', '')
+        .replaceAll('\n', ' ')
+    : text.slice(0, overflowStartIndex);
+  return `${prefix}…${hasAnsiBeforeOverflow ? ANSI_RESET : ''}`;
+}
 
 function readAnsiSequenceLength(text: string, startIndex: number): number {
   if (text.codePointAt(startIndex) !== ESC_CODE) return 0;
@@ -79,6 +234,9 @@ function readAnsiSequenceLength(text: string, startIndex: number): number {
 export function clampTerminalLine(text: string, maxColumns: number): string {
   const limit = Math.max(0, Math.floor(maxColumns));
   if (limit === 0) return '';
+  const fastResult = tryFastClampTerminalLine(text, limit);
+  if (fastResult !== null) return fastResult;
+
   const visible = stripTerminalControlSequences(text).replaceAll('\n', ' ');
   if (stringWidth(visible) <= limit) return text;
   if (limit === 1) return '…';
@@ -131,6 +289,13 @@ export function advanceTerminalPosition(
   initialColumn = 0,
 ): TerminalPosition {
   const normalizedColumns = Math.max(1, columns);
+  const fastResult = tryFastAdvanceTerminalPosition(
+    text,
+    normalizedColumns,
+    initialColumn,
+  );
+  if (fastResult !== null) return fastResult;
+
   const position: TerminalPosition = { column: 0, rowsAdvanced: 0 };
   advanceColumns(position, initialColumn, normalizedColumns);
   const visibleText = stripTerminalControlSequences(text);

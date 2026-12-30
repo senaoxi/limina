@@ -1,8 +1,10 @@
+import stringWidth from 'string-width';
 import { describe, expect, it } from 'vitest';
 import {
   type CheckIssueHumanReportOptions,
   formatCheckIssueHumanReport as formatCheckIssueHumanReportWithColor,
 } from '../check-reporting/human';
+import { formatIssueBlock } from '../check-reporting/human/block';
 import {
   formatCheckDetailBlock,
   formatCheckIssueSummaryReport as formatCheckIssueSummaryReportWithColor,
@@ -407,5 +409,39 @@ describe('check reporting', () => {
     expect(report).toContain('\u{1B}[35mevidence:\u{1B}[0m');
     expect(report).toContain('\u{1B}[36msource owner:\u{1B}[0m');
     expect(report).toContain('\u{1B}[32mfix:\u{1B}[0m');
+  });
+
+  it('aligns box borders across ANSI, CJK, ZWJ emoji, and overflowing wide Unicode lines', () => {
+    const summaryLines = formatCheckSummaryBlockWithColor({
+      borderColor: 'green',
+      color: true,
+      lines: [
+        '文件: packages/中文/src/index.ts',
+        '图标: 👩\u{200D}💻 🚀 ⠋ ◆',
+        `溢出: ${'中文宽字符'.repeat(20)}`,
+      ],
+      title: '检查摘要 🚀',
+    });
+    const plainSummary = summaryLines.map(stripAnsi);
+
+    expect(plainSummary[0]).toMatch(/^╭ 检查摘要 🚀 ─+╮$/u);
+    expect(plainSummary.at(-1)).toMatch(/^╰─+╯$/u);
+    expect(plainSummary.every((line) => stringWidth(line) === 88)).toBe(true);
+    expect(plainSummary.length).toBeGreaterThan(5);
+
+    const issueLines = formatIssueBlock(
+      [
+        '中文标题 👩\u{200D}💻  2 issues',
+        'rule: LIMINA_SOURCE_CHECK_FAILED',
+        'files:',
+        '  - packages/中文/src/file.ts',
+      ],
+      { color: true, severity: 'error' },
+    );
+    const plainIssue = issueLines.map(stripAnsi);
+
+    expect(plainIssue[0]).toMatch(/^┌─+┐$/u);
+    expect(plainIssue.at(-1)).toMatch(/^└─+┘$/u);
+    expect(plainIssue.every((line) => stringWidth(line) === 88)).toBe(true);
   });
 });

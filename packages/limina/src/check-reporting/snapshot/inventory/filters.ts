@@ -1,132 +1,14 @@
 import {
-  isPathCandidatesMatchFileFilters,
-  isPathCandidatesMatchScopeFilters,
-  type PathFilterCandidate,
+  type CompiledPathFilter,
+  compileFileFilters,
+  compileScopeFilters,
 } from '../../path-filters';
-import type {
-  CheckIssueInventoryFilters,
-  LiminaCheckIssue,
-  LiminaCheckIssueLocation,
-} from '../types';
+import type { CheckIssueInventoryFilters, LiminaCheckIssue } from '../types';
 
 export function normalizeFilterValues(
   values: readonly string[] | undefined,
 ): string[] {
   return (values ?? []).map((value) => value.trim()).filter(Boolean);
-}
-
-function getLocationCandidates(
-  location: LiminaCheckIssueLocation,
-): PathFilterCandidate[] {
-  const candidates: PathFilterCandidate[] = [];
-  if (location.filePath !== undefined) {
-    candidates.push({ kind: 'file', path: location.filePath });
-  }
-  if (location.packageManifestPath !== undefined) {
-    candidates.push({
-      kind: 'package-manifest',
-      path: location.packageManifestPath,
-    });
-  }
-  return candidates;
-}
-
-function getDirectIssueCandidates(
-  issue: LiminaCheckIssue,
-): PathFilterCandidate[] {
-  const candidates: PathFilterCandidate[] = [];
-  if (issue.filePath !== undefined) {
-    candidates.push({ kind: 'file', path: issue.filePath });
-  }
-  if (issue.packageManifestPath !== undefined) {
-    candidates.push({
-      kind: 'package-manifest',
-      path: issue.packageManifestPath,
-    });
-  }
-  return candidates;
-}
-
-function getIssuePathCandidates(
-  issue: LiminaCheckIssue,
-): PathFilterCandidate[] {
-  return [
-    ...getDirectIssueCandidates(issue),
-    ...(issue.locations ?? []).flatMap(getLocationCandidates),
-  ];
-}
-
-function isMatchesValueFilter(options: {
-  actual: string | undefined;
-  expected: readonly string[];
-}): boolean {
-  return (
-    options.expected.length === 0 ||
-    (options.actual !== undefined && options.expected.includes(options.actual))
-  );
-}
-
-function isMatchesTaskFilter(
-  issue: LiminaCheckIssue,
-  values: readonly string[],
-): boolean {
-  return isMatchesValueFilter({ actual: issue.task, expected: values });
-}
-
-function isMatchesPackageFilter(
-  issue: LiminaCheckIssue,
-  values: readonly string[],
-): boolean {
-  return isMatchesValueFilter({ actual: issue.packageName, expected: values });
-}
-
-function isMatchesRuleFilter(
-  issue: LiminaCheckIssue,
-  values: readonly string[],
-): boolean {
-  return isMatchesValueFilter({ actual: issue.code, expected: values });
-}
-
-function isMatchesCheckerFilter(
-  issue: LiminaCheckIssue,
-  values: readonly string[],
-): boolean {
-  return isMatchesValueFilter({ actual: issue.checkerName, expected: values });
-}
-
-function isMatchesFileFilter(options: {
-  candidates: readonly PathFilterCandidate[];
-  files: readonly string[];
-  rootDir: string | undefined;
-}): boolean {
-  if (options.files.length === 0) return true;
-  return isPathCandidatesMatchFileFilters({
-    candidates: options.candidates,
-    files: options.files,
-    rootDir: options.rootDir,
-  });
-}
-
-function isMatchesScopeFilter(options: {
-  candidates: readonly PathFilterCandidate[];
-  rootDir: string | undefined;
-  scopes: readonly string[];
-}): boolean {
-  if (options.scopes.length === 0) return true;
-  return isPathCandidatesMatchScopeFilters({
-    candidates: options.candidates,
-    rootDir: options.rootDir,
-    scopes: options.scopes,
-  });
-}
-
-interface NormalizedInventoryFilters {
-  checkers: string[];
-  files: string[];
-  packages: string[];
-  rules: string[];
-  scopes: string[];
-  tasks: string[];
 }
 
 const TASK_FILTER_ALIASES: Readonly<Record<string, readonly string[]>> = {
@@ -148,41 +30,90 @@ export function expandTaskFilterValues(
   return expanded;
 }
 
-function normalizeInventoryFilters(
+interface CompiledInventoryFilters {
+  checkers: ReadonlySet<string> | undefined;
+  files: CompiledPathFilter | undefined;
+  packages: ReadonlySet<string> | undefined;
+  rules: ReadonlySet<string> | undefined;
+  scopes: CompiledPathFilter | undefined;
+  tasks: ReadonlySet<string> | undefined;
+}
+
+function toOptionalSet(values: readonly string[]): Set<string> | undefined {
+  return values.length === 0 ? undefined : new Set(values);
+}
+
+function compileInventoryFilters(
   filters: CheckIssueInventoryFilters,
-): NormalizedInventoryFilters {
+  rootDirectory: string | undefined,
+): CompiledInventoryFilters {
+  const files = normalizeFilterValues(filters.files);
+  const scopes = normalizeFilterValues(filters.scopes);
   return {
-    checkers: normalizeFilterValues(filters.checkerNames),
-    files: normalizeFilterValues(filters.files),
-    packages: normalizeFilterValues(filters.packageNames),
-    rules: normalizeFilterValues(filters.rules),
-    scopes: normalizeFilterValues(filters.scopes),
-    tasks: expandTaskFilterValues(filters.tasks),
+    checkers: toOptionalSet(normalizeFilterValues(filters.checkerNames)),
+    files:
+      files.length === 0 ? undefined : compileFileFilters(files, rootDirectory),
+    packages: toOptionalSet(normalizeFilterValues(filters.packageNames)),
+    rules: toOptionalSet(normalizeFilterValues(filters.rules)),
+    scopes:
+      scopes.length === 0
+        ? undefined
+        : compileScopeFilters(scopes, rootDirectory),
+    tasks: toOptionalSet(expandTaskFilterValues(filters.tasks)),
   };
 }
 
-function isIssueMatchesNormalizedFilters(options: {
-  filters: NormalizedInventoryFilters;
-  issue: LiminaCheckIssue;
-  rootDir: string | undefined;
-}): boolean {
-  const candidates = getIssuePathCandidates(options.issue);
-  return [
-    isMatchesTaskFilter(options.issue, options.filters.tasks),
-    isMatchesPackageFilter(options.issue, options.filters.packages),
-    isMatchesRuleFilter(options.issue, options.filters.rules),
-    isMatchesCheckerFilter(options.issue, options.filters.checkers),
-    isMatchesFileFilter({
-      candidates,
-      files: options.filters.files,
-      rootDir: options.rootDir,
-    }),
-    isMatchesScopeFilter({
-      candidates,
-      rootDir: options.rootDir,
-      scopes: options.filters.scopes,
-    }),
-  ].every(Boolean);
+function isIssueMatchesPathFilter(
+  issue: LiminaCheckIssue,
+  filter: CompiledPathFilter,
+): boolean {
+  if (issue.filePath !== undefined && filter.matchesPath(issue.filePath)) {
+    return true;
+  }
+  if (
+    issue.packageManifestPath !== undefined &&
+    filter.matchesPath(issue.packageManifestPath)
+  ) {
+    return true;
+  }
+  const locations = issue.locations;
+  if (locations !== undefined) {
+    for (const location of locations) {
+      if (
+        location.filePath !== undefined &&
+        filter.matchesPath(location.filePath)
+      ) {
+        return true;
+      }
+      if (
+        location.packageManifestPath !== undefined &&
+        filter.matchesPath(location.packageManifestPath)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isIssueMatchesCompiledFilters(
+  issue: LiminaCheckIssue,
+  filters: CompiledInventoryFilters,
+): boolean {
+  return (
+    (filters.tasks === undefined || filters.tasks.has(issue.task)) &&
+    (filters.rules === undefined || filters.rules.has(issue.code)) &&
+    (filters.packages === undefined ||
+      (issue.packageName !== undefined &&
+        filters.packages.has(issue.packageName))) &&
+    (filters.checkers === undefined ||
+      (issue.checkerName !== undefined &&
+        filters.checkers.has(issue.checkerName))) &&
+    (filters.files === undefined ||
+      isIssueMatchesPathFilter(issue, filters.files)) &&
+    (filters.scopes === undefined ||
+      isIssueMatchesPathFilter(issue, filters.scopes))
+  );
 }
 
 export function filterInventoryIssues(options: {
@@ -190,12 +121,22 @@ export function filterInventoryIssues(options: {
   issues: readonly LiminaCheckIssue[];
   rootDir?: string;
 }): LiminaCheckIssue[] {
-  const filters = normalizeInventoryFilters(options.filters);
-  return options.issues.filter((issue) =>
-    isIssueMatchesNormalizedFilters({
-      filters,
-      issue,
-      rootDir: options.rootDir,
-    }),
-  );
+  const compiled = compileInventoryFilters(options.filters, options.rootDir);
+  if (
+    compiled.tasks === undefined &&
+    compiled.rules === undefined &&
+    compiled.packages === undefined &&
+    compiled.checkers === undefined &&
+    compiled.files === undefined &&
+    compiled.scopes === undefined
+  ) {
+    return [...options.issues];
+  }
+  const matched: LiminaCheckIssue[] = [];
+  for (const issue of options.issues) {
+    if (isIssueMatchesCompiledFilters(issue, compiled)) {
+      matched.push(issue);
+    }
+  }
+  return matched;
 }

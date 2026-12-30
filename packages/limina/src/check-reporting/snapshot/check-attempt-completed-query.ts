@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import {
   createLiminaArtifactNamespace,
+  type LiminaArtifactNamespace,
   resolveArtifactNamespacePath,
 } from '../../domain/artifacts/namespace';
 import {
@@ -12,7 +13,7 @@ import {
   readCheckAttemptJson,
 } from './check-attempt-metadata';
 import type { CheckAttemptQueryResult } from './check-attempt-query-types';
-import { readCheckIssueSnapshot } from './check-io';
+import { parseCheckIssueSnapshotText } from './check-io';
 import { CHECK_ISSUE_SNAPSHOT_VERSION } from './types';
 
 export function inconsistentCheckAttemptResult(
@@ -56,9 +57,15 @@ async function readCompletedPointer(options: {
   return { status: 'valid', value: completed.value };
 }
 
-async function readRawSnapshot(rootDirectory: string): Promise<string | null> {
+async function readRawSnapshot(
+  rootDirectory: string,
+  namespace?: LiminaArtifactNamespace,
+): Promise<string | null> {
+  const resolvedNamespace =
+    namespace ??
+    createLiminaArtifactNamespace({ generation: 0, rootDir: rootDirectory });
   const snapshotPath = resolveArtifactNamespacePath(
-    createLiminaArtifactNamespace({ generation: 0, rootDir: rootDirectory }),
+    resolvedNamespace,
     'check',
     'last-run.json',
   );
@@ -73,11 +80,11 @@ function hashSnapshotText(rawSnapshot: string): string {
   return createHash('sha256').update(rawSnapshot).digest('hex');
 }
 
-async function readValidatedSnapshot(
-  rootDirectory: string,
+function parseValidatedSnapshot(
+  rawSnapshot: string,
   completed: LatestCompletedCheckAttempt,
-): Promise<CheckAttemptQueryResult> {
-  const snapshot = await readCheckIssueSnapshot(rootDirectory);
+): CheckAttemptQueryResult {
+  const snapshot = parseCheckIssueSnapshotText(rawSnapshot);
   if (snapshot === null) {
     return inconsistentCheckAttemptResult(
       `last-run.json is not a valid v${CHECK_ISSUE_SNAPSHOT_VERSION} snapshot`,
@@ -91,15 +98,16 @@ async function readValidatedSnapshot(
 async function readSnapshotForPointer(
   rootDirectory: string,
   completed: LatestCompletedCheckAttempt,
+  namespace?: LiminaArtifactNamespace,
 ): Promise<CheckAttemptQueryResult> {
-  const rawSnapshot = await readRawSnapshot(rootDirectory);
+  const rawSnapshot = await readRawSnapshot(rootDirectory, namespace);
   if (rawSnapshot === null) {
     return inconsistentCheckAttemptResult(
       'last-run.json is missing or unreadable',
     );
   }
   return hashSnapshotText(rawSnapshot) === completed.snapshotHash
-    ? readValidatedSnapshot(rootDirectory, completed)
+    ? parseValidatedSnapshot(rawSnapshot, completed)
     : inconsistentCheckAttemptResult(
         'last-run.json content hash does not match',
       );
@@ -108,10 +116,15 @@ async function readSnapshotForPointer(
 export async function readCompletedCheckSnapshot(options: {
   latest: LatestCheckAttempt;
   latestCompletedPath: string;
+  namespace?: LiminaArtifactNamespace;
   rootDir: string;
 }): Promise<CheckAttemptQueryResult> {
   const completed = await readCompletedPointer(options);
   return completed.status === 'invalid'
     ? completed.result
-    : readSnapshotForPointer(options.rootDir, completed.value);
+    : readSnapshotForPointer(
+        options.rootDir,
+        completed.value,
+        options.namespace,
+      );
 }

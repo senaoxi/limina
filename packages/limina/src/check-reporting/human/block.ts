@@ -4,17 +4,19 @@ import {
   getReportBlockWidth,
   wrapReportLine,
 } from '#utils/reporting';
-import boxen from 'boxen';
+import { renderTextBox } from '../../reporting-blocks';
 import { getLabelColor, getSeverityColor } from './groups';
 
 const LABEL_PREFIX_PATTERN = /^(\s*(?:-\s+|\d+\.\s+)?)([A-Za-z][A-Za-z ]*):/u;
 
 function getRequiredListLineWidth(lines: readonly string[]): number {
-  return lines.reduce(
-    (width, line) =>
-      /^\s+-\s+\S/u.test(line) ? Math.max(width, line.length) : width,
-    0,
-  );
+  let width = 0;
+  for (const line of lines) {
+    if (line.length > width && /^\s+-\s+\S/u.test(line)) {
+      width = line.length;
+    }
+  }
+  return width;
 }
 
 function parseIssueCountSuffix(line: string): {
@@ -44,6 +46,7 @@ function colorIssueTitleLine(
 }
 
 function colorIssueLabelLine(line: string): string {
+  if (!line.includes(':')) return line;
   const match = LABEL_PREFIX_PATTERN.exec(line);
   if (match === null) return line;
   const prefix = match[1] ?? '';
@@ -76,9 +79,9 @@ export function formatIssueBlock(
   const renderedLines = options.color
     ? colorIssueBlockLines(wrappedLines, options.severity)
     : wrappedLines;
-  return boxen(renderedLines.join('\n'), {
+  return renderTextBox({
     borderStyle: 'single',
-    padding: { left: 1, right: 1 },
+    lines: renderedLines,
     width,
-  }).split('\n');
+  });
 }

@@ -20,11 +20,29 @@ import {
 
 const ATTEMPT_RETENTION_COUNT = 32;
 const ATTEMPT_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const RETENTION_IO_CONCURRENCY = 32;
 
 interface RetentionEntry {
   attemptDir: string;
   started: CheckAttemptStarted;
-  status: ReadJsonResult<CheckAttemptStatus>;
+}
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIndex = 0;
+  const workerCount = Math.min(concurrency, items.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (nextIndex < items.length) {
+      const currentIndex = nextIndex;
+      nextIndex += 1;
+      await worker(items[currentIndex]!);
+    }
+  });
+  await Promise.all(workers);
 }
 
 function isOwnerDefinitelyDead(owner: CrossProcessLeaseOwner): boolean {
@@ -37,7 +55,7 @@ function isOwnerDefinitelyDead(owner: CrossProcessLeaseOwner): boolean {
   }
 }
 
-async function readRetentionEntry(
+async function readRetentionStartedEntry(
   attemptsDirectory: string,
   entry: Dirent,
 ): Promise<RetentionEntry | null> {
@@ -51,10 +69,6 @@ async function readRetentionEntry(
   return {
     attemptDir: attemptDirectory,
     started: started.value,
-    status: await readCheckAttemptJson(
-      path.join(attemptDirectory, 'status.json'),
-      isStatus,
-    ),
   };
 }
 
@@ -63,10 +77,17 @@ async function collectRetentionEntries(
 ): Promise<RetentionEntry[]> {
   const directoryEntries = await readAttemptDirectories(attemptsDirectory);
   const entries: RetentionEntry[] = [];
-  for (const directoryEntry of directoryEntries) {
-    const entry = await readRetentionEntry(attemptsDirectory, directoryEntry);
-    if (entry !== null) entries.push(entry);
-  }
+  await runWithConcurrency(
+    directoryEntries,
+    RETENTION_IO_CONCURRENCY,
+    async (directoryEntry) => {
+      const entry = await readRetentionStartedEntry(
+        attemptsDirectory,
+        directoryEntry,
+      );
+      if (entry !== null) entries.push(entry);
+    },
+  );
   return entries;
 }
 
@@ -86,37 +107,33 @@ async function collectPreservedAttemptIds(
 ): Promise<Set<string>> {
   const preserved = new Set<string>();
   const paths = getIndexPaths(namespace);
-  const latest = await readCheckAttemptJson(
-    paths.latestAttempt,
-    isLatestAttempt,
-  );
+  const [latest, completed] = await Promise.all([
+    readCheckAttemptJson(paths.latestAttempt, isLatestAttempt),
+    readCheckAttemptJson(paths.latestCompleted, isLatestCompleted),
+  ]);
   if (latest.status === 'valid') preserved.add(latest.value.attemptId);
-  const completed = await readCheckAttemptJson(
-    paths.latestCompleted,
-    isLatestCompleted,
-  );
   if (completed.status === 'valid') preserved.add(completed.value.attemptId);
   return preserved;
 }
 
-function isTerminalOrDead(entry: RetentionEntry): boolean {
+function isTerminalOrDead(
+  started: CheckAttemptStarted,
+  status: ReadJsonResult<CheckAttemptStatus>,
+): boolean {
   return (
-    entry.status.status !== 'corrupt' &&
-    (entry.status.status === 'valid' ||
-      isOwnerDefinitelyDead(entry.started.owner))
+    status.status !== 'corrupt' &&
+    (status.status === 'valid' || isOwnerDefinitelyDead(started.owner))
   );
 }
 
-function canRemoveEntry(
+function isEligibleForRemovalCheck(
   entry: RetentionEntry,
   preserved: ReadonlySet<string>,
   cutoff: number,
 ): boolean {
-  return (
-    !(
-      preserved.has(entry.started.attemptId) ||
-      Date.parse(entry.started.startedAt) >= cutoff
-    ) && isTerminalOrDead(entry)
+  return !(
+    preserved.has(entry.started.attemptId) ||
+    Date.parse(entry.started.startedAt) >= cutoff
   );
 }
 
@@ -136,12 +153,25 @@ export async function cleanupAttemptRetention(
   const attemptsDirectory = getCheckAttemptPaths(
     namespace.configRootDir,
   ).attemptsDir;
-  const entries = await collectRetentionEntries(attemptsDirectory);
-  const preserved = await collectPreservedAttemptIds(namespace);
+  const [entries, preserved] = await Promise.all([
+    collectRetentionEntries(attemptsDirectory),
+    collectPreservedAttemptIds(namespace),
+  ]);
   preserveNewest(entries, preserved);
   const cutoff = Date.now() - ATTEMPT_RETENTION_MS;
-  for (const entry of entries) {
-    if (!canRemoveEntry(entry, preserved, cutoff)) continue;
-    await rm(entry.attemptDir, { force: true, recursive: true });
-  }
+  const candidates = entries.filter((entry) =>
+    isEligibleForRemovalCheck(entry, preserved, cutoff),
+  );
+  await runWithConcurrency(
+    candidates,
+    RETENTION_IO_CONCURRENCY,
+    async (entry) => {
+      const status = await readCheckAttemptJson(
+        path.join(entry.attemptDir, 'status.json'),
+        isStatus,
+      );
+      if (!isTerminalOrDead(entry.started, status)) return;
+      await rm(entry.attemptDir, { force: true, recursive: true });
+    },
+  );
 }

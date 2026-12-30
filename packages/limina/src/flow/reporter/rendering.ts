@@ -1,15 +1,18 @@
 import { formatErrorMessage } from 'logaria/helper';
 import {
   type FlowRenderFlowLine,
+  type FlowRenderHistoryEntry,
   type FlowStatus,
   formatInteractiveLine,
   formatMessageWithElapsed,
-  hasRunningSnapshotWork,
   renderSnapshotLinesForTerminal,
   SPINNER_FRAMES,
   SPINNER_INTERVAL_MS,
 } from '../render-model';
+import type { FlowTreeNodeInternal } from '../tree-state';
 import {
+  cancelPendingProcessSnapshot,
+  createInlineRenderSnapshotView,
   createRenderSnapshot,
   getTerminalDimensions,
   isSendProcessSnapshot,
@@ -193,7 +196,7 @@ export function redrawInteractiveHistory(state: FlowReporterState): void {
   if (isSendProcessSnapshot(state)) return;
   const dimensions = getTerminalDimensions(state);
   const lines = renderSnapshotLinesForTerminal(
-    createRenderSnapshot(state),
+    createInlineRenderSnapshotView(state),
     state.spinnerFrameIndex,
     dimensions,
   );
@@ -253,10 +256,36 @@ function advanceSpinner(state: FlowReporterState): void {
   redrawInteractiveHistory(state);
 }
 
+function hasRunningTreeNodeInternal(node: FlowTreeNodeInternal): boolean {
+  if (node.status === 'running') return true;
+  for (const child of node.children) {
+    if (hasRunningTreeNodeInternal(child)) return true;
+  }
+  return false;
+}
+
+function hasRunningHistoryEntry(entry: FlowRenderHistoryEntry): boolean {
+  return entry.kind === 'flow-line' && entry.status === 'start';
+}
+
+function hasRunningReporterWork(state: FlowReporterState): boolean {
+  if (state.outroMessage === undefined && state.liveFooter !== undefined) {
+    return true;
+  }
+  for (const entry of state.interactiveHistory) {
+    if (hasRunningHistoryEntry(entry)) return true;
+  }
+  for (const entry of state.processTransientHistory) {
+    if (hasRunningHistoryEntry(entry.entry)) return true;
+  }
+  for (const root of state.treeRoots) {
+    if (hasRunningTreeNodeInternal(root)) return true;
+  }
+  return false;
+}
+
 function shouldStopSpinner(state: FlowReporterState): boolean {
-  return (
-    !state.interactive || !hasRunningSnapshotWork(createRenderSnapshot(state))
-  );
+  return !state.interactive || !hasRunningReporterWork(state);
 }
 
 function startSpinner(state: FlowReporterState): void {
@@ -332,6 +361,7 @@ export async function closeFlowRenderer(
   state: FlowReporterState,
 ): Promise<void> {
   stopInlineResize(state);
+  cancelPendingProcessSnapshot(state);
   if (state.processRenderer === undefined) {
     stopSpinner(state);
     return;

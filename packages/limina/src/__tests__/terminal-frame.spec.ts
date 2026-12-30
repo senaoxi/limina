@@ -3,7 +3,10 @@ import { describe, expect, it } from 'vitest';
 import { createLiminaFlowReporter } from '../flow';
 import { fitsRenderedLines } from '../flow/render-model';
 import { patchWriteStream, TerminalFrameTracker } from '../flow/terminal-frame';
-import { advanceTerminalPosition } from '../flow/terminal-position';
+import {
+  advanceTerminalPosition,
+  clampTerminalLine,
+} from '../flow/terminal-position';
 
 interface TerminalPositionCase {
   columns: number;
@@ -88,6 +91,26 @@ describe('terminal display positions', () => {
       expect(advanceTerminalPosition(text, columns)).toEqual(expected);
     },
   );
+
+  it('clamps ASCII, UI glyphs, ANSI escapes, and wide Unicode within column limits', () => {
+    expect(clampTerminalLine('abcdef', 0)).toBe('');
+    expect(clampTerminalLine('abcdef', 1)).toBe('…');
+    expect(clampTerminalLine('◆    ok', 10)).toBe('◆    ok');
+    expect(clampTerminalLine('◆    very long task name', 10)).toBe(
+      '◆    very…',
+    );
+    expect(
+      clampTerminalLine('\u{1B}[32m◆\u{1B}[0m    very long task', 10),
+    ).toBe('\u{1B}[32m◆\u{1B}[0m    very…\u{1B}[0m');
+    expect(clampTerminalLine('abc\u{1B}[31mde', 4)).toBe(
+      'abc\u{1B}[31m…\u{1B}[0m',
+    );
+    expect(clampTerminalLine('你好世界', 5)).toBe('你好…');
+    expect(clampTerminalLine('👩\u{200D}💻abcdef', 5)).toBe('👩\u{200D}💻ab…');
+    expect(clampTerminalLine('e\u{301}e\u{301}e\u{301}e\u{301}', 3)).toBe(
+      'e\u{301}e\u{301}…',
+    );
+  });
 
   it('fits a full row without consuming space for a second row', () => {
     const dimensions = { columns: 4, rows: 3 };

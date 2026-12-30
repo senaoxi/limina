@@ -2,6 +2,12 @@ import headless from '@xterm/headless';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { FlowRenderSnapshot } from '../flow/render-model';
 import { FlowTerminalRenderer } from '../flow/terminal-renderer';
+import { ANSI_ESCAPE } from './helpers/terminal';
+
+const CLEAR_FRAME_PATTERN = new RegExp(
+  String.raw`${ANSI_ESCAPE}\[\d+A${ANSI_ESCAPE}\[J`,
+  'gu',
+);
 
 function snapshot(...lines: string[]): FlowRenderSnapshot {
   return {
@@ -147,10 +153,35 @@ describe('interactive Flow output', () => {
     expect(writes.join('')).toContain('before');
     renderer.update({ type: 'snapshot', snapshot: snapshot('current') });
     renderer.write('log\n');
+    vi.advanceTimersByTime(16);
     expect(writes.join('')).toContain('log\ncurrent');
     const end = writes.join('');
     vi.advanceTimersByTime(120);
     expect(writes.join('')).toBe(end);
+  });
+
+  it('coalesces output bursts to a single clear and deferred redraw', () => {
+    show(snapshot('header', 'running task'));
+    writes.length = 0;
+
+    for (let index = 0; index < 10; index += 1) {
+      renderer.write(`compiler line ${index}\n`);
+    }
+
+    const duringBurst = writes.join('');
+    expect(Array.from(duringBurst.matchAll(CLEAR_FRAME_PATTERN))).toHaveLength(
+      1,
+    );
+    expect(duringBurst).not.toContain('running task');
+    expect(duringBurst).toContain('compiler line 0\n');
+    expect(duringBurst).toContain('compiler line 9\n');
+
+    vi.advanceTimersByTime(16);
+    const afterTimer = writes.join('');
+    expect(afterTimer).toContain('compiler line 9\nheader\nrunning task');
+    expect(afterTimer.indexOf('compiler line 9\n')).toBeLessThan(
+      afterTimer.indexOf('running task'),
+    );
   });
 
   it('expands clipped tasks on 16ms-throttled resize and ignores resize after close', () => {

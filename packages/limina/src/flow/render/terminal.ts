@@ -1,9 +1,11 @@
 import {
   formatClippedOmissionSummary,
+  isFullSnapshotExceedingLogicalLines,
   renderSnapshotEntries,
 } from './snapshot';
 import {
   fitRenderedLinesToTerminal,
+  getRenderedLineLimit,
   isFitsRenderedLines,
 } from './terminal-fit';
 import type { FlowRenderSnapshot, FlowTerminalDimensions } from './types';
@@ -20,19 +22,6 @@ function shouldPreferCompact(snapshot: FlowRenderSnapshot): boolean {
   );
 }
 
-function canRenderFullSnapshot(options: {
-  dimensions: FlowTerminalDimensions;
-  fullLines: readonly string[];
-  preferCompact: boolean;
-}): boolean {
-  return (
-    !options.preferCompact &&
-    isFitsRenderedLines(options.fullLines, options.dimensions, {
-      reserveContext: true,
-    })
-  );
-}
-
 function toLineArray(
   entries: readonly { line: string }[],
   footerLine: string | undefined,
@@ -46,34 +35,46 @@ export function renderSnapshotLinesForTerminal(
   spinnerFrameIndex: number,
   dimensions: FlowTerminalDimensions,
 ): string[] {
-  const full = renderSnapshotEntries(snapshot, spinnerFrameIndex, {
-    compact: false,
-  });
-  const fullLines = toLineArray(full.bodyEntries, full.footerLine);
-
-  if (
-    canRenderFullSnapshot({
-      dimensions,
-      fullLines,
-      preferCompact: shouldPreferCompact(snapshot),
-    })
-  ) {
-    return fitRenderedLinesToTerminal(fullLines, dimensions, {
-      omittedLines: false,
+  if (!shouldPreferCompact(snapshot)) {
+    const fullLineLimit = getRenderedLineLimit(dimensions, {
+      reserveContext: true,
     });
+    const isDefinitelyOverflowing =
+      fullLineLimit !== undefined &&
+      isFullSnapshotExceedingLogicalLines(snapshot, fullLineLimit);
+    if (!isDefinitelyOverflowing) {
+      const full = renderSnapshotEntries(snapshot, spinnerFrameIndex, {
+        compact: false,
+      });
+      const fullLines = toLineArray(full.bodyEntries, full.footerLine);
+      if (
+        isFitsRenderedLines(fullLines, dimensions, { reserveContext: true })
+      ) {
+        return fitRenderedLinesToTerminal(fullLines, dimensions, {
+          omittedLines: false,
+        });
+      }
+    }
   }
 
+  const compactLineLimit = getRenderedLineLimit(dimensions);
   const compact = renderSnapshotEntries(snapshot, spinnerFrameIndex, {
     compact: true,
+    maxFormattedBodyLines: compactLineLimit,
   });
   const compactLines = toLineArray(compact.bodyEntries, compact.footerLine);
+  const isTruncatedBody =
+    compact.totalBodyEntryCount !== undefined &&
+    compact.totalBodyEntryCount > compact.bodyEntries.length;
   return fitRenderedLinesToTerminal(compactLines, dimensions, {
     omissionSummary: (visibleBodyLineCount) =>
       formatClippedOmissionSummary({
         bodyEntries: compact.bodyEntries,
+        overflowRootIndices: compact.overflowRootIndices,
         snapshot,
+        totalBodyEntryCount: compact.totalBodyEntryCount,
         visibleBodyLineCount,
       }),
-    omittedLines: false,
+    omittedLines: isTruncatedBody,
   });
 }

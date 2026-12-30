@@ -21,6 +21,8 @@ export interface RenderedSnapshotLine {
 export interface RenderedSnapshotParts {
   bodyEntries: RenderedSnapshotLine[];
   footerLine?: string;
+  overflowRootIndices?: number[];
+  totalBodyEntryCount?: number;
 }
 
 const terminalTreeStatuses = new Set([
@@ -170,25 +172,67 @@ function findDeepestRunningChild(
   return undefined;
 }
 
+function countTreeBranchLinesUpTo(
+  node: FlowRenderTreeNode,
+  currentCount: number,
+  limit: number,
+): number {
+  let count = currentCount + 1;
+  if (count > limit || !shouldRenderTreeChildren(node)) return count;
+  for (const child of node.children) {
+    count = countTreeBranchLinesUpTo(child, count, limit);
+    if (count > limit) return count;
+  }
+  return count;
+}
+
+export function isFullSnapshotExceedingLogicalLines(
+  snapshot: FlowRenderSnapshot,
+  limit: number,
+): boolean {
+  let count =
+    snapshot.outroMessage !== undefined || snapshot.liveFooter !== undefined
+      ? 1
+      : 0;
+  if (count > limit) return true;
+  for (const entry of snapshot.entries) {
+    if (entry.kind === 'tree') {
+      for (const root of snapshot.treeRoots) {
+        count = countTreeBranchLinesUpTo(root, count, limit);
+        if (count > limit) return true;
+      }
+    } else {
+      count += 1;
+      if (count > limit) return true;
+    }
+  }
+  return false;
+}
+
 function deriveRunningFooterDetail(
   treeRoots: readonly FlowRenderTreeNode[],
 ): string | undefined {
   if (treeRoots.length === 0) return undefined;
-  const settledCount = treeRoots.filter(
-    (root) => root.status !== 'planned' && root.status !== 'running',
-  ).length;
-  const runningRoots = treeRoots.filter((root) => root.status === 'running');
-  if (runningRoots.length === 0) {
+  let settledCount = 0;
+  let runningCount = 0;
+  let primary: FlowRenderTreeNode | undefined;
+  for (const root of treeRoots) {
+    if (root.status === 'running') {
+      if (primary === undefined) primary = root;
+      runningCount += 1;
+    } else if (root.status !== 'planned') {
+      settledCount += 1;
+    }
+  }
+  if (primary === undefined) {
     return `${settledCount}/${treeRoots.length}`;
   }
-  const primary = runningRoots[0]!;
   const activeChild = findDeepestRunningChild(primary);
   const focus =
     activeChild === undefined
       ? primary.message
       : `${primary.message} › ${activeChild.message}`;
-  const extra =
-    runningRoots.length > 1 ? ` (+${runningRoots.length - 1} running)` : '';
+  const extra = runningCount > 1 ? ` (+${runningCount - 1} running)` : '';
   return `${focus}${extra} (${settledCount}/${treeRoots.length})`;
 }
 
@@ -213,11 +257,89 @@ function renderFooterLine(
   return undefined;
 }
 
+function renderCompactSnapshotEntriesWithLimit(
+  snapshot: FlowRenderSnapshot,
+  spinnerFrameIndex: number,
+  maxFormattedBodyLines: number,
+): RenderedSnapshotParts {
+  const maxDepth = getMaxCompactFlowLineDepth(snapshot.entries);
+  const bodyEntries: RenderedSnapshotLine[] = [];
+  const overflowRootIndices: number[] = [];
+  let totalBodyEntryCount = 0;
+
+  for (const entry of snapshot.entries) {
+    if (entry.kind === 'line') {
+      if (totalBodyEntryCount < maxFormattedBodyLines) {
+        bodyEntries.push({ line: entry.line });
+      }
+      totalBodyEntryCount += 1;
+      continue;
+    }
+    if (entry.kind === 'flow-line') {
+      if (entry.depth > maxDepth) continue;
+      if (totalBodyEntryCount < maxFormattedBodyLines) {
+        bodyEntries.push({
+          line: renderFlowLine(entry, spinnerFrameIndex),
+        });
+      }
+      totalBodyEntryCount += 1;
+      continue;
+    }
+    for (const [rootIndex, root] of snapshot.treeRoots.entries()) {
+      if (totalBodyEntryCount < maxFormattedBodyLines) {
+        bodyEntries.push({
+          isRoot: true,
+          line: renderTreeNodeLine(root, spinnerFrameIndex),
+          rootIndex,
+        });
+      } else {
+        overflowRootIndices.push(rootIndex);
+      }
+      totalBodyEntryCount += 1;
+
+      if (!shouldRenderTreeChildren(root)) continue;
+      const children = root.children;
+      if (totalBodyEntryCount >= maxFormattedBodyLines) {
+        totalBodyEntryCount += children.length;
+        continue;
+      }
+      for (const child of children) {
+        if (totalBodyEntryCount < maxFormattedBodyLines) {
+          bodyEntries.push({
+            line: renderTreeNodeLine(child, spinnerFrameIndex),
+            rootIndex,
+          });
+        }
+        totalBodyEntryCount += 1;
+      }
+    }
+  }
+
+  const footerLine = renderFooterLine(snapshot, spinnerFrameIndex);
+  return {
+    bodyEntries,
+    ...(footerLine !== undefined && { footerLine }),
+    overflowRootIndices,
+    totalBodyEntryCount,
+  };
+}
+
 export function renderSnapshotEntries(
   snapshot: FlowRenderSnapshot,
   spinnerFrameIndex: number,
-  options: { compact: boolean },
+  options: { compact: boolean; maxFormattedBodyLines?: number },
 ): RenderedSnapshotParts {
+  if (
+    options.compact &&
+    options.maxFormattedBodyLines !== undefined &&
+    Number.isFinite(options.maxFormattedBodyLines)
+  ) {
+    return renderCompactSnapshotEntriesWithLimit(
+      snapshot,
+      spinnerFrameIndex,
+      Math.max(0, options.maxFormattedBodyLines),
+    );
+  }
   const maxDepth = options.compact
     ? getMaxCompactFlowLineDepth(snapshot.entries)
     : Infinity;
@@ -286,7 +408,9 @@ function formatHiddenRootSummary(
 
 export function formatClippedOmissionSummary(options: {
   bodyEntries: readonly RenderedSnapshotLine[];
+  overflowRootIndices?: readonly number[];
   snapshot: FlowRenderSnapshot;
+  totalBodyEntryCount?: number;
   visibleBodyLineCount: number;
 }): string {
   const hiddenRootIndices: number[] = [];
@@ -300,6 +424,11 @@ export function formatClippedOmissionSummary(options: {
       hiddenRootIndices.push(entry.rootIndex);
     }
   }
+  if (options.overflowRootIndices !== undefined) {
+    for (const rootIndex of options.overflowRootIndices) {
+      hiddenRootIndices.push(rootIndex);
+    }
+  }
   if (hiddenRootIndices.length > 0) {
     const hiddenRoots = hiddenRootIndices
       .map((index) => options.snapshot.treeRoots[index])
@@ -308,10 +437,8 @@ export function formatClippedOmissionSummary(options: {
       return formatHiddenRootSummary(hiddenRoots);
     }
   }
-  const hiddenCount = Math.max(
-    0,
-    options.bodyEntries.length - options.visibleBodyLineCount,
-  );
+  const totalCount = options.totalBodyEntryCount ?? options.bodyEntries.length;
+  const hiddenCount = Math.max(0, totalCount - options.visibleBodyLineCount);
   if (hiddenCount === 0) return '│  ...';
   return `│  ... +${hiddenCount} ${hiddenCount === 1 ? 'item' : 'items'} hidden`;
 }

@@ -93,14 +93,14 @@ export class FlowTerminalRenderer {
     this.#frame.redraw(lines, (text) => process.stdout.write(text), rows);
   }
 
-  #scheduleRender(): void {
+  #scheduleRender(isDeferred = false): void {
     if (
       this.#isSuspended ||
       this.#isClosed ||
       this.#pendingRender !== undefined
     )
       return;
-    if (this.#frame.lineCount === 0) {
+    if (!isDeferred && this.#frame.lineCount === 0) {
       this.#render();
       return;
     }
@@ -135,9 +135,13 @@ export class FlowTerminalRenderer {
     output: FlowWritableChunk,
     stream: 'stdout' | 'stderr' = 'stdout',
   ): void {
-    this.#clear();
+    if (this.#frame.lineCount > 0) {
+      this.#clear();
+    }
     process[stream].write(output);
-    this.#render();
+    if (this.#hasSnapshot) {
+      this.#scheduleRender(true);
+    }
   }
 
   update(message: FlowRendererProcessMessage): void {

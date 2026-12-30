@@ -7,7 +7,11 @@ import {
   syncSpinnerTimer,
   writeControl,
 } from './rendering';
-import { createRenderSnapshot } from './state';
+import {
+  cancelPendingProcessSnapshot,
+  createRenderSnapshot,
+  flushPendingProcessSnapshot,
+} from './state';
 import {
   beginTerminalTracking,
   clearInteractiveTaskBlock,
@@ -27,6 +31,7 @@ async function suspendInteractiveRendering(
   if (!state.interactive) return;
   stopSpinner(state);
   if (state.processRenderer?.active === true) {
+    flushPendingProcessSnapshot(state);
     await state.processRenderer.suspend();
     return;
   }
@@ -39,6 +44,8 @@ async function suspendInteractiveRendering(
 function resumeInteractiveRendering(state: FlowReporterState): void {
   if (!state.interactive) return;
   if (state.processRenderer?.active === true) {
+    cancelPendingProcessSnapshot(state);
+    state.hasSentProcessSnapshot = true;
     state.processRenderer.resume(createRenderSnapshot(state));
     return;
   }

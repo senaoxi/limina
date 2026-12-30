@@ -119,6 +119,7 @@ export interface FlowReporterState {
   clack: ClackAdapter;
   env: NodeJS.ProcessEnv;
   hasInteractiveTree: boolean;
+  hasSentProcessSnapshot: boolean;
   inlineResizeTimer: NodeJS.Timeout | undefined;
   interactive: boolean;
   interactiveHistory: FlowRenderHistoryEntry[];
@@ -128,6 +129,8 @@ export interface FlowReporterState {
   outroMessage: string | undefined;
   output: FlowOutput;
   processRenderer: FlowRenderer | undefined;
+  processSnapshotDirty: boolean;
+  processSnapshotTimer: NodeJS.Timeout | undefined;
   processTransientHistory: ProcessTransientHistoryEntry[];
   reservedTopRows: number;
   restoreResizeListener: (() => void) | undefined;

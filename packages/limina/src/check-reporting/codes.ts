@@ -67,8 +67,8 @@ export function isReadableLiminaCheckIssueCode(
 
 export function getLiminaCheckIssueRuleMetadata(
   code: LiminaCheckIssueCode,
-): LiminaCheckIssueRuleMetadata {
-  return { ...LIMINA_CHECK_ISSUE_RULE_METADATA[code] };
+): Readonly<LiminaCheckIssueRuleMetadata> {
+  return LIMINA_CHECK_ISSUE_RULE_METADATA[code];
 }
 
 function compareRuleMetadata(
