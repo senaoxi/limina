@@ -1516,9 +1516,9 @@ it('normalizes separators for materialized staged-realpath while rejecting case 
 
 it('replays async observations concurrently while preserving receipt-order drift reporting and per-round bindings', async () => {
   const f = fixture();
-  mkdirSync(f.file('async'), { recursive: true });
-  const first = f.file('async/first.ts');
-  const second = f.file('async/second.ts');
+  mkdirSync(f.file('a/async'), { recursive: true });
+  const first = f.file('view/async/first.ts');
+  const second = f.file('view/async/second.ts');
   writeFileSync(first, 'export const a = 1;');
   writeFileSync(second, 'export const b = 1;');
   const started: string[] = [];
@@ -1551,7 +1551,7 @@ it('replays async observations concurrently while preserving receipt-order drift
 
   const probe = syncSpy(vi.spyOn(fs, 'lstatSync'));
   const ancestorReads = () =>
-    countCallsForPath(probe.mock.calls, f.file('async'));
+    countCallsForPath(probe.mock.calls, f.file('view/async'));
   const stable = inputs.assertStable();
   expect(started).toEqual(['first', 'second']);
   releaseFirst();
@@ -1734,6 +1734,89 @@ it('reuses configStamp on restored typescript-content probes while catching rewr
 
   writePreservingMtime(f.target, VALUE_TWO);
   await expectDrift(restored, AnalysisInputDriftError);
+});
+
+it('persists and reuses configStamp on physical typescript-content snapshots during validateSynchronous while catching rewrites and strictConfigContents', async () => {
+  const f = fixture();
+  mkdirSync(f.file('pkg'), { recursive: true });
+  const target = f.file('pkg/index.ts');
+  const alt = f.file('pkg/alt.ts');
+  writeFileSync(target, VALUE_ONE);
+  writeFileSync(alt, VALUE_ONE);
+
+  const host = observedResolutionHost(ts, f.file('pkg/tsconfig.json'));
+  const captured = new EpochInputs();
+  captured.run(() => host.readFile!(target));
+  const receipt = captured.snapshot({ physicalOnly: true })!;
+  const expectedStamp = configFileStamp(target);
+  expect(receipt).toHaveLength(1);
+  expect(receipt[0]!.configStamp).toBe(expectedStamp);
+
+  const readSpy = syncSpy(vi.spyOn(fs, 'readFileSync'));
+  const restored = new EpochInputs();
+  expect(restored.validateSynchronous(receipt)).toBe(true);
+  if (expectedStamp !== undefined) {
+    expect(countCallsForPath(readSpy.mock.calls, target)).toBe(0);
+  }
+
+  const strictRestored = new EpochInputs();
+  expect(
+    strictRestored.validateSynchronous(
+      receipt,
+      new EpochInputReplay({ strictConfigContents: true }),
+    ),
+  ).toBe(true);
+  expect(countCallsForPath(readSpy.mock.calls, target)).toBeGreaterThan(0);
+
+  // Same-size rewrite preserving mtime invalidates the persisted stamp.
+  writePreservingMtime(target, VALUE_TWO);
+  expect(new EpochInputs().validateSynchronous(receipt)).toBe(false);
+  await expectDrift(restored, AnalysisInputDriftError);
+});
+
+it('reuses shared directoryStamps in validateWithStamps while still detecting directory mutations', async () => {
+  const f = fixture();
+  mkdirSync(f.file('pkg/src'), { recursive: true });
+  const entry = f.file('pkg/src/index.ts');
+  writeFileSync(entry, VALUE_ONE);
+
+  const inputs = new EpochInputs();
+  inputs.run(() => {
+    observeFileText(entry);
+    readAnalysisInput(
+      f.file('pkg/src'),
+      () => fs.existsSync(f.file('pkg/src')),
+      'directory',
+    );
+  });
+
+  const sharedDirectoryStamps = new Map<string, string>();
+  const firstReplay = new EpochInputReplay();
+  const firstStamps = await validateWithStamps(
+    inputs.paths,
+    f.file(),
+    firstReplay,
+    () => inputs.assertStable(undefined, firstReplay),
+    sharedDirectoryStamps,
+  );
+  expect(firstStamps).toBeDefined();
+  expect(sharedDirectoryStamps.has(f.file('pkg/src'))).toBe(true);
+
+  const readdirSpy = syncSpy(vi.spyOn(fs, 'readdirSync'));
+  const secondReplay = new EpochInputReplay();
+  const secondStamps = await validateWithStamps(
+    inputs.paths,
+    f.file(),
+    secondReplay,
+    () => inputs.assertStable(undefined, secondReplay),
+    sharedDirectoryStamps,
+  );
+  expect(secondStamps).toEqual(firstStamps);
+  expect(countCallsForPath(readdirSpy.mock.calls, f.file('pkg/src'))).toBe(0);
+
+  // Adding a sibling updates the directory mtime/ctime and invalidates stamps.
+  writeFileSync(f.file('pkg/src/extra.ts'), VALUE_TWO);
+  expect(areExecutionStampsCurrent(secondStamps!)).toBe(false);
 });
 
 it('deduplicates repeated assertStable checks within one replay round while revalidating after mutation or a fresh round', async () => {

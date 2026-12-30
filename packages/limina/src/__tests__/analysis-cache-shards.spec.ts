@@ -100,7 +100,10 @@ import {
   ArtifactNamespaceContainmentError,
   createLiminaArtifactNamespace,
 } from '../domain/artifacts/namespace';
-import { AnalysisCacheBlocks } from '../preflight/analysis-cache-blocks';
+import {
+  analysisBlockStampKey,
+  AnalysisCacheBlocks,
+} from '../preflight/analysis-cache-blocks';
 import { AnalysisCacheStore } from '../preflight/analysis-cache-store';
 import {
   analysisBlockPath,
@@ -2749,6 +2752,69 @@ it('rejects symlinked cache scopes, owner directories, and target block files du
   expect(() =>
     linkedFileBlocks.withVerifiedReadSession(() =>
       linkedFileBlocks.read(scopeAReference, 'read-block'),
+    ),
+  ).toThrow(ArtifactNamespaceContainmentError);
+
+  // 6. stage() and write() reuse verified parent stamps on unchanged blocks
+  // without opening block files, while catching modified blocks and symlinks.
+  const stampByKey = new Map<string, string>();
+  cleanBlocks.withVerifiedReadSession(() => {
+    for (const block of staged.index.storage.blocks) {
+      if (block === targetBlock) continue;
+      const stamp = stamps.get(block);
+      if (stamp !== undefined) {
+        stampByKey.set(analysisBlockStampKey(block), stamp);
+      }
+    }
+  });
+  if (originalStamp === undefined) return;
+  // Flip one byte at the same byte length so stage() must fall back from the
+  // stale parent stamp to openSync + digest verification for targetBlock while
+  // skipping openSync on unmodified sibling blocks.
+  const corrupted = Buffer.from(readFileSync(targetPath)).subarray(
+    0,
+    targetBlock.bytes,
+  );
+  corrupted[corrupted.length - 1] ^= 0xff;
+  writeFileSync(targetPath, corrupted);
+  stampByKey.set(analysisBlockStampKey(targetBlock), originalStamp);
+  const openSpy = vi.spyOn(fs, 'openSync');
+  syncBuiltinESMExports();
+  try {
+    const restaged = cleanBlocks.stage(
+      publication,
+      undefined,
+      undefined,
+      undefined,
+      stampByKey,
+    );
+    // Modified targetBlock failed its stamp check and was queued for rewrite;
+    // unmodified blocks reused their verified stamps without openSync.
+    expect(restaged.blocks.has(targetBlock.digest)).toBe(true);
+    const openedPaths = openSpy.mock.calls.map(([value]) => String(value));
+    expect(openedPaths).toContain(targetPath);
+    const unchangedBlock = staged.index.storage.blocks.find(
+      (block) => block.scope === scopeB,
+    )!;
+    const unchangedPath = analysisBlockPath(
+      path.join(cleanDirectory, 'index.liminainfo'),
+      unchangedBlock,
+    );
+    expect(openedPaths).not.toContain(unchangedPath);
+  } finally {
+    openSpy.mockRestore();
+    syncBuiltinESMExports();
+  }
+  const rewritten = await cleanBlocks.write(publication, undefined, stampByKey);
+  expect(rewritten.writtenPaths).toContain(targetPath);
+  expect(rewritten.writtenPaths).toHaveLength(1);
+  expect(() =>
+    linkedFileBlocks.stage(
+      publication,
+      undefined,
+      undefined,
+      undefined,
+      stampByKey,
     ),
   ).toThrow(ArtifactNamespaceContainmentError);
 });

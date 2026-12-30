@@ -580,24 +580,58 @@ function readProjectedParentEntries(
   if (parentEntries === undefined) return undefined;
   const cached = parentEntries.get(parent);
   if (cached !== undefined) return cached;
+  const round = physicalRounds.getStore();
+  if (round !== undefined) {
+    const existing = round.listings.get(parent);
+    if (existing !== undefined) {
+      if (existing === null || !existing.isDir) {
+        parentEntries.set(parent, null);
+        return null;
+      }
+      if (existing.dirents !== undefined) {
+        const entries = buildProjectedParentEntryMap(existing.dirents);
+        parentEntries.set(parent, entries);
+        return entries;
+      }
+    }
+  }
   const hits = (cache.parentHits?.get(parent) ?? 0) + 1;
   cache.parentHits?.set(parent, hits);
   if (hits < PROJECTED_PARENT_AMORTIZE_THRESHOLD) return undefined;
+  if (round !== undefined) {
+    const listing = readListing(parent, round);
+    if (listing === null || !listing.isDir) {
+      parentEntries.set(parent, null);
+      return null;
+    }
+    if (listing.dirents !== undefined) {
+      const entries = buildProjectedParentEntryMap(listing.dirents);
+      parentEntries.set(parent, entries);
+      return entries;
+    }
+  }
   try {
     const dirents = readdirSync(parent, { withFileTypes: true });
-    const entries = new Map<string, boolean>();
-    for (const dirent of dirents) {
-      entries.set(
-        dirent.name,
-        dirent.isSymbolicLink() || !isKnownDirentType(dirent),
-      );
-    }
+    const entries = buildProjectedParentEntryMap(dirents);
     parentEntries.set(parent, entries);
     return entries;
   } catch {
     parentEntries.set(parent, null);
     return null;
   }
+}
+
+function buildProjectedParentEntryMap(
+  dirents: readonly Dirent[],
+): Map<string, boolean> {
+  const entries = new Map<string, boolean>();
+  for (const dirent of dirents) {
+    entries.set(
+      dirent.name,
+      dirent.isSymbolicLink() || !isKnownDirentType(dirent),
+    );
+  }
+  return entries;
 }
 
 function joinProjectedSuffix(base: string, suffix: readonly string[]): string {

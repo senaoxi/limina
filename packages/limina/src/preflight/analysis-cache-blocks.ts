@@ -211,6 +211,55 @@ function inspectFileBigInt(
   return stats!;
 }
 
+export function analysisBlockStampKey(block: AnalysisBlockReference): string {
+  return `${block.scope ?? ''}\0${block.kind}\0${block.digest}\0${block.bytes}`;
+}
+
+async function inspectScopedFileBigIntAsync(
+  namespace: LiminaArtifactNamespace,
+  scopesDirectory: string,
+  file: string,
+  ensuredOwnerDirectories?: Set<string>,
+): Promise<BigIntStats | undefined> {
+  const target = assertProjectedCanonicalContainment(namespace, file);
+  const ownerDirectory = path.dirname(target);
+  if (path.dirname(ownerDirectory) !== scopesDirectory) {
+    let cursor = namespace.rootDir;
+    let stats: BigIntStats | undefined;
+    for (const segment of ['', ...getRelativeSegments(namespace, target)]) {
+      cursor = path.join(cursor, segment);
+      const roles = cursor === target ? targetFileRoles : parentDirectoryRoles;
+      try {
+        stats = await lstat(cursor, { bigint: true });
+      } catch (error) {
+        if (hasCode(error, 'ENOENT', 'ENOTDIR')) return undefined;
+        throw error;
+      }
+      assertArtifactPathStatsSafe(cursor, stats, roles);
+    }
+    return stats;
+  }
+  if (!ensuredOwnerDirectories?.has(ownerDirectory)) {
+    const ownerStats = await lstatIfPresent(ownerDirectory);
+    if (ownerStats === undefined) return undefined;
+    assertArtifactPathStatsSafe(
+      ownerDirectory,
+      ownerStats,
+      parentDirectoryRoles,
+    );
+    ensuredOwnerDirectories?.add(ownerDirectory);
+  }
+  let fileStats: BigIntStats;
+  try {
+    fileStats = await lstat(target, { bigint: true });
+  } catch (error) {
+    if (hasCode(error, 'ENOENT', 'ENOTDIR')) return undefined;
+    throw error;
+  }
+  assertArtifactPathStatsSafe(target, fileStats, targetFileRoles);
+  return fileStats;
+}
+
 function inspectScopedFileBigIntSync(
   namespace: LiminaArtifactNamespace,
   scopesDirectory: string,
@@ -765,6 +814,44 @@ export class AnalysisCacheBlocks {
       reservation?.release();
     }
   }
+  #matchesScopedStampSync(
+    block: AnalysisBlockReference,
+    scopesDirectory: string,
+    expectedStamp: string,
+  ): boolean {
+    try {
+      const file = this.#path(block);
+      const stats = inspectScopedFileBigIntSync(
+        this.#namespace,
+        scopesDirectory,
+        file,
+      );
+      return formatConfigFileStamp(stats) === expectedStamp;
+    } catch (error) {
+      if (error instanceof ArtifactNamespaceContainmentError) throw error;
+      return false;
+    }
+  }
+  async #matchesScopedStampAsync(
+    block: AnalysisBlockReference,
+    scopesDirectory: string,
+    expectedStamp: string,
+    ensuredOwnerDirectories?: Set<string>,
+  ): Promise<boolean> {
+    try {
+      const file = this.#path(block);
+      const stats = await inspectScopedFileBigIntAsync(
+        this.#namespace,
+        scopesDirectory,
+        file,
+        ensuredOwnerDirectories,
+      );
+      return formatConfigFileStamp(stats) === expectedStamp;
+    } catch (error) {
+      if (error instanceof ArtifactNamespaceContainmentError) throw error;
+      return false;
+    }
+  }
   withVerifiedReadSession<T>(operation: () => T): T {
     if (this.#readSessionDepth > 0) return operation();
     const scopesDirectory = this.#scopesDirectory();
@@ -831,6 +918,7 @@ export class AnalysisCacheBlocks {
     staged?: ResidentPublication,
     verified?: WeakMap<AnalysisBlockReference, string>,
     remembered?: readonly EncodedBlock[],
+    verifiedParentStamps?: ReadonlyMap<string, string>,
   ): {
     index: AnalysisSnapshotIndex;
     blocks: Map<string, Buffer>;
@@ -848,12 +936,24 @@ export class AnalysisCacheBlocks {
       (block, rows, sharedCoverage) => {
         const { reference, bytes } = block;
         if (rows) staged?.capture(block, rows, sharedCoverage);
-        if (
-          !hasScopesDirectory ||
-          !this.#hasContentScopedSync(reference, scopesDirectory, verified)
-        ) {
-          pendingBlocks.set(reference.digest, Buffer.from(bytes));
+        if (hasScopesDirectory) {
+          const priorStamp = verifiedParentStamps?.get(
+            analysisBlockStampKey(reference),
+          );
+          if (
+            priorStamp !== undefined &&
+            this.#matchesScopedStampSync(reference, scopesDirectory, priorStamp)
+          ) {
+            verified?.set(reference, priorStamp);
+            return reference;
+          }
+          if (
+            this.#hasContentScopedSync(reference, scopesDirectory, verified)
+          ) {
+            return reference;
+          }
         }
+        pendingBlocks.set(reference.digest, Buffer.from(bytes));
         return reference;
       },
       remembered,
@@ -979,6 +1079,7 @@ export class AnalysisCacheBlocks {
   async write(
     snapshot: SnapshotPublication,
     staged?: ResidentPublication,
+    verifiedParentStamps?: ReadonlyMap<string, string>,
   ): Promise<{
     index: AnalysisSnapshotIndex;
     writtenBytes: number;
@@ -1052,15 +1153,30 @@ export class AnalysisCacheBlocks {
         uniqueCaptured,
         maxConcurrentBlockIo,
         async ({ reference, bytes }) => {
-          if (
-            didScopesExistInitially &&
-            (await this.#hasContentAsync(
-              reference,
-              scopesDirectory,
-              ensuredOwnerDirectories,
-            ))
-          ) {
-            return;
+          if (didScopesExistInitially) {
+            const priorStamp = verifiedParentStamps?.get(
+              analysisBlockStampKey(reference),
+            );
+            if (
+              priorStamp !== undefined &&
+              (await this.#matchesScopedStampAsync(
+                reference,
+                scopesDirectory,
+                priorStamp,
+                ensuredOwnerDirectories,
+              ))
+            ) {
+              return;
+            }
+            if (
+              await this.#hasContentAsync(
+                reference,
+                scopesDirectory,
+                ensuredOwnerDirectories,
+              )
+            ) {
+              return;
+            }
           }
           writtenBytes += await this.#writeBlockWithBudget({
             reference,

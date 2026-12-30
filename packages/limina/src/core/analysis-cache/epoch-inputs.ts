@@ -107,6 +107,9 @@ function canStampPhysicalContent(
       ts.sys.readFile === defaultTypeScriptReadFile)
   );
 }
+function canStampSnapshotRead(descriptor: AnalysisRead['descriptor']): boolean {
+  return canStampRead(descriptor) || descriptor?.kind === 'typescript-content';
+}
 function hasSameConfigStamp(left: AnalysisRead, right: AnalysisRead): boolean {
   return (
     left.key === right.key &&
@@ -968,6 +971,48 @@ export class EpochInputReplay {
         kind === 'file-binding' ||
         (kind === 'typescript-content' && descriptor.reader === undefined))
     ) {
+      if (
+        kind === 'typescript-content' &&
+        !this.#strictConfigContents &&
+        record.configStamp !== undefined &&
+        descriptor.path === record.path &&
+        ts.sys.readFile === defaultTypeScriptReadFile
+      ) {
+        const read = synchronousReplayReader(descriptor, false);
+        const readCurrent = (): Observation => {
+          const before = configFileStamp(record.path);
+          if (before !== undefined && before === record.configStamp) {
+            return {
+              get version() {
+                return record.version;
+              },
+              binding: pathBindingHash(record.path, analysisHash),
+              input: {
+                path: record.path,
+                key: record.key,
+                descriptor,
+                configStamp: before,
+                read,
+                get value() {
+                  const value = read();
+                  if (analysisHash(value) !== record.version)
+                    throw new AnalysisInputDriftError(record.path);
+                  return value;
+                },
+              },
+            };
+          }
+          return new RestoredProbe(
+            record,
+            kind,
+            this.#strictConfigContents,
+            this.#physicalInputs,
+          );
+        };
+        const current = isBound ? readCurrent() : this.runBindings(readCurrent);
+        observations.set(key, current);
+        return current;
+      }
       const createProbe = () =>
         new RestoredProbe(
           record,
@@ -1567,7 +1612,7 @@ export class EpochInputs {
             !input.virtual &&
               input.replayReader === undefined &&
               (prior.sourceReceipt === true ||
-                canStampRead(input.descriptor) ||
+                canStampPhysicalContent(input.descriptor) ||
                 isPhysicalProbe(input) ||
                 RestoredProbe.owns(input)),
           );
@@ -1678,7 +1723,9 @@ export class EpochInputs {
         descriptor: isShared ? Object.freeze(descriptor) : descriptor,
         version,
         binding,
-        ...(canStampRead(input.descriptor) &&
+        ...(!input.virtual &&
+          input.replayReader === undefined &&
+          canStampSnapshotRead(input.descriptor) &&
           input.configStamp !== undefined && {
             configStamp: input.configStamp,
           }),
@@ -1692,7 +1739,7 @@ export class EpochInputs {
     let updated: DiscoveryRecord[] | undefined;
     const reads = this.#indexedReads();
     for (const [index, record] of records.entries()) {
-      if (!canStampRead(record.descriptor)) continue;
+      if (!canStampSnapshotRead(record.descriptor)) continue;
       const validated = reads.get(record.key);
       if (
         validated?.input.descriptor?.kind !== record.descriptor.kind ||

@@ -9,6 +9,7 @@ import {
 } from '#utils/path';
 import {
   canonicalProjectedPathSync,
+  readPhysicalDirectoryListing,
   readReplayLstat,
 } from '#utils/physical-file-identity';
 import { createHash } from 'node:crypto';
@@ -204,11 +205,24 @@ function directoryEntryKind(entry: {
   return entry.isFile() ? 'f' : 'o';
 }
 
-function directoryEntriesDigest(directory: string): string {
-  const entries = readdirSync(directory, { withFileTypes: true })
-    .filter((entry) => !ignoredStampDirectories.has(entry.name))
-    .map((entry) => `${entry.name}\t${directoryEntryKind(entry)}`)
-    .sort(compareCodeUnits);
+function directoryEntriesDigest(
+  directory: string,
+  canReuseReplay = false,
+): string {
+  const replayListing = canReuseReplay
+    ? readPhysicalDirectoryListing(directory, false)
+    : undefined;
+  const dirents =
+    replayListing?.isDir === true && replayListing.dirents !== undefined
+      ? replayListing.dirents
+      : readdirSync(directory, { withFileTypes: true });
+  const entries: string[] = [];
+  for (const entry of dirents) {
+    if (!ignoredStampDirectories.has(entry.name)) {
+      entries.push(`${entry.name}\t${directoryEntryKind(entry)}`);
+    }
+  }
+  entries.sort(compareCodeUnits);
   const hash = createHash('sha256');
   for (const entry of entries) {
     hash.update(entry);
@@ -237,7 +251,7 @@ export function statStamp(
       const prefix = `d:${stat.dev}:${stat.ino}|${stat.mtimeNs}:${stat.ctimeNs}|`;
       return previous?.startsWith(prefix)
         ? previous
-        : `${prefix}${directoryEntriesDigest(filePath)}`;
+        : `${prefix}${directoryEntriesDigest(filePath, readLstat === readReplayLstat)}`;
     }
     if (stat.isSymbolicLink()) {
       const identity = `l:${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}`;
@@ -310,6 +324,7 @@ export async function validateWithStamps(
   root: string,
   replay: EpochInputReplay,
   validate: () => Promise<void>,
+  directoryStamps?: Map<string, string>,
 ): Promise<Map<string, string> | undefined> {
   if (files === undefined) {
     await validate();
@@ -322,8 +337,14 @@ export async function validateWithStamps(
     inputs.add(file);
     if (raw !== file) aliases.add(raw);
   }
+  const sharedDirectoryStamps = directoryStamps ?? new Map<string, string>();
   const parents = addObservedParentDirectories(inputs, root).difference(inputs);
-  const stamps = captureStamps(parents);
+  const stamps = captureStamps(
+    parents,
+    undefined,
+    undefined,
+    sharedDirectoryStamps,
+  );
   for (const raw of aliases) {
     const binding = aliasStamp(raw);
     if (binding === undefined) {
@@ -332,7 +353,11 @@ export async function validateWithStamps(
     }
     stamps.set(raw, binding);
     const file = normalizeAbsolutePath(raw);
-    if (inputs.delete(file)) stamps.set(file, statStamp(file));
+    if (!inputs.delete(file)) continue;
+    const prior = sharedDirectoryStamps.get(file);
+    const stamp = statStamp(file, prior?.startsWith('d:') ? prior : undefined);
+    stamps.set(file, stamp);
+    if (stamp.startsWith('d:')) sharedDirectoryStamps.set(file, stamp);
   }
   let observed = validationStamps.get(replay);
   if (observed === undefined) {
@@ -341,10 +366,14 @@ export async function validateWithStamps(
   }
   await replay.observeBeforeInputRead((file, canShareLstat) => {
     if (!inputs.has(file) || observed.has(file)) return;
-    observed.set(
+    const prior = sharedDirectoryStamps.get(file);
+    const stamp = statStamp(
       file,
-      statStamp(file, undefined, canShareLstat ? readReplayLstat : liveLstat),
+      prior?.startsWith('d:') ? prior : undefined,
+      canShareLstat ? readReplayLstat : liveLstat,
     );
+    observed.set(file, stamp);
+    if (stamp.startsWith('d:')) sharedDirectoryStamps.set(file, stamp);
   }, validate);
   for (const file of inputs) {
     const stamp = observed.get(file);

@@ -3059,6 +3059,7 @@ export class DaemonComputeService {
     if (!this.#canUseStampFastPath()) return undefined;
     return {
       changeVersion: () => this.#session.changes.version,
+      directoryStamps: () => this.#sharedDirectoryStamps(),
       isCurrent: (checkpoint) =>
         this.#canUseStampFastPath() &&
         this.#areChangesCoveredByStamps(
@@ -3163,6 +3164,7 @@ export class DaemonComputeService {
           this.#root,
           replay,
           () => assertObservedGraphInputsStable(graph, replay),
+          this.#sharedDirectoryStamps(),
         );
         if (
           candidateStamps !== undefined &&

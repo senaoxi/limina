@@ -32,6 +32,7 @@ export interface ExecutionInputStampCheckpoint {
 
 export interface ExecutionInputValidationGuard {
   readonly changeVersion: () => number;
+  readonly directoryStamps?: () => Map<string, string>;
   readonly isCurrent: (checkpoint: ExecutionInputStampCheckpoint) => boolean;
   readonly onReuse?: () => void;
   readonly root: string;
@@ -177,6 +178,7 @@ export class SelectedExecutionInputs {
             guard.root,
             replay,
             validate,
+            guard.directoryStamps?.(),
           );
     if (
       guard !== undefined &&

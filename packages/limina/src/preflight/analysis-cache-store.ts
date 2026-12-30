@@ -50,6 +50,7 @@ import {
   type CrossProcessLease,
 } from '../utils/mutation/cross-process-lease';
 import {
+  analysisBlockStampKey,
   AnalysisCacheBlocks,
   CacheStorageWriteError,
   readAnalysisCacheFile,
@@ -198,6 +199,19 @@ export class AnalysisCacheStore {
     this.#diagnosticMetrics?.record(measurement);
   }
 
+  #verifiedParentStamps(): Map<string, string> | undefined {
+    const baseBlocks = this.#baseBlocks;
+    if (baseBlocks === undefined || baseBlocks.length === 0) return undefined;
+    let verified: Map<string, string> | undefined;
+    for (const block of baseBlocks) {
+      const stamp = this.#parentStamps.get(block);
+      if (stamp === undefined) continue;
+      verified ??= new Map();
+      verified.set(analysisBlockStampKey(block), stamp);
+    }
+    return verified;
+  }
+
   async #write(
     snapshot: SnapshotPublication,
     assertCurrent: () => void | Promise<void>,
@@ -216,7 +230,11 @@ export class AnalysisCacheStore {
     this.lastWriteFailed = false;
     const staged = stageResidentPublication();
     try {
-      const written = await this.#blocks.write(snapshot, staged);
+      const written = await this.#blocks.write(
+        snapshot,
+        staged,
+        this.#verifiedParentStamps(),
+      );
       const { index, writtenBytes } = written;
       writtenPaths = written.writtenPaths;
       try {
@@ -1120,6 +1138,7 @@ export class AnalysisCacheStore {
         staged,
         this.#parentStamps,
         firstBatch && this.#rememberedBlocks(cache, snapshot, firstBatch),
+        this.#verifiedParentStamps(),
       );
       return {
         candidateKey,
