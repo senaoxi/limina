@@ -292,10 +292,113 @@ export function graphSourceExecutionPaths(
   if (sourceConfigs.size === 0) return result;
   const inputs = requireGraphInputs(graph, sourceConfigs);
   const topology = inputs.select(new Set());
+  const topologySet = new Set<string>();
+  topology.appendPathsTo(topologySet);
+  const topologyPaths: readonly string[] = [...topologySet];
+
+  const isActiveWorkflow = workflowMode() === 'active';
+  const contextInputsByConfig = new Map<string, EpochInputs[]>();
+  const unobservedLockedEntries: {
+    readonly entry: NativeAnalysisEvidence;
+    readonly lockedConfigs: ReadonlySet<string> | undefined;
+  }[] = [];
+
+  for (const entry of nativeEntries(graph)) {
+    let lockedConfigs: Set<string> | undefined;
+    for (const context of nativeAnalysisContexts(entry)) {
+      if (context.authority.phase !== 'locked') continue;
+      lockedConfigs ??= new Set<string>();
+      lockedConfigs.add(context.inputs.config);
+    }
+    if (lockedConfigs === undefined) continue;
+    const receipt = nativeAnalysisInputReceipt(entry);
+    if (receipt === undefined) {
+      unobservedLockedEntries.push({
+        entry,
+        lockedConfigs: isActiveWorkflow ? lockedConfigs : undefined,
+      });
+      continue;
+    }
+    if (
+      !sourceConfigs.has(receipt.configPath) ||
+      (isActiveWorkflow && !lockedConfigs.has(receipt.configPath))
+    ) {
+      continue;
+    }
+    const bucket = contextInputsByConfig.get(receipt.configPath);
+    if (bucket === undefined) {
+      contextInputsByConfig.set(receipt.configPath, [receipt.inputs]);
+    } else {
+      bucket.push(receipt.inputs);
+    }
+  }
+
+  const equivalentReceiptsByConfig = new Map<
+    string,
+    OutputProjectionReceipt[]
+  >();
+  const outputProjections = graph.outputProjections ?? [];
+  for (const receipt of outputProjections) {
+    if (
+      receipt.equivalence === undefined ||
+      !sourceConfigs.has(receipt.generatedConfig)
+    ) {
+      continue;
+    }
+    const bucket = equivalentReceiptsByConfig.get(receipt.generatedConfig);
+    if (bucket === undefined) {
+      equivalentReceiptsByConfig.set(receipt.generatedConfig, [receipt]);
+    } else {
+      bucket.push(receipt);
+    }
+  }
+
   for (const config of sourceConfigs) {
-    const configs = new Set([config]);
-    const scope = localExecutionScope(graph, configs, configs, topology);
-    result.set(config, [...scope.paths]);
+    if (unobservedLockedEntries.length > 0) {
+      const singleConfig = new Set([config]);
+      for (const { entry, lockedConfigs } of unobservedLockedEntries) {
+        if (lockedConfigs === undefined || lockedConfigs.has(config)) {
+          requireUnrelatedEntry(entry, singleConfig);
+        }
+      }
+    }
+    const contextInputs = contextInputsByConfig.get(config);
+    const equivalentReceipts = equivalentReceiptsByConfig.get(config);
+    if (contextInputs === undefined && equivalentReceipts === undefined) {
+      result.set(config, topologyPaths);
+      continue;
+    }
+    const extraPaths = new Set<string>();
+    if (contextInputs !== undefined) {
+      for (const input of contextInputs) {
+        input.appendPathsTo(extraPaths);
+      }
+    }
+    if (equivalentReceipts !== undefined) {
+      for (const receipt of equivalentReceipts) {
+        const mapped = equivalentOutputs.get(receipt);
+        if (mapped === undefined) {
+          throw new Error(
+            `Unobserved equivalent output inputs: ${receipt.generatedConfig}`,
+          );
+        }
+        for (const input of mapped) {
+          input.appendPathsTo(extraPaths);
+        }
+      }
+    }
+    const addedPaths: string[] = [];
+    for (const filePath of extraPaths) {
+      if (!topologySet.has(filePath)) {
+        addedPaths.push(filePath);
+      }
+    }
+    result.set(
+      config,
+      addedPaths.length === 0
+        ? topologyPaths
+        : [...topologyPaths, ...addedPaths],
+    );
   }
   return result;
 }

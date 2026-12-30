@@ -65,9 +65,18 @@ const STORED_DECODED_BYTE_MULTIPLIER = 8;
 
 function lookup(
   read: (group: Group, id: string) => Row | undefined,
+  sharedInputs?: Record<string, AnalysisInput>,
 ): SnapshotRecordGroups {
   const records = emptyRecords();
   for (const group of snapshotGroups) {
+    if (group === 'inputs' && sharedInputs !== undefined) {
+      const directInputs = Object.assign(
+        Object.create(null) as Record<string, AnalysisInput>,
+        sharedInputs,
+      );
+      Object.defineProperty(records, group, { value: directInputs });
+      continue;
+    }
     Object.defineProperty(records, group, {
       value: new Proxy(
         {},
@@ -167,37 +176,21 @@ function hasValidPages(
     }
     startup?.collect(rows, mergedInputs);
 
-    let isValidated = hasValidLocalRecords(rows, block);
-    if (!isValidated) {
-      let hasOutsideLookup = false;
-      const available = lookup((group, id) => {
-        if (group === 'inputs') {
-          if (Object.hasOwn(rows.inputs, id)) return rows.inputs[id];
-          if (Object.hasOwn(mergedInputs, id)) return mergedInputs[id];
-          hasOutsideLookup = true;
-          return ledger.inputs[id];
-        }
-        const row = Object.hasOwn(rows[group], id)
-          ? rows[group][id]
-          : Object.hasOwn(ledger[group], id)
-            ? ledger[group][id]
-            : undefined;
-        if (row === undefined) hasOutsideLookup = true;
-        return row;
-      });
-      isValidated = hasValidSnapshotRecords(rows, available);
-      if (!isValidated && !hasOutsideLookup) return false;
-    }
-    if (isValidated) {
+    if (hasValidLocalRecords(rows, block)) {
       continue;
     }
-    // A shard describes storage placement. Validate cross-shard joins after
-    // all keys are known, without turning the stored model into one large table.
+    // A shard describes storage placement. Validate cross-shard and ledger
+    // joins once after all keys and shared inputs are registered.
     outside.push(pageKey);
   }
   pages.bindSharedInputs(mergedInputs);
-  const all = lookup((group, id) =>
-    readAnalysisRecord(pages.rows[group] as Record<string, Row>, id),
+  if (outside.length === 0) {
+    return true;
+  }
+  const all = lookup(
+    (group, id) =>
+      readAnalysisRecord(pages.rows[group] as Record<string, Row>, id),
+    mergedInputs,
   );
   return outside.every((pageKey) => {
     const rows = pages.readScope(pageKey);

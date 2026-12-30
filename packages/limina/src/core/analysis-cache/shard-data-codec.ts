@@ -27,6 +27,17 @@ function isDataNodeTag(value: unknown): value is DataNode {
 }
 
 function canUsePlainObject(entries: readonly [string, DataNode][]): boolean {
+  const length = entries.length;
+  if (length <= 8) {
+    for (let index = 0; index < length; index += 1) {
+      const key = entries[index]![0];
+      if (!isSafeObjectKey(key)) return false;
+      for (let prior = 0; prior < index; prior += 1) {
+        if (entries[prior]![0] === key) return false;
+      }
+    }
+    return true;
+  }
   const seen = new Set<string>();
   for (const [key] of entries) {
     if (!isSafeObjectKey(key) || seen.has(key)) return false;
@@ -80,34 +91,47 @@ export class DataNodeTableWriter {
     const tag = node[0];
     if (node.length !== 2 || !Array.isArray(node[1])) return ['raw', node];
     if (tag === 'array' || tag === 'set') {
-      const prefix = tag === 'array' ? 'a' : 's';
-      return [prefix, ...node[1].map((item) => this.encode(item))];
+      const items = node[1];
+      const result: unknown[] = [tag === 'array' ? 'a' : 's'];
+      for (const item of items) {
+        result.push(this.encode(item));
+      }
+      return result;
     }
     if (tag === 'map') {
-      return ['m', ...node[1].map(([key, item]) => [key, this.encode(item)])];
+      const mapEntries = node[1] as [unknown, unknown][];
+      const result: unknown[] = ['m'];
+      for (const entry of mapEntries) {
+        result.push([entry[0], this.encode(entry[1])]);
+      }
+      return result;
     }
     const entries = node[1] as [string, DataNode][];
-    if (
-      entries.every(
-        (entry) =>
-          Array.isArray(entry) &&
-          entry.length === 2 &&
-          typeof entry[0] === 'string',
-      ) &&
-      canUsePlainObject(entries)
-    ) {
+    let hasValidEntries = true;
+    for (const entry of entries) {
+      if (
+        !Array.isArray(entry) ||
+        entry.length !== 2 ||
+        typeof entry[0] !== 'string'
+      ) {
+        hasValidEntries = false;
+        break;
+      }
+    }
+    if (hasValidEntries && canUsePlainObject(entries)) {
       const record: Record<string, unknown> = {};
       for (const [key, item] of entries) record[key] = this.encode(item);
       return record;
     }
-    return [
-      'o',
-      ...entries.map((entry) =>
+    const result: unknown[] = ['o'];
+    for (const entry of entries) {
+      result.push(
         Array.isArray(entry) && entry.length === 2
           ? [entry[0], this.encode(entry[1])]
           : entry,
-      ),
-    ];
+      );
+    }
+    return result;
   }
 
   encode(value: unknown): unknown {

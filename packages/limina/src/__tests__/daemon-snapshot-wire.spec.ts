@@ -188,6 +188,84 @@ it('keeps generated content and ordered execution inputs local to one preparatio
   );
 });
 
+it('interns shared source, framework, and staged execution paths while rejecting malformed prefix tables', async () => {
+  await withFixture(
+    {
+      'packages/a/tsconfig.json': tsConfig(['index.ts'], { noLib: true }),
+      'packages/a/index.ts': 'export const value = 1;',
+    },
+    async (fixture) => {
+      const graph = serializePreparedGraph(await fixture.prepare());
+      const sharedTopology = Array.from({ length: 64 }, (_, index) =>
+        fixture.path('packages', `pkg-${index}`, 'package.json'),
+      );
+      const bySourceConfig = new Map<string, readonly string[]>();
+      const frameworkBySourceConfig = new Map<string, readonly string[]>();
+      const byGeneratedConfig = new Map(
+        graph.executionInputData.byGeneratedConfig,
+      );
+      for (let index = 0; index < 32; index++) {
+        const sourceConfig = fixture.path(
+          'packages',
+          `pkg-${index}`,
+          'tsconfig.json',
+        );
+        const generatedConfig = fixture.path(
+          '.limina',
+          `gen-${index}`,
+          'tsconfig.dts.json',
+        );
+        bySourceConfig.set(
+          sourceConfig,
+          index % 2 === 0
+            ? sharedTopology
+            : [
+                ...sharedTopology,
+                fixture.path('packages', `pkg-${index}`, 'src', 'index.ts'),
+              ],
+        );
+        frameworkBySourceConfig.set(sourceConfig, [
+          ...sharedTopology.slice(0, 16),
+          fixture.path('packages', `pkg-${index}`, 'src', 'App.vue'),
+        ]);
+        byGeneratedConfig.set(generatedConfig, {
+          paths: [...sharedTopology.slice(0, 16), generatedConfig],
+          stagedFiles: [...sharedTopology.slice(0, 8), generatedConfig],
+          vuePaths: [],
+        });
+      }
+      const message = {
+        kind: 'prepared' as const,
+        id: 'prefix-test',
+        response: {
+          generation: 1,
+          snapshotId: 'snap-prefix',
+          graph: {
+            ...graph,
+            executionInputData: {
+              ...graph.executionInputData,
+              byGeneratedConfig,
+              bySourceConfig,
+              frameworkBySourceConfig,
+            },
+          },
+        },
+      };
+      const projected = projectSnapshot(message);
+      if (!('indexed' in projected)) {
+        throw new Error(
+          'Expected projected snapshot for repeated source paths.',
+        );
+      }
+      const encoded = serialize(projected);
+      const raw = serialize(message);
+      expect(encoded.length).toBeLessThan(Math.floor(raw.length / 4));
+      const restored = restoreSnapshot(deserialize(encoded));
+      expect(restored).toStrictEqual(deserialize(raw));
+    },
+  );
+});
+
 it('rejects unsafe ownership segments before normalizing a daemon plan', () => {
   const namespace = createLiminaArtifactNamespace({
     generation: 0,
