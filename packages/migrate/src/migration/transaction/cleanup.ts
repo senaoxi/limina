@@ -1,6 +1,7 @@
 import { TerminalReplacementValidationError } from 'limina/internal/check-reporting/atomic-writer';
 import type { FileHandle } from 'node:fs/promises';
 import { rmdir } from 'node:fs/promises';
+import { mapBounded, MIGRATION_IO_CONCURRENCY } from '../concurrency';
 import { formatUnknownError, hasErrorCode } from './error';
 import type {
   MigrationTransactionOptions,
@@ -138,11 +139,29 @@ export async function cleanupTransactionArtifacts(options: {
   protectedItems: ReadonlySet<TransactionItem>;
   removePath: NonNullable<MigrationTransactionOptions['removePath']>;
 }): Promise<void> {
-  for (const item of options.items) {
-    await cleanupItemArtifacts({ ...options, item });
+  const itemFailureGroups = await mapBounded(
+    options.items,
+    MIGRATION_IO_CONCURRENCY,
+    async (item) => {
+      const failures: Error[] = [];
+      await cleanupItemArtifacts({ ...options, failures, item });
+      return failures;
+    },
+  );
+  for (const failures of itemFailureGroups) {
+    options.failures.push(...failures);
   }
   const directories = [...new Set(options.directories)].toReversed();
-  for (const directory of directories) {
-    await cleanupDirectory(directory, options.failures);
+  const directoryFailureGroups = await mapBounded(
+    directories,
+    MIGRATION_IO_CONCURRENCY,
+    async (directory) => {
+      const failures: Error[] = [];
+      await cleanupDirectory(directory, failures);
+      return failures;
+    },
+  );
+  for (const failures of directoryFailureGroups) {
+    options.failures.push(...failures);
   }
 }

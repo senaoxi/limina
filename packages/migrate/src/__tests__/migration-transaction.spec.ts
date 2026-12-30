@@ -1312,6 +1312,69 @@ describe('migration transaction', () => {
       /multiple logical paths[\s\S]*package\/tsconfig\.json[\s\S]*Package\/tsconfig\.json/u,
     );
   });
+
+  it('prepares concurrent multi-item targets once per parent directory in deterministic order', async () => {
+    const rootDirectory = await createFixture();
+    const plan: MigrationWritePlanItem[] = [];
+    for (let group = 0; group < 10; group += 1) {
+      for (const name of ['tsconfig.json', 'tsconfig.lib.json']) {
+        const targetPath = path.join(rootDirectory, `pkg-${group}`, name);
+        const original = `{"group":${group},"file":"${name}","v":0}\n`;
+        const next = `{"group":${group},"file":"${name}","v":1}\n`;
+        await writeText(targetPath, original);
+        plan.push(planItem(targetPath, original, next));
+      }
+    }
+    const makeTransactionDirectory = createTransactionDirectoryMock();
+
+    const result = await executeMigrationWritePlan(rootDirectory, plan, {
+      makeTransactionDirectory,
+    });
+
+    expect(makeTransactionDirectory).toHaveBeenCalledTimes(10);
+    expect(result.modifiedFiles).toEqual(plan.map((item) => item.configPath));
+    expect(result.cleanupWarnings).toEqual([]);
+    await expectFileContents(
+      plan.map((item) => [item.configPath, item.nextContent] as const),
+    );
+    await expectNoTransactionDirectories(rootDirectory);
+  });
+
+  it('joins in-flight concurrent item preparations and cleans every artifact on mid-prepare failure', async () => {
+    const rootDirectory = await createFixture();
+    const plan: MigrationWritePlanItem[] = [];
+    for (let index = 0; index < 24; index += 1) {
+      const targetPath = path.join(
+        rootDirectory,
+        `pkg-${String(index).padStart(2, '0')}/tsconfig.json`,
+      );
+      const original = `{"index":${index},"v":0}\n`;
+      const next = `{"index":${index},"v":1}\n`;
+      await writeText(targetPath, original);
+      plan.push(planItem(targetPath, original, next));
+    }
+
+    const failure = await captureTransactionError(() =>
+      executeMigrationWritePlan(rootDirectory, plan, {
+        openFile: async (filePath, flags, mode) => {
+          if (flags === 'wx') {
+            if (path.basename(filePath) === '10.backup') {
+              throw new Error('concurrent backup open failed');
+            }
+            await new Promise<void>((resolve) => setTimeout(resolve, 2));
+          }
+          return open(filePath, flags, mode);
+        },
+      }),
+    );
+
+    expect(String(failure)).toMatch(/concurrent backup open failed/u);
+    expect(failure.cleanupFailures).toEqual([]);
+    await expectFileContents(
+      plan.map((item) => [item.configPath, item.originalContent!] as const),
+    );
+    await expectNoTransactionDirectories(rootDirectory);
+  });
 });
 
 it('creates without replacing empty files and refuses a competing writer before dependent updates', async () => {

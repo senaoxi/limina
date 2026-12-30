@@ -18,23 +18,31 @@ function missingMemberships(
   baseline: InputTopologyResult,
   candidate: InputTopologyResult,
 ): string[] {
-  return Object.entries(baseline.reachableSources).flatMap(([entry, sources]) =>
-    sources
-      .filter((source) => !candidate.reachableSources[entry]?.includes(source))
-      .map((source) => `${entry} -> ${source}`),
-  );
+  const missing: string[] = [];
+  for (const [entry, sources] of Object.entries(baseline.reachableSources)) {
+    const candidateSources = Object.hasOwn(candidate.reachableSources, entry)
+      ? new Set(candidate.reachableSources[entry])
+      : undefined;
+    for (const source of sources) {
+      if (!candidateSources?.has(source)) {
+        missing.push(`${entry} -> ${source}`);
+      }
+    }
+  }
+  return missing;
 }
 
 export function missingTopologyMembers(
   baseline: InputTopologyResult,
   candidate: InputTopologyResult,
 ): string[] {
+  const candidateConfigPaths = new Set(candidate.configPaths);
+  const candidateEntries = new Set(candidate.entries);
+  const candidateSources = new Set(candidate.sources);
   const missing = [
-    ...baseline.configPaths.filter(
-      (file) => !candidate.configPaths.includes(file),
-    ),
-    ...baseline.entries.filter((entry) => !candidate.entries.includes(entry)),
-    ...baseline.sources.filter((source) => !candidate.sources.includes(source)),
+    ...baseline.configPaths.filter((file) => !candidateConfigPaths.has(file)),
+    ...baseline.entries.filter((entry) => !candidateEntries.has(entry)),
+    ...baseline.sources.filter((source) => !candidateSources.has(source)),
     ...missingMemberships(baseline, candidate),
   ];
   return [...new Set(missing)].sort(
@@ -79,6 +87,7 @@ function withOutput(object: JsonObject, outputs: JsonObject): JsonObject {
 
 interface OutputProposal {
   file: string;
+  followingUnadopted: string[];
   object: JsonObject;
   outputs: JsonObject;
 }
@@ -89,6 +98,16 @@ interface OutputTrial {
   reader: InputTopologyReader;
   virtualFiles: Map<string, string>;
   reportProcessed: () => void;
+}
+
+function recordFollowingUnadopted(
+  context: OutputTrial,
+  files: readonly string[],
+): void {
+  for (const file of files) {
+    recordUnadoptedOutput(context.state, file);
+    context.reportProcessed();
+  }
 }
 
 async function assessOutputProposals(
@@ -132,7 +151,7 @@ async function checkOutputProposals(
   }
   if (assessment.canAdopt) {
     context.virtualFiles = overlay;
-    for (const { file, outputs, object } of proposals) {
+    for (const { file, followingUnadopted, object, outputs } of proposals) {
       state.objects.set(file, object);
       state.records.push({
         configPath: file,
@@ -141,10 +160,11 @@ async function checkOutputProposals(
         message: 'Optional output preserves the protected input topology.',
       });
       context.reportProcessed();
+      recordFollowingUnadopted(context, followingUnadopted);
     }
     return;
   }
-  const { file, outputs } = proposals[0]!;
+  const { file, followingUnadopted, outputs } = proposals[0]!;
   const restored = await reader.read(virtualFiles);
   state.records.push({
     configPath: file,
@@ -164,6 +184,7 @@ async function checkOutputProposals(
     },
   });
   context.reportProcessed();
+  recordFollowingUnadopted(context, followingUnadopted);
 }
 
 export async function adoptOptionalOutputs(
@@ -196,12 +217,16 @@ export async function adoptOptionalOutputs(
     if (outputs && baseline.complete) {
       pending.push({
         file,
-        outputs,
+        followingUnadopted: [],
         object: withOutput(state.objects.get(file)!, outputs),
+        outputs,
       });
       continue;
     }
-    await checkPending();
+    if (!outputs && pending.length > 0) {
+      pending.at(-1)!.followingUnadopted.push(file);
+      continue;
+    }
     if (outputs)
       state.records.push({
         configPath: file,

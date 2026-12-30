@@ -31,7 +31,8 @@ function joinGroups(
   const related = groups.filter((group) =>
     group.some((item) => files.has(item.configPath)),
   );
-  const independent = groups.filter((group) => !related.includes(group));
+  const relatedSet = new Set(related);
+  const independent = groups.filter((group) => !relatedSet.has(group));
   return related.length === 0 ? independent : [related.flat(), ...independent];
 }
 

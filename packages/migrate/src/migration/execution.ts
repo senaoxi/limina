@@ -12,6 +12,7 @@ import type { LiminaArtifactNamespace } from 'limina/internal/domain/artifacts/n
 import { formatErrorMessage, MigrationLogger } from 'limina/internal/logger';
 import { readFile } from 'node:fs/promises';
 import path from 'pathe';
+import { mapBounded, MIGRATION_IO_CONCURRENCY } from './concurrency';
 import type { MigrationRecord } from './declarations';
 import { isExpectedInputFailure } from './discovery';
 import { collectMigrationWorktreeRoots } from './git';
@@ -69,24 +70,25 @@ function createExecutionState(
   };
 }
 
-async function prepareGroup(options: {
+type GroupPrepareOutcome =
+  | { kind: 'prepared'; plan: PreparedMigrationPlan }
+  | { error: unknown; kind: 'recoverable-error' }
+  | { error: unknown; kind: 'fatal-error' };
+
+async function prepareGroupSnapshot(options: {
   group: FrozenMigrationPlan['groups'][number];
   roots: string[];
-  state: MigrationExecutionState;
-}): Promise<PreparedMigrationPlan | undefined> {
+}): Promise<GroupPrepareOutcome> {
   try {
-    return await prepareMigrationWritePlan(options.roots, options.group);
+    return {
+      kind: 'prepared',
+      plan: await prepareMigrationWritePlan(options.roots, options.group),
+    };
   } catch (error) {
-    if (!isRecoverablePreflight(error)) throw error;
-    const paths = options.group.map((item) => item.configPath);
-    options.state.incompleteFiles.push(...paths);
-    options.state.records.push({
-      configPath: paths[0]!,
-      kind: 'write-preflight-failed',
-      message: formatErrorMessage(error),
-      details: paths,
-    });
-    return undefined;
+    return {
+      error,
+      kind: isRecoverablePreflight(error) ? 'recoverable-error' : 'fatal-error',
+    };
   }
 }
 
@@ -95,14 +97,26 @@ async function prepareGroups(options: {
   roots: string[];
   state: MigrationExecutionState;
 }): Promise<PreparedMigrationPlan[]> {
+  const outcomes = await mapBounded(
+    options.plan.groups,
+    MIGRATION_IO_CONCURRENCY,
+    (group) => prepareGroupSnapshot({ group, roots: options.roots }),
+  );
   const prepared: PreparedMigrationPlan[] = [];
-  for (const group of options.plan.groups) {
-    const result = await prepareGroup({
-      group,
-      roots: options.roots,
-      state: options.state,
-    });
-    if (result) prepared.push(result);
+  for (const [index, outcome] of outcomes.entries()) {
+    if (outcome.kind === 'fatal-error') throw outcome.error;
+    if (outcome.kind === 'recoverable-error') {
+      const paths = options.plan.groups[index]!.map((item) => item.configPath);
+      options.state.incompleteFiles.push(...paths);
+      options.state.records.push({
+        configPath: paths[0]!,
+        kind: 'write-preflight-failed',
+        message: formatErrorMessage(outcome.error),
+        details: paths,
+      });
+      continue;
+    }
+    prepared.push(outcome.plan);
   }
   return prepared;
 }
@@ -190,16 +204,77 @@ function shouldSkip(group: PreparedMigrationPlan, policy: string): boolean {
   return policy === 'skip' && group.hardlinkSnapshots.length > 0;
 }
 
+function isIndependentSingleAtomicGroup(
+  group: PreparedMigrationPlan,
+  hardlinkPolicy: 'skip' | 'rewrite',
+): boolean {
+  return (
+    !shouldSkip(group, hardlinkPolicy) &&
+    group.createSnapshots.length === 0 &&
+    group.hardlinkSnapshots.length === 0 &&
+    group.atomicSnapshots.length === 1
+  );
+}
+
+type GroupExecuteOutcome =
+  | { kind: 'completed'; result: MigrationTransactionExecutionResult }
+  | { error: unknown; kind: 'failed' };
+
+async function runAtomicBatch(options: {
+  batch: readonly PreparedMigrationPlan[];
+  hardlinkPolicy: 'skip' | 'rewrite';
+  state: MigrationExecutionState;
+}): Promise<void> {
+  const outcomes = await mapBounded(
+    options.batch,
+    MIGRATION_IO_CONCURRENCY,
+    async (group): Promise<GroupExecuteOutcome> => {
+      try {
+        return {
+          kind: 'completed',
+          result: await executePreparedMigrationPlan(group, {
+            hardlinkPolicy: options.hardlinkPolicy,
+          }),
+        };
+      } catch (error) {
+        return { error, kind: 'failed' };
+      }
+    },
+  );
+  for (const [index, outcome] of outcomes.entries()) {
+    if (outcome.kind === 'completed')
+      recordCompleted(outcome.result, options.state);
+    else recordRestored(outcome.error, options.batch[index]!, options.state);
+  }
+}
+
 async function executeGroups(options: {
   prepared: PreparedMigrationPlan[];
   hardlinkPolicy: 'skip' | 'rewrite';
   state: MigrationExecutionState;
 }): Promise<void> {
+  let atomicBatch: PreparedMigrationPlan[] = [];
+  async function flushAtomicBatch(): Promise<void> {
+    if (atomicBatch.length === 0) return;
+    const batch = atomicBatch;
+    atomicBatch = [];
+    await runAtomicBatch({
+      batch,
+      hardlinkPolicy: options.hardlinkPolicy,
+      state: options.state,
+    });
+  }
   for (const group of options.prepared) {
+    if (isIndependentSingleAtomicGroup(group, options.hardlinkPolicy)) {
+      atomicBatch.push(group);
+      continue;
+    }
+    await flushAtomicBatch();
     if (shouldSkip(group, options.hardlinkPolicy))
       skipGroup(group, options.state);
     else await executeGroup({ ...options, group });
   }
+  await flushAtomicBatch();
 }
 
 function isRecoverablePreflight(error: unknown): boolean {
@@ -215,8 +290,14 @@ function isRecoverablePreflight(error: unknown): boolean {
 async function assertPlanningInputsUnchanged(
   plan: FrozenMigrationPlan,
 ): Promise<void> {
-  for (const [file, content] of plan.inputs) {
-    if ((await readFile(file, 'utf8')) !== content)
+  const entries = [...plan.inputs];
+  const changedFlags = await mapBounded(
+    entries,
+    MIGRATION_IO_CONCURRENCY,
+    async ([file, content]) => (await readFile(file, 'utf8')) !== content,
+  );
+  for (const [index, [file]] of entries.entries()) {
+    if (changedFlags[index])
       throw new Error(
         `Migration planning input changed before writing: ${file}`,
       );

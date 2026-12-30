@@ -67,6 +67,7 @@ async function collectAnalysis(
 interface RelationPlan {
   state: MigrationPlanningState;
   analysis: DependencyAnalysisResult;
+  knownPaths: ReadonlySet<string>;
   retained: ReadonlySet<string>;
   inferred: ReadonlySet<string>;
   native: Set<string>;
@@ -93,7 +94,7 @@ function classifyUnretained(
       !isOrdinaryTypecheckConfigPath(target),
       'not an ordinary source/solution config',
     ],
-    [!plan.state.paths.includes(target), 'outside activated config topology'],
+    [!plan.knownPaths.has(target), 'outside activated config topology'],
   ];
   return firstClassification(rules);
 }
@@ -275,6 +276,7 @@ export async function translateRelations(
   const plan: RelationPlan = {
     state,
     analysis,
+    knownPaths: new Set(state.paths),
     retained: membership.sources,
     solutionMembers: new Map(
       [...membership.solutions].map((file) => [

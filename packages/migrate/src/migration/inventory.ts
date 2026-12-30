@@ -1,6 +1,10 @@
-import type { CheckerName } from 'limina/internal/config/runner';
+import type {
+  CheckerName,
+  ResolvedLiminaInputs,
+} from 'limina/internal/config/runner';
 import {
   isDefaultTsconfigPath,
+  readOutputDeclaration,
   readOutputOptions,
 } from 'limina/internal/core/build-graph/generated/config-readers';
 import {
@@ -15,13 +19,18 @@ import {
 import { collectRawWorkspacePackages } from 'limina/internal/core/workspace/actions';
 import { collectWorkspaceInputSnapshot } from 'limina/internal/core/workspace/validated-context';
 import { createConfigAliasGuard } from 'limina/internal/core/workspace/validated/descriptors/stability';
-import { validateOutputRoot } from 'limina/internal/core/workspace/validated/outputs/validation';
+import {
+  createOutputRootValidator,
+  type OutputRootValidator,
+} from 'limina/internal/core/workspace/validated/outputs/validation';
 import { formatErrorMessage } from 'limina/internal/logger';
+import { normalizeAbsolutePath } from 'limina/internal/utils/path';
 import { isPlainRecord } from 'limina/internal/utils/values';
 import { readFile } from 'node:fs/promises';
 import { stripVTControlCharacters } from 'node:util';
 import path from 'pathe';
 import { protectReferencedAliases } from './automatic-isolation';
+import { mapBounded, MIGRATION_IO_CONCURRENCY } from './concurrency';
 import { MigrationInputError, normalizeDeclarations } from './declarations';
 import { isExpectedInputFailure } from './discovery';
 import {
@@ -31,19 +40,51 @@ import {
 import { type MigrationPlanningState, planningView } from './planning-state';
 import { isInsideOrSameDirectory } from './split-mixed';
 import { readMigrationTarget } from './targets';
-import { migrateTsconfigObject } from './transform';
+import { migrateTsconfigObject, relativeConfigPath } from './transform';
 import type { MigrationTarget } from './types';
+
+type PrefetchedFileResult =
+  | { content: string; ok: true }
+  | { error: unknown; ok: false };
 
 async function capture(
   state: MigrationPlanningState,
   file: string,
+  prefetched?: ReadonlyMap<string, PrefetchedFileResult>,
 ): Promise<void> {
   try {
+    const cached = prefetched?.get(file);
+    if (cached !== undefined) {
+      if (!cached.ok) throw cached.error;
+      state.snapshot.set(file, cached.content);
+      return;
+    }
     state.snapshot.set(file, await readFile(file, 'utf8'));
   } catch (error) {
     if (!isExpectedInputFailure(error)) throw error;
     state.failedInputs.set(file, stripVTControlCharacters(error.message));
   }
+}
+
+async function prefetchSeedFiles(
+  files: readonly string[],
+): Promise<Map<string, PrefetchedFileResult>> {
+  const results = await mapBounded(
+    files,
+    MIGRATION_IO_CONCURRENCY,
+    async (file): Promise<PrefetchedFileResult> => {
+      try {
+        return { content: await readFile(file, 'utf8'), ok: true };
+      } catch (error) {
+        return { error, ok: false };
+      }
+    },
+  );
+  const map = new Map<string, PrefetchedFileResult>();
+  for (const [index, file] of files.entries()) {
+    map.set(file, results[index]!);
+  }
+  return map;
 }
 
 function isReadableMigrationText(
@@ -118,10 +159,21 @@ async function parseTarget(
   }
 }
 
+type PrevalidatedOutputResult =
+  | {
+      ok: true;
+      outputRoot: string;
+      problem: Awaited<ReturnType<OutputRootValidator>>;
+    }
+  | { error: unknown; ok: false; outputRoot: string };
+
 interface DeclarationInventory {
+  prevalidatedOutputs: ReadonlyMap<string, PrevalidatedOutputResult>;
   state: MigrationPlanningState;
+  validateOutput: OutputRootValidator;
   validTargets: Set<string>;
-  activatedPackageRoots: readonly string[];
+  view: ResolvedLiminaInputs;
+  virtualFiles: Map<string, string>;
 }
 
 function preserveFailedSolution(
@@ -150,6 +202,12 @@ function isolateDeclaration(
   options.state.failedInputs.set(file, stripVTControlCharacters(error.message));
   options.state.objects.delete(file);
   options.validTargets.delete(file);
+  const original = options.state.snapshot.get(file);
+  if (original === undefined) {
+    options.virtualFiles.delete(file);
+    return;
+  }
+  options.virtualFiles.set(file, original);
 }
 
 function outputProblemMessage(problem: {
@@ -159,34 +217,100 @@ function outputProblemMessage(problem: {
   return problem.reason ?? problem.title;
 }
 
+function candidateExistingOutputRoot(
+  view: ResolvedLiminaInputs,
+  file: string,
+  object: Record<string, unknown>,
+): string | undefined {
+  const metadata = object.liminaOptions;
+  if (!isPlainRecord(metadata) || !isPlainRecord(metadata.outputs))
+    return undefined;
+  const outputs = { ...metadata.outputs };
+  for (const field of ['outDir', 'rootDir'] as const) {
+    const value = outputs[field];
+    if (typeof value === 'string' && path.isAbsolute(value)) {
+      outputs[field] = relativeConfigPath(file, value);
+    }
+  }
+  const read = readOutputDeclaration(view, file, {
+    ...object,
+    liminaOptions: { ...metadata, outputs },
+  });
+  return read.outputs
+    ? normalizeAbsolutePath(
+        path.resolve(
+          path.dirname(file),
+          read.outputs.values.outDir ?? './dist',
+        ),
+      )
+    : undefined;
+}
+
+async function prevalidateExistingOutputs(
+  state: MigrationPlanningState,
+  view: ResolvedLiminaInputs,
+  validateOutput: OutputRootValidator,
+): Promise<Map<string, PrevalidatedOutputResult>> {
+  const candidates: { file: string; outputRoot: string }[] = [];
+  for (const [file, object] of state.objects) {
+    const outputRoot = candidateExistingOutputRoot(view, file, object);
+    if (outputRoot !== undefined) candidates.push({ file, outputRoot });
+  }
+  const results = await mapBounded(
+    candidates,
+    MIGRATION_IO_CONCURRENCY,
+    async ({ file, outputRoot }): Promise<PrevalidatedOutputResult> => {
+      try {
+        return {
+          ok: true,
+          outputRoot,
+          problem: await validateOutput(file, outputRoot),
+        };
+      } catch (error) {
+        return { error, ok: false, outputRoot };
+      }
+    },
+  );
+  const prevalidated = new Map<string, PrevalidatedOutputResult>();
+  for (const [index, candidate] of candidates.entries()) {
+    prevalidated.set(candidate.file, results[index]!);
+  }
+  return prevalidated;
+}
+
 async function validateExistingOutput(
   options: DeclarationInventory,
   file: string,
 ): Promise<void> {
-  const config = planningView(options.state);
-  const read = readOutputOptions(
-    config,
-    file,
-    options.state.objects.get(file)!,
-  );
+  const object = options.state.objects.get(file)!;
+  if (object.liminaOptions === undefined) return;
+  const read = readOutputOptions(options.view, file, object);
   if (!read.outputs) return;
-  const problem = await validateOutputRoot({
-    config,
-    activatedPackageRoots: options.activatedPackageRoots,
-    declaredAt: file,
-    outputRoot: read.outputs.outDir,
-  });
+  const prevalidated = options.prevalidatedOutputs.get(file);
+  let problem: Awaited<ReturnType<OutputRootValidator>>;
+  if (
+    prevalidated !== undefined &&
+    prevalidated.outputRoot === read.outputs.outDir
+  ) {
+    if (!prevalidated.ok) throw prevalidated.error;
+    problem = prevalidated.problem;
+  } else {
+    problem = await options.validateOutput(file, read.outputs.outDir);
+  }
   if (problem) throw new MigrationInputError(outputProblemMessage(problem));
 }
 
 function normalize(options: DeclarationInventory, file: string): void {
+  const object = options.state.objects.get(file)!;
+  if (object.liminaOptions === undefined) return;
   normalizeDeclarations({
-    config: planningView(options.state),
+    config: options.view,
     configPath: file,
-    object: options.state.objects.get(file)!,
+    object,
     validTargets: options.validTargets,
     records: options.state.records,
   });
+  options.virtualFiles.set(file, JSON.stringify(object));
 }
 
 async function normalizeTarget(
@@ -210,18 +334,24 @@ async function captureDiscoveryInputs(
   state: MigrationPlanningState,
   workspace: Awaited<ReturnType<typeof collectWorkspaceInputSnapshot>>,
 ): Promise<void> {
-  const inputs = new Set([
-    state.config.governanceRoot.manifestPath,
-    ...workspaceDescriptorInputs(state),
-    ...workspace.packages.map((owner) =>
-      path.join(owner.directory, 'package.json'),
-    ),
-    ...workspace.islands.universe
-      .filter((candidate) => candidate.kind !== 'tsconfig')
-      .map((candidate) => candidate.path),
-  ]);
-  for (const input of inputs)
-    state.discoveryInputs.set(input, await readFile(input, 'utf8'));
+  const inputs = [
+    ...new Set([
+      state.config.governanceRoot.manifestPath,
+      ...workspaceDescriptorInputs(state),
+      ...workspace.packages.map((owner) =>
+        path.join(owner.directory, 'package.json'),
+      ),
+      ...workspace.islands.universe
+        .filter((candidate) => candidate.kind !== 'tsconfig')
+        .map((candidate) => candidate.path),
+    ]),
+  ];
+  const contents = await mapBounded(inputs, MIGRATION_IO_CONCURRENCY, (input) =>
+    readFile(input, 'utf8'),
+  );
+  for (const [index, input] of inputs.entries()) {
+    state.discoveryInputs.set(input, contents[index]!);
+  }
 }
 
 // The descriptor walker intentionally skips links. Compare unlisted references
@@ -254,12 +384,25 @@ async function inventoryDeclarations(
       .filter((target) => !target.isTypeScriptSolution)
       .map((target) => target.configPath),
   );
-  const options = {
+  const initialView = planningView(state);
+  const virtualFiles = new Map(initialView.virtualFiles);
+  const view: ResolvedLiminaInputs = { ...initialView, virtualFiles };
+  const validateOutput = createOutputRootValidator(
+    view,
+    workspace.activatedPackageRoots,
+  );
+  const [, prevalidatedOutputs] = await Promise.all([
+    captureDiscoveryInputs(state, workspace),
+    prevalidateExistingOutputs(state, view, validateOutput),
+  ]);
+  const options: DeclarationInventory = {
+    prevalidatedOutputs,
     state,
+    validateOutput,
     validTargets,
-    activatedPackageRoots: workspace.activatedPackageRoots,
+    view,
+    virtualFiles,
   };
-  await captureDiscoveryInputs(state, workspace);
   for (const file of state.objects.keys()) await normalizeTarget(options, file);
   if (state.failedInputs.size > 0)
     await protectReferencedAliases(state, unlistedReferences(state, workspace));
@@ -293,6 +436,7 @@ function collectImplicitReferenceTargets(
 
 async function visitEntryClosure(options: {
   deferredNamed?: ReadonlyMap<string, CheckerName>;
+  prefetched: ReadonlyMap<string, PrefetchedFileResult>;
   regionConfigs: ReadonlySet<string>;
   seeds: readonly [string, CheckerName | undefined][];
   state: MigrationPlanningState;
@@ -303,7 +447,7 @@ async function visitEntryClosure(options: {
     const [file, checkerName] = pending.pop()!;
     if (!options.regionConfigs.has(file) || options.visited.has(file)) continue;
     options.visited.add(file);
-    await capture(options.state, file);
+    await capture(options.state, file, options.prefetched);
     if (options.state.failedInputs.has(file)) continue;
     await parseTarget(options.state, file, checkerName);
     const target = options.state.targets.get(file);
@@ -371,16 +515,25 @@ export async function inventory(
   const automatic = await readAutoInputEntries(state.config, paths, (file) =>
     owners.get(file),
   );
+  const seedFiles = [
+    ...new Set([
+      ...named.keys().filter((file) => regionConfigs.has(file)),
+      ...automatic.filter((file) => regionConfigs.has(file)),
+    ]),
+  ];
+  const prefetched = await prefetchSeedFiles(seedFiles);
   const visited = new Set<string>();
   // Named entries establish the parse context for their solution members.
   await visitEntryClosure({
     deferredNamed: named,
+    prefetched,
     regionConfigs,
     seeds: [...named],
     state,
     visited,
   });
   await visitEntryClosure({
+    prefetched,
     regionConfigs,
     seeds: automatic
       .filter((file) => !visited.has(file))

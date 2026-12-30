@@ -1,6 +1,7 @@
 import { parse } from 'jsonc-parser';
 import type { LiminaConfig } from 'limina';
 import { loadConfig } from 'limina/internal/config/runner';
+import * as inputTopology from 'limina/internal/core/build-graph/input-topology';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import {
@@ -19,6 +20,7 @@ import { promisify } from 'node:util';
 import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runMigration } from '../migration/command';
+import { missingTopologyMembers } from '../migration/output-adoption';
 import type { RunMigrationOptions } from '../migration/types';
 import { useBundledVerifyProcess } from './helpers/bundled-verify-process';
 import { createFixturePathResolver } from './helpers/path';
@@ -1315,5 +1317,249 @@ export default ({ command }) => {
       expect.objectContaining({ path: '../ext/tsconfig.json' }),
     ]);
     await fixture.expectNoChanges();
+  });
+
+  it('batches alternating adoptable and unadoptable outputs in one topology read while preserving record order', async () => {
+    const fixture = await createFixture({
+      ...sourceLeaf('a0-noemit', 'export const a0 = 0;', {
+        noEmit: true,
+        noLib: true,
+        types: [],
+      }),
+      ...sourceLeaf('a1-adopt', 'export const a1 = 1;', {
+        noLib: true,
+        outDir: './dist',
+        rootDir: './src',
+        types: [],
+      }),
+      ...sourceLeaf('a2-noemit', 'export const a2 = 2;', {
+        noEmit: true,
+        noLib: true,
+        types: [],
+      }),
+      ...sourceLeaf('a3-adopt', 'export const a3 = 3;', {
+        noLib: true,
+        outDir: './dist',
+        rootDir: './src',
+        types: [],
+      }),
+      [appFile('a4-existing/src/index.ts')]: 'export const a4 = 4;',
+      [appConfig('a4-existing')]: json({
+        compilerOptions: {
+          noLib: true,
+          outDir: './dist',
+          rootDir: './src',
+          types: [],
+        },
+        files: ['./src/index.ts'],
+        liminaOptions: { outputs: { outDir: './dist', rootDir: './src' } },
+      }),
+      ...sourceLeaf('a5-adopt', 'export const a5 = 5;', {
+        noLib: true,
+        outDir: './dist',
+        rootDir: './src',
+        types: [],
+      }),
+      ...sourceLeaf('a6-noemit', 'export const a6 = 6;', {
+        noEmit: true,
+        noLib: true,
+        types: [],
+      }),
+    });
+
+    let readerReadCalls = 0;
+    const originalCreateReader = inputTopology.createInputTopologyReader;
+    const spy = vi
+      .spyOn(inputTopology, 'createInputTopologyReader')
+      .mockImplementation(async (config) => {
+        const reader = await originalCreateReader(config);
+        return {
+          ...reader,
+          read: (virtualFiles) => {
+            readerReadCalls += 1;
+            return reader.read(virtualFiles);
+          },
+        };
+      });
+
+    try {
+      await fixture.runConsumable();
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(readerReadCalls).toBe(1);
+    const report = await fixture.report();
+    expect(
+      report.records
+        .filter((record) =>
+          ['output-adopted', 'output-not-adopted', 'output-rejected'].includes(
+            record.kind,
+          ),
+        )
+        .map((record) => [record.configPath, record.kind]),
+    ).toEqual([
+      [fixture.path(appConfig('a0-noemit')), 'output-not-adopted'],
+      [fixture.path(appConfig('a1-adopt')), 'output-adopted'],
+      [fixture.path(appConfig('a2-noemit')), 'output-not-adopted'],
+      [fixture.path(appConfig('a3-adopt')), 'output-adopted'],
+      [fixture.path(appConfig('a4-existing')), 'output-not-adopted'],
+      [fixture.path(appConfig('a5-adopt')), 'output-adopted'],
+      [fixture.path(appConfig('a6-noemit')), 'output-not-adopted'],
+      [fixture.path(appConfig('good')), 'output-not-adopted'],
+    ]);
+    for (const adopted of ['a1-adopt', 'a3-adopt', 'a5-adopt']) {
+      expect(
+        (await fixture.read(appConfig(adopted))).liminaOptions.outputs,
+      ).toEqual({ outDir: './dist', rootDir: './src' });
+    }
+    expect(
+      (await fixture.read(appConfig('a4-existing'))).liminaOptions.outputs,
+    ).toEqual({ outDir: './dist', rootDir: './src' });
+  });
+
+  it('bisects a topology-breaking candidate across interleaved unadoptable configs in exact path order', async () => {
+    const fixture = await createFixture({
+      ...sourceLeaf('a0-adopt', 'export const a0 = 0;', {
+        noLib: true,
+        outDir: './dist',
+        rootDir: './src',
+        types: [],
+      }),
+      ...sourceLeaf('a1-noemit', 'export const a1 = 1;', {
+        noEmit: true,
+        noLib: true,
+        types: [],
+      }),
+      ...sourceLeaf('a2-selfhide', 'export const a2 = 2;', {
+        noLib: true,
+        outDir: '.',
+        rootDir: './src',
+        types: [],
+      }),
+      ...sourceLeaf('a3-noemit', 'export const a3 = 3;', {
+        noEmit: true,
+        noLib: true,
+        types: [],
+      }),
+      ...sourceLeaf('a4-adopt', 'export const a4 = 4;', {
+        noLib: true,
+        outDir: './dist',
+        rootDir: './src',
+        types: [],
+      }),
+      ...sourceLeaf('a5-noemit', 'export const a5 = 5;', {
+        noEmit: true,
+        noLib: true,
+        types: [],
+      }),
+    });
+
+    await fixture.runConsumable();
+    const report = await fixture.report();
+    expect(
+      report.records
+        .filter((record) =>
+          ['output-adopted', 'output-not-adopted', 'output-rejected'].includes(
+            record.kind,
+          ),
+        )
+        .map((record) => [record.configPath, record.kind]),
+    ).toEqual([
+      [fixture.path(appConfig('a0-adopt')), 'output-adopted'],
+      [fixture.path(appConfig('a1-noemit')), 'output-not-adopted'],
+      [fixture.path(appConfig('a2-selfhide')), 'output-rejected'],
+      [fixture.path(appConfig('a3-noemit')), 'output-not-adopted'],
+      [fixture.path(appConfig('a4-adopt')), 'output-adopted'],
+      [fixture.path(appConfig('a5-noemit')), 'output-not-adopted'],
+      [fixture.path(appConfig('good')), 'output-not-adopted'],
+    ]);
+    expect(
+      (await fixture.read(appConfig('a2-selfhide'))).liminaOptions,
+    ).toBeUndefined();
+    for (const adopted of ['a0-adopt', 'a4-adopt']) {
+      expect(
+        (await fixture.read(appConfig(adopted))).liminaOptions.outputs,
+      ).toEqual({ outDir: './dist', rootDir: './src' });
+    }
+  });
+
+  it.runIf(process.platform !== 'win32')(
+    'retains interleaved unadoptable decisions only before a fatal output trial error',
+    async () => {
+      const fixture = await createFixture({
+        ...sourceLeaf('a', 'export const a = 1;', {
+          noLib: true,
+          outDir: './dist',
+          types: [],
+        }),
+        ...sourceLeaf('b-noemit', 'export const b = 1;', {
+          noEmit: true,
+          noLib: true,
+          types: [],
+        }),
+        ...sourceLeaf('c-blocked', 'export const c = 1;', {
+          noLib: true,
+          outDir: './block/dist',
+          types: [],
+        }),
+        [appFile('c-blocked/block')]: 'regular file',
+        ...sourceLeaf('d-noemit', 'export const d = 1;', {
+          noEmit: true,
+          noLib: true,
+          types: [],
+        }),
+      });
+
+      await expect(fixture.run()).rejects.toThrow('ENOTDIR');
+      const report = await fixture.report();
+      expect(
+        report.records
+          .filter((record) =>
+            [
+              'output-adopted',
+              'output-not-adopted',
+              'output-rejected',
+            ].includes(record.kind),
+          )
+          .map((record) => [record.configPath, record.kind]),
+      ).toEqual([
+        [fixture.path(appConfig('a')), 'output-adopted'],
+        [fixture.path(appConfig('b-noemit')), 'output-not-adopted'],
+      ]);
+    },
+  );
+
+  it('missingTopologyMembers detects missing configs, entries, sources, and per-entry reachability', () => {
+    const baseline: inputTopology.InputTopologyResult = {
+      complete: true,
+      configPaths: ['/ws/a.json', '/ws/b.json', '/ws/c.json'],
+      diagnostics: [],
+      entries: ['/ws/a.json', '/ws/b.json'],
+      reachableSources: {
+        '/ws/a.json': ['/ws/a.json', '/ws/c.json'],
+        '/ws/b.json': ['/ws/b.json'],
+      },
+      solutions: [],
+      sources: ['/ws/a.json', '/ws/b.json', '/ws/c.json'],
+    };
+    const candidate: inputTopology.InputTopologyResult = {
+      complete: true,
+      configPaths: ['/ws/a.json'],
+      diagnostics: [],
+      entries: ['/ws/a.json'],
+      reachableSources: {
+        '/ws/a.json': ['/ws/a.json'],
+      },
+      solutions: [],
+      sources: ['/ws/a.json'],
+    };
+
+    expect(missingTopologyMembers(baseline, candidate)).toEqual([
+      '/ws/a.json -> /ws/c.json',
+      '/ws/b.json',
+      '/ws/b.json -> /ws/b.json',
+      '/ws/c.json',
+    ]);
   });
 });

@@ -3,6 +3,7 @@ import { normalizeAbsolutePath } from 'limina/internal/utils/path';
 import { execFile } from 'node:child_process';
 import { realpath } from 'node:fs/promises';
 import path from 'pathe';
+import { mapBounded } from './concurrency';
 import type { MigrationTarget } from './types';
 
 interface GitCommandResult {
@@ -72,14 +73,28 @@ async function findGitWorktreeRoot(targetPath: string): Promise<string> {
 export async function collectMigrationWorktreeRoots(
   targets: readonly Pick<MigrationTarget, 'configPath'>[],
 ): Promise<string[]> {
-  const rootsByCanonicalIdentity = new Map<string, string>();
-
+  const uniqueDirectoryTargets: Pick<MigrationTarget, 'configPath'>[] = [];
+  const seenDirectories = new Set<string>();
   for (const target of targets) {
-    const rootDirectory = await findGitWorktreeRoot(target.configPath);
-    rootsByCanonicalIdentity.set(
-      normalizeAbsolutePath(await realpath(rootDirectory)),
-      rootDirectory,
-    );
+    const directory = path.dirname(target.configPath);
+    if (seenDirectories.has(directory)) continue;
+    seenDirectories.add(directory);
+    uniqueDirectoryTargets.push(target);
+  }
+  const resolved = await mapBounded(
+    uniqueDirectoryTargets,
+    8,
+    async (target) => {
+      const rootDirectory = await findGitWorktreeRoot(target.configPath);
+      return {
+        canonicalRoot: normalizeAbsolutePath(await realpath(rootDirectory)),
+        rootDirectory,
+      };
+    },
+  );
+  const rootsByCanonicalIdentity = new Map<string, string>();
+  for (const { canonicalRoot, rootDirectory } of resolved) {
+    rootsByCanonicalIdentity.set(canonicalRoot, rootDirectory);
   }
 
   return rootsByCanonicalIdentity
