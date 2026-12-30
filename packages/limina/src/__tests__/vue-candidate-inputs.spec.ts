@@ -12,12 +12,15 @@ import {
 } from '../application/analysis/incremental-trace';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { DeclarationObservationUnavailable } from '../core/declaration-governance/candidate';
+import { disposePooledVueCandidateWorkers } from '../core/vue-semantic/candidate-pool';
 import {
   observeVueDeclarationCandidate,
   prepareVueDeclarationCandidateJob,
+  runVueCandidateJobsConcurrently,
   VueMemberBindingReplay,
 } from '../core/vue-semantic/declaration-candidate';
 import { freezeNativeData } from '../domain/analysis/native-evidence-freeze';
+import { withRequestSignal } from '../utils/request-signal';
 import { readFixtureSourceCoverage } from './helpers/native-coverage';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
@@ -381,6 +384,139 @@ it('observes local and external declaration request effects in the Vue compiler'
       ]),
     );
   } finally {
+    await f.cleanup();
+  }
+});
+
+it('reuses pooled vue-tsc NDJSON workers with exact observation equivalence, overlay isolation, telemetry, and recovery after abort or disposal', async () => {
+  const f = await createSemanticRepairFixture({
+    'pkg-a/tsconfig.json': JSON.stringify({
+      compilerOptions: {
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        lib: ['ES2022'],
+        types: [],
+      },
+      files: ['entry.d.ts'],
+    }),
+    'pkg-a/entry.d.ts': 'export type { ModelA } from "./model-a";\n',
+    'pkg-a/model-a.d.ts': 'export interface ModelA { a: string }\n',
+    'pkg-b/tsconfig.json': JSON.stringify({
+      compilerOptions: {
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        lib: ['ES2022'],
+        types: [],
+      },
+      files: ['entry.d.ts'],
+    }),
+    'pkg-b/entry.d.ts': 'export type { ModelB } from "./model-b";\n',
+    'pkg-b/model-b.d.ts': 'export interface ModelB { b: number }\n',
+  });
+  try {
+    await linkCandidateToolchain(f);
+    const configA = f.path('pkg-a/tsconfig.json');
+    const configB = f.path('pkg-b/tsconfig.json');
+    const genA = f.path('pkg-a/generated/tsconfig.json');
+    const genB = f.path('pkg-b/generated/tsconfig.json');
+    const entryA = f.path('pkg-a/entry.d.ts');
+    const entryB = f.path('pkg-b/entry.d.ts');
+    const inputA = {
+      checker: 'vue-tsc' as const,
+      executionRoot: f.root,
+      sourceConfig: configA,
+      generatedConfig: genA,
+      parsed: f.parse('pkg-a/tsconfig.json'),
+      files: new Map([
+        [genA, JSON.stringify({ extends: '../tsconfig.json' })],
+        [
+          f.path('pkg-a/only-a.d.ts'),
+          'export interface OverlayOnlyA { ok: true }\n',
+        ],
+      ]),
+      coverage: readFixtureSourceCoverage([configA, configB]),
+      configs: [genA],
+      roots: [entryA],
+      declarations: [entryA],
+      requiresDelegationProof: false,
+    };
+    const inputB = {
+      checker: 'vue-tsc' as const,
+      executionRoot: f.root,
+      sourceConfig: configB,
+      generatedConfig: genB,
+      parsed: f.parse('pkg-b/tsconfig.json'),
+      files: new Map([[genB, JSON.stringify({ extends: '../tsconfig.json' })]]),
+      coverage: readFixtureSourceCoverage([configA, configB]),
+      configs: [genB],
+      roots: [entryB],
+      declarations: [entryB],
+      requiresDelegationProof: false,
+    };
+
+    const syncA = observeVueDeclarationCandidate(inputA);
+    const syncB = observeVueDeclarationCandidate(inputB);
+
+    const trace = new IncrementalTrace('vue-pool-test', f.root);
+    const [outcomeA, outcomeB] = await runWithIncrementalTrace(trace, () =>
+      runVueCandidateJobsConcurrently([
+        prepareVueDeclarationCandidateJob(inputA),
+        prepareVueDeclarationCandidateJob(inputB),
+      ]),
+    );
+    expect(outcomeA?.kind).toBe('ok');
+    expect(outcomeB?.kind).toBe('ok');
+    if (outcomeA?.kind !== 'ok' || outcomeB?.kind !== 'ok')
+      throw new Error('Expected pooled Vue candidate jobs to succeed.');
+    const pooledA = prepareVueDeclarationCandidateJob(inputA).finalize(
+      outcomeA.value,
+    );
+    const pooledB = prepareVueDeclarationCandidateJob(inputB).finalize(
+      outcomeB.value,
+    );
+
+    expect(pooledA.sources).toEqual(syncA.sources);
+    expect(pooledA.requests).toEqual(syncA.requests);
+    expect(pooledA.mappings).toEqual(syncA.mappings);
+    expect(pooledA.contextId).toBe(syncA.contextId);
+    expect(pooledB.sources).toEqual(syncB.sources);
+    expect(pooledB.requests).toEqual(syncB.requests);
+    expect(pooledB.mappings).toEqual(syncB.mappings);
+    expect(pooledB.contextId).toBe(syncB.contextId);
+    expect(pooledB.sources.some((s) => s.file.endsWith('only-a.d.ts'))).toBe(
+      false,
+    );
+
+    const workerEvents = trace
+      .drain()
+      .events.map((row) => row.event)
+      .filter((event) => event.kind === 'vue-worker');
+    expect(workerEvents).toHaveLength(2);
+    for (const event of workerEvents) {
+      expect(event.outcome).toBe('completed');
+      expect(event.programs).toMatchObject({
+        attempts: 1,
+        created: 1,
+        failed: 0,
+      });
+    }
+
+    // Pre-aborted signal must reject without corrupting the pool.
+    const abortController = new AbortController();
+    abortController.abort(new Error('cancelled'));
+    await expect(
+      withRequestSignal(abortController.signal, () =>
+        prepareVueDeclarationCandidateJob(inputA).runProcess(),
+      ),
+    ).rejects.toThrow('cancelled');
+
+    // Explicit disposal terminates pooled workers; the next job respawns cleanly.
+    disposePooledVueCandidateWorkers();
+    const respawnedJob = prepareVueDeclarationCandidateJob(inputB);
+    const respawned = respawnedJob.finalize(await respawnedJob.runProcess());
+    expect(respawned.requests).toEqual(syncB.requests);
+  } finally {
+    disposePooledVueCandidateWorkers();
     await f.cleanup();
   }
 });

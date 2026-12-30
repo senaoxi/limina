@@ -6,6 +6,7 @@ import {
 } from '@limina/gates/test-support/astro-toolchain';
 import {
   mkdir,
+  readFile,
   rename,
   rm,
   symlink,
@@ -41,6 +42,7 @@ import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/works
 import { LiminaDependencyError } from '../dependency-contract';
 import { LiminaPreflightManager } from '../preflight/manager';
 import type { SourceCheckIssue } from '../source-check/report';
+import { subscribeToolchainResolved } from '../utils/toolchain-observation';
 import { roundTripAnalysisSnapshot } from './helpers/analysis-snapshot';
 import { createTemporaryDirectory, writeText } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
@@ -1066,6 +1068,7 @@ describe('Astro semantic toolchain', () => {
     const fixture = await createInstalledToolchainFixture();
     const metrics: string[] = [];
     const manager = new AstroSemanticContextManager({
+      maxCachedContexts: 4,
       metrics: {
         record(measurement) {
           metrics.push(measurement.name);
@@ -1441,5 +1444,134 @@ describe('Astro semantic toolchain', () => {
       editedMetrics.filter((name) => name === 'astro-context-materialize'),
     ).toHaveLength(1);
     expect(isUnchangedCache(editedCache)).toBe(false);
+  });
+
+  it('bounds external node_modules declarations while preserving Astro ambient modules, workspace symlink re-entry, and shared default-lib ASTs', async () => {
+    const fixture = await createInstalledToolchainFixture();
+    const workspacePackageDirectory = fixture.path('packages/shared-pkg');
+    const workspaceLink = fixture.path('node_modules/@workspace/shared-pkg');
+    const externalDependencyDirectory = fixture.path(
+      'node_modules/external-unmanaged',
+    );
+    await mkdir(workspacePackageDirectory, { recursive: true });
+    await mkdir(path.dirname(workspaceLink), { recursive: true });
+    await mkdir(externalDependencyDirectory, { recursive: true });
+    await writeFixtureFiles(fixture.path, {
+      'packages/shared-pkg/package.json': JSON.stringify({
+        name: '@workspace/shared-pkg',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'packages/shared-pkg/index.d.ts':
+        'export declare const sharedWorkspaceValue: number;\n',
+      'node_modules/external-unmanaged/package.json': JSON.stringify({
+        name: 'external-unmanaged',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/external-unmanaged/index.d.ts':
+        'export declare const unmanagedValue: number;\n',
+      'src/p0/Page.astro': [
+        '---',
+        'import { getImage } from "astro:assets";',
+        'import { sharedWorkspaceValue } from "@workspace/shared-pkg";',
+        'import { unmanagedValue } from "external-unmanaged";',
+        'void getImage; void sharedWorkspaceValue; void unmanagedValue;',
+        '---',
+        '<p>first</p>',
+      ].join('\n'),
+      'src/p1/Page.astro': ['---', 'const ok = 1;', '---', '<p>{ok}</p>'].join(
+        '\n',
+      ),
+    });
+    await symlink(workspacePackageDirectory, workspaceLink, 'junction');
+
+    const rootManifest = JSON.parse(
+      await readFile(fixture.path('package.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    const manager = new AstroSemanticContextManager({
+      governanceRoot: {
+        manifest: rootManifest,
+        manifestPath: fixture.path('package.json'),
+        rootDir: fixture.rootDir,
+      },
+    });
+    disposers.push(() => manager.dispose());
+    const makeProject = (index: number) =>
+      createAstroSemanticProject({
+        analysisGeneration: 0,
+        configPath: fixture.path(`tsconfig.p${index}.json`),
+        packageRootDir: fixture.rootDir,
+        projectFingerprint: `bounded-scope-${index}`,
+        readSnapshot: () => ({
+          checkerExtensions: ['.astro'],
+          compilerOptions: {
+            lib: ['lib.es5.d.ts'],
+            module: ts.ModuleKind.ESNext,
+            moduleResolution: ts.ModuleResolutionKind.Bundler,
+            types: [],
+          },
+          configClosure: [],
+          fileNames: [fixture.path(`src/p${index}/Page.astro`)],
+          projectReferences: undefined,
+        }),
+      });
+    const first = manager.acquire(makeProject(0));
+    const second = manager.acquire(makeProject(1));
+    const loadedFiles = first.program
+      .getSourceFiles()
+      .map((sourceFile) => sourceFile.fileName);
+
+    expect(
+      loadedFiles.some((file) =>
+        file.endsWith('external-unmanaged/index.d.ts'),
+      ),
+    ).toBe(false);
+    expect(loadedFiles.some((file) => file.includes('/astro/dist/'))).toBe(
+      false,
+    );
+    expect(
+      loadedFiles.some((file) => file.endsWith('/astro/client.d.ts')),
+    ).toBe(true);
+    expect(
+      loadedFiles.some((file) => file.endsWith('shared-pkg/index.d.ts')),
+    ).toBe(true);
+
+    const firstLibrary = first.program
+      .getSourceFiles()
+      .find((sourceFile) => sourceFile.fileName.endsWith('/lib.es5.d.ts'));
+    const secondLibrary = second.program
+      .getSourceFiles()
+      .find((sourceFile) => sourceFile.fileName.endsWith('/lib.es5.d.ts'));
+    expect(firstLibrary).toBeDefined();
+    expect(secondLibrary).toBe(firstLibrary);
+  });
+
+  it('memoizes Astro toolchain discovery while notifying observers and invalidating leaf manifest edits', async () => {
+    const fixture = await createInstalledToolchainFixture();
+    const observedScopes: string[] = [];
+    const unsubscribe = subscribeToolchainResolved((observation) => {
+      observedScopes.push(observation.scopeDir);
+    });
+    try {
+      const first = resolveAstroSemanticToolchain(fixture.rootDir);
+      const second = resolveAstroSemanticToolchain(fixture.rootDir);
+      expect(second).not.toBe(first);
+      expect(second.tsModule).toBe(first.tsModule);
+      expect(observedScopes).toEqual([
+        toPortablePath(fixture.rootDir),
+        toPortablePath(fixture.rootDir),
+      ]);
+
+      await writeText(
+        fixture.path('package.json'),
+        JSON.stringify({ name: 'fixture', private: true }, null, 2),
+      );
+      expect(() => resolveAstroSemanticToolchain(fixture.rootDir)).toThrow(
+        /not declared/u,
+      );
+    } finally {
+      unsubscribe();
+    }
   });
 });

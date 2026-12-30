@@ -1,4 +1,5 @@
 import { readAnalysisInput } from '#utils/analysis-input';
+import { availableEvidenceMemoryBytes } from '#utils/evidence-budget';
 import { normalizeAbsolutePath } from '#utils/path';
 import { readFileSync } from 'node:fs';
 import {
@@ -516,6 +517,13 @@ export class SvelteSemanticContext {
   }
 }
 
+function defaultMaxSvelteCachedContexts(): number {
+  const budgetSlots = Math.floor(
+    availableEvidenceMemoryBytes() / (128 * 1024 ** 2),
+  );
+  return Math.max(4, Math.min(24, budgetSlots));
+}
+
 export class SvelteSemanticContextManager {
   readonly #toolchainByRoot = new Map<string, SvelteSemanticToolchain>();
 
@@ -525,9 +533,19 @@ export class SvelteSemanticContextManager {
 
   readonly #contexts = new Map<string, SvelteSemanticContext>();
 
-  readonly #maxCachedContexts = 4;
+  readonly #configuredMaxCachedContexts: number | undefined;
 
   #disposed = false;
+
+  constructor(options: { maxCachedContexts?: number } = {}) {
+    this.#configuredMaxCachedContexts = options.maxCachedContexts;
+  }
+
+  #maxCachedContexts(): number {
+    return (
+      this.#configuredMaxCachedContexts ?? defaultMaxSvelteCachedContexts()
+    );
+  }
 
   private assertActive(): void {
     if (this.#disposed) {
@@ -563,10 +581,12 @@ export class SvelteSemanticContextManager {
     if (this.#transformGeneration !== project.generation) {
       for (const context of this.#contexts.values()) context.dispose();
       this.#contexts.clear();
-      this.#transforms.clear();
+      // transformSvelteComponent keys strictly on sourceText + compiler/version/options,
+      // so retaining #transforms across generation bumps avoids redundant svelte2tsx parses.
       this.#transformGeneration = project.generation;
     }
-    while (this.#contexts.size >= this.#maxCachedContexts) {
+    const maxContexts = this.#maxCachedContexts();
+    while (this.#contexts.size >= maxContexts) {
       const oldest = this.#contexts.keys().next().value;
       if (oldest === undefined) break;
       this.#contexts.get(oldest)?.dispose();

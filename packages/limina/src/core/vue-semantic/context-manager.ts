@@ -1,4 +1,6 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
+import { availableEvidenceMemoryBytes } from '#utils/evidence-budget';
+import { normalizeAbsolutePath } from '#utils/path';
 import type ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
@@ -16,43 +18,62 @@ import type { TypeEvidenceMetricsRecorder } from '../type-evidence/cache';
 import { VueSemanticContext } from './context-handle';
 import { vueProfileConfigPath } from './output-identity';
 
-const processWideVueContextSlot: {
-  context: VueSemanticContext | undefined;
-  owners: Set<VueSemanticContextManager>;
-} = {
-  context: undefined,
-  owners: new Set(),
-};
-
-function disposeProcessWideContext(): void {
-  const context = processWideVueContextSlot.context;
-  if (context !== undefined) context.dispose();
-  processWideVueContextSlot.context = undefined;
-  processWideVueContextSlot.owners.clear();
+interface ProcessWideVueContextEntry {
+  readonly configKey: string;
+  readonly context: VueSemanticContext;
+  readonly owners: Set<VueSemanticContextManager>;
 }
 
-function getReusableContext(
-  identity: VueProjectSemanticIdentity,
-  trace: VueInputTrace | undefined,
-): VueSemanticContext | null {
-  const active = processWideVueContextSlot.context;
-  return active === undefined
-    ? null
-    : reuseMatchingContext(active, identity, trace);
+const MAX_PROCESS_WIDE_VUE_CONTEXTS = 12;
+const processWideVueContexts = new Map<string, ProcessWideVueContextEntry>();
+
+function maxProcessWideVueContexts(): number {
+  const budgetSlots = Math.floor(
+    availableEvidenceMemoryBytes() / (192 * 1024 ** 2),
+  );
+  return Math.max(1, Math.min(MAX_PROCESS_WIDE_VUE_CONTEXTS, budgetSlots));
 }
-function reuseMatchingContext(
-  active: VueSemanticContext,
+
+function disposeContextEntry(
+  id: string,
+  entry: ProcessWideVueContextEntry,
+): void {
+  processWideVueContexts.delete(id);
+  entry.owners.clear();
+  entry.context.dispose();
+}
+
+function getReusableEntry(
   identity: VueProjectSemanticIdentity,
   trace: VueInputTrace | undefined,
-): VueSemanticContext | null {
-  if (
-    [active.identity.id !== identity.id, active.analysisTrace !== trace].some(
-      Boolean,
-    )
-  )
-    return null;
-  active.assertActive();
-  return active;
+): ProcessWideVueContextEntry | undefined {
+  const entry = processWideVueContexts.get(identity.id);
+  if (entry === undefined) return undefined;
+  if (entry.context.analysisTrace !== trace) {
+    disposeContextEntry(identity.id, entry);
+    return undefined;
+  }
+  entry.context.assertActive();
+  // Refresh LRU order.
+  processWideVueContexts.delete(identity.id);
+  processWideVueContexts.set(identity.id, entry);
+  return entry;
+}
+
+function evictStaleOrExcessContexts(
+  configKey: string,
+  maxContexts: number,
+): void {
+  for (const [id, entry] of processWideVueContexts) {
+    if (entry.configKey === configKey) {
+      disposeContextEntry(id, entry);
+    }
+  }
+  while (processWideVueContexts.size >= maxContexts) {
+    const oldest = processWideVueContexts.entries().next().value;
+    if (oldest === undefined) break;
+    disposeContextEntry(oldest[0], oldest[1]);
+  }
 }
 
 function recordProgramCreation(options: {
@@ -74,15 +95,24 @@ function recordProgramCreation(options: {
   });
 }
 
-function isOwnsActiveIdentity(identity: VueProjectSemanticIdentity): boolean {
-  const active = processWideVueContextSlot.context;
-  return active !== undefined && active.identity.id === identity.id;
+function releaseIdentityOwner(
+  manager: VueSemanticContextManager,
+  identityId: string,
+): void {
+  const entry = processWideVueContexts.get(identityId);
+  if (entry === undefined) return;
+  entry.owners.delete(manager);
+  if (entry.owners.size === 0) {
+    disposeContextEntry(identityId, entry);
+  }
 }
 
-function releaseManagerOwner(manager: VueSemanticContextManager): void {
-  processWideVueContextSlot.owners.delete(manager);
-  if (processWideVueContextSlot.owners.size === 0) {
-    disposeProcessWideContext();
+function releaseAllManagerOwners(manager: VueSemanticContextManager): void {
+  for (const [id, entry] of processWideVueContexts) {
+    if (!entry.owners.delete(manager)) continue;
+    if (entry.owners.size === 0) {
+      disposeContextEntry(id, entry);
+    }
   }
 }
 
@@ -109,13 +139,14 @@ export class VueSemanticContextManager {
   acquire(identity: VueProjectSemanticIdentity): VueSemanticContext {
     this.#assertActive();
     const trace = this.analysisCache?.vue.trace(identity);
-    const reusable = getReusableContext(identity, trace);
-    if (reusable !== null) {
-      retainVueExecutionInputs(reusable.identity, identity);
-      processWideVueContextSlot.owners.add(this);
-      return reusable;
+    const reusable = getReusableEntry(identity, trace);
+    if (reusable !== undefined) {
+      retainVueExecutionInputs(reusable.context.identity, identity);
+      reusable.owners.add(this);
+      return reusable.context;
     }
-    disposeProcessWideContext();
+    const configKey = normalizeAbsolutePath(vueProfileConfigPath(identity));
+    evictStaleOrExcessContexts(configKey, maxProcessWideVueContexts());
     const observer = currentProfile();
     const project = observer?.project(vueProfileConfigPath(identity));
     const context = observeWork(
@@ -135,8 +166,11 @@ export class VueSemanticContextManager {
       project === undefined ? undefined : ['project', project],
     );
     context.profileScope(observer);
-    processWideVueContextSlot.context = context;
-    processWideVueContextSlot.owners.add(this);
+    processWideVueContexts.set(identity.id, {
+      configKey,
+      context,
+      owners: new Set([this]),
+    });
     return context;
   }
 
@@ -149,22 +183,20 @@ export class VueSemanticContextManager {
 
   hasActiveContext(identity: VueProjectSemanticIdentity): boolean {
     this.#assertActive();
-    const active = processWideVueContextSlot.context;
-    if (active === undefined || active.identity.id !== identity.id)
-      return false;
+    const active = processWideVueContexts.get(identity.id)?.context;
+    if (active === undefined) return false;
     const trace = this.analysisCache?.vue.existingTrace(identity);
     return active.analysisTrace === trace;
   }
 
   hasActiveCachedContext(identity: VueProjectSemanticIdentity): boolean {
     this.#assertActive();
-    const active = processWideVueContextSlot.context;
+    const active = processWideVueContexts.get(identity.id)?.context;
     const cache = this.analysisCache;
     return (
       cache !== undefined &&
       !cache.inputs.toolchainChanged &&
       active?.analysisTrace !== undefined &&
-      active.identity.id === identity.id &&
       active.analysisTrace === cache.vue.existingTrace(identity)
     );
   }
@@ -208,13 +240,12 @@ export class VueSemanticContextManager {
 
   release(identity: VueProjectSemanticIdentity): void {
     this.#assertActive();
-    if (!isOwnsActiveIdentity(identity)) return;
-    releaseManagerOwner(this);
+    releaseIdentityOwner(this, identity.id);
   }
 
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
-    releaseManagerOwner(this);
+    releaseAllManagerOwners(this);
   }
 }

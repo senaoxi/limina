@@ -14,6 +14,7 @@ import {
 } from '#checkers';
 import { observeAnalysisRead, readAnalysisInput } from '#utils/analysis-input';
 import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
+import { availableEvidenceMemoryBytes } from '#utils/evidence-budget';
 import { normalizeAbsolutePath } from '#utils/path';
 import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import type { GovernanceRootBase } from '#utils/workspace-root';
@@ -59,6 +60,12 @@ import {
   resolveAstroModuleNameLiterals,
 } from './context-host';
 import {
+  attachImmutableScriptVersioning,
+  createAstroLoadingScope,
+  getSharedAstroDocumentRegistry,
+  readSharedImmutableDeclarationText,
+} from './loading-scope';
+import {
   type AstroToolsMemoEntry,
   capturePersistedAstroProject,
   createPersistentAstroIdentity,
@@ -92,6 +99,9 @@ export class AstroSemanticContext {
     | undefined;
   #languageService: ts.LanguageService | undefined;
   readonly #boundedHost: ReturnType<typeof createBoundedLanguageServiceHost>;
+  readonly #isShareableImmutableDeclaration: (
+    normalizedFile: string,
+  ) => boolean;
   readonly #getExtraServiceScript:
     | ((fileName: string) => AstroServiceScript | undefined)
     | undefined;
@@ -105,6 +115,7 @@ export class AstroSemanticContext {
   readonly project: AstroMaterializedProject;
   readonly toolchain: AstroSemanticToolchain;
   constructor(options: {
+    governanceRootDir?: string;
     onProgramCreated?: (entry: AstroProgramReadsEntry) => void;
     project: AstroMaterializedProject;
     toolchain: AstroSemanticToolchain;
@@ -150,6 +161,15 @@ export class AstroSemanticContext {
         literal,
         occurrence,
       );
+    const loadingScope = createAstroLoadingScope({
+      compilerOptions: host.getCompilationSettings(),
+      governanceRootDir: options.governanceRootDir,
+      packageRootDir: options.project.seed.packageRootDir,
+      rootFiles: options.project.snapshot.fileNames,
+      toolchain: options.toolchain,
+    });
+    this.#isShareableImmutableDeclaration =
+      loadingScope.isShareableImmutableDeclaration;
     this.#boundedHost = createBoundedLanguageServiceHost({
       observeModule: (input) => this.compilerRequests.observe(input),
       observeType: (input) => this.compilerRequests.observeType(input),
@@ -159,10 +179,18 @@ export class AstroSemanticContext {
       project: {
         configPath: options.project.seed.configPath,
         fileNames: host.getScriptFileNames(),
+        loadingCeiling: loadingScope.loadingCeiling,
         options: host.getCompilationSettings(),
         projectReferences: host.getProjectReferences?.(),
         workspaceSourceBoundary: createWorkspaceSourceBoundary([]),
       },
+    });
+    attachImmutableScriptVersioning({
+      contextIdentity: this.identity,
+      host: this.#boundedHost.host,
+      isShareableImmutableDeclaration:
+        loadingScope.isShareableImmutableDeclaration,
+      tsModule: options.toolchain.tsModule,
     });
   }
   #deleteRegisteredScripts(): void {
@@ -176,9 +204,19 @@ export class AstroSemanticContext {
   }
   #getLanguageService(): ts.LanguageService {
     if (this.#languageService === undefined) {
-      this.#languageService = this.toolchain.tsModule.createLanguageService(
+      const registry = getSharedAstroDocumentRegistry(
+        this.toolchain.tsModule,
         this.#boundedHost.host,
       );
+      this.#languageService =
+        registry === undefined
+          ? this.toolchain.tsModule.createLanguageService(
+              this.#boundedHost.host,
+            )
+          : this.toolchain.tsModule.createLanguageService(
+              this.#boundedHost.host,
+              registry,
+            );
     }
     return this.#languageService;
   }
@@ -192,6 +230,8 @@ export class AstroSemanticContext {
     const read = () => this.toolchain.tsModule.sys.readFile(fileName);
     if (!isUnpatchedTypeScriptReadFile(this.toolchain.tsModule.sys))
       return readAnalysisInput(fileName, read, 'typescript-content');
+    if (this.#isShareableImmutableDeclaration(normalizeAbsolutePath(fileName)))
+      return readSharedImmutableDeclarationText(fileName, read);
     const { value, configStamp } = readStampedConfig(
       fileName,
       read,
@@ -403,13 +443,21 @@ export class AstroSemanticContext {
   }
 }
 
+function defaultMaxAstroCachedContexts(): number {
+  const budgetSlots = Math.floor(
+    availableEvidenceMemoryBytes() / (128 * 1024 ** 2),
+  );
+  return Math.max(4, Math.min(24, budgetSlots));
+}
+
 export class AstroSemanticContextManager {
   readonly #analysisCache: NativeAnalysisCache | undefined;
+  readonly #governanceRootDir: string | undefined;
   readonly #metrics: ImportAnalysisMetricsRecorder | undefined;
   readonly #resolveToolchain: AstroSemanticToolchainResolver;
   readonly #toolchainByRoot = new Map<string, AstroSemanticToolchain>();
   readonly #contexts: AstroSemanticContext[] = [];
-  readonly #maxCachedContexts = 4;
+  readonly #configuredMaxCachedContexts: number | undefined;
   readonly #restoreAttempted = new Set<string>();
   readonly #restoreReplay = new EpochInputReplay();
   readonly #toolsMemo = new Map<string, AstroToolsMemoEntry | null>();
@@ -427,12 +475,15 @@ export class AstroSemanticContextManager {
   constructor(
     options: {
       analysisCache?: NativeAnalysisCache;
+      maxCachedContexts?: number;
       metrics?: ImportAnalysisMetricsRecorder;
       resolveToolchain?: AstroSemanticToolchainResolver;
       governanceRoot?: GovernanceRootBase;
     } = {},
   ) {
     this.#analysisCache = options.analysisCache;
+    this.#governanceRootDir = options.governanceRoot?.rootDir;
+    this.#configuredMaxCachedContexts = options.maxCachedContexts;
     this.#metrics = options.metrics;
     this.#resolveToolchain =
       options.resolveToolchain ??
@@ -504,7 +555,9 @@ export class AstroSemanticContextManager {
       this.#contexts.splice(index, 1);
       this.#disposeContext(candidate);
     }
-    while (this.#contexts.length >= this.#maxCachedContexts) {
+    const maxContexts =
+      this.#configuredMaxCachedContexts ?? defaultMaxAstroCachedContexts();
+    while (this.#contexts.length >= maxContexts) {
       const oldest = this.#contexts.shift();
       if (oldest !== undefined) this.#disposeContext(oldest);
     }
@@ -640,6 +693,7 @@ export class AstroSemanticContextManager {
         }
         this.#evictStaleOrExcess(project);
         return new AstroSemanticContext({
+          governanceRootDir: this.#governanceRootDir,
           onProgramCreated: (entry) => {
             this.cache.setProgramReads(project.seed.id, entry);
           },

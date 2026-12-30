@@ -1,3 +1,4 @@
+import { liveConfigFileStamp } from '#utils/config-file-stamp';
 import { normalizeAbsolutePath } from '#utils/path';
 import { notifyToolchainResolved } from '#utils/toolchain-observation';
 import { isPlainRecord } from '#utils/values';
@@ -118,11 +119,13 @@ function resolveVueTscManifest(checkerExecutionRootDirectory: string): string {
   }
 }
 
-function resolveToolchainPaths(checkerExecutionRootDirectory: string): {
+function resolveToolchainPaths(
+  checkerExecutionRootDirectory: string,
+  vueTsc = resolveVueTscManifest(checkerExecutionRootDirectory),
+): {
   paths: VueSemanticToolchainPaths;
   requireFromVueTsc: NodeRequire;
 } {
-  const vueTsc = resolveVueTscManifest(checkerExecutionRootDirectory);
   const requireFromVueTsc = createRequire(vueTsc);
   const vueTscVersion = readManifestVersion(vueTsc);
   return {
@@ -242,12 +245,69 @@ function rethrowToolchainResolutionError(options: {
   });
 }
 
+const MAX_CACHED_VUE_TOOLCHAINS = 64;
+
+interface CachedVueToolchain {
+  readonly stamps: readonly (readonly [string, string])[];
+  readonly toolchain: VueSemanticToolchain;
+}
+
+const vueToolchainCache = new Map<string, CachedVueToolchain>();
+
+function collectVueManifestStamps(
+  paths: VueSemanticToolchainPaths,
+): (readonly [string, string])[] | undefined {
+  const files = [
+    paths.vueTsc,
+    paths.languageCore,
+    paths.typeScript,
+    paths.volarTypeScript,
+  ];
+  const stamps: (readonly [string, string])[] = [];
+  const uniqueFiles = new Set(files);
+  for (const file of uniqueFiles) {
+    const stamp = liveConfigFileStamp(file);
+    if (stamp === undefined) return undefined;
+    stamps.push([file, stamp]);
+  }
+  return stamps;
+}
+
+function areVueStampsCurrent(
+  stamps: readonly (readonly [string, string])[],
+): boolean {
+  for (const [file, expected] of stamps) {
+    const current = liveConfigFileStamp(file);
+    if (current === undefined || current !== expected) return false;
+  }
+  return true;
+}
+
 export function resolveVueSemanticToolchain(
   checkerExecutionRootDirectory: string,
 ): VueSemanticToolchain {
   let versions: VueSemanticVersionTuple | undefined;
   try {
-    const resolved = resolveToolchainPaths(checkerExecutionRootDirectory);
+    const vueTsc = resolveVueTscManifest(checkerExecutionRootDirectory);
+    const cached = vueToolchainCache.get(vueTsc);
+    if (cached !== undefined && areVueStampsCurrent(cached.stamps)) {
+      const { paths } = cached.toolchain;
+      notifyToolchainResolved({
+        packageNames: ['vue-tsc', 'typescript'],
+        resolvedFiles: [
+          paths.vueTsc,
+          paths.languageCore,
+          paths.typeScript,
+          paths.volarTypeScript,
+        ],
+        scopeDir: checkerExecutionRootDirectory,
+      });
+      return { ...cached.toolchain };
+    }
+    const resolved = resolveToolchainPaths(
+      checkerExecutionRootDirectory,
+      vueTsc,
+    );
     notifyToolchainResolved({
       packageNames: ['vue-tsc', 'typescript'],
       resolvedFiles: [
@@ -259,7 +319,7 @@ export function resolveVueSemanticToolchain(
       scopeDir: checkerExecutionRootDirectory,
     });
     versions = readVersionTuple(resolved.paths);
-    return {
+    const toolchain: VueSemanticToolchain = {
       adapter: resolveVueSemanticAdapter(versions),
       languageCore: assertLanguageCoreRuntime(
         resolved.requireFromVueTsc('@vue/language-core'),
@@ -276,6 +336,15 @@ export function resolveVueSemanticToolchain(
         ),
       }),
     };
+    const stamps = collectVueManifestStamps(resolved.paths);
+    if (stamps !== undefined) {
+      if (vueToolchainCache.size >= MAX_CACHED_VUE_TOOLCHAINS) {
+        const oldest = vueToolchainCache.keys().next().value;
+        if (oldest !== undefined) vueToolchainCache.delete(oldest);
+      }
+      vueToolchainCache.set(vueTsc, { stamps, toolchain });
+    }
+    return { ...toolchain };
   } catch (error) {
     return rethrowToolchainResolutionError({
       checkerExecutionRootDir: checkerExecutionRootDirectory,

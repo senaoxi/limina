@@ -32,6 +32,10 @@ import {
   withVirtualResolutionFiles,
 } from '../typescript-semantic/virtual-resolution-host';
 import { createWorkspaceSourceBoundary } from '../typescript-semantic/workspace-source-boundary';
+import {
+  getOrCreateSharedLibrarySourceFile,
+  tryGetStampedSharedLibrarySourceFile,
+} from './library-source-cache';
 import { createSvelteResolutionHost } from './module-resolution';
 import type { SvelteSemanticToolchain } from './toolchain';
 import type { SvelteSemanticProject } from './types';
@@ -144,6 +148,9 @@ function createOverlayHost(options: {
     ).useSourceOfProjectReferenceRedirect = () => true;
   const readFile = host.readFile.bind(host);
   const fileExists = host.fileExists.bind(host);
+  const defaultLibraryDirectory = normalizeAbsolutePath(
+    path.dirname(tsModule.getDefaultLibFilePath(options.project.options)),
+  );
   const componentHost = createSvelteResolutionHost(tsModule);
   const overlay = { host, usedGeneratedLookup: false };
   const trackGeneratedLookup = (fileName: string) => {
@@ -157,15 +164,44 @@ function createOverlayHost(options: {
     componentHost.fileExists(fileName);
   host.readFile = (fileName) =>
     trackGeneratedLookup(fileName)?.sourceFile.text ?? readFile(fileName);
-  host.getSourceFile = (fileName, languageVersionOrOptions) => {
+  host.getSourceFile = (
+    fileName,
+    languageVersionOrOptions,
+    _onError,
+    shouldCreateNewSourceFile,
+  ) => {
     const name = normalizeAbsolutePath(fileName);
     const generated = generatedScripts?.get(name);
     if (generated !== undefined) return generated.sourceFile;
+    const isVirtual = options.project.virtualFiles?.has(name);
+    if (options.overlayReads === undefined) {
+      const stamped = tryGetStampedSharedLibrarySourceFile({
+        compilerOptions: options.project.options,
+        defaultLibraryDirectory,
+        fileName: name,
+        isVirtual,
+        languageVersionOrOptions,
+        shouldCreateNewSourceFile,
+        shouldSetParentNodes: true,
+        tsModule,
+      });
+      if (stamped !== undefined) return stamped;
+    }
     // TypeScript's default getSourceFile turns read failures into empty source.
     const text = readFile(name);
     return text === undefined
       ? undefined
-      : tsModule.createSourceFile(name, text, languageVersionOrOptions, true);
+      : getOrCreateSharedLibrarySourceFile({
+          compilerOptions: options.project.options,
+          defaultLibraryDirectory,
+          fileName: name,
+          isVirtual,
+          languageVersionOrOptions,
+          shouldCreateNewSourceFile,
+          shouldSetParentNodes: true,
+          text,
+          tsModule,
+        });
   };
   return overlay;
 }

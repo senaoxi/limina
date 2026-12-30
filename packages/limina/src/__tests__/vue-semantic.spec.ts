@@ -2,6 +2,7 @@ import { parseCheckerProjectConfigForContext } from '#checkers';
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { createAnalysisProviders, planCapabilitySubscriptions } from '#core';
 import { withCallerEnvironmentTracker } from '#utils/request-signal';
+import { subscribeToolchainResolved } from '#utils/toolchain-observation';
 import { mkdir, rm, symlink } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
@@ -11,6 +12,7 @@ import { createVueOverlaySystem } from '../checker/vue-semantic-overlay';
 import {
   createUnsupportedVueToolchainCompatibilityError,
   resolveVueSemanticAdapter,
+  resolveVueSemanticToolchain,
 } from '../checker/vue-semantic-toolchain';
 import { loadConfig } from '../config/loader';
 import { createImportAnalysisContext } from '../core/import-analysis/context';
@@ -1163,5 +1165,76 @@ describe('Vue semantic architecture', () => {
       expect(system.readFile(configPath)).toBeDefined();
     });
     expect(tracker.accessed).toBe(true);
+  });
+
+  it('retains distinct Vue projects concurrently in the process-wide LRU while sharing default-lib ASTs', async () => {
+    const tsconfig = rawTsconfig(
+      {
+        allowArbitraryExtensions: true,
+        lib: ['es5'],
+        module: 'ESNext',
+        moduleResolution: 'Bundler',
+        strict: true,
+        target: 'ES2022',
+      },
+      { include: ['src/**/*'] },
+    );
+    const firstFixture = await createFixture({
+      'src/App.vue': '<script setup lang="ts">export const a = 1;</script>\n',
+      'tsconfig.json': tsconfig,
+    });
+    const secondFixture = await createFixture({
+      'src/App.vue': '<script setup lang="ts">export const b = 2;</script>\n',
+      'tsconfig.json': tsconfig,
+    });
+    const manager = createManager();
+    const firstIdentity = parseIdentity({ rootDir: firstFixture.rootDir });
+    const secondIdentity = parseIdentity({ rootDir: secondFixture.rootDir });
+    const first = manager.acquire(firstIdentity);
+    const second = manager.acquire(secondIdentity);
+
+    expect(first).not.toBe(second);
+    expect(() => first.assertActive()).not.toThrow();
+    expect(() => second.assertActive()).not.toThrow();
+    expect(manager.acquire(firstIdentity)).toBe(first);
+    expect(manager.acquire(secondIdentity)).toBe(second);
+
+    const firstLibrary = first.program
+      .getSourceFiles()
+      .find((sourceFile) => sourceFile.fileName.endsWith('/lib.es5.d.ts'));
+    const secondLibrary = second.program
+      .getSourceFiles()
+      .find((sourceFile) => sourceFile.fileName.endsWith('/lib.es5.d.ts'));
+    expect(firstLibrary).toBeDefined();
+    expect(secondLibrary).toBe(firstLibrary);
+
+    manager.release(firstIdentity);
+    expect(() => first.assertActive()).toThrow('disposed');
+    expect(() => second.assertActive()).not.toThrow();
+    manager.dispose();
+    expect(() => second.assertActive()).toThrow('disposed');
+  });
+
+  it('memoizes Vue toolchain discovery while notifying observers and returning isolated copies', async () => {
+    const fixture = await createFixture({
+      'tsconfig.json': config(),
+    });
+    const observedScopes: string[] = [];
+    const unsubscribe = subscribeToolchainResolved((observation) => {
+      observedScopes.push(observation.scopeDir);
+    });
+    try {
+      const first = resolveVueSemanticToolchain(fixture.rootDir);
+      const second = resolveVueSemanticToolchain(fixture.rootDir);
+      expect(second).not.toBe(first);
+      expect(second.tsModule).toBe(first.tsModule);
+      expect(second.paths).toEqual(first.paths);
+      expect(observedScopes).toEqual([
+        toPortablePath(fixture.rootDir),
+        toPortablePath(fixture.rootDir),
+      ]);
+    } finally {
+      unsubscribe();
+    }
   });
 });

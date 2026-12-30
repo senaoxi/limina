@@ -5,6 +5,7 @@ import {
   readAnalysisInput,
 } from '#utils/analysis-input';
 import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
+import { normalizeAbsolutePath } from '#utils/path';
 import {
   hasActivePathBindingReplay,
   PathBindingReplay,
@@ -54,6 +55,7 @@ import {
 } from './negative-probe';
 
 const defaultTypeScriptFileExists = ts.sys.fileExists;
+const defaultTypeScriptReadFile = ts.sys.readFile;
 
 interface QualifiedTools {
   tools: FrameworkTools;
@@ -162,6 +164,173 @@ function collectFrameworkImports(
     return fact.target === null ? [] : [fact.target.resolvedFileName];
   });
 }
+const MAX_EXECUTION_INPUT_LIBRARY_FILES = 512;
+const executionInputLibrarySourceCache = new Map<
+  string,
+  {
+    readonly observe: (() => void) | undefined;
+    readonly sourceFile: ts.SourceFile;
+    readonly stamp: string;
+    readonly text: string;
+  }
+>();
+
+function executionInputLibraryKey(options: {
+  compilerOptions: ts.CompilerOptions;
+  normalized: string;
+  languageVersionOrOptions: ts.ScriptTarget | ts.CreateSourceFileOptions;
+}): string {
+  const target = options.languageVersionOrOptions;
+  return JSON.stringify([
+    options.normalized,
+    typeof target === 'object' ? target.languageVersion : target,
+    typeof target === 'object' ? (target.impliedNodeFormat ?? null) : null,
+    typeof target === 'object' ? (target.jsDocParsingMode ?? null) : null,
+    ts.sys.useCaseSensitiveFileNames,
+    options.compilerOptions.target ?? null,
+    options.compilerOptions.module ?? null,
+    options.compilerOptions.moduleDetection ?? null,
+  ]);
+}
+
+function tryGetStampedExecutionInputLibrarySourceFile(options: {
+  compilerOptions: ts.CompilerOptions;
+  defaultLibraryDirectory: string;
+  fileName: string;
+  isVirtual?: boolean;
+  languageVersionOrOptions: ts.ScriptTarget | ts.CreateSourceFileOptions;
+  shouldCreateNewSourceFile?: boolean;
+}): ts.SourceFile | undefined {
+  const normalized = normalizeAbsolutePath(options.fileName);
+  if (
+    options.shouldCreateNewSourceFile === true ||
+    options.isVirtual === true ||
+    options.compilerOptions.libReplacement === true ||
+    ts.sys.readFile !== defaultTypeScriptReadFile ||
+    normalizeAbsolutePath(path.dirname(normalized)) !==
+      options.defaultLibraryDirectory ||
+    !/^lib(?:\.[^/]+)?\.d\.ts$/u.test(path.basename(normalized))
+  ) {
+    return undefined;
+  }
+  const key = executionInputLibraryKey({
+    compilerOptions: options.compilerOptions,
+    languageVersionOrOptions: options.languageVersionOrOptions,
+    normalized,
+  });
+  const cached = executionInputLibrarySourceCache.get(key);
+  if (cached === undefined || cached.observe === undefined) return undefined;
+  if (
+    readStampedConfig(normalized, () => cached.text, cached.stamp)
+      .configStamp === undefined
+  ) {
+    return undefined;
+  }
+  cached.observe();
+  executionInputLibrarySourceCache.delete(key);
+  executionInputLibrarySourceCache.set(key, cached);
+  return cached.sourceFile;
+}
+
+function getOrCreateExecutionInputLibrarySourceFile(options: {
+  compilerOptions: ts.CompilerOptions;
+  defaultLibraryDirectory: string;
+  fileName: string;
+  isVirtual?: boolean;
+  languageVersionOrOptions: ts.ScriptTarget | ts.CreateSourceFileOptions;
+  shouldCreateNewSourceFile?: boolean;
+  text: string;
+}): ts.SourceFile {
+  const normalized = normalizeAbsolutePath(options.fileName);
+  if (
+    options.shouldCreateNewSourceFile === true ||
+    options.isVirtual === true ||
+    options.compilerOptions.libReplacement === true ||
+    normalizeAbsolutePath(path.dirname(normalized)) !==
+      options.defaultLibraryDirectory ||
+    !/^lib(?:\.[^/]+)?\.d\.ts$/u.test(path.basename(normalized))
+  ) {
+    return ts.createSourceFile(
+      options.fileName,
+      options.text,
+      options.languageVersionOrOptions,
+    );
+  }
+  const stamp = configFileStamp(normalized);
+  if (stamp === undefined) {
+    return ts.createSourceFile(
+      options.fileName,
+      options.text,
+      options.languageVersionOrOptions,
+    );
+  }
+  const key = executionInputLibraryKey({
+    compilerOptions: options.compilerOptions,
+    languageVersionOrOptions: options.languageVersionOrOptions,
+    normalized,
+  });
+  const cached = executionInputLibrarySourceCache.get(key);
+  if (
+    cached !== undefined &&
+    cached.stamp === stamp &&
+    cached.text === options.text
+  ) {
+    executionInputLibrarySourceCache.delete(key);
+    executionInputLibrarySourceCache.set(key, cached);
+    return cached.sourceFile;
+  }
+  const sourceFile = ts.createSourceFile(
+    options.fileName,
+    options.text,
+    options.languageVersionOrOptions,
+  );
+  let observe: (() => void) | undefined;
+  if (ts.sys.readFile === defaultTypeScriptReadFile) {
+    const observation = preparePhysicalTypeScriptContentObservation(
+      normalized,
+      stamp,
+    );
+    if (observation.configStamp === stamp && observation.value === options.text)
+      observe = observation.observe;
+  }
+  executionInputLibrarySourceCache.delete(key);
+  while (
+    executionInputLibrarySourceCache.size >= MAX_EXECUTION_INPUT_LIBRARY_FILES
+  ) {
+    const oldest = executionInputLibrarySourceCache.keys().next().value;
+    if (oldest === undefined) break;
+    executionInputLibrarySourceCache.delete(oldest);
+  }
+  executionInputLibrarySourceCache.set(key, {
+    observe,
+    sourceFile,
+    stamp,
+    text: options.text,
+  });
+  return sourceFile;
+}
+
+function prewarmSvelteFiles(
+  input: FrameworkInput,
+  files: readonly string[],
+): void {
+  const project = input.source.svelteSemanticProject;
+  if (
+    project === undefined ||
+    input.source.semanticAuthority.family !== 'svelte' ||
+    input.analysis.prewarmSvelteComponents === undefined
+  )
+    return;
+  const svelteFiles = files.filter((file) =>
+    file.toLowerCase().endsWith('.svelte'),
+  );
+  if (svelteFiles.length === 0) return;
+  input.analysis.prewarmSvelteComponents({
+    fileNames: svelteFiles,
+    project,
+  });
+}
+
 function collectFrameworkClosure(
   input: FrameworkInput,
   roots: Set<string>,
@@ -169,23 +338,29 @@ function collectFrameworkClosure(
   alreadyRead: ReadonlySet<string>,
   contentMemo: ContentMemo,
 ): void {
-  const pending = [...roots];
   const ownedFiles = new Set(input.source.ownedFileNames);
   const visited = new Set<string>();
-  while (pending.length > 0) {
-    const file = pending.shift()!;
-    if (visited.has(file)) continue;
-    visited.add(file);
-    const targets = collectFrameworkImports(
-      input,
-      file,
-      ownedFiles,
-      observeImport,
-      alreadyRead,
-      contentMemo,
-    );
-    addRoots(roots, targets);
-    pending.push(...targets);
+  let wave = [...roots];
+  while (wave.length > 0) {
+    const unvisited = wave.filter((file) => !visited.has(file));
+    if (unvisited.length === 0) break;
+    prewarmSvelteFiles(input, unvisited);
+    const nextWave: string[] = [];
+    for (const file of unvisited) {
+      if (visited.has(file)) continue;
+      visited.add(file);
+      const targets = collectFrameworkImports(
+        input,
+        file,
+        ownedFiles,
+        observeImport,
+        alreadyRead,
+        contentMemo,
+      );
+      addRoots(roots, targets);
+      nextWave.push(...targets);
+    }
+    wave = nextWave;
   }
 }
 function collectConsumption(
@@ -270,11 +445,39 @@ function collectConsumption(
   const host = withVirtualResolutionFiles(physicalHost, virtualFiles, [], {
     overlay: overlayReads,
   });
-  host.getSourceFile = (file, languageVersionOrOptions) => {
+  const defaultLibraryDirectory = normalizeAbsolutePath(
+    path.dirname(ts.getDefaultLibFilePath(options)),
+  );
+  host.getSourceFile = (
+    file,
+    languageVersionOrOptions,
+    _onError,
+    shouldCreateNewSourceFile,
+  ) => {
+    const isVirtual = virtualFiles?.has(normalizeAbsolutePath(file));
+    if (overlayReads === undefined) {
+      const stamped = tryGetStampedExecutionInputLibrarySourceFile({
+        compilerOptions: options,
+        defaultLibraryDirectory,
+        fileName: file,
+        isVirtual,
+        languageVersionOrOptions,
+        shouldCreateNewSourceFile,
+      });
+      if (stamped !== undefined) return stamped;
+    }
     const text = host.readFile(file);
     return text === undefined
       ? undefined
-      : ts.createSourceFile(file, text, languageVersionOrOptions);
+      : getOrCreateExecutionInputLibrarySourceFile({
+          compilerOptions: options,
+          defaultLibraryDirectory,
+          fileName: file,
+          isVirtual,
+          languageVersionOrOptions,
+          shouldCreateNewSourceFile,
+          text,
+        });
   };
   const observer = currentProfile();
   const scope = profileContextScope(observer, {

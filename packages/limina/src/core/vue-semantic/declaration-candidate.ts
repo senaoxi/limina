@@ -63,6 +63,7 @@ import {
   pluginResolutionsSchema,
   retainVuePluginResolutions,
 } from './candidate-plugin-modules';
+import { runPooledVueCandidateJob } from './candidate-pool';
 import { vueCandidateWorker } from './candidate-worker';
 
 const text = z.string();
@@ -324,7 +325,11 @@ function vueCandidateConcurrency(jobCount: number): number {
   const budgetSlots = Math.floor(
     availableEvidenceMemoryBytes() / (256 * 1024 ** 2),
   );
-  return Math.max(1, Math.min(3, jobCount, budgetSlots));
+  // A warm pooled worker completes each follow-up job in ~60-150ms while a
+  // second cold worker pays ~2s+ of Node/vue-tsc/lib.dom startup cost. Keep
+  // moderate batches on one warm worker and scale to two for larger batches.
+  const targetWorkers = jobCount > 12 ? 2 : 1;
+  return Math.max(1, Math.min(targetWorkers, jobCount, budgetSlots));
 }
 
 export async function runVueCandidateJobsConcurrently(
@@ -540,6 +545,8 @@ function prepareVueCompilerContext(
     profile: observer !== undefined || currentIncrementalTrace() !== undefined,
   };
   return {
+    canPool:
+      !cacheRequest.expectPlugin && cacheRequest.pluginRequests.length === 0,
     cwd: path.dirname(input.sourceConfig),
     executionEntry,
     identityPayload: JSON.stringify(cacheRequest),
@@ -733,11 +740,18 @@ function prepareVueCompilerJob(
             recordVueWorkerResult(
               input,
               prepared,
-              await spawnVueCandidateProcessAsync({
-                cwd: prepared.cwd,
-                payload: prepared.payload,
-                maxBuffer: VUE_CANDIDATE_MAX_BUFFER,
-              }),
+              await (prepared.canPool
+                ? runPooledVueCandidateJob({
+                    vueTscPath: prepared.toolchain.paths.vueTsc,
+                    cwd: prepared.cwd,
+                    payload: prepared.payload,
+                    maxBuffer: VUE_CANDIDATE_MAX_BUFFER,
+                  })
+                : spawnVueCandidateProcessAsync({
+                    cwd: prepared.cwd,
+                    payload: prepared.payload,
+                    maxBuffer: VUE_CANDIDATE_MAX_BUFFER,
+                  })),
               start,
             ),
           undefined,
