@@ -550,4 +550,59 @@ describe('mutation boundary mechanical anchors', () => {
       }
     },
   );
+
+  it('produces identical snapshots for duplicate and nested recursive targets under one authority without re-walking', async () => {
+    const fixture = await createFixture();
+    const outDirectory = fixture.path('out');
+    const nestedDirectory = fixture.path('out', 'nested');
+    const fileA = fixture.path('out', 'a.d.ts');
+    const fileB = fixture.path('out', 'nested', 'b.d.ts');
+    await mkdir(nestedDirectory, { recursive: true });
+    await writeFile(fileA, 'export declare const a: 1;\n');
+    await writeFile(fileB, 'export declare const b: 2;\n');
+    const authority = await createExplicitMutationAuthority({
+      logicalMutationRoot: outDirectory,
+      scope: 'directory',
+      trustedBasePath: fixture.rootDir,
+    });
+    const otherAuthority = await createExplicitMutationAuthority({
+      logicalMutationRoot: nestedDirectory,
+      scope: 'directory',
+      trustedBasePath: fixture.rootDir,
+    });
+    try {
+      const single = await preflightMutationBoundary([
+        { authority, kind: 'directory', path: outDirectory, recursive: true },
+      ]);
+      const duplicated = await preflightMutationBoundary([
+        { authority, kind: 'directory', path: outDirectory, recursive: true },
+        { authority, kind: 'directory', path: outDirectory, recursive: true },
+        {
+          authority,
+          kind: 'directory',
+          path: nestedDirectory,
+          recursive: true,
+        },
+        { authority, kind: 'file', path: fileA },
+        { authority, kind: 'file', path: fileB },
+      ]);
+      expect(duplicated.entries).toEqual(single.entries);
+      expect(duplicated.fingerprint).toBe(single.fingerprint);
+
+      // A nested target with a distinct authority still records both authorities.
+      const mixed = await preflightMutationBoundary([
+        { authority, kind: 'directory', path: outDirectory, recursive: true },
+        {
+          authority: otherAuthority,
+          kind: 'directory',
+          path: nestedDirectory,
+          recursive: true,
+        },
+      ]);
+      expect(mixed.authorityFingerprints).toHaveLength(2);
+      expect(mixed.entries).toEqual(single.entries);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
 });

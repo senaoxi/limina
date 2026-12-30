@@ -108,10 +108,13 @@ export async function ensureDeclarationParentDirectories(options: {
   onCreated: (directory: OwnedDeclarationDirectory) => void;
   prepared: PreparedDeclarationEntry;
   transactionToken: string;
+  verifiedDirectories?: Set<string>;
 }): Promise<void> {
   for (const directory of getParentDirectories(options.prepared)) {
+    if (options.verifiedDirectories?.has(directory)) continue;
     const created = await ensureParentDirectory({ ...options, directory });
     if (created !== undefined) options.onCreated(created);
+    options.verifiedDirectories?.add(directory);
   }
 }
 

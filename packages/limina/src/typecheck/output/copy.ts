@@ -86,6 +86,7 @@ async function createParentDirectories(
   entries: readonly PreparedDeclarationEntry[],
   state: PublicationState,
 ): Promise<void> {
+  const verifiedDirectories = new Set<string>();
   for (const prepared of entries) {
     await ensureDeclarationParentDirectories({
       onCreated: (directory) => {
@@ -93,6 +94,7 @@ async function createParentDirectories(
       },
       prepared,
       transactionToken: state.transactionToken,
+      verifiedDirectories,
     });
   }
 }
@@ -135,14 +137,48 @@ async function publishPreparedEntry(options: {
   }
 }
 
+const publicationConcurrency = 8;
+
 async function publishMissingEntries(options: {
   copyOptions: OutputDeclarationCopyOptions;
   entries: readonly PreparedDeclarationEntry[];
   state: PublicationState;
 }): Promise<void> {
-  for (const [index, prepared] of options.entries.entries()) {
-    await publishPreparedEntry({ ...options, index, prepared });
+  if (
+    options.copyOptions.beforePublishForTesting !== undefined ||
+    options.entries.length <= 1
+  ) {
+    for (const [index, prepared] of options.entries.entries()) {
+      await publishPreparedEntry({ ...options, index, prepared });
+    }
+    return;
   }
+  const concurrency = Math.min(publicationConcurrency, options.entries.length);
+  let nextIndex = 0;
+  let failure: { error: unknown; index: number } | undefined;
+
+  async function runWorker(): Promise<void> {
+    while (failure === undefined) {
+      const index = nextIndex;
+      if (index >= options.entries.length) return;
+      nextIndex += 1;
+      try {
+        await publishPreparedEntry({
+          ...options,
+          index,
+          prepared: options.entries[index]!,
+        });
+      } catch (error) {
+        if (failure === undefined || index < failure.index) {
+          failure = { error, index };
+        }
+        return;
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: concurrency }, runWorker));
+  if (failure !== undefined) throw failure.error;
 }
 
 function toError(error: unknown): Error {
@@ -216,6 +252,7 @@ async function executePublication(options: {
     transactionToken: randomUUID(),
   };
   const missingEntries = getMissingEntries(options.prepared.entries);
+  if (missingEntries.length === 0) return;
   try {
     await createParentDirectories(missingEntries, state);
     await assertPreparedEntriesCurrent(options.prepared.entries);

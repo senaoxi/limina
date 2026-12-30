@@ -386,4 +386,49 @@ describe('output declaration copying', () => {
       );
     });
   });
+
+  it('publishes multiple nested declarations concurrently and replays idempotently without rewriting', async () => {
+    await withTemporaryRoot(async (rootDirectory) => {
+      const fileNames: string[] = [];
+      for (let index = 0; index < 24; index += 1) {
+        const sourcePath = path.join(
+          rootDirectory,
+          'src',
+          `group-${index % 4}`,
+          `item-${index}.d.ts`,
+        );
+        await writeText(
+          sourcePath,
+          `export declare const item_${index}: ${index};\n`,
+        );
+        fileNames.push(sourcePath);
+      }
+      const plan = createOutputDeclarationCopyPlan({
+        fileNames,
+        outDir: path.join(rootDirectory, 'dist'),
+        projectRootDir: rootDirectory,
+        rootDir: path.join(rootDirectory, 'src'),
+      });
+
+      await copyOutputDeclarationInputs(plan, {
+        projectRootDir: rootDirectory,
+      });
+      // Repeat copy succeeds idempotently when all targets already match.
+      await copyOutputDeclarationInputs(plan, {
+        projectRootDir: rootDirectory,
+      });
+
+      for (let index = 0; index < 24; index += 1) {
+        const targetPath = path.join(
+          rootDirectory,
+          'dist',
+          `group-${index % 4}`,
+          `item-${index}.d.ts`,
+        );
+        await expect(readFile(targetPath, 'utf8')).resolves.toBe(
+          `export declare const item_${index}: ${index};\n`,
+        );
+      }
+    });
+  });
 });

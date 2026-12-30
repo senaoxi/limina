@@ -176,9 +176,12 @@ export class ManagedCheckerMutationCoordinator {
     const layerProofs = await withTargetLeafConfigPass(
       this.#options.generatedGraph,
       async () => {
+        const computed = await Promise.all(
+          targets.map((target) => this.#prove(target)),
+        );
         const proofs: ProvenManagedCheckerMutationContext[] = [];
-        for (const target of targets) {
-          const current = await this.#prove(target);
+        for (const [index, target] of targets.entries()) {
+          const current = computed[index]!;
           assertMatchingProof({
             current,
             expected: this.#initialProofs.get(target.id),
@@ -211,7 +214,10 @@ export class ManagedCheckerMutationCoordinator {
   }
 
   async beforeTargetRun(target: TypecheckTarget): Promise<void> {
-    const current = await this.#prove(target);
+    const current = await withTargetLeafConfigPass(
+      this.#options.generatedGraph,
+      () => this.#prove(target),
+    );
     const expected =
       this.#layerProofs.get(target.id) ?? this.#initialProofs.get(target.id);
     assertMatchingProof({

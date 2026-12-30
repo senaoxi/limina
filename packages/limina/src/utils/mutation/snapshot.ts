@@ -108,13 +108,17 @@ async function captureTarget(
   const fingerprint = getCachedAuthorityFingerprint(target.authority);
   state.authorityFingerprints.add(fingerprint);
   if (
-    target.kind === 'file' &&
-    hasWalkedAncestor(target.path, fingerprint, state.walkedDirectories)
+    (target.kind === 'file' || target.kind === 'directory') &&
+    (state.walkedDirectories.get(target.path) === fingerprint ||
+      hasWalkedAncestor(target.path, fingerprint, state.walkedDirectories))
   ) {
     const existing = state.entries.get(target.path);
     if (existing !== undefined) {
       assertLogicalTargetContained(target.authority, target.path);
       assertTargetIdentityKind(target, existing);
+      if (shouldWalkTarget(target, existing)) {
+        state.walkedDirectories.set(target.path, fingerprint);
+      }
       return;
     }
   }
