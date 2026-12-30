@@ -3,7 +3,12 @@ import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import { LiminaStructuredError } from '../../../../check-reporting/errors';
 import type { LiminaCheckIssue } from '../../../../check-reporting/snapshot';
-import { createWorkspaceIssue, displayWorkspacePath } from '../shared';
+import {
+  createWorkspaceIssue,
+  DEFAULT_WORKSPACE_IO_CONCURRENCY,
+  displayWorkspacePath,
+  mapWithConcurrency,
+} from '../shared';
 import type { WorkspaceTsconfigOutputRootRead } from '../types';
 import {
   createOutputRootValidator,
@@ -46,11 +51,28 @@ function createAbsolutePackageOutputIssue(options: {
   };
 }
 
-async function collectRelativePackageOutput(options: {
+type PackageEntryOutcome =
+  | { readonly kind: 'issue'; readonly issue: LiminaCheckIssue }
+  | {
+      readonly key: string;
+      readonly kind: 'output';
+      readonly outputRoot: string;
+    };
+
+async function evaluatePackageOutput(options: {
   entryIndex: number;
   outDir: string;
   state: OutputCollectionState;
-}): Promise<void> {
+}): Promise<PackageEntryOutcome> {
+  if (path.isAbsolute(options.outDir)) {
+    return {
+      issue: createAbsolutePackageOutputIssue({
+        config: options.state.config,
+        entryIndex: options.entryIndex,
+      }),
+      kind: 'issue',
+    };
+  }
   const outputRoot = normalizeAbsolutePath(
     path.resolve(options.state.config.rootDir, options.outDir),
   );
@@ -59,42 +81,38 @@ async function collectRelativePackageOutput(options: {
     outputRoot,
   );
   if (issue !== null) {
-    options.state.issues.push({
-      ...issue,
-      detailLines: [`package.entries[${options.entryIndex}].outDir`],
-    });
-    return;
+    return {
+      issue: {
+        ...issue,
+        detailLines: [`package.entries[${options.entryIndex}].outDir`],
+      },
+      kind: 'issue',
+    };
   }
-  options.state.packageOutputs.add(outputRoot);
-  options.state.declaredPackageOutputs.set(
-    `${configContextPath(options.state.config)}#package.entries[${options.entryIndex}].outDir`,
+  return {
+    key: `${configContextPath(options.state.config)}#package.entries[${options.entryIndex}].outDir`,
+    kind: 'output',
     outputRoot,
-  );
-}
-
-async function collectPackageOutput(options: {
-  entryIndex: number;
-  outDir: string;
-  state: OutputCollectionState;
-}): Promise<void> {
-  if (!path.isAbsolute(options.outDir)) {
-    await collectRelativePackageOutput(options);
-    return;
-  }
-  options.state.issues.push(
-    createAbsolutePackageOutputIssue({
-      config: options.state.config,
-      entryIndex: options.entryIndex,
-    }),
-  );
+  };
 }
 
 async function collectPackageEntries(
   entries: NonNullable<NonNullable<ResolvedLiminaInputs['package']>['entries']>,
   state: OutputCollectionState,
 ): Promise<void> {
-  for (const [entryIndex, entry] of entries.entries()) {
-    await collectPackageOutput({ entryIndex, outDir: entry.outDir, state });
+  const outcomes = await mapWithConcurrency(
+    entries,
+    DEFAULT_WORKSPACE_IO_CONCURRENCY,
+    (entry, entryIndex) =>
+      evaluatePackageOutput({ entryIndex, outDir: entry.outDir, state }),
+  );
+  for (const outcome of outcomes) {
+    if (outcome.kind === 'issue') {
+      state.issues.push(outcome.issue);
+      continue;
+    }
+    state.packageOutputs.add(outcome.outputRoot);
+    state.declaredPackageOutputs.set(outcome.key, outcome.outputRoot);
   }
 }
 
@@ -109,13 +127,13 @@ async function collectPackageOutputs(
 export async function collectPackageOutputDeclarations(options: {
   activatedPackageRoots: readonly string[];
   config: ResolvedLiminaInputs;
+  validateOutputRoot?: OutputRootValidator;
 }): Promise<PackageOutputDeclarations> {
   const state: OutputCollectionState = {
     config: options.config,
-    validate: createOutputRootValidator(
-      options.config,
-      options.activatedPackageRoots,
-    ),
+    validate:
+      options.validateOutputRoot ??
+      createOutputRootValidator(options.config, options.activatedPackageRoots),
     declaredPackageOutputs: new Map(),
     issues: [],
     packageOutputs: new Set(),
@@ -159,6 +177,7 @@ export function createSourceOutputValidator(
   config: ResolvedLiminaInputs,
   activatedPackageRoots: readonly string[],
   shouldDeferOutputFields = false,
+  validateOutputRoot?: OutputRootValidator,
 ): (
   declarations: ReadonlyMap<string, WorkspaceTsconfigOutputRootRead>,
 ) => Promise<{
@@ -166,8 +185,37 @@ export function createSourceOutputValidator(
   issues: LiminaCheckIssue[];
 }> {
   const checked = new Map<string, string | LiminaCheckIssue>();
-  const validate = createOutputRootValidator(config, activatedPackageRoots);
+  const validate =
+    validateOutputRoot ??
+    createOutputRootValidator(config, activatedPackageRoots);
   return async (declarations) => {
+    const uncached: (readonly [string, DeclaredOutput])[] = [];
+    for (const [file, output] of declarations) {
+      if (output.kind === 'absent') continue;
+      if (
+        shouldDeferOutputFields &&
+        output.kind === 'invalid' &&
+        output.missingPath
+      )
+        continue;
+      if (!checked.has(file)) {
+        uncached.push([file, output]);
+      }
+    }
+    if (uncached.length > 0) {
+      const validated = await mapWithConcurrency(
+        uncached,
+        DEFAULT_WORKSPACE_IO_CONCURRENCY,
+        async ([file, output]) =>
+          [
+            file,
+            await validateSourceOutput(config, validate, file, output),
+          ] as const,
+      );
+      for (const [file, result] of validated) {
+        checked.set(file, result);
+      }
+    }
     const issues: LiminaCheckIssue[] = [];
     const explicitOutputs = new Map<string, string>();
     for (const [file, output] of declarations) {
@@ -181,11 +229,7 @@ export function createSourceOutputValidator(
         output.missingPath
       )
         continue;
-      let result = checked.get(file);
-      if (result === undefined) {
-        result = await validateSourceOutput(config, validate, file, output);
-        checked.set(file, result);
-      }
+      const result = checked.get(file)!;
       if (typeof result === 'string') explicitOutputs.set(file, result);
       else issues.push(result);
     }

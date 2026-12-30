@@ -1,5 +1,5 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
-import { normalizeAbsolutePath } from '#utils/path';
+import { normalizeAbsolutePath, normalizedJoinChild } from '#utils/path';
 import {
   hasWorkspaceDeclaration,
   type WorkspaceRootDescriptor,
@@ -48,15 +48,23 @@ function addNestedWorkspaceBoundary(options: {
 }
 
 export async function isAddWorkspaceDescriptor(options: {
+  canonicalDirectory?: string;
   context: IslandWalkContext;
   directory: string;
   isOwnerRoot: boolean;
   markers: ReadonlySet<string>;
+  symlinkMarkers?: ReadonlySet<string>;
 }): Promise<boolean> {
   if (!options.markers.has('pnpm-workspace.yaml')) return false;
   const workspaceYamlPath = path.join(options.directory, 'pnpm-workspace.yaml');
+  const canonicalPath =
+    options.canonicalDirectory !== undefined &&
+    !options.symlinkMarkers?.has('pnpm-workspace.yaml')
+      ? normalizedJoinChild(options.canonicalDirectory, 'pnpm-workspace.yaml')
+      : undefined;
   options.context.result.descriptors.push(
     await createDescriptorCandidate({
+      ...(canonicalPath !== undefined && { canonicalPath }),
       config: options.context.config,
       kind: 'pnpm-workspace',
       ownerDirectory: options.context.ownerRootDir,
@@ -165,16 +173,24 @@ function isProcessOrdinaryPackageScope(options: {
 }
 
 export async function isAddPackageDescriptor(options: {
+  canonicalDirectory?: string;
   workspaceBoundary: boolean;
   context: IslandWalkContext;
   directory: string;
   isOwnerRoot: boolean;
   markers: ReadonlySet<string>;
+  symlinkMarkers?: ReadonlySet<string>;
 }): Promise<boolean> {
   if (!options.markers.has('package.json')) return false;
   const packageJsonPath = path.join(options.directory, 'package.json');
+  const canonicalPath =
+    options.canonicalDirectory !== undefined &&
+    !options.symlinkMarkers?.has('package.json')
+      ? normalizedJoinChild(options.canonicalDirectory, 'package.json')
+      : undefined;
   options.context.result.descriptors.push(
     await createDescriptorCandidate({
+      ...(canonicalPath !== undefined && { canonicalPath }),
       config: options.context.config,
       kind: 'package-json',
       ownerDirectory: options.context.ownerRootDir,

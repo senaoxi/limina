@@ -5,9 +5,9 @@ import {
   opendirSync,
   readdirSync,
   realpathSync,
+  type Stats,
   statSync,
 } from 'node:fs';
-import path from 'pathe';
 import {
   normalizeAbsolutePath,
   normalizedBaseName,
@@ -436,17 +436,117 @@ export function resolvePhysicalPath(file: string, isLink?: boolean): string {
   return canonical;
 }
 
-export function canonicalProjectedPathSync(targetPath: string): string {
+export interface CanonicalProjectedPathCache {
+  readonly existing: Map<string, string>;
+  readonly absent: Set<string>;
+}
+
+export function createCanonicalProjectedPathCache(): CanonicalProjectedPathCache {
+  return { existing: new Map(), absent: new Set() };
+}
+
+function joinProjectedSuffix(base: string, suffix: readonly string[]): string {
+  if (suffix.length === 0) return base;
+  const first = suffix.at(-1)!;
+  if (base === '/' && /^[A-Za-z]:$/u.test(first)) {
+    let result = `${first}/`;
+    for (let index = suffix.length - 2; index >= 0; index -= 1) {
+      result =
+        index === suffix.length - 2
+          ? `${result}${suffix[index]!}`
+          : `${result}/${suffix[index]!}`;
+    }
+    return result;
+  }
+  let result = base;
+  for (let index = suffix.length - 1; index >= 0; index -= 1) {
+    result = normalizedJoinChild(result, suffix[index]!);
+  }
+  return result;
+}
+
+function lstatIfPresentSync(targetPath: string): Stats | undefined {
+  try {
+    return lstatSync(targetPath, { throwIfNoEntry: false });
+  } catch (error) {
+    if (isMissingDirectoryError(error)) return undefined;
+    throw error;
+  }
+}
+
+function recordProjectedCanonicalPrefix(
+  existing: Map<string, string>,
+  cursor: string,
+  canonical: string,
+  isLink: boolean,
+): void {
+  existing.set(cursor, canonical);
+  if (isLink) return;
+  if (canonical === cursor) {
+    let ancestor = normalizedParentDirectory(cursor);
+    while (ancestor !== cursor) {
+      if (existing.has(ancestor)) break;
+      existing.set(ancestor, ancestor);
+      const next = normalizedParentDirectory(ancestor);
+      if (next === ancestor) break;
+      ancestor = next;
+    }
+    return;
+  }
+  const parent = normalizedParentDirectory(cursor);
+  if (parent !== cursor && !existing.has(parent)) {
+    existing.set(parent, normalizedParentDirectory(canonical));
+  }
+}
+
+export function canonicalProjectedPathSync(
+  targetPath: string,
+  cache?: CanonicalProjectedPathCache,
+): string {
   const normalizedTarget = normalizeAbsolutePath(targetPath);
   const suffix: string[] = [];
   let cursor = normalizedTarget;
   for (;;) {
-    try {
-      return normalizeAbsolutePath(
-        path.join(realpathSync.native(cursor), ...suffix.toReversed()),
-      );
-    } catch (error) {
-      if (!isMissingDirectoryError(error)) throw error;
+    if (cache !== undefined) {
+      const cached = cache.existing.get(cursor);
+      if (cached !== undefined) {
+        return joinProjectedSuffix(cached, suffix);
+      }
+      if (cache.absent.has(cursor)) {
+        const parent = normalizedParentDirectory(cursor);
+        if (parent === cursor) return normalizedTarget;
+        suffix.push(normalizedBaseName(cursor));
+        cursor = parent;
+        continue;
+      }
+      // A directory already proven absent in this cache cannot contain an
+      // existing child; skip the syscall and continue walking up.
+      const parent = normalizedParentDirectory(cursor);
+      if (parent !== cursor && cache.absent.has(parent)) {
+        cache.absent.add(cursor);
+        suffix.push(normalizedBaseName(cursor));
+        cursor = parent;
+        continue;
+      }
+    }
+    const stats = lstatIfPresentSync(cursor);
+    if (stats !== undefined) {
+      try {
+        const canonical = normalizeAbsolutePath(realpathSync.native(cursor));
+        if (cache !== undefined) {
+          recordProjectedCanonicalPrefix(
+            cache.existing,
+            cursor,
+            canonical,
+            stats.isSymbolicLink(),
+          );
+        }
+        return joinProjectedSuffix(canonical, suffix);
+      } catch (error) {
+        if (!isMissingDirectoryError(error)) throw error;
+      }
+    } else if (cache !== undefined) {
+      cache.absent.add(cursor);
     }
     const parent = normalizedParentDirectory(cursor);
     if (parent === cursor) return normalizedTarget;

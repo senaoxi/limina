@@ -1,4 +1,8 @@
-import { normalizeAbsolutePath } from '#utils/path';
+import { normalizeAbsolutePath, normalizedParentDirectory } from '#utils/path';
+import {
+  type CanonicalProjectedPathCache,
+  createCanonicalProjectedPathCache,
+} from '#utils/physical-file-identity';
 import type { WorkspacePackage } from '../actions';
 import type { WorkspaceRegionBoundary } from '../regions';
 import { classifyGovernancePath } from './governance-trie';
@@ -51,6 +55,9 @@ function isNegativeClassification(
 }
 
 export class WorkspaceRegionPathIndex {
+  readonly #canonicalCache: CanonicalProjectedPathCache =
+    createCanonicalProjectedPathCache();
+
   readonly #canonicalPathCache = new Map<string, string>();
 
   readonly #classificationCache = new Map<
@@ -72,6 +79,34 @@ export class WorkspaceRegionPathIndex {
     metrics?: WorkspaceIndexMetricsRecorder,
   ) {
     this.#metrics = metrics;
+    const canonicalByPackageDirectory = new Map<string, string>();
+    for (const identity of context.packageIdentities) {
+      canonicalByPackageDirectory.set(
+        normalizeAbsolutePath(identity.package.directory),
+        identity.canonicalDirectory,
+      );
+    }
+    for (const candidate of context.descriptorCandidates) {
+      if (candidate.kind === 'package-json') {
+        const rootDirectory = normalizeAbsolutePath(candidate.rootDir);
+        const canonicalDirectory =
+          canonicalByPackageDirectory.get(rootDirectory);
+        if (canonicalDirectory !== undefined) {
+          this.#canonicalCache.existing.set(rootDirectory, canonicalDirectory);
+        }
+        continue;
+      }
+      if (candidate.kind !== 'tsconfig') continue;
+      const normalized = normalizeAbsolutePath(candidate.path);
+      this.#canonicalCache.existing.set(normalized, candidate.canonicalPath);
+      const parent = normalizedParentDirectory(normalized);
+      if (parent !== normalized && !this.#canonicalCache.existing.has(parent)) {
+        this.#canonicalCache.existing.set(
+          parent,
+          normalizedParentDirectory(candidate.canonicalPath),
+        );
+      }
+    }
     this.#state = createWorkspacePathIndexState(context, (filePath) =>
       this.#canonicalProjectedPath(filePath),
     );
@@ -92,7 +127,10 @@ export class WorkspaceRegionPathIndex {
       return cached;
     }
     this.#recordCanonicalCache('canonical-path-cache-miss');
-    const canonicalPath = canonicalProjectedPathSync(normalizedTarget);
+    const canonicalPath = canonicalProjectedPathSync(
+      normalizedTarget,
+      this.#canonicalCache,
+    );
     recordMetric(this.#metrics, {
       kind: 'projected-path',
       name: 'canonical-path',

@@ -95,7 +95,10 @@ async function collectOverlapIssue(options: {
 }): Promise<LiminaCheckIssue | null> {
   const packageRoot = normalizeAbsolutePath(options.workspacePackage.directory);
   if (packageRoot === options.workspaceRootDir) return null;
-  const descriptor = findWorkspaceRootDescriptor(packageRoot);
+  const descriptor = findWorkspaceRootDescriptor(
+    packageRoot,
+    options.workspacePackage.manifest,
+  );
   if (descriptor === null) return null;
   return createSameRootOverlapIssue({
     config: options.config,

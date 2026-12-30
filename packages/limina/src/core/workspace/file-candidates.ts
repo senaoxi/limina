@@ -74,9 +74,37 @@ function remapCanonicalPackagePath(
   );
 }
 
+function projectInventoryFile(
+  filePath: string,
+  normalizedPackage: string,
+  canonicalPackage: string,
+): string | undefined {
+  if (normalizedPackage.endsWith('/')) {
+    if (!filePath.startsWith(normalizedPackage)) return undefined;
+    if (canonicalPackage === normalizedPackage) return filePath;
+    const suffix = filePath.slice(normalizedPackage.length);
+    return canonicalPackage.endsWith('/')
+      ? `${canonicalPackage}${suffix}`
+      : `${canonicalPackage}/${suffix}`;
+  }
+  if (
+    filePath.length <= normalizedPackage.length ||
+    filePath.codePointAt(normalizedPackage.length) !== 47 ||
+    !filePath.startsWith(normalizedPackage)
+  ) {
+    return undefined;
+  }
+  if (canonicalPackage === normalizedPackage) return filePath;
+  const suffix = filePath.slice(normalizedPackage.length);
+  return canonicalPackage.endsWith('/')
+    ? `${canonicalPackage}${suffix.slice(1)}`
+    : `${canonicalPackage}${suffix}`;
+}
+
 async function collectPackageCandidates(
   normalizedRoots: readonly string[],
   packageDirectory: string,
+  canonicalPackage: string | undefined,
   pathIndex: WorkspaceRegionPathIndex,
   selection: ActivatedPackageCandidateSelection,
   stamps: ValidatedWorkspaceContext['descriptorStamps'],
@@ -88,10 +116,40 @@ async function collectPackageCandidates(
     const location = pathIndex.classifyPath(filePath);
     return location.package !== null && location.output === undefined;
   };
-  const select = (files: readonly string[]) =>
-    uniqueCodeUnitSortedStrings(
-      files.map(normalizeAbsolutePath).filter(isSelectedCandidate),
-    );
+  // Validated inventory files were enumerated via non-symlink readdir under
+  // the package root with verified current directory stamps, so their
+  // canonical path derives directly from the canonical package root without
+  // issuing per-file realpath syscalls.
+  const isSelectedInventoryCandidate = (filePath: string): boolean => {
+    if (!selection.matches(filePath, normalizedPackage)) return false;
+    if (canonicalPackage !== undefined) {
+      const canonicalFile = projectInventoryFile(
+        filePath,
+        normalizedPackage,
+        canonicalPackage,
+      );
+      if (canonicalFile !== undefined) {
+        const location = pathIndex.classifyPhysicalPath(
+          canonicalFile,
+          filePath,
+        );
+        return location.package !== null && location.output === undefined;
+      }
+    }
+    const location = pathIndex.classifyPath(filePath);
+    return location.package !== null && location.output === undefined;
+  };
+  const select = (
+    files: readonly string[],
+    isSelected: (filePath: string) => boolean,
+  ) => {
+    const selected: string[] = [];
+    for (const rawFile of files) {
+      const filePath = normalizeAbsolutePath(rawFile);
+      if (isSelected(filePath)) selected.push(filePath);
+    }
+    return uniqueCodeUnitSortedStrings(selected);
+  };
   const inventory = findSourceInventory(stamps, normalizedPackage);
   // The validated inventory already applied structural cuts. Only a fresh
   // walk needs the potentially large list of nested workspace ignores.
@@ -110,7 +168,7 @@ async function collectPackageCandidates(
       ignore,
       onlyFiles: true,
     };
-    return select(await glob('**/*', globOptions));
+    return select(await glob('**/*', globOptions), isSelectedCandidate);
   };
   // The descriptor walk visits this package once, before Checker inference.
   // Reuse its unfiltered inventory only while all directory stamps agree.
@@ -118,7 +176,9 @@ async function collectPackageCandidates(
     inventory && areDescriptorStampsCurrent(inventory.descriptorStamps)
       ? inventory
       : undefined;
-  const value = current ? select(current.sourceCandidates) : await scan();
+  const value = current
+    ? select(current.sourceCandidates, isSelectedInventoryCandidate)
+    : await scan();
   currentProfile()?.metric(
     'governance.proof.candidates',
     ['invocation'],
@@ -135,7 +195,12 @@ async function collectPackageCandidates(
     current && areDescriptorStampsCurrent(current.descriptorStamps)
       ? value
       : scan();
-  const canonicalAlias = canonicalPackageAlias(normalizedPackage);
+  const canonicalAlias =
+    canonicalPackage === undefined
+      ? canonicalPackageAlias(normalizedPackage)
+      : canonicalPackage === normalizedPackage
+        ? undefined
+        : canonicalPackage;
   observeAnalysisRead({
     path: normalizedPackage,
     key: JSON.stringify(['candidates', normalizedPackage, selection.key]),
@@ -167,12 +232,22 @@ export async function collectActivatedPackageFileCandidates(
   pathIndex: WorkspaceRegionPathIndex = new WorkspaceRegionPathIndex(context),
 ): Promise<string[]> {
   const normalizedRoots = normalizeStructuralRoots(context);
+  const canonicalByPackage = new Map<string, string>();
+  for (const identity of context.packageIdentities) {
+    canonicalByPackage.set(
+      normalizeAbsolutePath(identity.package.directory),
+      identity.canonicalDirectory,
+    );
+  }
   const candidates = (
     await Promise.all(
       context.packages.map((workspacePackage) =>
         collectPackageCandidates(
           normalizedRoots,
           workspacePackage.directory,
+          canonicalByPackage.get(
+            normalizeAbsolutePath(workspacePackage.directory),
+          ),
           pathIndex,
           selection,
           context.descriptorStamps,

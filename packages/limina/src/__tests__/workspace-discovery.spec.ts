@@ -1,4 +1,5 @@
 import {
+  collectImporters,
   collectRawWorkspacePackages,
   collectWorkspacePackages,
 } from '#core/workspace/actions';
@@ -557,5 +558,71 @@ describe('workspace roots across consumers', () => {
     ).rejects.toThrow(
       /does not match an exact governance candidate for kind 'nested-package'\. Matched nested workspace root\(s\): packages\/a\/nested\./u,
     );
+  });
+
+  it('handles deep shared-target symlinks and ancestor cycles without losing sibling packages', async () => {
+    const f = await fixture({
+      ...declaration('pnpm', ['packages/**']),
+      'shared/target/package.json': json({ name: '@fixture/shared' }),
+      'packages/deep/l1/l2/l3/real/package.json': json({
+        name: '@fixture/real',
+      }),
+    });
+    await mkdir(f.path('packages/deep/l1/l2/l3/links'), { recursive: true });
+    await symlink(
+      f.path('shared/target'),
+      f.path('packages/deep/l1/l2/l3/links/link-a'),
+      'junction',
+    );
+    await symlink(
+      f.path('shared/target'),
+      f.path('packages/deep/l1/l2/l3/links/link-b'),
+      'junction',
+    );
+    await symlink(
+      f.path('packages/deep/l1'),
+      f.path('packages/deep/l1/l2/l3/links/cycle-to-l1'),
+      'junction',
+    );
+    await symlink(
+      f.path('missing-target'),
+      f.path('packages/deep/l1/l2/l3/links/dangling'),
+      'junction',
+    );
+
+    const packages = await collectRawWorkspacePackages(f.config);
+    expect(
+      toPortableRelativePaths(
+        f.path(),
+        packages.map((member) => member.directory),
+      ),
+    ).toEqual([
+      'packages/deep/l1/l2/l3/real',
+      'packages/deep/l1/l2/l3/links/link-a',
+      'packages/deep/l1/l2/l3/links/link-b',
+      '',
+    ]);
+  });
+
+  it('reuses discovered non-root package manifests when collecting importers', async () => {
+    const f = await fixture({
+      ...declaration('pnpm'),
+      'packages/a/package.json': json({
+        name: '@fixture/a',
+        dependencies: { '@fixture/b': 'workspace:*' },
+      }),
+      'packages/b/package.json': json({ name: '@fixture/b' }),
+    });
+    const rawPackages = await collectRawWorkspacePackages(f.config);
+    await writeFile(f.path('packages/a/package.json'), '{invalid');
+
+    const importers = collectImporters(f.config, rawPackages);
+    const importerA = importers.find(
+      (entry) => entry.directory === f.path('packages/a'),
+    );
+    expect(importerA?.name).toBe('@fixture/a');
+    expect([...(importerA?.declaredWorkspaceDependencies ?? [])]).toEqual([
+      '@fixture/b',
+    ]);
   });
 });

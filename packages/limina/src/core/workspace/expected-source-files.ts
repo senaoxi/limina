@@ -19,7 +19,6 @@ import type {
   ValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
 } from './validated-context';
-import { createOutputMatcher } from './validated/descriptors/stability';
 
 export type ActiveFrameworkSourceFamily = ActiveFrameworkFamily;
 
@@ -67,18 +66,16 @@ function visibleHiddenDirectories(
   return directories;
 }
 
+const ignoredSourceDirectoryPattern =
+  /(?:^|\/)(?:bower_components|jspm_packages|\.vitepress\/(?:cache|dist))\//u;
+
 function isVisible(
   file: string,
   root: string,
   admitted: ReadonlySet<string>,
 ): boolean {
   const relative = toPosixPath(toRelativePath(root, file));
-  if (
-    /(?:^|\/)(?:bower_components|jspm_packages|\.vitepress\/(?:cache|dist))\//u.test(
-      relative,
-    )
-  )
-    return false;
+  if (ignoredSourceDirectoryPattern.test(relative)) return false;
   if (!relative.startsWith('.') && !relative.includes('/.')) return true;
   let directory = root;
   const parents = relative.split('/').slice(0, -1);
@@ -108,7 +105,6 @@ export async function collectExpectedSourceFiles(
   if (named?.['svelte-check']) families.add('svelte');
   const extensions = collectDefaultRequiredSourceExtensions(families);
   const admitted = visibleHiddenDirectories(context);
-  const isOutput = createOutputMatcher(context.outputRoots);
   const candidates = await collectActivatedPackageFileCandidates(
     context,
     {
@@ -129,10 +125,11 @@ export async function collectExpectedSourceFiles(
         context.outputRoots,
       ]),
       matches(file, root) {
+        // Output roots are already filtered by WorkspaceRegionPathIndex in
+        // collectActivatedPackageFileCandidates (both lexically and canonically).
         return (
           extensions.some((extension) => file.endsWith(extension)) &&
-          isVisible(file, root, admitted) &&
-          !isOutput(file)
+          isVisible(file, root, admitted)
         );
       },
     },

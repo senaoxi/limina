@@ -1024,4 +1024,71 @@ describe('workspace region adversarial cases', () => {
       expect.objectContaining({ code: 'ELOOP' }),
     );
   });
+
+  it('preserves canonical projection across shared absent prefixes, dangling links, sibling symlinks, and UNC roots', async () => {
+    const fixture = await createFixture();
+    await mkdir(fixture.path('pkg/src'), { recursive: true });
+    await mkdir(fixture.path('external-target'), { recursive: true });
+    await writeFile(fixture.path('pkg/src/real.ts'), 'export {};');
+    await createDirectorySymlink(
+      fixture.path('external-target'),
+      fixture.path('pkg/src/linked-sibling'),
+    );
+    await symlink(
+      fixture.path('does-not-exist-anywhere'),
+      fixture.path('pkg/src/dangling'),
+      process.platform === 'win32' ? 'junction' : 'dir',
+    );
+    const targetPackage = fixture.package('pkg', '@fixture/pkg');
+    const context = fixture.context({ packages: [targetPackage] });
+    const index = new WorkspaceRegionPathIndex(context);
+
+    const probes = fixture.paths(
+      'pkg/src/absent-dir/deep/a/b/first.ts',
+      'pkg/src/absent-dir/deep/a/b/second.ts',
+      'pkg/src/absent-dir/deep/other/third.ts',
+      'pkg/src/dangling',
+      'pkg/src/dangling/nested/file.ts',
+      'pkg/src/linked-sibling/missing.ts',
+      'pkg/src/real.ts/not-a-dir/child.ts',
+    );
+    for (const probe of probes) {
+      expect(index.classifyPath(probe).canonicalPath, probe).toBe(
+        canonicalProjectedPathSync(probe),
+      );
+    }
+    expectDifferentialClassifications(context, probes);
+
+    // Zero-allocation trie lookup must preserve UNC and POSIX root segments.
+    const uncPackage: WorkspacePackage = {
+      directory: '//server/share/repo/packages/app',
+      manifest: { name: 'unc' },
+      name: 'unc',
+    };
+    const uncIndex = new WorkspaceRegionPathIndex(
+      createContext({
+        identities: [
+          {
+            canonicalDirectory: '//server/share/repo/packages/app',
+            displayDirectory: 'packages/app',
+            package: uncPackage,
+          },
+        ],
+        packages: [uncPackage],
+        rootDir: '//server/share/repo',
+      }),
+    );
+    expect(
+      uncIndex.classifyPhysicalPath('//server/share/repo/packages/app/src.ts')
+        .package,
+    ).toBe(uncPackage);
+    expect(
+      uncIndex.classifyPhysicalPath('//server/share/repo/packages/app/')
+        .package,
+    ).toBe(uncPackage);
+    expect(
+      uncIndex.classifyPhysicalPath('//server/share/other/packages/app/src.ts')
+        .package,
+    ).toBeNull();
+  });
 });

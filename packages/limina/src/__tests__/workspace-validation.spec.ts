@@ -1,5 +1,6 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { WorkspacePackage } from '#core/workspace/actions';
+import { compareCodeUnits } from '#utils/collections';
 import { mkdir, readFile, rm, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -8,6 +9,7 @@ import {
   EpochInputs,
 } from '../core/analysis-cache/epoch-inputs';
 import { getBuildGraphWorkspace } from '../core/build-graph/workspace-input';
+import { collectExpectedSourceFiles } from '../core/workspace/expected-source-files';
 import {
   bindWorkspaceSelection,
   collectValidatedWorkspaceContext,
@@ -1143,4 +1145,125 @@ it('keeps a replayed member listing behind its parent package cut', async () => 
   ]);
   expect(second.boundaries).toEqual(initial.boundaries);
   expect(second.descriptorCandidates).toEqual(initial.descriptorCandidates);
+});
+
+it('verifies every sibling output chain under a shared trusted base and refreshes on re-entry', async () => {
+  const external = await createManagedDirectory('limina-output-escape-target-');
+  const fixture = await createFixture({
+    'packages/a/package.json': privateManifest('@fixture/a'),
+    'packages/b/package.json': privateManifest('@fixture/b'),
+    'artifacts/out-0/placeholder.txt': 'ok\n',
+    'artifacts/out-1/placeholder.txt': 'ok\n',
+  });
+  fixture.config.package = {
+    entries: [
+      { checks: [], name: '@fixture/out-0', outDir: 'artifacts/out-0' },
+      { checks: [], name: '@fixture/out-1', outDir: 'artifacts/out-1' },
+      { checks: [], name: '@fixture/out-2', outDir: 'artifacts/out-2' },
+    ],
+  };
+  const packages: PackageEntry[] = [
+    ['packages/a', '@fixture/a'],
+    ['packages/b', '@fixture/b'],
+  ];
+
+  const initial = await validateFixture(fixture, packages);
+  expect([...(initial.outputMutationAuthorities?.keys() ?? [])]).toEqual([
+    `${fixture.path('limina.config.mjs')}#package.entries[0].outDir`,
+    `${fixture.path('limina.config.mjs')}#package.entries[1].outDir`,
+    `${fixture.path('limina.config.mjs')}#package.entries[2].outDir`,
+  ]);
+
+  // Swap one sibling output into a symlink escaping the shared trusted base.
+  // A fresh validation pass must reject it instead of reusing prior pass state.
+  await rm(fixture.path('artifacts/out-1'), { force: true, recursive: true });
+  await symlink(external, fixture.path('artifacts/out-1'), 'junction');
+  await expectValidationIssue(validateFixture(fixture, packages), {
+    code: 'LIMINA_WORKSPACE_OUTPUT_ROOT_INVALID',
+  });
+});
+
+it('preserves symlinked descriptors, cut-and-reentry order, and inventory-backed expected source files', async () => {
+  const externalRoot = await createManagedDirectory(
+    'limina-island-external-pkg-',
+  );
+  const externalPath = createFixturePathResolver(externalRoot);
+  await writeFiles(externalRoot, {
+    'manifest.json': privateManifest('@fixture/symlinked-boundary'),
+    'linked-pkg/package.json': privateManifest('@fixture/linked'),
+    'linked-pkg/src/entry.ts': 'export const linked = 1;\n',
+    'linked-pkg/tsconfig.json': outputsTsconfig('out'),
+    'linked-pkg/out/generated.d.ts': 'export declare const linked: number;\n',
+  });
+  const fixture = await createFixture({
+    'packages/a/package.json': privateManifest('@fixture/a'),
+    'packages/a/tsconfig.json': outputsTsconfig('dist'),
+    'packages/a/src/z/z.ts': 'export const z = 1;\n',
+    'packages/a/src/a/a.ts': 'export const a = 1;\n',
+    'packages/a/dist/out.d.ts': 'export declare const a: number;\n',
+    'packages/a/cut-b/package.json': privateManifest('@fixture/cut-b'),
+    'packages/a/cut-b/src/hidden.ts': 'export const hidden = 1;\n',
+    'packages/a/cut-b/active-c/package.json': privateManifest('@fixture/c'),
+    'packages/a/cut-b/active-c/tsconfig.json': outputsTsconfig('build'),
+    'packages/a/cut-b/active-c/src/c.ts': 'export const c = 1;\n',
+    'packages/a/cut-b/active-c/build/c.d.ts': 'export {};\n',
+    'packages/a/cut-b/active-c/cut-d/package.json':
+      privateManifest('@fixture/cut-d'),
+    'packages/a/cut-b/active-c/cut-d/src/d.ts': 'export const d = 1;\n',
+  });
+  await mkdir(fixture.path('packages/a/sym-nested'), { recursive: true });
+  await symlink(
+    externalPath('manifest.json'),
+    fixture.path('packages/a/sym-nested/package.json'),
+    'file',
+  );
+  await symlink(
+    externalPath('linked-pkg'),
+    fixture.path('packages/linked'),
+    'junction',
+  );
+
+  const context = await validateFixture(fixture, [
+    ['packages/a', '@fixture/a'],
+    ['packages/a/cut-b/active-c', '@fixture/c'],
+    ['packages/linked', '@fixture/linked'],
+  ]);
+
+  const symlinkedBoundaryDescriptor = context.descriptorCandidates.find(
+    (candidate) =>
+      candidate.path === fixture.path('packages/a/sym-nested/package.json'),
+  );
+  expect(symlinkedBoundaryDescriptor?.canonicalPath).toBe(
+    externalPath('manifest.json'),
+  );
+
+  const linkedTsconfigDescriptor = context.descriptorCandidates.find(
+    (candidate) =>
+      candidate.path === fixture.path('packages/linked/tsconfig.json'),
+  );
+  expect(linkedTsconfigDescriptor?.canonicalPath).toBe(
+    externalPath('linked-pkg/tsconfig.json'),
+  );
+
+  const pathIndex = new WorkspaceRegionPathIndex(context);
+  const expectedFiles = await collectExpectedSourceFiles(
+    fixture.config,
+    undefined,
+    context,
+    { pathIndex },
+  );
+  expect([...expectedFiles].sort(compareCodeUnits)).toEqual([
+    fixture.path('packages/a/cut-b/active-c/src/c.ts'),
+    fixture.path('packages/a/src/a/a.ts'),
+    fixture.path('packages/a/src/z/z.ts'),
+    fixture.path('packages/linked/src/entry.ts'),
+  ]);
+  expect(
+    pathIndex.classifyPath(fixture.path('packages/a/dist/out.d.ts')).output
+      ?.rootDir,
+  ).toBe(fixture.path('packages/a/dist'));
+  expect(
+    pathIndex.classifyPath(fixture.path('packages/linked/out/generated.d.ts'))
+      .output?.rootDir,
+  ).toBe(fixture.path('packages/linked/out'));
 });

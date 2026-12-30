@@ -1,7 +1,7 @@
 import { tsconfigNamePattern } from '#core/tsconfig/actions';
+import { normalizedJoinChild } from '#utils/path';
 import type { Dirent } from 'node:fs';
 import { lstat, readdir, stat } from 'node:fs/promises';
-import path from 'pathe';
 import { currentProfile } from '../../../../application/analysis/observability';
 import { skippedDiscoveryDirectories } from '../../../discovery-patterns';
 import { descriptorStamp } from '../descriptor-stamp';
@@ -39,6 +39,7 @@ async function readListing(directory: string, watchFiles?: string[]) {
   const entries = await readDirectoryOrNull(directory);
   if (entries === null) return null;
   const markers = new Set<string>();
+  let symlinkMarkers: Set<string> | undefined;
   const children: string[] = [];
   const configs: string[] = [];
   const sources: string[] = [];
@@ -48,7 +49,7 @@ async function readListing(directory: string, watchFiles?: string[]) {
     const kind =
       entry.isSymbolicLink() || isKnownDirentKind(entry)
         ? entry
-        : await lstat(path.join(directory, name));
+        : await lstat(normalizedJoinChild(directory, name));
     if (kind.isSymbolicLink()) {
       if (!isBoundaryDescriptorName(name)) {
         watchFiles?.push(name);
@@ -56,22 +57,33 @@ async function readListing(directory: string, watchFiles?: string[]) {
       }
       // The target can change kind without touching the containing directory.
       isReusable = false;
-      const file = path.join(directory, name);
+      const file = normalizedJoinChild(directory, name);
       if (!(await stat(file)).isFile()) {
         throw new Error(`Workspace descriptor is not a regular file: ${file}`);
       }
       markers.add(name);
+      (symlinkMarkers ??= new Set()).add(name);
     } else if (kind.isDirectory()) {
       if (!skippedDiscoveryDirectories.has(name)) children.push(name);
     } else if (kind.isFile()) {
       if (isBoundaryDescriptorName(name)) markers.add(name);
       if (tsconfigNamePattern.test(name)) configs.push(name);
-      if (isSourceCandidate(name)) sources.push(path.join(directory, name));
+      if (isSourceCandidate(name))
+        sources.push(normalizedJoinChild(directory, name));
       else if (watchFiles && isJavaScriptCandidate(name)) watchFiles.push(name);
     }
   }
   children.sort((left, right) => left.localeCompare(right));
-  return { listing: { markers, children, configs, sources }, isReusable };
+  return {
+    listing: {
+      markers,
+      ...(symlinkMarkers !== undefined && { symlinkMarkers }),
+      children,
+      configs,
+      sources,
+    },
+    isReusable,
+  };
 }
 
 // Only names and kinds survive a command. Every pass still evaluates current

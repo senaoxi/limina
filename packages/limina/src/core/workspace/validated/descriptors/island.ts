@@ -2,9 +2,13 @@ import type { ResolvedLiminaInputs } from '#config/runner';
 import { normalizeAbsolutePath } from '#utils/path';
 import { getAncestorDirectories } from '../../lookup/shared';
 import type { CompiledExclusionRule } from '../exclusions';
+import {
+  createConcurrencyLimiter,
+  DEFAULT_WORKSPACE_IO_CONCURRENCY,
+} from '../shared';
 import type { WorkspacePackageIdentity } from '../types';
 import type { DirectoryReplay, PackageIslandCollection } from './types';
-import { walkPackageIsland } from './walk';
+import { createIslandResult, walkPackageIsland } from './walk';
 
 // Index package cuts once by path depth instead of comparing every pair of
 // packages. Physical descendants can differ from the lexical workspace tree.
@@ -16,18 +20,6 @@ function indexDescendants(roots: readonly string[]): Map<string, Set<string>> {
     }
   }
   return index;
-}
-
-function createIslandResult(): PackageIslandCollection {
-  return {
-    boundaries: [],
-    descriptors: [],
-    extendedScopes: [],
-    descriptorStamps: new Map(),
-    sourceCandidates: [],
-    sourceDirectories: [],
-    workspaceBoundaries: [],
-  };
 }
 
 export async function collectPackageIslands(options: {
@@ -44,6 +36,7 @@ export async function collectPackageIslands(options: {
   const canonical = indexDescendants(
     options.identities.map(({ canonicalDirectory }) => canonicalDirectory),
   );
+  const runIo = createConcurrencyLimiter(DEFAULT_WORKSPACE_IO_CONCURRENCY);
   return Promise.all(
     options.identities.map(async ({ canonicalDirectory }, index) => {
       const ownerRootDirectory = roots[index]!;
@@ -57,10 +50,12 @@ export async function collectPackageIslands(options: {
           result,
           rules: options.rules,
           replay: options.replay,
+          runIo,
           workspacePackageRoots: options.workspacePackageRoots,
         },
         ownerRootDirectory,
         true,
+        canonicalDirectory,
       );
       return result;
     }),

@@ -5,6 +5,10 @@ import {
   normalizeAbsolutePath,
   normalizeAbsolutePathIdentity,
 } from '#utils/path';
+import {
+  type CanonicalProjectedPathCache,
+  createCanonicalProjectedPathCache,
+} from '#utils/physical-file-identity';
 import { LiminaStructuredError } from '../../../../check-reporting/errors';
 import type {
   PackageScopeRegionBoundary,
@@ -14,6 +18,7 @@ import {
   createSourceOutputValidator,
   throwOutputIssues,
 } from '../outputs/collection';
+import type { OutputRootValidator } from '../outputs/validation';
 import {
   canonicalProjectedPathSync,
   createWorkspaceIssue,
@@ -86,10 +91,15 @@ export function createOutputMatcher(
 export function outsideOutputs(
   descriptors: readonly WorkspaceDescriptorCandidate[],
   outputs: ReadonlySet<string>,
+  canonicalCache?: CanonicalProjectedPathCache,
 ): WorkspaceDescriptorCandidate[] {
   if (outputs.size === 0) return [...descriptors];
   const lexical = indexRoots(outputs);
-  const canonical = indexRoots([...outputs].map(canonicalProjectedPathSync));
+  const canonical = indexRoots(
+    [...outputs].map((output) =>
+      canonicalProjectedPathSync(output, canonicalCache),
+    ),
+  );
   return descriptors.filter(
     (candidate) =>
       !isDescriptorInsideRoots(lexical, candidate.path) &&
@@ -162,13 +172,19 @@ export async function resolveStableDescriptors(options: {
   config: ResolvedLiminaInputs;
   packageOutputs: ReadonlySet<string>;
   universe: readonly WorkspaceDescriptorCandidate[];
+  validateOutputRoot?: OutputRootValidator;
   // Migration needs a package-only view to repair invalid source declarations.
   packageOutputsOnly?: boolean;
 }): Promise<StabilityState> {
   const packageBoundaries = options.boundaries.filter(
     (boundary) => boundary.kind === 'package-scope',
   );
-  const universe = outsideOutputs(options.universe, options.packageOutputs);
+  const canonicalCache = createCanonicalProjectedPathCache();
+  const universe = outsideOutputs(
+    options.universe,
+    options.packageOutputs,
+    canonicalCache,
+  );
   const inRegion = createConfigAliasGuard(options);
   const isPackageOutput = createOutputMatcher(options.packageOutputs);
   const selectDescriptors = createRegionDescriptorSelector(
@@ -182,6 +198,7 @@ export async function resolveStableDescriptors(options: {
         options.config,
         options.activatedPackageRoots,
         options.deferOutputFields,
+        options.validateOutputRoot,
       );
   let currentOutputs = new Set(options.packageOutputs);
   const seenOutputSets = new Set([
@@ -193,7 +210,7 @@ export async function resolveStableDescriptors(options: {
     const candidates =
       currentOutputs.size === options.packageOutputs.size
         ? universe
-        : outsideOutputs(universe, currentOutputs);
+        : outsideOutputs(universe, currentOutputs, canonicalCache);
     const { visible, declarations } = selectDescriptors(
       classifyVisibleDescriptors({
         candidates,

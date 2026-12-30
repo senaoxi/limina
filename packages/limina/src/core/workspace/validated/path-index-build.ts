@@ -176,6 +176,22 @@ export function createWorkspacePathIndexState(
   });
   insertOutputs(root, context, canonicalize);
   precomputeGovernanceState(root, events);
+  const knownSourceConfigCanonical = new Map<string, string>();
+  for (const candidate of context.descriptorCandidates) {
+    if (candidate.kind === 'tsconfig') {
+      knownSourceConfigCanonical.set(
+        normalizeAbsolutePath(candidate.path),
+        candidate.canonicalPath,
+      );
+    }
+  }
+  const sourceConfigIdentities = new Set<string>();
+  for (const configPath of context.sourceConfigPaths) {
+    const normalized = normalizeAbsolutePath(configPath);
+    sourceConfigIdentities.add(
+      knownSourceConfigCanonical.get(normalized) ?? canonicalize(normalized),
+    );
+  }
   return {
     boundaryEntryCount,
     hasOutputs: context.outputRoots.length > 0,
@@ -183,8 +199,6 @@ export function createWorkspacePathIndexState(
     packages: clonePackages(context.packages),
     root,
     rootDir: normalizeAbsolutePath(context.configRootDir),
-    sourceConfigIdentities: new Set(
-      context.sourceConfigPaths.map(canonicalize),
-    ),
+    sourceConfigIdentities,
   };
 }

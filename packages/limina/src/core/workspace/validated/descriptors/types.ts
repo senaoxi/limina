@@ -10,6 +10,7 @@ import type { WorkspaceDescriptorCandidate } from '../types';
 
 export interface DirectoryListing {
   readonly markers: ReadonlySet<string>;
+  readonly symlinkMarkers?: ReadonlySet<string>;
   readonly children: readonly string[];
   readonly configs: readonly string[];
   readonly sources: readonly string[];
@@ -45,6 +46,7 @@ export interface IslandWalkContext {
   canonicalChildRoots: ReadonlySet<string>;
   childRoots: ReadonlySet<string>;
   replay?: DirectoryReplay;
+  runIo?: <T>(operation: () => Promise<T>) => Promise<T>;
   config: ResolvedLiminaInputs;
   ownerRootDir: string;
   result: PackageIslandCollection;

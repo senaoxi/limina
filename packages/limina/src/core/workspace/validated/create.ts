@@ -18,6 +18,7 @@ import {
 } from './exclusions';
 import { createValidatedOutputAuthorities } from './outputs/authorities';
 import { collectPackageOutputDeclarations } from './outputs/collection';
+import { createOutputRootValidator } from './outputs/validation';
 import {
   assertNoSameRootOverlap,
   collectPackageIdentities,
@@ -225,9 +226,14 @@ export async function collectValidatedWorkspaceContextFromSnapshot(options: {
     candidates: islands.universe,
     config: options.config,
   });
+  const validateOutputRoot = createOutputRootValidator(
+    options.config,
+    activatedPackageRoots,
+  );
   const declarations = await collectPackageOutputDeclarations({
     activatedPackageRoots,
     config: options.config,
+    validateOutputRoot,
   });
   const stable = await observeAsyncWork(
     currentProfile(),
@@ -240,6 +246,7 @@ export async function collectValidatedWorkspaceContextFromSnapshot(options: {
         config: options.config,
         packageOutputs: declarations.packageOutputs,
         universe,
+        validateOutputRoot,
       }),
   );
   validateNestedPackageExclusions({
