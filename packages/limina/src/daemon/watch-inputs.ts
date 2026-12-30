@@ -1,6 +1,14 @@
 import { normalizeAbsolutePath, normalizedParentDirectory } from '#utils/path';
-import { optionalLstat, pathLinkBindings } from '#utils/path-binding';
-import { canonicalProjectedPathSync } from '#utils/physical-file-identity';
+import {
+  optionalLstat,
+  PathBindingReplay,
+  pathLinkBindings,
+} from '#utils/path-binding';
+import {
+  type CanonicalProjectedPathCache,
+  canonicalProjectedPathSync,
+  createCanonicalProjectedPathCache,
+} from '#utils/physical-file-identity';
 import { type BigIntStats, lstatSync, realpathSync } from 'node:fs';
 import path from 'pathe';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
@@ -23,6 +31,66 @@ const flushAnchorConcurrency = 64;
 function isMissing(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException).code;
   return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
+interface LookupAnchorCache {
+  readonly linkBindings: Map<string, readonly [string, string] | null>;
+  readonly parentDirectories: Map<string, string | null>;
+  readonly projected: CanonicalProjectedPathCache;
+  readonly symlinkNames: Map<string, boolean>;
+}
+
+function lastLinkBinding(
+  targetPath: string,
+  cache: LookupAnchorCache | undefined,
+): readonly [string, string] | undefined {
+  if (cache === undefined) return pathLinkBindings(targetPath).at(-1);
+  const cached = cache.linkBindings.get(targetPath);
+  if (cached !== undefined) return cached ?? undefined;
+  const binding = pathLinkBindings(targetPath).at(-1);
+  cache.linkBindings.set(targetPath, binding ?? null);
+  return binding;
+}
+
+interface AnchorNameResult {
+  readonly follow: boolean;
+  readonly isProbeSymlink?: boolean;
+  readonly probeRoot?: string;
+}
+
+function resolveAnchorDirectory(
+  parent: string,
+  cache: LookupAnchorCache | undefined,
+): string | null {
+  if (cache !== undefined) {
+    if (cache.projected.absent.has(parent)) return null;
+    const cached = cache.parentDirectories.get(parent);
+    if (cached !== undefined) return cached;
+  }
+  let directory: string | null;
+  try {
+    const resolved = normalizeAbsolutePath(realpathSync.native(parent));
+    directory = lstatSync(resolved).isDirectory() ? resolved : null;
+  } catch (error) {
+    if (!isMissing(error)) throw error;
+    directory = null;
+  }
+  cache?.parentDirectories.set(parent, directory);
+  return directory;
+}
+
+function isAnchorNameSymlink(
+  name: string,
+  cache: LookupAnchorCache | undefined,
+): boolean {
+  if (cache !== undefined) {
+    if (cache.projected.absent.has(name)) return false;
+    const cached = cache.symlinkNames.get(name);
+    if (cached !== undefined) return cached;
+  }
+  const isSymlink = optionalLstat(name)?.isSymbolicLink() === true;
+  cache?.symlinkNames.set(name, isSymlink);
+  return isSymlink;
 }
 
 // A draft and its predecessor can share handles without sharing input roles.
@@ -77,29 +145,24 @@ export class WatchInputs {
     file: string,
     target: string,
     key?: (file: string) => string,
-  ): boolean {
+    cache?: LookupAnchorCache,
+  ): AnchorNameResult {
     let child = file;
     for (;;) {
       const parent = normalizedParentDirectory(child);
-      if (parent === child || isIgnoredWatchPath(parent)) return false;
-      let directory: string;
-      try {
-        directory = normalizeAbsolutePath(realpathSync.native(parent));
-        if (!lstatSync(directory).isDirectory()) {
-          child = parent;
-          continue;
-        }
-      } catch (error) {
-        if (!isMissing(error)) throw error;
+      if (parent === child || isIgnoredWatchPath(parent))
+        return { follow: false };
+      const directory = resolveAnchorDirectory(parent, cache);
+      if (directory === null) {
         child = parent;
         continue;
       }
-      if (this.ignores(directory, parent)) return false;
-      const name = path.join(directory, path.basename(child));
-      if (this.ignores(name, child)) return false;
+      if (this.ignores(directory, parent)) return { follow: false };
+      const basename = path.basename(child);
+      const name = path.join(directory, basename);
+      if (this.ignores(name, child)) return { follow: false };
       this.#subscribe(directory);
       const names = this.#anchorNames.get(directory) ?? new Set<string>();
-      const basename = path.basename(child);
       if (!names.has(basename)) {
         names.add(basename);
         this.#anchorNames.set(directory, names);
@@ -112,38 +175,62 @@ export class WatchInputs {
       const targets = anchors.get(id) ?? new Set<string>();
       targets.add(target);
       anchors.set(id, targets);
+      if (isAnchorNameSymlink(name, cache)) {
+        return { follow: true, isProbeSymlink: true, probeRoot: child };
+      }
       const isAliasedParent =
         directory !== parent && (!key || key(directory) !== key(parent));
-      return isAliasedParent || optionalLstat(name)?.isSymbolicLink() === true;
+      return isAliasedParent
+        ? { follow: true, isProbeSymlink: false, probeRoot: parent }
+        : { follow: false };
     }
   }
 
-  #anchor(file: string, target: string, key?: (file: string) => string): void {
-    if (!this.#anchorName(file, target, key)) return;
+  #anchor(
+    file: string,
+    target: string,
+    key?: (file: string) => string,
+    cache?: LookupAnchorCache,
+  ): void {
+    const initial = this.#anchorName(file, target, key, cache);
+    if (!initial.follow) return;
     // realpath alone loses intermediate links and the destination of a
     // dangling link. Resolve one lexical component at a time, root first.
     const seen = new Set<string>();
     let current = file;
+    let probeRoot = initial.probeRoot;
+    let isProbeSymlink = initial.isProbeSymlink === true;
     for (;;) {
-      const binding = pathLinkBindings(current).at(-1);
+      const binding = lastLinkBinding(probeRoot ?? current, cache);
       if (!binding) break;
       const [link, destination] = binding;
       if (seen.has(current)) throw new Error(`Cyclic watch input: ${file}`);
       seen.add(current);
-      if (file !== link) this.#anchorName(link, target, key);
+      if (file !== link) this.#anchorName(link, target, key, cache);
+      const resolvedLinkParent = normalizeAbsolutePath(
+        path.resolve(normalizedParentDirectory(link), destination),
+      );
       current = normalizeAbsolutePath(
-        path.resolve(
-          normalizedParentDirectory(link),
-          destination,
-          path.relative(link, current),
-        ),
+        path.resolve(resolvedLinkParent, path.relative(link, current)),
       );
       if (this.ignores(current)) return;
+      if (probeRoot === undefined) continue;
+      if (probeRoot === link) {
+        probeRoot = isProbeSymlink ? undefined : resolvedLinkParent;
+        isProbeSymlink = false;
+      } else if (probeRoot.startsWith(`${link}/`)) {
+        probeRoot = normalizeAbsolutePath(
+          path.resolve(resolvedLinkParent, path.relative(link, probeRoot)),
+        );
+      } else {
+        probeRoot = undefined;
+        isProbeSymlink = false;
+      }
     }
     // The active region already covers its physical directory. Only
     // explicit file inputs need the destination's parent as well.
     if (current !== file && !this.linkedRoots.has(target))
-      this.#anchorName(current, target, key);
+      this.#anchorName(current, target, key, cache);
   }
 
   // Parcel has attached inotify to this exact directory before delivering
@@ -423,38 +510,52 @@ export class WatchInputs {
         if (directory !== logical) members.add(key(logical));
       }
     }
-    for (const set of paths) {
-      for (const raw of set) {
-        if (!path.isAbsolute(raw) || isIgnoredWatchPath(raw)) continue;
-        const file = key(raw);
-        const isKnown = this.#lookupPaths.has(file);
-        if (members.has(file) || (isKnown && !shouldFollowMemberLinks))
-          continue;
-        if (members.has(key(normalizedParentDirectory(file)))) {
-          // A project probe may already own the lexical name. A later
-          // resource read also needs the destination when that name is a link.
-          this.#lookupPaths.add(file);
-          if (!shouldFollowMemberLinks || !optionalLstat(raw)?.isSymbolicLink())
+    const anchorCache: LookupAnchorCache = {
+      linkBindings: new Map(),
+      parentDirectories: new Map(),
+      projected: createCanonicalProjectedPathCache(),
+      symlinkNames: new Map(),
+    };
+    new PathBindingReplay({
+      reuseAbsentListings: true,
+      reuseLeafBindings: true,
+    }).run(() => {
+      for (const set of paths) {
+        for (const raw of set) {
+          if (!path.isAbsolute(raw) || isIgnoredWatchPath(raw)) continue;
+          const file = key(raw);
+          const isKnown = this.#lookupPaths.has(file);
+          if (members.has(file) || (isKnown && !shouldFollowMemberLinks))
             continue;
-        } else if (isKnown) continue;
-        // Probe spellings use the compiler's case policy. A missing
-        // candidate needs only the first absent name on an existing parent.
-        let physical: string;
-        try {
-          physical = canonicalProjectedPathSync(raw);
-        } catch (error) {
-          if (isMissing(error)) continue;
-          throw error;
+          if (members.has(key(normalizedParentDirectory(file)))) {
+            // A project probe may already own the lexical name. A later
+            // resource read also needs the destination when that name is a link.
+            this.#lookupPaths.add(file);
+            if (
+              !shouldFollowMemberLinks ||
+              !isAnchorNameSymlink(raw, anchorCache)
+            )
+              continue;
+          } else if (isKnown) continue;
+          // Probe spellings use the compiler's case policy. A missing
+          // candidate needs only the first absent name on an existing parent.
+          let physical: string;
+          try {
+            physical = canonicalProjectedPathSync(raw, anchorCache.projected);
+          } catch (error) {
+            if (isMissing(error)) continue;
+            throw error;
+          }
+          if (
+            this.scope?.excludesLookup(physical) ||
+            this.ignores(physical, file)
+          )
+            continue;
+          this.#anchor(raw, raw, key, anchorCache);
+          this.#lookupPaths.add(file);
         }
-        if (
-          this.scope?.excludesLookup(physical) ||
-          this.ignores(physical, file)
-        )
-          continue;
-        this.#anchor(raw, raw, key);
-        this.#lookupPaths.add(file);
       }
-    }
+    });
   }
 
   targets(file: string): ReadonlySet<string> | undefined {

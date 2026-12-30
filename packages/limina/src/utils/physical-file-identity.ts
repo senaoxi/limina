@@ -561,6 +561,7 @@ export interface CanonicalProjectedPathCache {
   readonly absent: Set<string>;
   readonly parentEntries?: Map<string, ReadonlyMap<string, boolean> | null>;
   readonly parentHits?: Map<string, number>;
+  readonly parentLowerNames?: Map<string, ReadonlySet<string> | null>;
 }
 
 export function createCanonicalProjectedPathCache(): CanonicalProjectedPathCache {
@@ -569,7 +570,25 @@ export function createCanonicalProjectedPathCache(): CanonicalProjectedPathCache
     absent: new Set(),
     parentEntries: new Map(),
     parentHits: new Map(),
+    parentLowerNames: new Map(),
   };
+}
+
+function recordProjectedParentEntries(
+  parent: string,
+  dirents: readonly Dirent[],
+  cache: CanonicalProjectedPathCache,
+): ReadonlyMap<string, boolean> {
+  const entries = buildProjectedParentEntryMap(dirents);
+  cache.parentEntries?.set(parent, entries);
+  if (cache.parentLowerNames !== undefined) {
+    const lowerNames = new Set<string>();
+    for (const dirent of dirents) {
+      lowerNames.add(dirent.name.toLowerCase());
+    }
+    cache.parentLowerNames.set(parent, lowerNames);
+  }
+  return entries;
 }
 
 function readProjectedParentEntries(
@@ -586,12 +605,11 @@ function readProjectedParentEntries(
     if (existing !== undefined) {
       if (existing === null || !existing.isDir) {
         parentEntries.set(parent, null);
+        cache.parentLowerNames?.set(parent, null);
         return null;
       }
       if (existing.dirents !== undefined) {
-        const entries = buildProjectedParentEntryMap(existing.dirents);
-        parentEntries.set(parent, entries);
-        return entries;
+        return recordProjectedParentEntries(parent, existing.dirents, cache);
       }
     }
   }
@@ -602,21 +620,19 @@ function readProjectedParentEntries(
     const listing = readListing(parent, round);
     if (listing === null || !listing.isDir) {
       parentEntries.set(parent, null);
+      cache.parentLowerNames?.set(parent, null);
       return null;
     }
     if (listing.dirents !== undefined) {
-      const entries = buildProjectedParentEntryMap(listing.dirents);
-      parentEntries.set(parent, entries);
-      return entries;
+      return recordProjectedParentEntries(parent, listing.dirents, cache);
     }
   }
   try {
     const dirents = readdirSync(parent, { withFileTypes: true });
-    const entries = buildProjectedParentEntryMap(dirents);
-    parentEntries.set(parent, entries);
-    return entries;
+    return recordProjectedParentEntries(parent, dirents, cache);
   } catch {
     parentEntries.set(parent, null);
+    cache.parentLowerNames?.set(parent, null);
     return null;
   }
 }
@@ -729,11 +745,24 @@ export function canonicalProjectedPathSync(
         const canonicalParent = cache.existing.get(parent);
         if (canonicalParent !== undefined) {
           const entries = readProjectedParentEntries(parent, cache);
-          const base = normalizedBaseName(cursor);
-          if (entries?.get(base) === false) {
-            const canonical = normalizedJoinChild(canonicalParent, base);
-            cache.existing.set(cursor, canonical);
-            return joinProjectedSuffix(canonical, suffix);
+          if (entries !== undefined && entries !== null) {
+            const base = normalizedBaseName(cursor);
+            if (entries.get(base) === false) {
+              const canonical = normalizedJoinChild(canonicalParent, base);
+              cache.existing.set(cursor, canonical);
+              return joinProjectedSuffix(canonical, suffix);
+            }
+            if (
+              !entries.has(base) &&
+              isAsciiName(base) &&
+              cache.parentLowerNames?.get(parent)?.has(base.toLowerCase()) ===
+                false
+            ) {
+              cache.absent.add(cursor);
+              suffix.push(base);
+              cursor = parent;
+              continue;
+            }
           }
         }
       }

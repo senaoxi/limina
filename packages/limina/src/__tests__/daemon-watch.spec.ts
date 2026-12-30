@@ -2370,3 +2370,75 @@ it('revalidates unchanged sources across refresh and reset without redundant dig
     digestSpy.mockRestore();
   }
 });
+
+it('anchors batched absent probes, chained symlinks, and dangling links accurately across observeLookups passes', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'limina-lookup-cache-'));
+  onTestFinished(() => rmSync(root, { force: true, recursive: true }));
+  const canonicalRoot = toPortablePath(realpathSync(root));
+  const realDirectory = path.join(canonicalRoot, 'real-dir');
+  const targetDirectory = path.join(canonicalRoot, 'target-dir');
+  mkdirSync(realDirectory, { recursive: true });
+  mkdirSync(targetDirectory, { recursive: true });
+  const linkOne = path.join(canonicalRoot, 'link-one');
+  const linkTwo = path.join(realDirectory, 'link-two');
+  const danglingLink = path.join(targetDirectory, 'dangling-link');
+  symlinkSync(realDirectory, linkOne, 'junction');
+  symlinkSync(targetDirectory, linkTwo, 'junction');
+  symlinkSync(
+    path.join(canonicalRoot, 'nonexistent-destination'),
+    danglingLink,
+  );
+
+  const watches = new DirectoryWatches({
+    change: vi.fn(),
+    lost: vi.fn(),
+    unknown: vi.fn(),
+  });
+  const inputs = new WatchInputs(watches);
+  const key = (value: string) => value;
+  const absentSiblings = Array.from({ length: 12 }, (_, index) =>
+    path.join(realDirectory, `missing-${index}.d.ts`),
+  );
+  const chainedProbe = path.join(linkOne, 'link-two', 'dangling-link', 'x.ts');
+  const deepAbsentProbe = path.join(
+    linkOne,
+    'missing-tree',
+    'nested',
+    'index.d.ts',
+  );
+  inputs.observeLookups(
+    [new Set([...absentSiblings, chainedProbe, deepAbsentProbe])],
+    key,
+  );
+
+  // Absent siblings anchor on their existing canonical directory.
+  expect(inputs.targets(absentSiblings[0]!)).toEqual(
+    new Set([absentSiblings[0]!]),
+  );
+  expect(inputs.targets(absentSiblings[11]!)).toEqual(
+    new Set([absentSiblings[11]!]),
+  );
+  // Deep absent probe through symlink anchors both the symlink and missing root.
+  expect(inputs.targets(path.join(realDirectory, 'missing-tree'))).toEqual(
+    new Set([deepAbsentProbe]),
+  );
+  expect(inputs.targets(linkOne)?.has(deepAbsentProbe)).toBe(true);
+  // Chained symlink ending in a dangling link anchors every hop and the destination parent.
+  expect(inputs.targets(linkOne)?.has(chainedProbe)).toBe(true);
+  expect(inputs.targets(linkTwo)?.has(chainedProbe)).toBe(true);
+  expect(inputs.targets(danglingLink)?.has(chainedProbe)).toBe(true);
+  expect(
+    inputs
+      .targets(path.join(canonicalRoot, 'nonexistent-destination'))
+      ?.has(chainedProbe),
+  ).toBe(true);
+
+  // A file created after the first pass is observed freshly on a subsequent call.
+  const laterTarget = path.join(canonicalRoot, 'later-target.ts');
+  const laterLink = path.join(realDirectory, 'later-link.ts');
+  writeFileSync(laterTarget, 'export const ok = 1;');
+  symlinkSync(laterTarget, laterLink);
+  inputs.observeLookups([new Set([laterLink])], key);
+  expect(inputs.targets(laterLink)?.has(laterLink)).toBe(true);
+  expect(inputs.targets(laterTarget)?.has(laterLink)).toBe(true);
+});

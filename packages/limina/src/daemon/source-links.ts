@@ -5,7 +5,10 @@ import {
   toPosixPath,
 } from '#utils/path';
 import { optionalLstat } from '#utils/path-binding';
-import { canonicalProjectedPathSync } from '#utils/physical-file-identity';
+import {
+  canonicalProjectedPathSync,
+  createCanonicalProjectedPathCache,
+} from '#utils/physical-file-identity';
 import { lstatSync, readlinkSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import path from 'pathe';
@@ -54,6 +57,7 @@ function readEntry(file: string) {
 // Membership and recovery must never rely on an earlier pass's realpath.
 class LinkScan {
   readonly #entries = new Map<string, ReturnType<typeof readEntry>>();
+  readonly #projectedPaths = createCanonicalProjectedPathCache();
   readonly #scope: WorkspaceWatchScope;
 
   constructor(scope: WorkspaceWatchScope) {
@@ -119,10 +123,13 @@ class LinkScan {
             // projected in-package spelling, never the external prefix.
             // Resolve the link itself first to preserve a literal ".."
             // after another link. A dangling link still needs its payload.
-            const resolved = canonicalProjectedPathSync(name);
+            const resolved = canonicalProjectedPathSync(
+              name,
+              this.#projectedPaths,
+            );
             const projected =
               resolved === name
-                ? canonicalProjectedPathSync(destination)
+                ? canonicalProjectedPathSync(destination, this.#projectedPaths)
                 : resolved;
             if (!isPathInsideDirectory(projected, root)) break;
             destination = path.relative(root, projected);
@@ -143,7 +150,10 @@ class LinkScan {
     // An intermediate link can be outside our watch scope while the
     // endpoint is admitted. Check the canonical path independently, also
     // covering a different on-disk case. Never register the skipped names.
-    const physical = canonicalProjectedPathSync(source.file);
+    const physical = canonicalProjectedPathSync(
+      source.file,
+      this.#projectedPaths,
+    );
     return physical !== observed.target &&
       physical !== source.spelling &&
       isPathInsideDirectory(physical, source.root)
