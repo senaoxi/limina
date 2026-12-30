@@ -1,13 +1,12 @@
-import { readAnalysisInput } from '#utils/analysis-input';
+import { readStampedContentInput } from '#utils/analysis-input';
 import { readFileSync } from 'node:fs';
 import type { PackageManifest } from './package-types';
 
 export function readJsonFile<T>(filePath: string): T {
   return JSON.parse(
-    readAnalysisInput(filePath, () => readFileSync(filePath, 'utf8')).replace(
-      /^\u{FEFF}/u,
-      '',
-    ),
+    readStampedContentInput(filePath, () =>
+      readFileSync(filePath, 'utf8'),
+    ).replace(/^\u{FEFF}/u, ''),
   ) as T;
 }
 

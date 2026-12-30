@@ -283,6 +283,27 @@ export function readAnalysisFileDigest(
   return value;
 }
 
+export function readStampedContentInput(
+  path: string,
+  read: () => string,
+): string {
+  if (observations.getStore()?.current === undefined) return read();
+  const { value, configStamp } = readStampedConfig(
+    path,
+    read,
+    configFileStamp(path),
+  );
+  observeAnalysisRead({
+    key: JSON.stringify(['content', path]),
+    path,
+    descriptor: { kind: 'content', path },
+    configStamp,
+    value,
+    read,
+  });
+  return value;
+}
+
 // Associate a physical config read with metadata from both sides of the read.
 export function readTypeScriptConfigInput(
   path: string,

@@ -56,6 +56,11 @@ export class InvocationConfigReads {
         layer: 'resolved-config-live-parse' | 'resolved-config-projection';
       }
     >();
+    const replayHolder: { strict?: EpochInputReplay } = {};
+    const strictReplay = () =>
+      (replayHolder.strict ??= new EpochInputReplay({
+        strictConfigContents: true,
+      }));
     const runParser = () =>
       withLiveConfigParser((parse, key, request) => {
         const current = key === undefined ? undefined : parsed.get(key);
@@ -79,7 +84,7 @@ export class InvocationConfigReads {
           return current.value as ReturnType<typeof parse>;
         }
         if (request !== undefined && key !== undefined) {
-          const restored = this.#projections?.restore(request);
+          const restored = this.#projections?.restore(request, strictReplay());
           if (restored !== undefined) {
             restored.reads.publish();
             parsed.set(key, {

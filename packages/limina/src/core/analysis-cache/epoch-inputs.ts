@@ -102,6 +102,7 @@ function canStampPhysicalContent(
 ): boolean {
   return (
     canStampRead(descriptor) ||
+    descriptor?.kind === 'content' ||
     (descriptor?.kind === 'typescript-content' &&
       ts.sys.readFile === defaultTypeScriptReadFile)
   );
@@ -385,7 +386,6 @@ class RestoredProbe implements Observation, AnalysisRead {
     this.read = isStrict && kind === 'file' ? isCompilerFile : readProbe;
     if (
       kind === 'typescript-content' &&
-      !isStrict &&
       ts.sys.readFile === defaultTypeScriptReadFile
     ) {
       const before = configFileStamp(this.path);
@@ -861,6 +861,7 @@ export class EpochInputReplay {
       !input.virtual &&
       input.replayReader === undefined &&
       (descriptor === undefined ||
+        (descriptor.kind === 'content' && descriptor.path === path) ||
         (descriptor.kind === 'typescript-content' &&
           descriptor.path === path &&
           ts.sys.readFile === defaultTypeScriptReadFile))

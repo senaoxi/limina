@@ -1,6 +1,7 @@
 import {
   type AnalysisRead,
   observeAnalysisRead,
+  readStampedContentInput,
   withAnalysisReads,
 } from '#utils/analysis-input';
 import { configFileStamp } from '#utils/config-file-stamp';
@@ -695,4 +696,44 @@ it('matches stock ts.sys.readDirectory across symlinks, dangling links, cycles, 
     readTypeScriptDirectoryWithReplay(ts, false, queries[0]!),
   );
   expect(overridden).toEqual(customResult);
+});
+
+it('detects drift on stamped content reads and strict restored typescript-content probes', async () => {
+  const { path, generation } = await setup();
+  const manifestPath = path('package.json');
+  const declarationPath = path('types.d.ts');
+  await writeFile(manifestPath, '{"name":"pkg-a"}');
+  await writeFile(declarationPath, 'export type Value = 1;');
+
+  let manifestReadCount = 0;
+  const manifestScope = scoped(generation, () =>
+    readStampedContentInput(manifestPath, () => {
+      manifestReadCount += 1;
+      return fs.readFileSync(manifestPath, 'utf8');
+    }),
+  );
+  const declarationRecords = scoped(generation, () =>
+    standardHost().readFile(declarationPath),
+  ).scope.snapshot()!;
+  const strictScope = new EpochInputs();
+  expect(
+    strictScope.validateSynchronous(
+      declarationRecords,
+      new EpochInputReplay({ strictConfigContents: true }),
+    ),
+  ).toBe(true);
+
+  const countBeforeStable = manifestReadCount;
+  await expect(manifestScope.scope.assertStable()).resolves.toBeUndefined();
+  await expect(strictScope.assertStable()).resolves.toBeUndefined();
+  if (configFileStamp(manifestPath) !== undefined) {
+    expect(manifestReadCount).toBe(countBeforeStable);
+  }
+
+  await writeFile(manifestPath, '{"name":"pkg-b"}');
+  await writeFile(declarationPath, 'export type Value = 2;');
+  await expect(manifestScope.scope.assertStable()).rejects.toThrow(
+    manifestPath,
+  );
+  await expect(strictScope.assertStable()).rejects.toThrow(declarationPath);
 });

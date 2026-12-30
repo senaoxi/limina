@@ -159,6 +159,7 @@ export class SourceConfigProjectionCache {
     key: string,
     authority: SourceConfigAuthority,
     record: SourceConfigProjectionRecord,
+    sharedReplay?: EpochInputReplay,
   ):
     | 'root-query-changed'
     | undefined
@@ -171,7 +172,8 @@ export class SourceConfigProjectionCache {
       return undefined;
     const reads = new EpochInputs();
     try {
-      const replay = new EpochInputReplay({ strictConfigContents: true });
+      const replay =
+        sharedReplay ?? new EpochInputReplay({ strictConfigContents: true });
       const isCurrent = reads.validateSynchronous(record.reads, replay);
       if (
         !isCurrent &&
@@ -249,6 +251,7 @@ export class SourceConfigProjectionCache {
 
   restore(
     request: ResolvedConfigCacheRequest,
+    replay?: EpochInputReplay,
   ): { value: ResolvedConfigProjection; reads: EpochInputs } | undefined {
     const file = request.configPath;
     const target = this.#records[file];
@@ -279,7 +282,13 @@ export class SourceConfigProjectionCache {
       });
       return undefined;
     }
-    const restored = this.#restoreRecord(file, key, target.authority, record);
+    const restored = this.#restoreRecord(
+      file,
+      key,
+      target.authority,
+      record,
+      replay,
+    );
     if (restored === undefined || restored === 'root-query-changed') {
       currentDaemonGovernanceCollector()?.recordConfigMiss(
         file,

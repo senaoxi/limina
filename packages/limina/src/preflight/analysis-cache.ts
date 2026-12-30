@@ -14,9 +14,9 @@ import {
   type AnalysisSnapshot,
   type StoredSnapshotStartup,
 } from '../core/analysis-cache/contracts';
-import type {
+import {
   EpochInputReplay,
-  EpochInputs,
+  type EpochInputs,
 } from '../core/analysis-cache/epoch-inputs';
 import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
@@ -310,6 +310,19 @@ export class AnalysisCacheController {
       throw new Error('Analysis epoch was replaced before completion.');
   }
 
+  async #assertEpochAndInputsStable(
+    epoch: NativeAnalysisCache,
+    outputs?: ReadonlySet<string>,
+    replay?: EpochInputReplay,
+  ): Promise<void> {
+    const activeReplay = replay ?? new EpochInputReplay();
+    await activeReplay.runBindings(async () => {
+      await epoch.epoch.assertStable(outputs, activeReplay);
+      this.#assertEpoch(epoch);
+      epoch.inputs.assertStable(outputs);
+    });
+  }
+
   async #attempt<T>(analyze: () => Promise<T>): Promise<T> {
     this.assertConfigurationStable();
     const epoch = this.cache;
@@ -318,8 +331,7 @@ export class AnalysisCacheController {
     const observer = currentProfile();
     const validationStarted = observer && performance.now();
     this.assertConfigurationStable();
-    await epoch.epoch.assertStable();
-    epoch.inputs.assertStable();
+    await this.#assertEpochAndInputsStable(epoch);
     this.#assertEpoch(epoch);
     this.#analyzed = true;
     if (validationStarted !== undefined)
@@ -408,8 +420,7 @@ export class AnalysisCacheController {
     if (!this.#analyzed) return false;
     const epoch = this.cache;
     try {
-      await epoch.epoch.assertStable();
-      epoch.inputs.assertStable();
+      await this.#assertEpochAndInputsStable(epoch);
     } catch (error) {
       if (error instanceof AnalysisInputDriftError) return false;
       throw error;
@@ -453,9 +464,7 @@ export class AnalysisCacheController {
     replay?: EpochInputReplay,
   ): Promise<void> {
     const epoch = this.cache;
-    await epoch.epoch.assertStable(outputs, replay);
-    this.#assertEpoch(epoch);
-    epoch.inputs.assertStable(outputs);
+    await this.#assertEpochAndInputsStable(epoch, outputs, replay);
     this.assertConfigurationStable();
   }
 
@@ -511,8 +520,13 @@ export class AnalysisCacheController {
       );
       if (!commit) return undefined;
       await setImmediate(undefined, { signal });
-      await scope.run(() => cache.epoch.assertStable());
-      cache.inputs.assertStable();
+      await scope.run(async () => {
+        const replay = new EpochInputReplay();
+        await replay.runBindings(async () => {
+          await cache.epoch.assertStable(undefined, replay);
+          cache.inputs.assertStable();
+        });
+      });
       await setImmediate(undefined, { signal });
       return { commit, moves };
     } finally {
@@ -523,9 +537,9 @@ export class AnalysisCacheController {
   async publishSourceQueries(): Promise<void> {
     if (!this.#analyzed || !this.#sourceQueries) return;
     const epoch = this.cache;
-    const assertCurrent = async () => {
+    const assertCurrent = async (replay?: EpochInputReplay) => {
       this.assertConfigurationStable();
-      await epoch.epoch.assertStable();
+      await epoch.epoch.assertStable(undefined, replay);
       this.#assertEpoch(epoch);
     };
     if (this.#buildSeed && epoch.allowResidentReuse)
@@ -533,8 +547,11 @@ export class AnalysisCacheController {
         this.#assertEpoch(epoch),
       );
     await this.#sourceQueries.publish(epoch, async () => {
-      await assertCurrent();
-      epoch.inputs.assertStable();
+      const replay = new EpochInputReplay();
+      await replay.runBindings(async () => {
+        await assertCurrent(replay);
+        epoch.inputs.assertStable();
+      });
     });
   }
 
@@ -606,18 +623,21 @@ export class AnalysisCacheController {
       if (this.#publication === 'direct') {
         await this.#store.publish(
           epoch,
-          async () => {
+          async (replay) => {
             assertEpoch();
             this.assertConfigurationStable();
-            await epoch.epoch.assertStable();
+            await epoch.epoch.assertStable(undefined, replay);
             assertEpoch();
           },
           assertEpoch,
         );
       } else {
-        await epoch.epoch.assertStable();
-        assertEpoch();
-        epoch.inputs.assertStable();
+        const replay = new EpochInputReplay();
+        await replay.runBindings(async () => {
+          await epoch.epoch.assertStable(undefined, replay);
+          assertEpoch();
+          epoch.inputs.assertStable();
+        });
         this.#recordSkippedPublication('read-only');
       }
     } catch (error) {

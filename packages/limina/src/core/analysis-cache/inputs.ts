@@ -626,26 +626,30 @@ export class AnalysisInputs {
     if (this.#drift !== undefined)
       throw new AnalysisInputDriftError(this.#drift);
     this.#assertConsumedVersions();
-    new DirectoryChildrenReplay().run(() =>
-      new PathBindingReplay({
-        reuseLeafBindings: true,
-        reuseAbsentListings: true,
-      }).run(() => {
-        const inputs = Object.values(this.records);
-        preparePhysicalPathBatch(
-          inputs
-            .values()
-            .filter(
-              (input) =>
-                input.kind === 'binding' && !managedOutputs?.has(input.path),
-            )
-            .map((input) => input.path),
-        );
-        for (const input of inputs)
-          if (!isManagedOutputInput(input, managedOutputs))
-            this.#assertStoredInput(input);
-      }),
-    );
+    const run = () => {
+      const inputs = Object.values(this.records);
+      preparePhysicalPathBatch(
+        inputs
+          .values()
+          .filter(
+            (input) =>
+              input.kind === 'binding' && !managedOutputs?.has(input.path),
+          )
+          .map((input) => input.path),
+      );
+      for (const input of inputs)
+        if (!isManagedOutputInput(input, managedOutputs))
+          this.#assertStoredInput(input);
+    };
+    const inBindings = () =>
+      hasActivePathBindingReplay(true)
+        ? run()
+        : new PathBindingReplay({
+            reuseLeafBindings: true,
+            reuseAbsentListings: true,
+          }).run(run);
+    if (hasActiveDirectoryChildrenReplay()) inBindings();
+    else new DirectoryChildrenReplay().run(inBindings);
   }
 
   structural(
