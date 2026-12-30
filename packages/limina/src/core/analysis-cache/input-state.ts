@@ -37,13 +37,36 @@ function isMissing(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
-export function inputStat(filePath: string): Stats | undefined {
+export interface InputStat {
+  readonly mtimeMs: number;
+  isFile(): boolean;
+  isDirectory(): boolean;
+}
+
+function bigIntMtimeMs(stat: BigIntStats): number {
+  // Match Node's Stats.mtimeMs formula (sec * 1e3 + nsec / 1e6).
+  const sec = Number(stat.mtimeNs / 1_000_000_000n);
+  const nsec = Number(stat.mtimeNs % 1_000_000_000n);
+  return sec * 1e3 + nsec / 1e6;
+}
+
+function liveInputStat(filePath: string): Stats | undefined {
   try {
     return statSync(filePath, { throwIfNoEntry: false });
   } catch (error) {
     if (isMissing(error)) return undefined;
     throw error;
   }
+}
+
+export function inputStat(filePath: string): InputStat | undefined {
+  const stat = readReplayStat(filePath);
+  if (stat === undefined) return undefined;
+  return {
+    mtimeMs: bigIntMtimeMs(stat),
+    isFile: () => stat.isFile(),
+    isDirectory: () => stat.isDirectory(),
+  };
 }
 
 function readStructural(filePath: string, kind: InputKind): unknown {
@@ -178,7 +201,7 @@ function readContent(options: InputReadOptions): AnalysisInput {
   });
 }
 
-export function isRegularFile(stat: Stats | undefined): stat is Stats {
+export function isRegularFile(stat: InputStat | undefined): stat is InputStat {
   return stat !== undefined && stat.isFile();
 }
 
@@ -205,7 +228,7 @@ export function observedFile(options: {
       (options.metrics.textVersionHashes ?? 0) + (text === undefined ? 1 : 2);
   }
   options.metrics.hashMs += performance.now() - start;
-  if (inputStat(path)?.mtimeMs !== options.beforeMtime)
+  if (liveInputStat(path)?.mtimeMs !== options.beforeMtime)
     throw new AnalysisInputDriftError(path);
   return input;
 }

@@ -1,6 +1,7 @@
 import {
   EVIDENCE_DISK_BYTES,
   EvidenceBudgetError,
+  reserveSpoolMemoryBytes,
 } from '#utils/evidence-budget';
 import { residentAnalysis } from '#utils/resident-analysis';
 import { createHash, randomUUID } from 'node:crypto';
@@ -70,8 +71,17 @@ function accessFile(
   });
 }
 
-function bufferShard(bytes: Buffer, digest: string): BufferedShard | undefined {
-  const release = residentAnalysis()?.reserveTemporaryBytes(bytes.length);
+function bufferShard(
+  bytes: Buffer,
+  digest: string,
+  shouldAllowMemoryBuffer = false,
+): BufferedShard | undefined {
+  const resident = residentAnalysis();
+  const release = resident
+    ? resident.reserveTemporaryBytes(bytes.length)
+    : shouldAllowMemoryBuffer
+      ? reserveSpoolMemoryBytes(bytes.length)
+      : undefined;
   if (!release) return undefined;
   try {
     // A pooled slice would pin an uncharged backing store. Keep the private
@@ -139,7 +149,10 @@ export class EvidenceSpool {
     });
   }
 
-  write(bytes: Buffer): EvidenceShard {
+  write(
+    bytes: Buffer,
+    options?: { readonly allowMemoryBuffer?: boolean },
+  ): EvidenceShard {
     if (this.#closed) throw new Error('Private evidence spool is closed.');
     const byteLength = bytes.length;
     if (byteLength >= EVIDENCE_DISK_BYTES)
@@ -156,7 +169,7 @@ export class EvidenceSpool {
       shard.verify();
       return shard;
     }
-    const buffered = bufferShard(bytes, digest);
+    const buffered = bufferShard(bytes, digest, options?.allowMemoryBuffer);
     if (buffered) {
       this.#stored.set(key, buffered);
       return this.#issue(buffered);

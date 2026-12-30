@@ -3,6 +3,7 @@ import {
   reserveEvidenceBytes,
   residentSnapshotRoom,
 } from '#utils/evidence-budget';
+import { copyOwnedBuffer } from '#utils/values';
 import { withNativeFingerprintRecords } from '../typescript-semantic/native-file-identity';
 import { readAnalysisRecord } from './analysis-record-origin';
 import {
@@ -22,8 +23,13 @@ import {
 import {
   bindInvalidationPages,
   indexInvalidationPage,
-  type InvalidationPage,
+  InvalidationPage,
 } from './invalidation';
+import {
+  type CoverageIndexInternScope,
+  createCoverageIndexInternScope,
+  withCoverageIndexInterning,
+} from './native-proof-schema';
 import { PagedAnalysisRecords } from './paged-analysis-records';
 import { profileSnapshot } from './profile-decisions';
 import { hasValidLocalRecords, readVerifiedRecords } from './resident-block';
@@ -124,7 +130,6 @@ function hasValidPages(
   blocks: ReadonlyMap<PageKey, AnalysisBlockReference>,
   pages: PagedAnalysisRecords,
   summaries: Map<string, StoredSourceScopeSummary>,
-  indexes: InvalidationPage[] | undefined,
   startup?: SnapshotStartupRecords,
 ): boolean {
   const ledger = pages.readScope(null);
@@ -184,7 +189,6 @@ function hasValidPages(
       if (!isValidated && !hasOutsideLookup) return false;
     }
     if (isValidated) {
-      indexes?.push(indexInvalidationPage(rows, block));
       continue;
     }
     // A shard describes storage placement. Validate cross-shard joins after
@@ -197,9 +201,7 @@ function hasValidPages(
   );
   return outside.every((pageKey) => {
     const rows = pages.readScope(pageKey);
-    if (!hasValidSnapshotRecords(rows, all)) return false;
-    indexes?.push(indexInvalidationPage(rows, blocks.get(pageKey)!));
-    return true;
+    return hasValidSnapshotRecords(rows, all);
   });
 }
 
@@ -241,7 +243,7 @@ export function openStoredAnalysisSnapshot(
       const spool = currentEvidenceSpool();
       envelopeBytes += bytes.length;
       if (spool === undefined)
-        captured.set(reference.digest, Buffer.from(bytes));
+        captured.set(reference.digest, copyOwnedBuffer(bytes));
       else {
         const room = residentSnapshotRoom(envelopeBytes);
         const page = compressEvidenceBytes(
@@ -271,10 +273,13 @@ export function openStoredAnalysisSnapshot(
   const blocks = new Map(
     source.facts.map((block) => [analysisBlockKey(block), block]),
   );
+  const coverageInternScope = createCoverageIndexInternScope();
   const load = (key: PageKey): SnapshotRecordGroups => {
     const block = blocks.get(key)!;
-    return source.withVerifiedBlock(block, (bytes) =>
-      readVerifiedRecords(block, bytes),
+    return withCoverageIndexInterning(coverageInternScope, () =>
+      source.withVerifiedBlock(block, (bytes) =>
+        readVerifiedRecords(block, bytes),
+      ),
     );
   };
   const pages = new PagedAnalysisRecords(load, undefined, {
@@ -292,13 +297,13 @@ export function openStoredAnalysisSnapshot(
   };
   const summaries = new Map<string, StoredSourceScopeSummary>();
   const startup = options?.captureStartup && new SnapshotStartupRecords();
-  const indexes: InvalidationPage[] | undefined = startup && [];
   let isOpen = false;
+  let isPagesClosed = false;
   try {
     if (
       !profileSnapshot('snapshot.validate-pages', () =>
         withNativeFingerprintRecords(() =>
-          hasValidPages(blocks, pages, summaries, indexes, startup),
+          hasValidPages(blocks, pages, summaries, startup),
         ),
       )
     )
@@ -307,7 +312,18 @@ export function openStoredAnalysisSnapshot(
     const snapshot = markStoredSnapshot(
       pages.snapshot(root, freezeStoredAnalysisRecords),
     );
-    if (indexes) bindInvalidationPages(snapshot, indexes);
+    // Defer building per-shard InvalidationPage reverse indexes until an edit
+    // or context invalidation actually queries them (zero cost on warm hits).
+    bindInvalidationPages(snapshot, () => {
+      if (isPagesClosed) return [new InvalidationPage(snapshot)];
+      const built: InvalidationPage[] = [];
+      for (const [pageKey, block] of blocks) {
+        built.push(
+          indexInvalidationPage(() => pages.readScope(pageKey), block),
+        );
+      }
+      return built;
+    });
     registerStoredSourceScopeSummaries(snapshot, summaries, readCapturedBytes);
     if (startup !== undefined)
       options?.captureStartup?.({
@@ -316,14 +332,18 @@ export function openStoredAnalysisSnapshot(
         importerVersions: startup.orderedImporters(snapshot.importers),
       });
     if (credit !== undefined || currentEvidenceSpool() !== undefined)
-      retainSnapshotPages(credit, captured, pages);
+      retainSnapshotPages(credit, captured, pages, coverageInternScope, () => {
+        isPagesClosed = true;
+      });
     isOpen = true;
     return snapshot;
   } finally {
     readStorage = undefined;
     if (!isOpen) {
+      isPagesClosed = true;
       pages.close();
       captured.clear();
+      coverageInternScope.clear();
       credit?.release();
     }
   }
@@ -333,12 +353,16 @@ function retainSnapshotPages(
   credit: EvidenceReservation | undefined,
   captured: Map<string, Buffer | CompressedEvidencePage>,
   pages: PagedAnalysisRecords,
+  coverageInternScope: CoverageIndexInternScope,
+  onClose: () => void,
 ): void {
   retainEvidenceReservation({
     resize: (bytes) => credit?.resize(bytes),
     release() {
+      onClose();
       pages.close();
       captured.clear();
+      coverageInternScope.clear();
       credit?.release();
     },
   });

@@ -3,6 +3,7 @@ import { withRequestSignal } from '#utils/request-signal';
 import { ResidentAnalysis } from '#utils/resident-analysis';
 import { workflowMode } from '#utils/workflow-mode';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import { expect, it, vi } from 'vitest';
 import {
   isAnalysisRecord,
@@ -14,6 +15,7 @@ import type {
   StoredSnapshotStartup,
 } from '../core/analysis-cache/contracts';
 import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
+import * as invalidationModule from '../core/analysis-cache/invalidation';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import { materializePagedAnalysisSnapshot } from '../core/analysis-cache/paged-analysis-records';
 import { analysisRecordEntries } from '../core/analysis-cache/record-iteration';
@@ -36,6 +38,10 @@ import {
 } from '../core/analysis-cache/snapshot-shards';
 import { refreshStoredStartup } from '../core/analysis-cache/snapshot-startup';
 import * as validation from '../core/analysis-cache/snapshot-validation';
+import { nativeHostContract } from '../core/typescript-semantic/compiler-path-key';
+import { nativeFingerprint } from '../core/typescript-semantic/native-file-identity';
+import { NATIVE_EVIDENCE_VERSION } from '../domain/analysis/native-evidence';
+import { isPublishedNativeData } from '../domain/analysis/native-evidence-freeze';
 
 function stored(
   snapshot: AnalysisSnapshot,
@@ -274,8 +280,16 @@ it('charges large prior blocks until the last owner releases and rolls back part
   const budget = evidenceBudget.EVIDENCE_DISK_BYTES;
   const capacity = evidenceBudget.residentSnapshotRoom;
   const initial = capacity(budget);
-  expect(capacity((3 * budget) / 4)).toBe(0);
+  expect(capacity(1024)).toBe(initial);
+  expect(initial).toBeGreaterThan(0);
   expect(initial).toBeLessThanOrEqual(Math.floor(budget / 5));
+  const pressure = evidenceBudget.reserveEvidenceBytes('buffer', initial);
+  try {
+    expect(capacity(1024)).toBe(0);
+  } finally {
+    pressure.release();
+  }
+  expect(capacity(budget)).toBe(initial);
   const selector = vi
     .spyOn(evidenceBudget, 'residentSnapshotRoom')
     .mockImplementation(() => capacity(budget));
@@ -554,4 +568,256 @@ it('shares a large immutable page across identical publications and reopens afte
   cache.clear();
   expect(cache.run(read)).toStrictEqual(expected);
   expect(cache.run(read)).toStrictEqual(expected);
+});
+
+it('builds invalidation reverse indexes lazily on edits or context invalidation instead of during warm opens', () => {
+  const filePath = fileURLToPath(import.meta.url);
+  const snapshot = emptySnapshot('identity', 'config-version');
+  const inputId = JSON.stringify(['physical', 'content', filePath]);
+  const version = new NativeAnalysisCache('identity').inputs.observe(
+    filePath,
+    'content',
+  ).expectedVersion;
+  snapshot.inputs[inputId] = { path: filePath, kind: 'content', version };
+  snapshot.projects['ctx-a'] = {
+    roots: [filePath],
+    members: [filePath],
+    environment: [],
+    references: [],
+  };
+  snapshot.contexts['ctx-a'] = {
+    project: {
+      configPath: '/virtual/a/tsconfig.json',
+      fileNames: [filePath],
+      options: {},
+      admissionMode: 'full-program',
+      analysisBinding: { phase: 'locked', checker: 'tsc' },
+    },
+    environment: {
+      policy: 'physical-type-roots-v1',
+      effectiveTypeRoots: [],
+      typeRootsHash: 'empty',
+      dependencies: [],
+      evidence: 'observed',
+    },
+    sharedEnvironment: { dependencies: [], queryIds: [], version: 'empty' },
+    dependencies: [],
+    queryIds: ['q-1'],
+    boundary: [],
+    sources: { [filePath]: 'imp-a' },
+    typeEntries: [],
+    complete: true,
+  };
+  snapshot.queries['q-1'] = {
+    contextId: 'ctx-a',
+    file: filePath,
+    request: ['module', './dep'],
+    result: {},
+    dependencies: [{ inputId, expectedVersion: version }],
+    coverage: 'complete',
+  };
+  snapshot.importers['imp-a'] = {
+    contextId: 'ctx-a',
+    filePath,
+    sourceVersion: version,
+    environmentVersion: 'env',
+    membershipVersion: 'mem',
+    coverage: 'unknown',
+    occurrences: [],
+    dependencies: [{ inputId, expectedVersion: version }],
+    queryIds: ['q-1'],
+    facts: {},
+  };
+
+  const indexSpy = vi.spyOn(invalidationModule, 'indexInvalidationPage');
+  const scope = new EvidenceScope();
+  try {
+    let startup: StoredSnapshotStartup | undefined;
+    const opened = scope.run(() =>
+      stored(snapshot, (value) => {
+        startup = value;
+      }).open(),
+    )!;
+    // Unchanged warm open constructs zero InvalidationPage reverse indexes.
+    expect(indexSpy).not.toHaveBeenCalled();
+
+    const clean = new NativeAnalysisCache('identity', opened, {
+      configVersion: 'config-version',
+      startup,
+    });
+    expect(clean.invalidation.resolutionDirty.size).toBe(0);
+    expect(clean.invalidation.semanticDirty.size).toBe(0);
+    expect(indexSpy).not.toHaveBeenCalled();
+
+    // Explicit context invalidation lazily builds the indexes and marks exact owners dirty.
+    clean.invalidation.invalidateContext('ctx-a');
+    expect(indexSpy).toHaveBeenCalled();
+    expect(clean.invalidation.resolutionDirty).toEqual(new Set(['q-1']));
+    expect(clean.invalidation.semanticDirty).toEqual(new Set(['imp-a']));
+
+    // Changed input also triggers lazy indexing cleanly.
+    const dirty = new invalidationModule.AnalysisInvalidation(
+      opened,
+      clean.inputs,
+      new Set([inputId]),
+      startup?.importerVersions,
+    );
+    expect(dirty.resolutionDirty).toEqual(new Set(['q-1']));
+    expect(dirty.semanticDirty).toEqual(new Set(['imp-a']));
+  } finally {
+    indexSpy.mockRestore();
+    scope.dispose();
+  }
+});
+
+it('deduplicates identical frozen coverageIndexes[0] across decoded shards while isolating distinct ones', () => {
+  const snapshot = emptySnapshot('identity', 'config-version');
+  const makeCoverageIndex = (memberPath: string) => ({
+    inputVersion: 'cov-v1',
+    universe: {
+      id: 'u1',
+      revision: 'r1',
+      inputVersion: 'cov-v1',
+      selectionEvidenceId: 'sel-1',
+      scopeFingerprint: 'fp-1',
+      sourceConfigIds: [
+        '/virtual/a/tsconfig.json',
+        '/virtual/b/tsconfig.json',
+        '/virtual/c/tsconfig.json',
+      ],
+      discovery: 'closed' as const,
+    },
+    configurations: [
+      {
+        configId: '/virtual/a/tsconfig.json',
+        inputVersion: 'cov-v1',
+        state: 'enumerated' as const,
+        evidenceId: 'ev-a',
+        complete: true,
+        members: [
+          {
+            lexicalPath: memberPath,
+            physical: {
+              state: 'verified' as const,
+              canonicalId: '1:100',
+              evidenceId: 'file-ev',
+              inputVersion: 'cov-v1',
+            },
+          },
+        ],
+      },
+    ],
+  });
+
+  const sharedCoverage = makeCoverageIndex('/virtual/a/index.ts');
+  const distinctCoverage = makeCoverageIndex('/virtual/c/other.ts');
+
+  for (const [id, configPath, coverageIndex] of [
+    ['ctx-a', '/virtual/a/tsconfig.json', sharedCoverage],
+    ['ctx-b', '/virtual/b/tsconfig.json', structuredClone(sharedCoverage)],
+    ['ctx-c', '/virtual/c/tsconfig.json', distinctCoverage],
+  ] as const) {
+    const inputs = {
+      typescriptVersion: ts.version,
+      typescriptImplementation: 'typescript',
+      toolchain: 'typescript',
+      hostContract: nativeHostContract(),
+      config: configPath,
+      roots: nativeFingerprint([]),
+      options: nativeFingerprint({}),
+      rawReferences: nativeFingerprint([]),
+      coverage: nativeFingerprint(coverageIndex),
+      sourceVersion: 'sv-1',
+      compilationScope: 'source-options',
+    };
+    const authority = {
+      phase: 'locked' as const,
+      family: 'typescript' as const,
+      selectionEvidenceIds: ['sel-1'],
+    };
+    const evidenceContext = {
+      id: nativeFingerprint([inputs, 'ep-1', 'col-1', authority]),
+      epoch: 'ep-1',
+      collectionId: 'col-1',
+      inputs,
+      authority,
+    };
+    snapshot.projects[id] = {
+      roots: [],
+      members: [],
+      environment: [],
+      references: [],
+    };
+    snapshot.contexts[id] = {
+      project: {
+        configPath,
+        fileNames: [],
+        options: {},
+        admissionMode: 'coverage-bounded',
+        analysisBinding: { phase: 'locked', checker: 'tsc' },
+      },
+      environment: {
+        policy: 'physical-type-roots-v1',
+        effectiveTypeRoots: [],
+        typeRootsHash: 'empty',
+        dependencies: [],
+        evidence: 'observed',
+      },
+      sharedEnvironment: { dependencies: [], queryIds: [], version: 'empty' },
+      dependencies: [],
+      queryIds: [],
+      boundary: [],
+      sources: {},
+      typeEntries: [],
+      complete: true,
+      native: {
+        snapshot: {
+          version: NATIVE_EVIDENCE_VERSION,
+          run: 'completed',
+          contexts: [evidenceContext],
+          coverageIndexes: [coverageIndex],
+          coverage: [],
+          requests: [],
+          traversal: [],
+          resolutions: [],
+          relations: [],
+          obligations: [],
+          completeness: [],
+          failures: [],
+        },
+        inventory: {
+          modules: [],
+          paths: [],
+          members: [],
+          syntax: [],
+          occurrences: [],
+          loads: [],
+          roots: [],
+        },
+        queryReceipts: {},
+        discovery: [],
+        boundaryIdentity: 'b1',
+      },
+    };
+  }
+
+  const scope = new EvidenceScope();
+  try {
+    const opened = scope.run(() => stored(snapshot).open())!;
+    expect(opened).toBeDefined();
+    const covA = opened.contexts['ctx-a']!.native!.snapshot.coverageIndexes[0]!;
+    const covB = opened.contexts['ctx-b']!.native!.snapshot.coverageIndexes[0]!;
+    const covC = opened.contexts['ctx-c']!.native!.snapshot.coverageIndexes[0]!;
+    expect(isPublishedNativeData(covA)).toBe(true);
+    expect(covB).toBe(covA);
+    expect(covC).not.toBe(covA);
+    expect(covC).toEqual(distinctCoverage);
+    // Separate snapshot open uses its own scoped intern pool.
+    const second = scope.run(() => stored(snapshot).open())!;
+    expect(
+      second.contexts['ctx-a']!.native!.snapshot.coverageIndexes[0],
+    ).not.toBe(covA);
+  } finally {
+    scope.dispose();
+  }
 });

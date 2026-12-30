@@ -1,4 +1,5 @@
 import { residentAnalysis } from '#utils/resident-analysis';
+import { copyOwnedBuffer } from '#utils/values';
 import { performance } from 'node:perf_hooks';
 import type { AnalysisMetricsRecorder } from '../application/analysis/analysis-run';
 import {
@@ -62,7 +63,7 @@ export class AnalysisSnapshotDecoder {
       const value = JSON.parse(bytes!.toString('utf8'));
       resident.retain(
         key,
-        { bytes: Buffer.from(bytes!), value },
+        { bytes: copyOwnedBuffer(bytes!), value },
         bytes!.length * 8,
         [this.#options.configPath],
       );

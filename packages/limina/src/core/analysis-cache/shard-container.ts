@@ -46,7 +46,7 @@ function compressPayload(raw: Buffer): {
     return {
       compression: ShardCompression.Zstd,
       body: zstdCompressSync(raw, {
-        params: { [zlibConstants.ZSTD_c_compressionLevel]: 3 },
+        params: { [zlibConstants.ZSTD_c_compressionLevel]: 1 },
       }),
     };
   }

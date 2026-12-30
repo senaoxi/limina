@@ -141,17 +141,19 @@ export class InvalidationPage {
   }
 }
 
-const storedPages = new WeakMap<
-  AnalysisSnapshot,
-  readonly InvalidationPage[]
->();
+type StoredInvalidationPages =
+  | readonly InvalidationPage[]
+  | (() => readonly InvalidationPage[]);
+
+const storedPages = new WeakMap<AnalysisSnapshot, StoredInvalidationPages>();
 
 export function indexInvalidationPage(
-  rows: SnapshotRecordGroups,
+  rows: SnapshotRecordGroups | (() => SnapshotRecordGroups),
   block: AnalysisBlockReference,
 ): InvalidationPage {
   const resident = residentAnalysis();
-  if (!resident) return new InvalidationPage(rows);
+  if (!resident)
+    return new InvalidationPage(typeof rows === 'function' ? rows() : rows);
   const key = JSON.stringify([
     'invalidation',
     block.kind,
@@ -169,14 +171,14 @@ export function indexInvalidationPage(
     );
     return previous;
   }
-  const page = new InvalidationPage(rows);
+  const page = new InvalidationPage(typeof rows === 'function' ? rows() : rows);
   resident.retain(key, page, page.bytes, [], 'index');
   return page;
 }
 
 export function bindInvalidationPages(
   snapshot: AnalysisSnapshot,
-  pages: readonly InvalidationPage[],
+  pages: StoredInvalidationPages,
 ): void {
   storedPages.set(snapshot, pages);
 }
@@ -213,11 +215,18 @@ export class AnalysisInvalidation {
   }
 
   #indexes(): readonly InvalidationPage[] {
+    if (this.#pages !== undefined) return this.#pages;
     const snapshot = this.#snapshot;
     if (!snapshot) return [];
-    return (this.#pages ??= storedPages.get(snapshot) ?? [
-      new InvalidationPage(snapshot),
-    ]);
+    const bound = storedPages.get(snapshot);
+    if (typeof bound === 'function') {
+      const built = bound();
+      storedPages.set(snapshot, built);
+      this.#pages = built;
+      return built;
+    }
+    this.#pages = bound ?? [new InvalidationPage(snapshot)];
+    return this.#pages;
   }
 
   #invalidate(changed: ReadonlySet<string>): void {

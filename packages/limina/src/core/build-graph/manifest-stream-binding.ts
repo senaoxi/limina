@@ -5,7 +5,10 @@ import {
 } from '#utils/path';
 import { createHash } from 'node:crypto';
 import path from 'pathe';
-import { reserveEvidenceBytes } from '../../utils/evidence-budget';
+import {
+  availableEvidenceMemoryBytes,
+  reserveEvidenceBytes,
+} from '../../utils/evidence-budget';
 import { nativeFingerprint } from '../typescript-semantic/native-file-identity';
 import type { CheckerOwnershipPlan } from './checker-ownership-types';
 import type {
@@ -39,14 +42,44 @@ function alternateLayout(field: string): never {
   );
 }
 
+const DECODE_CHUNK_CEILING = 32 * 1024;
+
+interface DecodeBudget {
+  ensure(bytes: number): void;
+  reset(): void;
+  release(): void;
+}
+
+function createDecodeBudget(ceiling = DECODE_CHUNK_CEILING): DecodeBudget {
+  const quarterAvailable = Math.floor(availableEvidenceMemoryBytes() / 4);
+  const base = Math.min(ceiling, Math.max(0, quarterAvailable));
+  const reservation = reserveEvidenceBytes('decode', base);
+  let held = base;
+  return {
+    ensure(bytes: number) {
+      if (bytes <= held) return;
+      reservation.resize(bytes);
+      held = bytes;
+    },
+    reset() {
+      if (held <= base) return;
+      reservation.resize(base);
+      held = base;
+    },
+    release() {
+      reservation.release();
+    },
+  };
+}
+
 function* linesOf(chunks: Iterable<string | Uint8Array>): Generator<string> {
   const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
-  const reservation = reserveEvidenceBytes('decode', 0);
+  const budget = createDecodeBudget();
   try {
     let remainder = '';
     for (const chunk of chunks) {
       const size = typeof chunk === 'string' ? chunk.length : chunk.byteLength;
-      reservation.resize((remainder.length + size) * 4);
+      budget.ensure((remainder.length + size) * 4);
       const decoded =
         typeof chunk === 'string'
           ? chunk
@@ -65,7 +98,7 @@ function* linesOf(chunks: Iterable<string | Uint8Array>): Generator<string> {
     }
     if (remainder + decoder.decode() !== '') alternateLayout('line ending');
   } finally {
-    reservation.release();
+    budget.release();
   }
 }
 
@@ -76,7 +109,7 @@ function parse(text: string): unknown {
 function readField(
   head: string,
   lines: Iterator<string>,
-  reservation: ReturnType<typeof reserveEvidenceBytes>,
+  budget: DecodeBudget,
 ): { value: unknown; hasComma: boolean } {
   let text = head;
   if (head === '{' || head === '[') {
@@ -84,32 +117,55 @@ function readField(
       const line = lines.next().value as string | undefined;
       if (line === undefined || line === '}' || line.startsWith('  "'))
         alternateLayout('record framing');
-      reservation.resize((text.length + line.length + 1) * 16);
+      budget.ensure((text.length + line.length + 1) * 16);
       text += `\n${line}`;
       if (/^ {2}[}\]],?$/.test(line)) break;
     }
   }
-  reservation.resize(text.length * 16);
+  budget.ensure(text.length * 16);
   return { value: parse(text.replace(/,$/, '')), hasComma: text.endsWith(',') };
 }
 
 function readObjectRow(
   lines: Iterator<string>,
-  reservation: ReturnType<typeof reserveEvidenceBytes>,
+  budget: DecodeBudget,
 ): { value: unknown; hasComma: boolean } {
   let text = '{';
   for (;;) {
     const row = lines.next().value as string | undefined;
     if (row === undefined || row === '}' || row.startsWith('  "'))
       alternateLayout('array record framing');
-    reservation.resize((text.length + row.length + 1) * 16);
+    budget.ensure((text.length + row.length + 1) * 16);
     if (row === '    }' || row === '    },')
       return { value: parse(`${text}\n}`), hasComma: row.endsWith(',') };
     text += `\n${row}`;
   }
 }
 
-function edgeTuple(value: unknown): unknown[] {
+interface ValidatedEdge {
+  readonly fromChecker: string;
+  readonly fromConfig: string;
+  readonly toChecker: string;
+  readonly toConfig: string;
+  readonly file: string;
+  readonly importedSpecifier: string;
+  readonly resolvedFile: string;
+  readonly kind:
+    | 'declaration-provider'
+    | 'framework-schedule'
+    | 'framework-declaration';
+  readonly cacheReuse: 'reusable' | 'non-reusable' | undefined;
+}
+
+function countOwnKeys(record: Record<string, unknown>): number {
+  let count = 0;
+  for (const key in record) {
+    if (Object.hasOwn(record, key)) count++;
+  }
+  return count;
+}
+
+function validateEdgeRecord(value: unknown): ValidatedEdge {
   if (typeof value !== 'object' || value === null || Array.isArray(value))
     invalid('dependency edge');
   const edge = value as Record<string, unknown>;
@@ -124,7 +180,39 @@ function edgeTuple(value: unknown): unknown[] {
     kind,
     cacheReuse,
   } = edge;
-  const fields = [
+  if (
+    typeof fromChecker !== 'string' ||
+    typeof fromConfig !== 'string' ||
+    typeof toChecker !== 'string' ||
+    typeof toConfig !== 'string' ||
+    typeof file !== 'string' ||
+    typeof importedSpecifier !== 'string' ||
+    typeof resolvedFile !== 'string'
+  )
+    invalid('dependency edge fields');
+  if (kind === 'declaration-provider') {
+    if (cacheReuse !== 'reusable' && cacheReuse !== 'non-reusable')
+      invalid('declaration cache binding');
+    if (countOwnKeys(edge) !== 9) invalid('dependency edge fields');
+    return {
+      fromChecker,
+      fromConfig,
+      toChecker,
+      toConfig,
+      file,
+      importedSpecifier,
+      resolvedFile,
+      kind,
+      cacheReuse,
+    };
+  }
+  if (
+    (kind !== 'framework-schedule' && kind !== 'framework-declaration') ||
+    countOwnKeys(edge) !== 8 ||
+    Object.hasOwn(edge, 'cacheReuse')
+  )
+    invalid('framework dependency binding');
+  return {
     fromChecker,
     fromConfig,
     toChecker,
@@ -132,34 +220,9 @@ function edgeTuple(value: unknown): unknown[] {
     file,
     importedSpecifier,
     resolvedFile,
-  ];
-  if (fields.some((field) => typeof field !== 'string'))
-    invalid('dependency edge fields');
-  if (kind === 'declaration-provider') {
-    if (cacheReuse !== 'reusable' && cacheReuse !== 'non-reusable')
-      invalid('declaration cache binding');
-    if (Object.keys(edge).length !== 9) invalid('dependency edge fields');
-  } else if (
-    (kind !== 'framework-schedule' && kind !== 'framework-declaration') ||
-    Object.keys(edge).length !== 8 ||
-    Object.hasOwn(edge, 'cacheReuse')
-  )
-    invalid('framework dependency binding');
-  return [...fields, kind, cacheReuse];
-}
-
-function expectedTuple(edge: GeneratedDependencyEdge, root: string): unknown[] {
-  return [
-    edge.fromChecker,
-    toPosixPath(toRelativePath(root, edge.fromConfigPath)),
-    edge.toChecker,
-    toPosixPath(toRelativePath(root, edge.toConfigPath)),
-    edge.file,
-    edge.importedSpecifier,
-    toPosixPath(toRelativePath(root, edge.resolvedFilePath)),
-    edge.kind,
-    edge.kind === 'declaration-provider' ? edge.cacheReuse : undefined,
-  ];
+    kind,
+    cacheReuse: undefined,
+  };
 }
 
 interface ManifestAuditInput {
@@ -283,7 +346,7 @@ function readArray(
   key: ManifestArray,
   head: string,
   lines: Iterator<string>,
-  reservation: ReturnType<typeof reserveEvidenceBytes>,
+  budget: DecodeBudget,
   visitor: ManifestStreamVisitor,
 ): { hasComma: boolean } {
   visitor.beginArray?.(key);
@@ -305,15 +368,16 @@ function readArray(
     if (!hasComma || line === undefined) invalid(`${key} count`);
     if (key === 'ownedArtifacts') {
       if (!line.startsWith('    "')) alternateLayout(key);
-      reservation.resize(line.length * 16);
+      budget.ensure(line.length * 16);
       visitor.row(key, parse(line.replace(/,$/, '')), index);
       hasComma = line.endsWith(',');
     } else {
       if (line !== '    {') alternateLayout(key);
-      const row = readObjectRow(lines, reservation);
+      const row = readObjectRow(lines, budget);
       visitor.row(key, row.value, index);
       hasComma = row.hasComma;
     }
+    budget.reset();
     index++;
   }
 }
@@ -323,7 +387,7 @@ function readManifestFields(
   visitor: ManifestStreamVisitor,
 ): Set<string> {
   const visited = new Set<string>();
-  const reservation = reserveEvidenceBytes('decode', 0);
+  const budget = createDecodeBudget();
   let hasComma = false;
   try {
     if (lines.next().value !== '{') alternateLayout('document framing');
@@ -352,20 +416,20 @@ function readManifestFields(
           key as ManifestArray,
           head!,
           lines,
-          reservation,
+          budget,
           visitor,
         ));
       } else {
-        const field = readField(head!, lines, reservation);
+        const field = readField(head!, lines, budget);
         hasComma = field.hasComma;
         visitor.field(key!, field.value);
       }
-      reservation.resize(0);
+      budget.reset();
     }
     return invalid('document framing');
   } finally {
     lines.return(undefined);
-    reservation.release();
+    budget.release();
   }
 }
 
@@ -494,7 +558,7 @@ export function readCanonicalManifestOwnedPaths(
       field: assertIncumbentField,
       row(key, value) {
         if (key === 'dependencyEdges') {
-          edgeTuple(value);
+          validateEdgeRecord(value);
         } else if (key === 'declarationBindings') {
           const record = asRecord(value, key);
           if (
@@ -531,10 +595,20 @@ class ManifestStreamAudit {
   readonly #input: ManifestAuditInput;
   readonly #semanticHash = createHash('sha256');
   readonly #bindings: Iterator<SvelteDeclarationBinding> | undefined;
+  readonly #relativePaths = new Map<string, string>();
 
   constructor(input: ManifestAuditInput) {
     this.#input = input;
     this.#bindings = input.consumerView?.bindings.values();
+  }
+
+  #relativePath(filePath: string): string {
+    let relative = this.#relativePaths.get(filePath);
+    if (relative === undefined) {
+      relative = toPosixPath(toRelativePath(this.#input.root, filePath));
+      this.#relativePaths.set(filePath, relative);
+    }
+    return relative;
   }
 
   #acceptField(key: string, value: unknown): void {
@@ -554,20 +628,32 @@ class ManifestStreamAudit {
     this.#semanticHash.update(semantic);
   }
 
-  #edgeIdentity(value: unknown, index: number): string {
-    const { edges, ownershipPlan, root } = this.#input;
+  #acceptEdge(value: unknown, index: number): void {
+    const { edges, ownershipPlan } = this.#input;
     const edge = edges[index];
     if (edge === undefined) invalid('dependency edge count');
-    const tuple = JSON.stringify(edgeTuple(value));
+    const actual = validateEdgeRecord(value);
+    const expectedCacheReuse =
+      edge.kind === 'declaration-provider' ? edge.cacheReuse : undefined;
     if (
-      JSON.stringify(expectedTuple(edge, root)) !== tuple ||
+      actual.fromChecker !== edge.fromChecker ||
+      actual.toChecker !== edge.toChecker ||
+      actual.file !== edge.file ||
+      actual.importedSpecifier !== edge.importedSpecifier ||
+      actual.kind !== edge.kind ||
+      actual.cacheReuse !== expectedCacheReuse ||
+      actual.fromConfig !== this.#relativePath(edge.fromConfigPath) ||
+      actual.toConfig !== this.#relativePath(edge.toConfigPath) ||
+      actual.resolvedFile !== this.#relativePath(edge.resolvedFilePath) ||
       ownershipPlan.typeConfigs.get(edge.fromConfigPath)?.finalOwner !==
         edge.fromChecker ||
       ownershipPlan.typeConfigs.get(edge.toConfigPath)?.finalOwner !==
         edge.toChecker
     )
       invalid('dependency edge endpoint');
-    return tuple;
+    this.#semanticHash.update(
+      `${actual.fromChecker}\0${actual.fromConfig}\0${actual.toChecker}\0${actual.toConfig}\0${actual.file}\0${actual.importedSpecifier}\0${actual.resolvedFile}\0${actual.kind}\0${actual.cacheReuse ?? ''}\n`,
+    );
   }
 
   #arrayLength(key: ManifestArray): number {
@@ -583,9 +669,12 @@ class ManifestStreamAudit {
   }
 
   #acceptRow(key: ManifestArray, value: unknown, index: number): void {
+    if (key === 'dependencyEdges') {
+      this.#acceptEdge(value, index);
+      return;
+    }
     let identity: string;
-    if (key === 'dependencyEdges') identity = this.#edgeIdentity(value, index);
-    else if (key === 'declarationBindings') {
+    if (key === 'declarationBindings') {
       const binding = this.#bindings?.next().value as
         | SvelteDeclarationBinding
         | undefined;
@@ -602,7 +691,7 @@ class ManifestStreamAudit {
         invalid('ownedArtifacts');
       identity = value;
     }
-    this.#semanticHash.update(JSON.stringify(identity));
+    this.#semanticHash.update(identity);
     this.#semanticHash.update('\n');
   }
 

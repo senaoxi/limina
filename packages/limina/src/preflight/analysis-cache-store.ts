@@ -1,5 +1,6 @@
 import { requestSignal } from '#utils/request-signal';
 import { residentAnalysis } from '#utils/resident-analysis';
+import { copyOwnedBuffer, ownedUtf8Buffer } from '#utils/values';
 import { createHash } from 'node:crypto';
 import { renameSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
@@ -264,7 +265,7 @@ export class AnalysisCacheStore {
         }
         throw error;
       }
-      this.#publishedIndex = Buffer.from(`${encoded}\n`);
+      this.#publishedIndex = ownedUtf8Buffer(`${encoded}\n`);
       this.#baseline = {
         kind: 'present',
         revision: physicalRevision(this.#publishedIndex)!,
@@ -711,7 +712,7 @@ export class AnalysisCacheStore {
         configTimes: session?.configTimes,
         baseBlocks,
         references,
-        index: Buffer.from(
+        index: ownedUtf8Buffer(
           JSON.stringify({
             header: { ...previous.header, revision },
             configModules: previous.configModules,
@@ -825,7 +826,7 @@ export class AnalysisCacheStore {
           const release = resident.reserveStaging(block.bytes.length);
           if (!release) throw new Error('Resident delta generation changed.');
           reservations.push(release);
-          bytes.set(block.reference.digest, Buffer.from(block.bytes));
+          bytes.set(block.reference.digest, copyOwnedBuffer(block.bytes));
           if (rows) staged?.capture(block, rows);
         }
         return block.reference;
@@ -840,7 +841,7 @@ export class AnalysisCacheStore {
       const blocks = step.value;
       // The new index alone selects live scopes. Keep every physical parent
       // block for verification, including scopes retired by this batch.
-      const index = Buffer.from(
+      const index = ownedUtf8Buffer(
         JSON.stringify({
           header: {
             ...snapshot.header,
@@ -1300,7 +1301,7 @@ export async function publishDetachedAnalysisCache(options: {
       }
       throw error;
     }
-    const publishedIndexBytes = Buffer.from(`${encoded}\n`);
+    const publishedIndexBytes = ownedUtf8Buffer(`${encoded}\n`);
     await blocks.sweepUnreachable(publication.index.storage.blocks);
     return { lastWriteFailed: false, published: true, publishedIndexBytes };
   } catch (error) {

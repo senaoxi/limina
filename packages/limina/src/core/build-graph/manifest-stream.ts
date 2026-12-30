@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 import path from 'pathe';
 import type { BoundArtifactByteSource } from '../../domain/artifacts/content';
-import { reserveEvidenceBytes } from '../../utils/evidence-budget';
+import {
+  availableEvidenceMemoryBytes,
+  reserveEvidenceBytes,
+} from '../../utils/evidence-budget';
 import type { CheckerOwnershipPlan } from './checker-ownership-types';
 import { createDependencyEdgeManifest } from './manifest';
 import {
@@ -56,6 +59,8 @@ export function* declarationBindingRows(
   }
 }
 
+const blockLength = 32 * 1024;
+
 function estimateJsonBytes(value: unknown, indentation: number): number {
   const framing = 64 + indentation * 6;
   if (typeof value === 'string') return framing + value.length * 18;
@@ -75,27 +80,62 @@ function estimateJsonBytes(value: unknown, indentation: number): number {
   return bytes;
 }
 
-function* indent(value: unknown, indentation: string): Generator<string> {
-  const reservation = reserveEvidenceBytes(
-    'encode',
-    estimateJsonBytes(value, indentation.length),
-  );
-  try {
-    yield JSON.stringify(value, null, 2).replaceAll(
-      '\n',
-      () => `\n${indentation}`,
-    );
-  } finally {
-    reservation.release();
-  }
+interface EncodeBudget {
+  ensure(bytes: number): void;
+  reset(): void;
+  release(): void;
 }
 
-function* arrayParts(values: Iterable<unknown>): Generator<string> {
+function createEncodeBudget(): EncodeBudget {
+  const quarterAvailable = Math.floor(availableEvidenceMemoryBytes() / 4);
+  const base = Math.min(blockLength, Math.max(0, quarterAvailable));
+  const reservation = reserveEvidenceBytes('encode', base);
+  let held = base;
+  return {
+    ensure(bytes: number) {
+      if (bytes <= held) return;
+      reservation.resize(bytes);
+      held = bytes;
+    },
+    reset() {
+      if (held <= base) return;
+      reservation.resize(base);
+      held = base;
+    },
+    release() {
+      reservation.release();
+    },
+  };
+}
+
+function formatIndented(
+  value: unknown,
+  indentation: 2 | 4,
+  budget: EncodeBudget,
+): string {
+  const estimated = estimateJsonBytes(value, indentation);
+  budget.ensure(estimated);
+  const text = JSON.stringify(value, null, 2);
+  let result = text;
+  if (typeof value !== 'string') {
+    result =
+      indentation === 4
+        ? text.replaceAll('\n', '\n    ')
+        : text.replaceAll('\n', '\n  ');
+  }
+  budget.reset();
+  return result;
+}
+
+function* arrayParts(
+  values: Iterable<unknown>,
+  budget: EncodeBudget,
+): Generator<string> {
   yield '[';
   let hasRows = false;
   for (const value of values) {
     yield hasRows ? ',\n    ' : '\n    ';
-    yield* indent(value, ' '.repeat(4));
+    yield formatIndented(value, 4, budget);
     hasRows = true;
   }
   yield hasRows ? '\n  ]' : ']';
@@ -123,23 +163,27 @@ function* manifestParts(
   edges: EdgeRows,
   bindings?: BindingRows,
 ): Generator<string> {
-  yield '{\n';
-  for (const [key, value] of Object.entries(fields)) {
-    yield `  ${JSON.stringify(key)}: `;
-    if (key === 'ownedArtifacts') yield* arrayParts(fields.ownedArtifacts);
-    else yield* indent(value, '  ');
-    yield ',\n';
+  const budget = createEncodeBudget();
+  try {
+    yield '{\n';
+    for (const [key, value] of Object.entries(fields)) {
+      yield `  ${JSON.stringify(key)}: `;
+      if (key === 'ownedArtifacts')
+        yield* arrayParts(fields.ownedArtifacts, budget);
+      else yield formatIndented(value, 2, budget);
+      yield ',\n';
+    }
+    yield '  "dependencyEdges": ';
+    yield* arrayParts(edges, budget);
+    if (bindings !== undefined) {
+      yield ',\n  "declarationBindings": ';
+      yield* arrayParts(bindings, budget);
+    }
+    yield '\n}\n';
+  } finally {
+    budget.release();
   }
-  yield '  "dependencyEdges": ';
-  yield* arrayParts(edges);
-  if (bindings !== undefined) {
-    yield ',\n  "declarationBindings": ';
-    yield* arrayParts(bindings);
-  }
-  yield '\n}\n';
 }
-
-const blockLength = 32 * 1024;
 
 function* buffered(parts: Iterable<string>): Generator<string> {
   const reservation = reserveEvidenceBytes('encode', blockLength * 4);

@@ -1,4 +1,5 @@
 import { reserveEvidenceBytes } from '#utils/evidence-budget';
+import { copyOwnedBuffer, detachPooledBuffer } from '#utils/values';
 import { workflowMode } from '#utils/workflow-mode';
 import { deserialize } from 'node:v8';
 import {
@@ -32,7 +33,7 @@ export function compressEvidenceBytes(
 ): CompressedEvidencePage {
   const expandedLength = raw.length;
   if (options?.precompressed) {
-    const owned = spool?.write(raw) ?? Buffer.from(raw);
+    const owned = spool?.write(raw) ?? copyOwnedBuffer(raw);
     return {
       bytes: owned,
       compression: 'none',
@@ -49,12 +50,14 @@ export function compressEvidenceBytes(
       compression === 'zstd'
         ? zstdCompressSync(raw, {
             params: {
-              [constants.ZSTD_c_compressionLevel]: 3,
+              [constants.ZSTD_c_compressionLevel]: 1,
             },
           })
         : deflateRawSync(raw, { level: 1 });
     return {
-      bytes: spool?.write(bytes) ?? bytes,
+      bytes:
+        spool?.write(bytes, { allowMemoryBuffer: true }) ??
+        detachPooledBuffer(bytes),
       compression,
       expandedLength,
     };

@@ -9,6 +9,7 @@ import type {
   NativeFileIdentity,
   SourceConfigCoverageIndex,
 } from '../../domain/analysis/native-coverage';
+import { freezeOwnedNativeData } from '../../domain/analysis/native-evidence-freeze';
 import {
   immutableNativeSchema,
   isStringArray,
@@ -253,6 +254,130 @@ const nativeCoverageIndexSchemaShape = z.object({
   }),
   configurations: z.array(enumeration),
 });
+export interface CoverageIndexInternScope {
+  readonly byKey: Map<string, SourceConfigCoverageIndex[]>;
+  clear(): void;
+}
+
+const coverageInternScopes: CoverageIndexInternScope[] = [];
+
+export function createCoverageIndexInternScope(): CoverageIndexInternScope {
+  const byKey = new Map<string, SourceConfigCoverageIndex[]>();
+  return {
+    byKey,
+    clear() {
+      byKey.clear();
+    },
+  };
+}
+
+export function withCoverageIndexInterning<T>(
+  scope: CoverageIndexInternScope,
+  operation: () => T,
+): T {
+  coverageInternScopes.push(scope);
+  try {
+    return operation();
+  } finally {
+    coverageInternScopes.pop();
+  }
+}
+
+function isSameStringList(raw: unknown, expected: readonly string[]): boolean {
+  return (
+    Array.isArray(raw) &&
+    raw.length === expected.length &&
+    expected.every((entry, index) => raw[index] === entry)
+  );
+}
+
+function isMatchingFileIdentity(
+  raw: unknown,
+  expected: NativeFileIdentity,
+): boolean {
+  if (!isPlainRecord(raw) || raw.lexicalPath !== expected.lexicalPath)
+    return false;
+  const physical = raw.physical;
+  if (!isPlainRecord(physical) || physical.state !== expected.physical.state)
+    return false;
+  return expected.physical.state === 'verified'
+    ? physical.canonicalId === expected.physical.canonicalId &&
+        physical.evidenceId === expected.physical.evidenceId &&
+        physical.inputVersion === expected.physical.inputVersion
+    : physical.reason === expected.physical.reason;
+}
+
+function isMatchingCoverageIndex(
+  raw: Record<string, unknown>,
+  rawUniverse: Record<string, unknown>,
+  rawConfigurations: readonly unknown[],
+  expected: SourceConfigCoverageIndex,
+): boolean {
+  const universe = expected.universe;
+  if (
+    raw.inputVersion !== expected.inputVersion ||
+    rawUniverse.id !== universe.id ||
+    rawUniverse.revision !== universe.revision ||
+    rawUniverse.inputVersion !== universe.inputVersion ||
+    rawUniverse.selectionEvidenceId !== universe.selectionEvidenceId ||
+    rawUniverse.scopeFingerprint !== universe.scopeFingerprint ||
+    rawUniverse.discovery !== universe.discovery ||
+    !isSameStringList(rawUniverse.sourceConfigIds, universe.sourceConfigIds) ||
+    rawConfigurations.length !== expected.configurations.length
+  )
+    return false;
+  for (let index = 0; index < expected.configurations.length; index += 1) {
+    const item = rawConfigurations[index];
+    const target = expected.configurations[index]!;
+    if (
+      !isPlainRecord(item) ||
+      item.configId !== target.configId ||
+      item.inputVersion !== target.inputVersion ||
+      item.state !== target.state
+    )
+      return false;
+    if (target.state === 'enumerated') {
+      if (
+        item.evidenceId !== target.evidenceId ||
+        item.complete !== target.complete ||
+        !Array.isArray(item.members) ||
+        item.members.length !== target.members.length
+      )
+        return false;
+      for (
+        let memberIndex = 0;
+        memberIndex < target.members.length;
+        memberIndex += 1
+      ) {
+        if (
+          !isMatchingFileIdentity(
+            item.members[memberIndex],
+            target.members[memberIndex]!,
+          )
+        )
+          return false;
+      }
+    } else {
+      if (
+        item.failureId !== target.failureId ||
+        !isPlainRecord(item.impact) ||
+        item.impact.kind !== target.impact.kind
+      )
+        return false;
+      if (
+        target.impact.kind === 'proven-exclusion' &&
+        (item.impact.evidenceId !== target.impact.evidenceId ||
+          !isSameStringList(
+            item.impact.excludedCanonicalIds,
+            target.impact.excludedCanonicalIds,
+          ))
+      )
+        return false;
+    }
+  }
+  return true;
+}
+
 function fastParseCoverageIndex(
   value: unknown,
 ): SourceConfigCoverageIndex | undefined {
@@ -266,9 +391,32 @@ function fastParseCoverageIndex(
     typeof universe.inputVersion !== 'string' ||
     typeof universe.selectionEvidenceId !== 'string' ||
     typeof universe.scopeFingerprint !== 'string' ||
-    !isStringArray(universe.sourceConfigIds) ||
-    (universe.discovery !== 'closed' && universe.discovery !== 'open') ||
     !Array.isArray(value.configurations)
+  )
+    return undefined;
+  const internScope = coverageInternScopes.at(-1);
+  let bucketKey: string | undefined;
+  let bucket: SourceConfigCoverageIndex[] | undefined;
+  if (internScope !== undefined) {
+    bucketKey = `${value.inputVersion}\0${universe.id}\0${universe.revision}\0${universe.scopeFingerprint}\0${value.configurations.length}`;
+    bucket = internScope.byKey.get(bucketKey);
+    if (bucket !== undefined) {
+      for (const candidate of bucket) {
+        if (
+          isMatchingCoverageIndex(
+            value,
+            universe,
+            value.configurations,
+            candidate,
+          )
+        )
+          return candidate;
+      }
+    }
+  }
+  if (
+    !isStringArray(universe.sourceConfigIds) ||
+    (universe.discovery !== 'closed' && universe.discovery !== 'open')
   )
     return undefined;
   const configurations: SourceConfigCoverageIndex['configurations'][number][] =
@@ -337,7 +485,7 @@ function fastParseCoverageIndex(
       return undefined;
     }
   }
-  return {
+  const parsed: SourceConfigCoverageIndex = {
     configurations,
     inputVersion: value.inputVersion,
     universe: {
@@ -350,6 +498,13 @@ function fastParseCoverageIndex(
       sourceConfigIds: [...universe.sourceConfigIds],
     },
   };
+  if (internScope !== undefined && bucketKey !== undefined) {
+    const frozen = freezeOwnedNativeData(parsed);
+    if (bucket === undefined) internScope.byKey.set(bucketKey, [frozen]);
+    else bucket.push(frozen);
+    return frozen;
+  }
+  return parsed;
 }
 
 export const nativeCoverageIndexSchema: z.ZodType<SourceConfigCoverageIndex> =

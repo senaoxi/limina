@@ -588,7 +588,14 @@ export class AnalysisInputs {
   validatePrevious(): ReadonlySet<string> {
     const changed = new Set<string>();
     const run = () => {
+      const entries: [string, AnalysisInput][] = [];
+      const bindingPaths: string[] = [];
       for (const [id, input] of analysisRecordEntries(this.previous)) {
+        entries.push([id, input]);
+        if (input.kind === 'binding') bindingPaths.push(input.path);
+      }
+      if (bindingPaths.length > 0) preparePhysicalPathBatch(bindingPaths);
+      for (const [id, input] of entries) {
         // Refresh byte evidence for a later handoff. Only a selected tool
         // can invalidate the active toolchain, even in the ordinary workflow.
         const current =

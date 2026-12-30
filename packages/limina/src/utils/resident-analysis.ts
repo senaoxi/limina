@@ -25,6 +25,12 @@ interface WorkingSet {
   keys: Map<string, symbol>;
 }
 
+interface RetainedWorkingSet {
+  keys: Map<string, symbol>;
+  generation: number;
+  commitSeq: number;
+}
+
 interface Schedule {
   readonly projects: ReadonlyMap<string, ReadonlySet<string>>;
   readonly pending: Set<string>;
@@ -38,6 +44,7 @@ interface Entry {
   borrowers: number;
   retention: Retention;
   invalidated: boolean;
+  invalidatedAtCommit?: number;
 }
 interface Request {
   cache: ResidentAnalysis;
@@ -50,6 +57,8 @@ interface Request {
   publish?: () => void;
   discarded?: boolean;
 }
+const MAX_RESIDENT_BYTES = 256 * 1024 * 1024;
+const MAX_DORMANT_COMMIT_LAG = 2;
 const scopes = new AsyncLocalStorage<Request>();
 export function residentAnalysis(): ResidentAnalysis | undefined {
   return scopes.getStore()?.cache;
@@ -81,10 +90,12 @@ export function residentEntryBytes(
 export class ResidentAnalysis {
   readonly #entries = new Map<string, Entry>();
   readonly #byPath = new Map<string, Set<string>>();
-  readonly #workingSets = new Map<Owner, Map<string, symbol>>();
+  readonly #workingSets = new Map<Owner, RetainedWorkingSet>();
   readonly #active = new Map<Owner, WorkingSet>();
   readonly #observe?: (file: string) => void;
+  readonly #maxBytes: number;
   #generation = 0;
+  #commitSeq = 0;
   #bytes = 0;
   #indexBytes = 0;
   #projectionBytes = 0;
@@ -95,8 +106,35 @@ export class ResidentAnalysis {
   #hits = 0;
   #misses = 0;
   #invalidations = 0;
-  constructor(observe?: (file: string) => void) {
+  constructor(
+    observe?: (file: string) => void,
+    options?: { maxBytes?: number },
+  ) {
     this.#observe = observe;
+    this.#maxBytes = options?.maxBytes ?? MAX_RESIDENT_BYTES;
+  }
+  #byteBudget(): number {
+    const halfAvailable = Math.floor(availableEvidenceMemoryBytes() / 2);
+    return Math.max(0, Math.min(this.#maxBytes, halfAvailable));
+  }
+  #touch(key: string, entry: Entry): void {
+    this.#entries.delete(key);
+    this.#entries.set(key, entry);
+  }
+  #isPinnedByActive(key: string, id: symbol): boolean {
+    for (const active of this.#active.values()) {
+      if (active.keys.get(key) === id) return true;
+    }
+    return false;
+  }
+  #isPinnedByWorkingSet(key: string, id: symbol): boolean {
+    for (const set of this.#workingSets.values()) {
+      if (set.keys.get(key) === id) return true;
+    }
+    return false;
+  }
+  #isProtectedFromEviction(key: string, entry: Entry): boolean {
+    return entry.borrowers > 0 || this.#isPinnedByActive(key, entry.id);
   }
   #remove(key: string, shouldKeepPaths = false): void {
     const entry = this.#entries.get(key);
@@ -113,6 +151,99 @@ export class ResidentAnalysis {
       if (records.size === 0) this.#byPath.delete(file);
     }
   }
+  #evictKey(key: string, id: symbol): void {
+    const entry = this.#entries.get(key);
+    if (!entry || entry.id !== id) return;
+    for (const set of this.#workingSets.values()) {
+      if (set.keys.get(key) === id) set.keys.delete(key);
+    }
+    this.#remove(key);
+    this.#evictions++;
+  }
+  #expireDormantWorkingSets(currentOwner: Owner): void {
+    const expired: Map<string, symbol>[] = [];
+    for (const [owner, set] of this.#workingSets) {
+      if (
+        owner === currentOwner ||
+        this.#active.has(owner) ||
+        set.generation >= this.#generation ||
+        this.#commitSeq - set.commitSeq < MAX_DORMANT_COMMIT_LAG
+      )
+        continue;
+      this.#workingSets.delete(owner);
+      expired.push(set.keys);
+    }
+    for (const keys of expired) {
+      for (const [key, id] of keys) {
+        const entry = this.#entries.get(key);
+        if (
+          !entry ||
+          entry.id !== id ||
+          this.#isPinnedByWorkingSet(key, id) ||
+          this.#isPinnedByActive(key, id)
+        )
+          continue;
+        this.#remove(key);
+        this.#evictions++;
+      }
+    }
+    // Reclaim stale invalidated history entries no longer pinned by any working
+    // set (e.g. from owner-less runs) once enough commits have elapsed.
+    for (const [key, entry] of this.#entries) {
+      if (
+        !entry.invalidated ||
+        entry.invalidatedAtCommit === undefined ||
+        this.#commitSeq - entry.invalidatedAtCommit < MAX_DORMANT_COMMIT_LAG ||
+        this.#isProtectedFromEviction(key, entry) ||
+        this.#isPinnedByWorkingSet(key, entry.id)
+      )
+        continue;
+      this.#remove(key);
+      this.#evictions++;
+    }
+  }
+  #isPinnedByCurrentGeneration(key: string, id: symbol): boolean {
+    for (const set of this.#workingSets.values()) {
+      if (set.generation === this.#generation && set.keys.get(key) === id)
+        return true;
+    }
+    return false;
+  }
+  #evictToBudget(protectedKey?: string): void {
+    const budget = this.#byteBudget();
+    if (this.#bytes <= budget) return;
+    // Pass 1: evict non-borrowed invalidated entries (oldest LRU first).
+    for (const [key, entry] of this.#entries) {
+      if (this.#bytes <= budget) return;
+      if (
+        key === protectedKey ||
+        !entry.invalidated ||
+        this.#isProtectedFromEviction(key, entry)
+      )
+        continue;
+      this.#evictKey(key, entry.id);
+    }
+    if (this.#bytes <= budget) return;
+    // Pass 2: evict non-borrowed entries held only by lagging-generation working sets.
+    for (const [key, entry] of this.#entries) {
+      if (this.#bytes <= budget) return;
+      if (
+        key === protectedKey ||
+        this.#isProtectedFromEviction(key, entry) ||
+        this.#isPinnedByCurrentGeneration(key, entry.id)
+      )
+        continue;
+      this.#evictKey(key, entry.id);
+    }
+    if (this.#bytes <= budget) return;
+    // Pass 3: evict remaining non-borrowed non-active entries in LRU order.
+    for (const [key, entry] of this.#entries) {
+      if (this.#bytes <= budget) return;
+      if (key === protectedKey || this.#isProtectedFromEviction(key, entry))
+        continue;
+      this.#evictKey(key, entry.id);
+    }
+  }
   #current(request: Request | undefined): request is Request {
     return (
       request?.cache === this &&
@@ -126,20 +257,30 @@ export class ResidentAnalysis {
     if (this.#active.get(owner) === work) this.#active.delete(owner);
     // Track identities, not the rows. An unsuccessful pass can release its
     // own insertions without deleting a newer value under the same key.
-    const candidates = hasSucceeded ? this.#workingSets.get(owner) : keys;
-    if (hasSucceeded) this.#workingSets.set(owner, keys);
-    if (!candidates) return;
-    for (const [key, id] of candidates) {
-      if (
-        (hasSucceeded && keys.get(key) === id) ||
-        this.#entries.get(key)?.id !== id ||
-        this.#workingSets.values().some((set) => set.get(key) === id) ||
-        this.#active.values().some((active) => active.keys.get(key) === id)
-      )
-        continue;
-      this.#remove(key);
-      this.#evictions++;
+    const candidates = hasSucceeded ? this.#workingSets.get(owner)?.keys : keys;
+    if (hasSucceeded) {
+      this.#commitSeq++;
+      this.#workingSets.set(owner, {
+        keys,
+        generation: this.#generation,
+        commitSeq: this.#commitSeq,
+      });
+      this.#expireDormantWorkingSets(owner);
     }
+    if (candidates) {
+      for (const [key, id] of candidates) {
+        if (
+          (hasSucceeded && keys.get(key) === id) ||
+          this.#entries.get(key)?.id !== id ||
+          this.#isPinnedByWorkingSet(key, id) ||
+          this.#isPinnedByActive(key, id)
+        )
+          continue;
+        this.#remove(key);
+        this.#evictions++;
+      }
+    }
+    this.#evictToBudget();
   }
   #entry(key: string): Entry | undefined {
     const request = scopes.getStore();
@@ -156,13 +297,15 @@ export class ResidentAnalysis {
     else if (retention === 'index') this.#indexBytes += bytes;
     this.#entries.set(key, entry);
     this.#bytes += bytes;
-    if (isUnchanged) return;
-    for (const file of paths) {
-      const records = this.#byPath.get(file) ?? new Set();
-      records.add(key);
-      this.#byPath.set(file, records);
-      if (!isObserved) this.#observe?.(file);
+    if (!isUnchanged) {
+      for (const file of paths) {
+        const records = this.#byPath.get(file) ?? new Set();
+        records.add(key);
+        this.#byPath.set(file, records);
+        if (!isObserved) this.#observe?.(file);
+      }
     }
+    this.#evictToBudget(key);
   }
   // A preparation and its dependent projections share one working set.
   // The last await is in prepare. Publish the graph and all its replacement
@@ -229,12 +372,15 @@ export class ResidentAnalysis {
           this.#finish(work, isCommitted);
         }
         request.closed = true;
+        let hasReleasedBorrows = false;
         for (const [entry, key] of borrowed) {
           entry.borrowers--;
-          if (!entry.borrowers && this.#entries.get(key) !== entry)
-            this.#bytes -= entry.bytes;
+          if (entry.borrowers) continue;
+          hasReleasedBorrows = true;
+          if (this.#entries.get(key) !== entry) this.#bytes -= entry.bytes;
         }
         borrowed.clear();
+        if (hasReleasedBorrows) this.#evictToBudget();
       }
     };
     try {
@@ -278,6 +424,7 @@ export class ResidentAnalysis {
   reuse(key: string): boolean {
     const entry = this.#entry(key);
     if (!entry) return false;
+    if (this.#entries.get(key) === entry) this.#touch(key, entry);
     const request = scopes.getStore();
     if (this.#current(request)) request.work?.keys.set(key, entry.id);
     return true;
@@ -290,6 +437,8 @@ export class ResidentAnalysis {
     }
     this.#hits++;
     entry.invalidated = false;
+    entry.invalidatedAtCommit = undefined;
+    if (this.#entries.get(key) === entry) this.#touch(key, entry);
     const request = scopes.getStore();
     if (this.#current(request)) request.work?.keys.set(key, entry.id);
     return entry.value as T;
@@ -386,8 +535,10 @@ export class ResidentAnalysis {
       if (entry?.schedule) {
         const projects = entry.schedule.projects.get(file) ?? [];
         for (const project of projects) entry.schedule.pending.add(project);
-      } else if (entry?.retention === 'history') entry.invalidated = true;
-      else this.#remove(key);
+      } else if (entry?.retention === 'history') {
+        entry.invalidated = true;
+        entry.invalidatedAtCommit ??= this.#commitSeq;
+      } else this.#remove(key);
     }
   }
   get generation(): number {

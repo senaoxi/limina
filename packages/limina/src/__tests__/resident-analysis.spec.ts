@@ -439,3 +439,84 @@ it.each(['event', 'failure', 'overlap'] as const)(
     expect(cache.pendingProjects('build').size).toBe(0);
   },
 );
+
+it('expires dormant lagging-generation working sets across multi-owner edit cycles without leaking history', () => {
+  const cache = new ResidentAnalysis(() => {});
+  const dormantOwners = [
+    'export',
+    'consumer',
+    'graph',
+    'source',
+    'proof',
+    'verdict:graph',
+    'verdict:source',
+    'verdict:proof',
+  ] as const;
+  const payloadBytes = 128 * 1024;
+  for (let cycle = 1; cycle <= 16; cycle += 1) {
+    cache.run(() => {
+      cache.retain(
+        `shard:gen-${cycle}`,
+        { cycle },
+        payloadBytes,
+        ['/ws/src/a.ts'],
+        'history',
+      );
+    }, 'prepare');
+    const secondary = dormantOwners[(cycle - 1) % dormantOwners.length]!;
+    cache.run(() => {
+      cache.borrow(`shard:gen-${cycle}`);
+    }, secondary);
+    cache.invalidate('/ws/src/a.ts', true);
+  }
+  const status = cache.status();
+  // Dormant owners lagging behind active generations expire rather than pinning all 16 cycles.
+  expect(status.entries).toBeLessThanOrEqual(3);
+  expect(status.historyBytes).toBeLessThanOrEqual(3 * (payloadBytes + 1024));
+  expect(status.evictions).toBeGreaterThanOrEqual(13);
+  expect(cache.get('shard:gen-1')).toBeUndefined();
+  cache.clear();
+});
+
+it('enforces LRU byte budget eviction integrated with evidence-budget while protecting borrowed entries', async () => {
+  const cache = new ResidentAnalysis(() => {});
+  const budget = availableEvidenceMemoryBytes();
+  // Constrain available memory to 512 KiB so ResidentAnalysis budget drops to 256 KiB.
+  const pressure = reserveEvidenceBytes('buffer', budget - 512 * 1024);
+  const barrier = Promise.withResolvers<void>();
+  try {
+    cache.run(() => {
+      cache.retain(
+        'old-invalidated',
+        'v0',
+        100 * 1024,
+        ['/ws/old.ts'],
+        'history',
+      );
+      cache.retain('borrowed-entry', 'keep', 100 * 1024, [], 'history');
+    }, 'prepare');
+    cache.invalidate('/ws/old.ts');
+
+    const reader = cache.run(async () => {
+      expect(cache.borrow('borrowed-entry')).toBe('keep');
+      await barrier.promise;
+    });
+
+    cache.run(() => {
+      cache.retain('fresh-1', 'v1', 100 * 1024, [], 'ordinary');
+      cache.retain('fresh-2', 'v2', 100 * 1024, [], 'ordinary');
+    }, 'prepare');
+
+    // Invalidated entry evicted first; active borrowed entry stays protected until release.
+    expect(cache.get('old-invalidated')).toBeUndefined();
+    expect(cache.status().evictions).toBeGreaterThan(0);
+
+    barrier.resolve();
+    await reader;
+    expect(cache.status().bytes).toBeLessThanOrEqual(256 * 1024);
+  } finally {
+    barrier.resolve();
+    pressure.release();
+    cache.clear();
+  }
+});

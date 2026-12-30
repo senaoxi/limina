@@ -175,18 +175,19 @@ function hasMatchingProjectInputs(
   context: NativeEvidenceContext,
 ): boolean {
   const { project } = record;
-  const expected = {
-    config: project.configPath,
-    roots: nativeFingerprint(project.fileNames),
-    options: nativeFingerprint(effectiveCompilerOptions(project.options)),
-    rawReferences: nativeFingerprint(project.projectReferences ?? []),
-    compilationScope: project.compilationObligationScope ?? 'source-options',
-    coverage: nativeFingerprint(record.native!.snapshot.coverageIndexes[0]),
-    hostContract: nativeHostContract(),
-    typescriptVersion: ts.version,
-  };
-  return Object.entries(expected).every(
-    ([key, value]) => context.inputs[key as keyof typeof expected] === value,
+  const { inputs } = context;
+  return (
+    inputs.config === project.configPath &&
+    inputs.compilationScope ===
+      (project.compilationObligationScope ?? 'source-options') &&
+    inputs.typescriptVersion === ts.version &&
+    inputs.hostContract === nativeHostContract() &&
+    inputs.coverage ===
+      nativeFingerprint(record.native!.snapshot.coverageIndexes[0]) &&
+    inputs.roots === nativeFingerprint(project.fileNames) &&
+    inputs.options ===
+      nativeFingerprint(effectiveCompilerOptions(project.options)) &&
+    inputs.rawReferences === nativeFingerprint(project.projectReferences ?? [])
   );
 }
 

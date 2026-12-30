@@ -1,6 +1,13 @@
 import { readAnalysisInput } from '#utils/analysis-input';
 import { compareCodeUnits } from '#utils/collections';
+import { stampedDigestFile } from '#utils/file-digest';
 import { ResidentAnalysis } from '#utils/resident-analysis';
+import {
+  clonePlainValue,
+  copyOwnedBuffer,
+  detachPooledBuffer,
+  ownedUtf8Buffer,
+} from '#utils/values';
 import { spawnSync } from 'node:child_process';
 import fs, {
   mkdirSync,
@@ -2537,4 +2544,51 @@ it('reuses untouched pure-Vue src blocks on incremental publication and rejects 
       scopeA,
     ),
   ).toBeUndefined();
+});
+
+it('deep-clones plain values safely, avoids 8 KiB slab pinning for small retained buffers, and refreshes stamped digests on edits', () => {
+  const nullPrototype = Object.create(null) as Record<string, unknown>;
+  nullPrototype.k = 'v';
+  const withPrototype = Object.defineProperty({}, '__proto__', {
+    value: { nested: 1 },
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+  const source = {
+    arr: [1, 'two', null, { flag: true }],
+    nullPrototype,
+    withPrototype,
+    map: new Map([['a', 1]]),
+  };
+  const cloned = clonePlainValue(source);
+  expect(cloned).toEqual(source);
+  expect(cloned.arr).not.toBe(source.arr);
+  expect(cloned.arr[3]).not.toBe(source.arr[3]);
+  expect(Object.getPrototypeOf(cloned.nullPrototype)).toBeNull();
+  expect(Object.getPrototypeOf(cloned.withPrototype)).toBe(Object.prototype);
+  expect(
+    Object.getOwnPropertyDescriptor(cloned.withPrototype, '__proto__')?.value,
+  ).toEqual({ nested: 1 });
+  expect(cloned.map).not.toBe(source.map);
+
+  const small = Buffer.from('small-shard-payload');
+  const owned = copyOwnedBuffer(small);
+  expect(owned.equals(small)).toBe(true);
+  expect(owned.buffer.byteLength).toBe(owned.length);
+  const encoded = ownedUtf8Buffer('{"ok":true}\n');
+  expect(encoded.toString('utf8')).toBe('{"ok":true}\n');
+  expect(encoded.buffer.byteLength).toBe(encoded.length);
+  const detached = detachPooledBuffer(Buffer.from('pooled'));
+  expect(detached.buffer.byteLength).toBe(detached.length);
+
+  const workspace = createFixture();
+  const target = workspace.file('sample.txt');
+  writeFileSync(target, 'first');
+  const first = stampedDigestFile(target);
+  expect(stampedDigestFile(target)).toBe(first);
+  writeFileSync(target, 'second-updated');
+  const second = stampedDigestFile(target);
+  expect(second.hash).not.toBe(first.hash);
+  expect(second.length).toBe(Buffer.byteLength('second-updated'));
 });

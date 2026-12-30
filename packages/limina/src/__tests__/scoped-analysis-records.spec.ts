@@ -27,6 +27,7 @@ import { ScopedAnalysisRecords } from '../core/analysis-cache/scoped-records';
 import { emptySnapshot } from '../core/analysis-cache/snapshot-records';
 import { markStoredSnapshot } from '../core/analysis-cache/snapshot-schema';
 import { emptyRecords } from '../core/analysis-cache/snapshot-shards';
+import { StoredHashIndex } from '../core/analysis-cache/stored-key-index';
 
 function context(configPath: string): NativeContextRecord {
   return {
@@ -460,4 +461,37 @@ it('bounds decoded page retention by configured byte weight while preserving at 
   expect(() => heavy.readScope('x')).toThrow(
     'Stored analysis pages are closed.',
   );
+});
+
+it('matches exact lowercase hex digests in StoredHashIndex without accepting uppercase, non-hex, or near-miss keys', () => {
+  const scope = new EvidenceScope();
+  try {
+    scope.run(() => {
+      const ids = Array.from({ length: 300 }, (_, index) =>
+        analysisHash(`stored-index-${index}`),
+      );
+      const map = new Map<string, string | null>(
+        ids.map((id, index) => [id, `scope-${index % 7}`]),
+      );
+      const index = StoredHashIndex.capture({}, map)!;
+      expect(index).toBeDefined();
+      for (const [ordinal, id] of ids.entries()) {
+        expect(index.position(id)).toBe(ordinal);
+        expect(index.get(id)).toBe(`scope-${ordinal % 7}`);
+      }
+      const sample = ids[0]!;
+      const flip = (pos: number) =>
+        `${sample.slice(0, pos)}${sample[pos] === 'a' ? 'b' : 'a'}${sample.slice(pos + 1)}`;
+      expect(index.position(flip(0))).toBeUndefined();
+      expect(index.position(flip(31))).toBeUndefined();
+      expect(index.position(flip(63))).toBeUndefined();
+      expect(index.position(sample.toUpperCase())).toBeUndefined();
+      expect(index.position(`g${sample.slice(1)}`)).toBeUndefined();
+      expect(index.position(`${sample.slice(0, 63)}z`)).toBeUndefined();
+      expect(index.position(sample.slice(0, 63))).toBeUndefined();
+      expect(index.position(`${sample}0`)).toBeUndefined();
+    });
+  } finally {
+    scope.dispose();
+  }
 });

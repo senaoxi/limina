@@ -33,6 +33,8 @@ export const EVIDENCE_DISK_BYTES: number = 1024 ** 3;
 const usage = channel('limina:evidence-budget');
 const key = Symbol.for('limina.evidence-budget.v1');
 
+const CLI_SPOOL_MEMORY_LIMIT = 64 * 1024 * 1024;
+
 function createBudget() {
   const physical = Math.min(
     totalmem(),
@@ -43,6 +45,7 @@ function createBudget() {
     memory: 0,
     disk: 0,
     process: 0,
+    spoolBuffered: 0,
     memoryLimit: Math.min(
       treeLimit,
       Math.floor(getHeapStatistics().heap_size_limit * 0.75),
@@ -68,16 +71,42 @@ export function availableEvidenceMemoryBytes(): number {
   );
 }
 
-export function residentSnapshotRoom(capturedBytes: number): number {
+export function residentSnapshotRoom(capturedBytes = 0): number {
+  if (capturedBytes < 0) return 0;
   shared[key] ??= createBudget();
   const budget = shared[key];
-  if (capturedBytes <= (3 * budget.diskLimit) / 4) return 0;
+  const available = availableEvidenceMemoryBytes();
   const ceiling = Math.min(
     budget.memoryLimit / 4,
     budget.diskLimit / 5,
     budget.treeLimit - budget.process,
   );
-  return Math.max(0, Math.floor(ceiling - budget.memory));
+  return Math.max(0, Math.min(Math.floor(ceiling - budget.memory), available));
+}
+
+export function reserveSpoolMemoryBytes(
+  bytes: number,
+): (() => void) | undefined {
+  if (!Number.isSafeInteger(bytes) || bytes < 0) return undefined;
+  shared[key] ??= createBudget();
+  const budget = shared[key];
+  const available = availableEvidenceMemoryBytes();
+  const cap = Math.min(
+    CLI_SPOOL_MEMORY_LIMIT,
+    Math.floor(budget.memoryLimit / 4),
+    Math.floor(budget.diskLimit / 5),
+  );
+  const room = Math.min(cap - budget.spoolBuffered, Math.floor(available / 4));
+  if (bytes > room || bytes > available) return undefined;
+  const reservation = reserveEvidenceBytes('buffer', bytes);
+  budget.spoolBuffered += bytes;
+  let isReleased = false;
+  return () => {
+    if (isReleased) return;
+    isReleased = true;
+    budget.spoolBuffered -= bytes;
+    reservation.release();
+  };
 }
 
 export function reserveEvidenceBytes(
