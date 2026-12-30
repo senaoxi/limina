@@ -7,6 +7,7 @@ import {
 } from '../../application/analysis/incremental-trace';
 import { currentProfile } from '../../application/analysis/observability';
 import type { CompilerTraceEvent } from '../../profiling/incremental-compiler';
+import type { TracedSiblingResolution } from '../analysis-cache/resolution-queries';
 import type {
   BoundedResolutionQueries,
   CallbackRequest,
@@ -18,6 +19,7 @@ import {
   recordNativeConfigFailure,
 } from './native-host-failures';
 import {
+  isStockTypeScriptSys,
   observeNativeHostInputs,
   observeNativeRootSourceReads,
 } from './native-host-inputs';
@@ -118,6 +120,7 @@ function resolveCallback<T extends NativeResolution>(
   host: ts.CompilerHost,
   request: CallbackRequest,
   resolve: (host: ts.ModuleResolutionHost) => T,
+  siblingCache?: Map<string, TracedSiblingResolution>,
 ): T {
   const trace = currentIncrementalTrace();
   let calls = 0;
@@ -133,7 +136,13 @@ function resolveCallback<T extends NativeResolution>(
     raw =
       input.queries === undefined
         ? run(host)
-        : input.queries.resolve(host, request, input.frontier, run);
+        : input.queries.resolve(
+            host,
+            request,
+            input.frontier,
+            run,
+            trace === undefined ? siblingCache : undefined,
+          );
     return raw;
   } finally {
     trace?.emit({
@@ -157,11 +166,18 @@ function attachModuleResolver(
   host: NativeProgramHost,
   input: HostInputs,
   cache: ts.ModuleResolutionCache,
+  siblingResolutions?: Map<string, TracedSiblingResolution>,
 ): void {
   host.resolveModuleNameLiterals = (...arguments_) => {
     const [literals, from, redirect, effective, source] = arguments_;
     const sourceOptions = redirect?.commandLine.options ?? effective;
     input.requests.optionsBySource.set(source, sourceOptions);
+    const activeSiblingCache =
+      siblingResolutions !== undefined &&
+      effective.traceResolution !== true &&
+      sourceOptions.traceResolution !== true
+        ? siblingResolutions
+        : undefined;
     return literals.map((literal) => {
       const mode = input.compiler.getModeForUsageLocation(
         source,
@@ -188,6 +204,7 @@ function attachModuleResolver(
             observed,
             input.queries ? undefined : cache,
           ),
+        activeSiblingCache,
       );
       if (!sourceOptions.noResolve)
         input.loads.resolved(raw.resolvedModule?.resolvedFileName);
@@ -393,9 +410,17 @@ function isExternalLibrarySource(
 
 export function createNativeProgramHost(input: HostInputs): NativeProgramHost {
   const base = input.compiler.createCompilerHost(input.project.options);
+  const canUsePassCache = input.compiler === ts && isStockTypeScriptSys();
+  const resolutionReadCache = canUsePassCache
+    ? new Map<string, string | undefined>()
+    : undefined;
+  const siblingResolutions =
+    canUsePassCache && input.queries !== undefined
+      ? new Map<string, TracedSiblingResolution>()
+      : undefined;
   // Only physical fallbacks belong to the filesystem epoch. Staged answers
   // are bound to the candidate plan and may materialize during this command.
-  observeNativeHostInputs(base, input.compiler === ts);
+  observeNativeHostInputs(base, input.compiler === ts, resolutionReadCache);
   if (input.project.virtualFiles !== undefined)
     Object.assign(
       base,
@@ -478,7 +503,7 @@ export function createNativeProgramHost(input: HostInputs): NativeProgramHost {
     host.getCanonicalFileName,
     input.project.options,
   );
-  attachModuleResolver(host, input, cache);
+  attachModuleResolver(host, input, cache, siblingResolutions);
   attachTypeResolver(host, input);
   attachLibraryResolver(host, input, cache);
   return host;

@@ -115,6 +115,10 @@ export function withoutAnalysisReads<T>(operation: () => T): T {
   return observations.exit(operation);
 }
 
+export function hasActiveAnalysisReads(): boolean {
+  return observations.getStore()?.current !== undefined;
+}
+
 /**
 Scoped to a provider epoch; these callbacks are never persisted.
 */

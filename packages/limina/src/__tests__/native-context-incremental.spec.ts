@@ -1998,4 +1998,97 @@ describe('bounded compiler context replacement and incremental inputs', () => {
     expectRestored(run4.cache);
     expect(run4.importerTarget).toBe(f.file('src/helper.ts'));
   });
+
+  it('preserves independent resolution dependencies and directory isolation across sibling files', async () => {
+    const f = fixture({
+      'dir1/a.ts': 'import "pkg"; import "./shared"; import "./missing";',
+      'dir1/b.ts': 'import "pkg"; import "./shared"; import "./missing";',
+      'dir1/shared.ts': 'export const one = 1;',
+      'dir2/c.ts': 'import "./shared";',
+      'dir2/shared.ts': 'export const two = 2;',
+      'node_modules/pkg/package.json': { name: 'pkg', types: 'index.d.ts' },
+      'node_modules/pkg/index.d.ts': 'export {};',
+    });
+    const names = [
+      'dir1/a.ts',
+      'dir1/b.ts',
+      'dir1/shared.ts',
+      'dir2/c.ts',
+      'dir2/shared.ts',
+    ];
+    const project = f.project(names);
+    const cold = collect(project);
+
+    expect(cold.cache.metrics.resolverCalls).toBe(7);
+    const targetFor = (
+      result: ReturnType<typeof collect>,
+      file: string,
+      specifier: string,
+    ) => {
+      const index = result.records.findIndex(
+        (record) =>
+          record.filePath === f.file(file) && record.specifier === specifier,
+      );
+      expect(index).toBeGreaterThanOrEqual(0);
+      return result.facts[index]?.resolution.target?.resolvedFileName;
+    };
+
+    expect(targetFor(cold, 'dir1/a.ts', './shared')).toBe(
+      f.file('dir1/shared.ts'),
+    );
+    expect(targetFor(cold, 'dir1/b.ts', './shared')).toBe(
+      f.file('dir1/shared.ts'),
+    );
+    expect(targetFor(cold, 'dir2/c.ts', './shared')).toBe(
+      f.file('dir2/shared.ts'),
+    );
+    expect(targetFor(cold, 'dir1/a.ts', 'pkg')).toBe(
+      f.file('node_modules/pkg/index.d.ts'),
+    );
+    expect(targetFor(cold, 'dir1/b.ts', 'pkg')).toBe(
+      f.file('node_modules/pkg/index.d.ts'),
+    );
+    expect(targetFor(cold, 'dir1/a.ts', './missing')).toBeUndefined();
+    expect(targetFor(cold, 'dir1/b.ts', './missing')).toBeUndefined();
+
+    const siblingQueries = Object.entries(cold.cache.queries)
+      .filter(([, query]) => query.file === f.file('dir1/b.ts'))
+      .map(([id, query]) => {
+        expect(query.dependencies.length).toBeGreaterThan(0);
+        return id;
+      });
+    expect(siblingQueries).toHaveLength(3);
+
+    const siblingScope = new EpochInputs();
+    const contextRecord = Object.values(cold.cache.contexts)[0]!;
+    bindResolutionExecutionInputs(
+      siblingScope,
+      cold.cache,
+      siblingQueries,
+      contextRecord.environment.dependencies,
+    );
+    await siblingScope.assertStable();
+
+    f.write('dir1/missing.ts', 'export const appeared = true;');
+    await expect(siblingScope.assertStable()).rejects.toThrow();
+
+    const warm = collect(f.project([...names, 'dir1/missing.ts']), cold.cache);
+    expect(targetFor(warm, 'dir1/a.ts', './missing')).toBe(
+      f.file('dir1/missing.ts'),
+    );
+    expect(targetFor(warm, 'dir1/b.ts', './missing')).toBe(
+      f.file('dir1/missing.ts'),
+    );
+    expect(targetFor(warm, 'dir2/c.ts', './shared')).toBe(
+      f.file('dir2/shared.ts'),
+    );
+    expect(validatedSnapshot(warm.cache.snapshot())).toBeDefined();
+
+    const restored = collect(
+      f.project([...names, 'dir1/missing.ts']),
+      warm.cache,
+    );
+    expect(restored.cache.metrics.semanticPrograms).toBe(0);
+    expect(restored.targets).toEqual(warm.targets);
+  });
 });

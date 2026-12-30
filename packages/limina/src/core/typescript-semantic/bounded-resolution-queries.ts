@@ -2,6 +2,7 @@ import { normalizeAbsolutePath } from '#utils/path';
 import type ts from 'typescript';
 import { analysisHash, nativeContextId } from '../analysis-cache/identity';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
+import type { TracedSiblingResolution } from '../analysis-cache/resolution-queries';
 import { effectiveCompilerOptions } from './compiler-options';
 import type { TypeScriptSemanticProject } from './contracts';
 import { nativeSourceTextVersion } from './native-file-identity';
@@ -43,6 +44,14 @@ function formatLocations(
 }
 
 const owned = new WeakSet<object>();
+
+function rawContainingDirectory(filePath: string): string {
+  const slashIndex = Math.max(
+    filePath.lastIndexOf('/'),
+    filePath.lastIndexOf('\\'),
+  );
+  return slashIndex === -1 ? '' : filePath.slice(0, slashIndex);
+}
 
 export function isBoundedQueryIdentity(value: unknown): boolean {
   return Array.isArray(value) && owned.has(value);
@@ -144,22 +153,40 @@ export class BoundedResolutionQueries {
     request: CallbackRequest,
     frontier: NativeProgramFrontier,
     resolve: (host: ts.ModuleResolutionHost) => T,
+    siblingCache?: Map<string, TracedSiblingResolution>,
   ): T {
     const redirected = request.redirect?.commandLine.options;
     const configPaths = this.#configPaths(request);
+    const effectiveOptions = this.#optionsId(request.effective);
+    const redirectedOptions = redirected ? this.#optionsId(redirected) : null;
+    const redirectedConfig = request.redirect?.sourceFile.fileName ?? null;
     const identity = [
       request.channel,
       retainSourceSpecifier(request.name, request.source),
       {
         mode: request.mode ?? null,
-        effectiveOptions: this.#optionsId(request.effective),
-        redirectedOptions: redirected ? this.#optionsId(redirected) : null,
-        redirectedConfig: request.redirect?.sourceFile.fileName ?? null,
+        effectiveOptions,
+        redirectedOptions,
+        redirectedConfig,
         origin: this.#origin(request),
         configPaths,
       },
     ];
     owned.add(identity);
+    const siblingReuse =
+      siblingCache !== undefined && request.channel === 'module'
+        ? {
+            cache: siblingCache,
+            key: JSON.stringify([
+              rawContainingDirectory(request.file),
+              request.name,
+              request.mode ?? null,
+              effectiveOptions,
+              redirectedOptions,
+              redirectedConfig,
+            ]),
+          }
+        : undefined;
     return this.#cache.query({
       contextId: this.#contextId,
       file: normalizeAbsolutePath(request.file),
@@ -169,6 +196,7 @@ export class BoundedResolutionQueries {
       host,
       resolve,
       receipts: this.ids,
+      ...(siblingReuse !== undefined && { siblingReuse }),
       owners: (target) => {
         const { coverage } = frontier.inspect(target);
         return coverage.completeness === 'complete' &&
