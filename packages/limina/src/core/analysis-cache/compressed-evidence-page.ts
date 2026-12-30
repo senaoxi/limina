@@ -19,9 +19,12 @@ export interface CompressedEvidencePage {
   readonly expandedLength: number;
 }
 
-export function compressedEvidencePage(value: unknown): CompressedEvidencePage {
+export function compressedEvidencePage(
+  value: unknown,
+  options?: { readonly trustedPlain?: boolean },
+): CompressedEvidencePage {
   return compressEvidenceBytes(
-    serializeEvidence(value),
+    serializeEvidence(value, options),
     currentEvidenceSpool(),
   );
 }

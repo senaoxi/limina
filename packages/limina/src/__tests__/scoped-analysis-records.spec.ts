@@ -19,6 +19,7 @@ import {
   PagedAnalysisRecords,
 } from '../core/analysis-cache/paged-analysis-records';
 import {
+  NonDataCacheRecordError,
   packInvocationData,
   unpackInvocationData,
 } from '../core/analysis-cache/project-row-page';
@@ -494,4 +495,70 @@ it('matches exact lowercase hex digests in StoredHashIndex without accepting upp
   } finally {
     scope.dispose();
   }
+});
+
+it('preserves sparse arrays, extra array keys, and __proto__ while rejecting non-data descriptors', () => {
+  const sparse: unknown[] = [];
+  sparse.length = 3;
+  sparse[2] = { nested: 'ok' };
+  const annotated = Object.assign(sparse, { extra: 'tag' });
+  const prototypeCarrier: Record<string, unknown> = {};
+  Object.defineProperty(prototypeCarrier, '__proto__', {
+    value: { own: true },
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+
+  const restored = unpackInvocationData<{
+    annotated: unknown[] & { extra: string };
+    prototypeCarrier: Record<string, unknown>;
+  }>(packInvocationData({ annotated, prototypeCarrier }));
+
+  expect(restored.annotated).toHaveLength(3);
+  expect(0 in restored.annotated).toBe(false);
+  expect(1 in restored.annotated).toBe(false);
+  expect(restored.annotated[2]).toEqual({ nested: 'ok' });
+  expect(restored.annotated.extra).toBe('tag');
+  expect(Object.getPrototypeOf(restored.prototypeCarrier)).toBe(
+    Object.prototype,
+  );
+  expect(
+    Object.getOwnPropertyDescriptor(restored.prototypeCarrier, '__proto__')
+      ?.value,
+  ).toEqual({ own: true });
+
+  const nonEnumerable = {};
+  Object.defineProperty(nonEnumerable, 'hidden', {
+    value: 1,
+    enumerable: false,
+    writable: true,
+    configurable: true,
+  });
+  expect(() => packInvocationData(nonEnumerable)).toThrow(
+    NonDataCacheRecordError,
+  );
+
+  const nonWritable = {};
+  Object.defineProperty(nonWritable, 'fixed', {
+    value: 1,
+    enumerable: true,
+    writable: false,
+    configurable: true,
+  });
+  expect(() => packInvocationData(nonWritable)).toThrow(
+    NonDataCacheRecordError,
+  );
+
+  const withSymbol = { [Symbol('tag')]: 1 };
+  expect(() => packInvocationData(withSymbol)).toThrow(NonDataCacheRecordError);
+
+  let reads = 0;
+  const withGetter = {
+    get value() {
+      return ++reads;
+    },
+  };
+  expect(() => packInvocationData(withGetter)).toThrow(NonDataCacheRecordError);
+  expect(reads).toBe(0);
 });

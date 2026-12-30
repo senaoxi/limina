@@ -141,10 +141,14 @@ interface SerializedCanonicalResult {
   readonly json: string;
 }
 
+const simpleJsonStringPattern = /^[\u{20}\u{21}\u{23}-\u{5B}\u{5D}-\u{7E}]*$/u;
+
 function serializePrimitiveJson(value: unknown): string | undefined {
   switch (typeof value) {
     case 'string': {
-      return JSON.stringify(value);
+      return simpleJsonStringPattern.test(value)
+        ? `"${value}"`
+        : JSON.stringify(value);
     }
     case 'number': {
       return Number.isFinite(value) ? String(value) : 'null';
@@ -167,6 +171,23 @@ function serializeCanonicalArray(
   if (length === 0) {
     if (isDeepFrozen) cache!.set(items, '[]');
     return { isDeepFrozen, json: '[]' };
+  }
+  let isFlatPrimitive = length > 1;
+  if (isFlatPrimitive) {
+    for (const item of items) {
+      if (
+        typeof item === 'bigint' ||
+        (item !== null && typeof item === 'object')
+      ) {
+        isFlatPrimitive = false;
+        break;
+      }
+    }
+    if (isFlatPrimitive) {
+      const json = JSON.stringify(items);
+      if (isDeepFrozen) cache!.set(items, json);
+      return { isDeepFrozen, json };
+    }
   }
   let json = '[';
   for (let index = 0; index < length; index += 1) {
