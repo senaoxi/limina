@@ -15,7 +15,6 @@ import {
   type AnalysisSnapshot,
   type CaptureStoredStartup,
 } from '../core/analysis-cache/contracts';
-import { EpochInputReplay } from '../core/analysis-cache/epoch-inputs';
 import { analysisHash } from '../core/analysis-cache/identity';
 import type { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
 import type { CacheOrigin } from '../core/analysis-cache/profile-decisions';
@@ -354,27 +353,17 @@ export class AnalysisCacheStore {
     }
   }
 
-  async #assertCurrentWithInputs(
-    cache: NativeAnalysisCache,
-    assertCurrent: (replay?: EpochInputReplay) => void | Promise<void>,
-  ): Promise<void> {
-    const replay = new EpochInputReplay();
-    await replay.runBindings(async () => {
-      await assertCurrent(replay);
-      cache.inputs.assertStable();
-    });
-  }
-
   async #publishChanged(
     cache: NativeAnalysisCache,
-    assertCurrent: (replay?: EpochInputReplay) => void | Promise<void>,
+    assertCurrent: () => void | Promise<void>,
     assertEpoch?: () => void,
   ): Promise<void> {
     const { namespace, configPath } = this.#options;
     const lease = await this.#publicationLease(namespace, configPath);
     try {
       try {
-        await this.#assertCurrentWithInputs(cache, assertCurrent);
+        await assertCurrent();
+        cache.inputs.assertStable();
       } catch (error) {
         if (!(error instanceof AnalysisInputDriftError))
           this.#recordPublication('failed', 'publication-observation-failed');
@@ -393,7 +382,10 @@ export class AnalysisCacheStore {
       snapshot.header.baselineTime = Date.now();
       await this.#write(
         snapshot,
-        () => this.#assertCurrentWithInputs(cache, assertCurrent),
+        async () => {
+          await assertCurrent();
+          cache.inputs.assertStable();
+        },
         assertEpoch,
       );
     } finally {
@@ -652,11 +644,12 @@ export class AnalysisCacheStore {
   }
   async #publishQualified(
     cache: NativeAnalysisCache,
-    assertCurrent: (replay?: EpochInputReplay) => void | Promise<void>,
+    assertCurrent: () => void | Promise<void>,
     assertEpoch?: () => void,
   ): Promise<void> {
     if (this.#isStoredModelUnchanged(cache)) {
-      await this.#assertCurrentWithInputs(cache, assertCurrent);
+      await assertCurrent();
+      cache.inputs.assertStable();
       this.#record({ name: 'analysis-cache', kind: 'unchanged', count: 1 });
       this.#recordPublication('not-published', 'snapshot-unchanged');
       return;
@@ -1161,14 +1154,15 @@ export class AnalysisCacheStore {
 
   async publish(
     cache: NativeAnalysisCache,
-    assertCurrent: (replay?: EpochInputReplay) => void | Promise<void> = () => {
+    assertCurrent: () => void | Promise<void> = () => {
       // Direct callers have no additional invocation observations.
     },
     assertEpoch?: () => void,
   ): Promise<void> {
     const blocker = this.#publicationBlocker(cache);
     if (blocker !== undefined) {
-      await this.#assertCurrentWithInputs(cache, assertCurrent);
+      await assertCurrent();
+      cache.inputs.assertStable();
       this.#recordPublication('not-published', blocker);
       return;
     }
