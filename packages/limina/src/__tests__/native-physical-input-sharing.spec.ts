@@ -5,7 +5,9 @@ import {
 } from '#utils/analysis-input';
 import { configFileStamp } from '#utils/config-file-stamp';
 import { pathBinding, PathBindingReplay } from '#utils/path-binding';
+import { PhysicalFileReplay } from '#utils/physical-file-identity';
 import { ResidentAnalysis } from '#utils/resident-analysis';
+import { readTypeScriptDirectoryWithReplay } from '#utils/typescript-directory-replay';
 import { workflowMode } from '#utils/workflow-mode';
 import fs from 'node:fs';
 import { mkdir, rename, symlink, unlink, writeFile } from 'node:fs/promises';
@@ -626,4 +628,71 @@ it('matches nativeFingerprint across key orders, numeric-index keys, toJSON, and
       nativeFingerprint(customToJsonCanonical),
     );
   });
+});
+
+it('preserves exact pathBinding link tuples for symlinked leaves and ancestors after canonical siblings', async () => {
+  const { path } = await setup();
+  const realDirectory = path('real');
+  const aliasDirectory = path('alias-dir');
+  await mkdir(realDirectory, { recursive: true });
+  const regularA = path('real/a.ts');
+  const regularB = path('real/b.ts');
+  const targetOutside = path('outside.ts');
+  const linkedLeaf = path('real/linked.ts');
+  const missingLeaf = path('real/missing.ts');
+  await writeFile(regularA, 'export const a = 1;');
+  await writeFile(regularB, 'export const b = 2;');
+  await writeFile(targetOutside, 'export const outside = 3;');
+  await symlink(targetOutside, linkedLeaf);
+  await symlink(realDirectory, aliasDirectory, 'junction');
+  const viaAlias = path('alias-dir/a.ts');
+
+  const probes = [regularA, regularB, linkedLeaf, missingLeaf, viaAlias];
+  const expected = probes.map(pathBinding);
+  const actual = new PathBindingReplay({ reuseLeafBindings: true }).run(() =>
+    probes.map(pathBinding),
+  );
+  expect(actual).toEqual(expected);
+  expect(actual[2]).not.toEqual([linkedLeaf, 'file', linkedLeaf, []]);
+  expect(actual[4]).not.toEqual([viaAlias, 'file', viaAlias, []]);
+});
+
+it('matches stock ts.sys.readDirectory across symlinks, dangling links, cycles, and custom overrides', async () => {
+  const { path } = await setup();
+  const root = path('project');
+  const sourceDirectory = path('project/src');
+  const externalDirectory = path('external');
+  await mkdir(sourceDirectory, { recursive: true });
+  await mkdir(externalDirectory, { recursive: true });
+  await writeFile(path('project/src/index.ts'), 'export {};');
+  await writeFile(path('project/src/view.vue'), '<template />');
+  await writeFile(path('external/extra.ts'), 'export {};');
+  await symlink(path('external/extra.ts'), path('project/src/linked-file.ts'));
+  await symlink(externalDirectory, path('project/src/linked-dir'), 'junction');
+  await symlink(path('does-not-exist.ts'), path('project/src/dangling.ts'));
+  if (process.platform !== 'win32') {
+    await symlink(sourceDirectory, path('project/src/cycle'), 'dir');
+  }
+
+  const queries: Parameters<typeof ts.sys.readDirectory>[] = [
+    [root, ['.ts', '.tsx'], undefined, ['src/**/*'], undefined],
+    [root, ['.vue', '.svelte', '.astro'], undefined, ['src/**/*'], undefined],
+    [root, ['.ts'], ['**/linked-dir/**'], ['src/**/*'], 3],
+  ];
+  const expected = queries.map((arguments_) =>
+    ts.sys.readDirectory(...arguments_),
+  );
+  const actual = new PhysicalFileReplay().run(() =>
+    queries.map((arguments_) =>
+      readTypeScriptDirectoryWithReplay(ts, true, arguments_),
+    ),
+  );
+  expect(actual).toEqual(expected);
+
+  const customResult = [path('project/src/override.ts')];
+  vi.spyOn(ts.sys, 'readDirectory').mockReturnValue(customResult);
+  const overridden = new PhysicalFileReplay().run(() =>
+    readTypeScriptDirectoryWithReplay(ts, false, queries[0]!),
+  );
+  expect(overridden).toEqual(customResult);
 });

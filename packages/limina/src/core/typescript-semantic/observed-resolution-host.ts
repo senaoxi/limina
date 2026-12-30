@@ -10,6 +10,10 @@ import {
   resolvePhysicalPath,
 } from '#utils/physical-file-identity';
 import { readSourceConfigText } from '#utils/source-config-text';
+import {
+  getTypeScriptDirectoriesWithReplay,
+  readTypeScriptDirectoryWithReplay,
+} from '#utils/typescript-directory-replay';
 import path from 'node:path';
 import ts from 'typescript';
 import { observePathRead } from '../analysis-cache/physical-probe';
@@ -17,6 +21,8 @@ import { observePathRead } from '../analysis-cache/physical-probe';
 const defaultTypeScriptReadFile = ts.sys.readFile;
 const defaultTypeScriptFileExists = ts.sys.fileExists;
 const defaultTypeScriptDirectoryExists = ts.sys.directoryExists;
+const defaultTypeScriptGetDirectories = ts.sys.getDirectories;
+const defaultTypeScriptReadDirectory = ts.sys.readDirectory;
 const defaultTypeScriptRealpath = ts.sys.realpath;
 
 function hasSystemFile(system: ts.System, file: string): boolean {
@@ -77,7 +83,13 @@ export function observedResolutionHost(
       observePathRead(
         file,
         'directories',
-        () => system.getDirectories(file),
+        () =>
+          getTypeScriptDirectoriesWithReplay(
+            compiler,
+            system === ts.sys &&
+              system.getDirectories === defaultTypeScriptGetDirectories,
+            file,
+          ),
         reader,
       ),
     realpath: (file) =>
@@ -99,7 +111,14 @@ export function observedCompilerSystem(
     ...system,
     ...observedResolutionHost(compiler, configPath, system),
     readDirectory: (...arguments_) => {
-      const read = () => system.readDirectory(...arguments_);
+      const read = () =>
+        readTypeScriptDirectoryWithReplay(
+          compiler,
+          system === ts.sys &&
+            system.readDirectory === defaultTypeScriptReadDirectory &&
+            system.realpath === defaultTypeScriptRealpath,
+          arguments_,
+        );
       const value = read();
       const descriptor = typeScriptDirectoryDescriptor(arguments_);
       observeAnalysisRead({

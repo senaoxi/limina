@@ -8,6 +8,10 @@ import {
   resolvePhysicalPath,
 } from '#utils/physical-file-identity';
 import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
+import {
+  getTypeScriptDirectoriesWithReplay,
+  readTypeScriptDirectoryWithReplay,
+} from '#utils/typescript-directory-replay';
 import { readFileSync } from 'node:fs';
 import { glob } from 'tinyglobby';
 import ts from 'typescript';
@@ -15,6 +19,8 @@ import { createLexicalDirectoryFs } from '../workspace/lexical-directory-fs';
 import { readMissingChildVersion } from './negative-probe';
 
 const defaultTypeScriptDirectoryExists = ts.sys.directoryExists;
+const defaultTypeScriptGetDirectories = ts.sys.getDirectories;
+const defaultTypeScriptReadDirectory = ts.sys.readDirectory;
 const defaultTypeScriptRealpath = ts.sys.realpath;
 
 function hasTypeScriptDirectory(file: string): boolean {
@@ -57,13 +63,16 @@ function readDirectory(
   descriptor: Extract<AnalysisReadDescriptor, { kind: 'ts-directory' }>,
 ): string[] {
   const [root, extensions, excludes, includes, depth] = descriptor.arguments;
-  return ts.sys.readDirectory(
+  const canUseReplay =
+    ts.sys.readDirectory === defaultTypeScriptReadDirectory &&
+    ts.sys.realpath === defaultTypeScriptRealpath;
+  return readTypeScriptDirectoryWithReplay(ts, canUseReplay, [
     root,
     optional(extensions),
     optional(excludes),
     optional(includes),
     optional(depth),
-  );
+  ]);
 }
 function readGlob(
   descriptor: Extract<AnalysisReadDescriptor, { kind: 'glob' }>,
@@ -84,7 +93,11 @@ const readers = {
   directory: (descriptor: { path: string }) =>
     hasTypeScriptDirectory(descriptor.path),
   directories: (descriptor: { path: string }) =>
-    ts.sys.getDirectories(descriptor.path),
+    getTypeScriptDirectoriesWithReplay(
+      ts,
+      ts.sys.getDirectories === defaultTypeScriptGetDirectories,
+      descriptor.path,
+    ),
   realpath: (descriptor: { path: string }) =>
     readTypeScriptRealpath(descriptor.path),
   'staged-realpath': (descriptor: { path: string }) =>

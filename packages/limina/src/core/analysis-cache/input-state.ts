@@ -4,6 +4,7 @@ import {
   resolvePhysicalPath,
 } from '#utils/physical-file-identity';
 import { typeScriptBomText } from '#utils/typescript-bom';
+import { getTypeScriptDirectoriesWithReplay } from '#utils/typescript-directory-replay';
 import { createHash } from 'node:crypto';
 import {
   type BigIntStats,
@@ -87,13 +88,21 @@ function missingStructural(kind: InputKind): unknown {
     : kind !== 'file' && kind !== 'directory' && null;
 }
 
+const defaultTypeScriptGetDirectories = ts.sys.getDirectories;
+
 const structuralReaders: Partial<
   Record<InputKind, (file: string, stat: BigIntStats) => unknown>
 > = {
   file: (_file, stat) => stat.isFile(),
   directory: (_file, stat) => stat.isDirectory(),
   directories: (file, stat) =>
-    stat.isDirectory() ? ts.sys.getDirectories(file) : [],
+    stat.isDirectory()
+      ? getTypeScriptDirectoriesWithReplay(
+          ts,
+          ts.sys.getDirectories === defaultTypeScriptGetDirectories,
+          file,
+        )
+      : [],
   entries: (file, stat) => (stat.isDirectory() ? readEntries(file) : null),
   realpath: (file) => resolvePhysicalPath(file),
 };

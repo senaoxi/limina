@@ -1091,4 +1091,42 @@ describe('workspace region adversarial cases', () => {
         .package,
     ).toBeNull();
   });
+
+  it('preserves canonical resolution for regular, symlinked, missing, and differently cased siblings after parent dirent caching', async () => {
+    const fixture = await createFixture();
+    await mkdir(fixture.path('pkg/src'), { recursive: true });
+    await mkdir(fixture.path('outside'), { recursive: true });
+    await writeFile(fixture.path('pkg/src/a.ts'), 'export {};');
+    await writeFile(fixture.path('pkg/src/b.ts'), 'export {};');
+    await writeFile(fixture.path('pkg/src/c.ts'), 'export {};');
+    await writeFile(fixture.path('pkg/src/MixedCase.ts'), 'export {};');
+    await writeFile(fixture.path('outside/target.ts'), 'export {};');
+    await symlink(
+      fixture.path('outside/target.ts'),
+      fixture.path('pkg/src/linked-file.ts'),
+    );
+    const targetPackage = fixture.package('pkg', '@fixture/pkg');
+    const context = fixture.context({ packages: [targetPackage] });
+    const index = new WorkspaceRegionPathIndex(context);
+
+    const probes = fixture.paths(
+      'pkg/src/a.ts',
+      'pkg/src/b.ts',
+      'pkg/src/c.ts',
+      'pkg/src/linked-file.ts',
+      'pkg/src/absent-sibling.ts',
+      'pkg/src/mixedcase.ts',
+    );
+    for (const probe of probes) {
+      expect(index.classifyPath(probe).canonicalPath, probe).toBe(
+        canonicalProjectedPathSync(probe),
+      );
+    }
+    expect(
+      index.findPackageForPath(fixture.path('pkg/src/linked-file.ts')),
+    ).toBeNull();
+    expect(index.findPackageForPath(fixture.path('pkg/src/c.ts'))).toBe(
+      targetPackage,
+    );
+  });
 });

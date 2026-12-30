@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   type BigIntStats,
+  type Dirent,
   lstatSync,
   opendirSync,
   readdirSync,
@@ -8,6 +9,7 @@ import {
   type Stats,
   statSync,
 } from 'node:fs';
+import { compareCodeUnits } from './collections';
 import {
   normalizeAbsolutePath,
   normalizedBaseName,
@@ -26,9 +28,16 @@ export type PhysicalFileIdentity =
     }
   | { state: 'unavailable'; reason: string };
 
+export interface PhysicalFileSystemEntries {
+  readonly files: readonly string[];
+  readonly directories: readonly string[];
+}
+
 export interface PhysicalDirectoryListing {
   readonly isDir: boolean;
   readonly names: ReadonlySet<string>;
+  dirents?: readonly Dirent[];
+  fsEntries?: PhysicalFileSystemEntries;
   foldedNames?: ReadonlySet<string>;
   asciiNamesOnly?: boolean;
   maxMissingPathLength?: number;
@@ -42,15 +51,21 @@ interface PhysicalRound {
   siblingCounts?: ReadonlyMap<string, number>;
   parents: Map<string, string>;
   listings: Map<string, PhysicalDirectoryListing | null>;
+  relativeEntries?: Map<string, PhysicalFileSystemEntries>;
   identities: Map<string, PhysicalFileIdentity>;
   lstats: Map<string, BigIntStats | null>;
   stats: Map<string, BigIntStats | null>;
 }
 const physicalRounds = new AsyncLocalStorage<PhysicalRound>();
 const PARENT_AMORTIZE_THRESHOLD = 8;
+const PROJECTED_PARENT_AMORTIZE_THRESHOLD = 2;
 const SIBLING_MISS_THRESHOLD = 32;
 const MAX_MISS_LISTING_ENTRIES = 64;
 const emptyDirectoryNames: ReadonlySet<string> = new Set();
+const emptyFileSystemEntries: PhysicalFileSystemEntries = Object.freeze({
+  files: Object.freeze([]),
+  directories: Object.freeze([]),
+});
 
 function isMissingDirectoryError(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException).code;
@@ -111,6 +126,10 @@ export class PhysicalFileReplay {
   }
 }
 
+export function hasActivePhysicalFileReplay(): boolean {
+  return physicalRounds.getStore() !== undefined;
+}
+
 export function preparePhysicalPathBatch(files: Iterable<string>): void {
   const round = physicalRounds.getStore();
   if (round === undefined || process.platform === 'win32') return;
@@ -141,6 +160,56 @@ export function withPhysicalRootBatch<T>(
   });
 }
 
+function isKnownDirentType(entry: Dirent): boolean {
+  return (
+    entry.isFile() ||
+    entry.isDirectory() ||
+    entry.isSymbolicLink() ||
+    entry.isBlockDevice() ||
+    entry.isCharacterDevice() ||
+    entry.isFIFO() ||
+    entry.isSocket()
+  );
+}
+
+function resolveReplayEntryStat(filePath: string): BigIntStats | undefined {
+  try {
+    return readReplayStat(filePath);
+  } catch {
+    return undefined;
+  }
+}
+
+function buildFileSystemEntries(
+  directory: string,
+  dirents: readonly Dirent[],
+): PhysicalFileSystemEntries {
+  const files: string[] = [];
+  const directories: string[] = [];
+  for (const dirent of dirents) {
+    const entry = dirent.name;
+    if (entry === '.' || entry === '..') continue;
+    let stat: Pick<Stats, 'isFile' | 'isDirectory'> | undefined;
+    if (dirent.isSymbolicLink() || !isKnownDirentType(dirent)) {
+      const child =
+        directory === '.' ? entry : normalizedJoinChild(directory, entry);
+      stat = resolveReplayEntryStat(child);
+      if (stat === undefined) continue;
+    } else {
+      stat = dirent;
+    }
+    if (stat.isFile()) files.push(entry);
+    else if (stat.isDirectory()) directories.push(entry);
+  }
+  files.sort(compareCodeUnits);
+  directories.sort(compareCodeUnits);
+  return { files, directories };
+}
+
+function isAbsoluteReplayPath(value: string): boolean {
+  return value.startsWith('/') || /^[A-Za-z]:\//u.test(value);
+}
+
 function readListing(
   directory: string,
   round: PhysicalRound,
@@ -150,9 +219,13 @@ function readListing(
   try {
     // Wait for a native miss to establish how long a missing path the
     // filesystem will accept through this parent.
+    const dirents = readdirSync(directory, { withFileTypes: true });
+    const names = new Set<string>();
+    for (const dirent of dirents) names.add(dirent.name);
     listing = {
       isDir: true,
-      names: new Set(readdirSync(directory)),
+      names,
+      dirents,
       maxMissingPathLength: 0,
     };
   } catch (error) {
@@ -163,6 +236,53 @@ function readListing(
   }
   round.listings.set(directory, listing);
   return listing;
+}
+
+/**
+Share one `readdirSync(..., { withFileTypes: true })` per directory across
+TypeScript directory scans, negative probes, and physical path resolution
+inside the active read-only replay round. Returns `undefined` when no replay
+is active.
+*/
+export function readPhysicalFileSystemEntries(
+  directory: string,
+): PhysicalFileSystemEntries | undefined {
+  const round = physicalRounds.getStore();
+  if (round === undefined) return undefined;
+  const target = directory || '.';
+  if (!isAbsoluteReplayPath(target)) {
+    round.relativeEntries ??= new Map();
+    const cached = round.relativeEntries.get(target);
+    if (cached !== undefined) return cached;
+    let entries: PhysicalFileSystemEntries;
+    try {
+      entries = buildFileSystemEntries(
+        target,
+        readdirSync(target, { withFileTypes: true }),
+      );
+    } catch {
+      entries = emptyFileSystemEntries;
+    }
+    round.relativeEntries.set(target, entries);
+    return entries;
+  }
+  const normalized = normalizeAbsolutePath(target);
+  const listing = readListing(normalized, round);
+  if (listing === null || !listing.isDir) return emptyFileSystemEntries;
+  if (listing.fsEntries !== undefined) return listing.fsEntries;
+  let dirents = listing.dirents;
+  if (dirents === undefined) {
+    try {
+      dirents = readdirSync(normalized, { withFileTypes: true });
+      listing.dirents = dirents;
+    } catch {
+      listing.fsEntries = emptyFileSystemEntries;
+      return emptyFileSystemEntries;
+    }
+  }
+  const entries = buildFileSystemEntries(normalized, dirents);
+  listing.fsEntries = entries;
+  return entries;
 }
 
 /**
@@ -439,10 +559,45 @@ export function resolvePhysicalPath(file: string, isLink?: boolean): string {
 export interface CanonicalProjectedPathCache {
   readonly existing: Map<string, string>;
   readonly absent: Set<string>;
+  readonly parentEntries?: Map<string, ReadonlyMap<string, boolean> | null>;
+  readonly parentHits?: Map<string, number>;
 }
 
 export function createCanonicalProjectedPathCache(): CanonicalProjectedPathCache {
-  return { existing: new Map(), absent: new Set() };
+  return {
+    existing: new Map(),
+    absent: new Set(),
+    parentEntries: new Map(),
+    parentHits: new Map(),
+  };
+}
+
+function readProjectedParentEntries(
+  parent: string,
+  cache: CanonicalProjectedPathCache,
+): ReadonlyMap<string, boolean> | null | undefined {
+  const parentEntries = cache.parentEntries;
+  if (parentEntries === undefined) return undefined;
+  const cached = parentEntries.get(parent);
+  if (cached !== undefined) return cached;
+  const hits = (cache.parentHits?.get(parent) ?? 0) + 1;
+  cache.parentHits?.set(parent, hits);
+  if (hits < PROJECTED_PARENT_AMORTIZE_THRESHOLD) return undefined;
+  try {
+    const dirents = readdirSync(parent, { withFileTypes: true });
+    const entries = new Map<string, boolean>();
+    for (const dirent of dirents) {
+      entries.set(
+        dirent.name,
+        dirent.isSymbolicLink() || !isKnownDirentType(dirent),
+      );
+    }
+    parentEntries.set(parent, entries);
+    return entries;
+  } catch {
+    parentEntries.set(parent, null);
+    return null;
+  }
 }
 
 function joinProjectedSuffix(base: string, suffix: readonly string[]): string {
@@ -527,6 +682,26 @@ export function canonicalProjectedPathSync(
         suffix.push(normalizedBaseName(cursor));
         cursor = parent;
         continue;
+      }
+      // On POSIX, once a parent directory is already canonicalized and queried
+      // across multiple siblings, reuse one readdirSync dirent listing for
+      // exact-case non-symlink children; symlinks, missing entries, and
+      // case-mismatched spellings fall through to lstat + realpathSync.native.
+      if (
+        parent !== cursor &&
+        cache.parentEntries !== undefined &&
+        process.platform !== 'win32'
+      ) {
+        const canonicalParent = cache.existing.get(parent);
+        if (canonicalParent !== undefined) {
+          const entries = readProjectedParentEntries(parent, cache);
+          const base = normalizedBaseName(cursor);
+          if (entries?.get(base) === false) {
+            const canonical = normalizedJoinChild(canonicalParent, base);
+            cache.existing.set(cursor, canonical);
+            return joinProjectedSuffix(canonical, suffix);
+          }
+        }
       }
     }
     const stats = lstatIfPresentSync(cursor);

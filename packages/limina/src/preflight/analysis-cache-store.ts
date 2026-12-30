@@ -463,29 +463,31 @@ export class AnalysisCacheStore {
     let reused = 0;
     let read = 0;
     try {
-      for (const reference of references) {
-        const isSelected =
-          !scopes || reference.scope === null || scopes.has(reference.scope);
-        // A disk selection reads and checks its own blocks in the decoder.
-        if (isSelected && !blocks) continue;
-        const stamp = this.#parentStamps.get(reference);
-        if (
-          !isSelected &&
-          stamp &&
-          this.#blocks.matchesStamp(reference, stamp)
-        ) {
-          reused++;
-          continue;
+      this.#blocks.withVerifiedReadSession(() => {
+        for (const reference of references) {
+          const isSelected =
+            !scopes || reference.scope === null || scopes.has(reference.scope);
+          // A disk selection reads and checks its own blocks in the decoder.
+          if (isSelected && !blocks) continue;
+          const stamp = this.#parentStamps.get(reference);
+          if (
+            !isSelected &&
+            stamp &&
+            this.#blocks.matchesStamp(reference, stamp)
+          ) {
+            reused++;
+            continue;
+          }
+          let current: string | undefined;
+          const bytes = this.#blocks.read(reference, 'read-block', (value) => {
+            current = value;
+          });
+          checkBlockDigest(reference, bytes);
+          if (current) this.#parentStamps.set(reference, current);
+          read++;
+          if (isSelected) blocks!.set(reference.digest, bytes);
         }
-        let current: string | undefined;
-        const bytes = this.#blocks.read(reference, 'read-block', (value) => {
-          current = value;
-        });
-        checkBlockDigest(reference, bytes);
-        if (current) this.#parentStamps.set(reference, current);
-        read++;
-        if (isSelected) blocks!.set(reference.digest, bytes);
-      }
+      });
     } catch {
       return false;
     }
@@ -589,7 +591,12 @@ export class AnalysisCacheStore {
         return bytes;
       },
     });
-    const result = decoder.decode(source.index, shouldRestore, options);
+    const result =
+      source.kind === 'disk'
+        ? this.#blocks.withVerifiedReadSession(() =>
+            decoder.decode(source.index, shouldRestore, options),
+          )
+        : decoder.decode(source.index, shouldRestore, options);
     if (options?.selection) return result;
     this.#baseBlocks = result
       ? source.kind === 'session'

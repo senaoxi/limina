@@ -1,5 +1,5 @@
 import { normalizeAbsolutePath } from '#utils/path';
-import { realpathSync } from 'node:fs';
+import { resolvePhysicalPath } from '#utils/physical-file-identity';
 import path from 'pathe';
 import ts from 'typescript';
 import type { TypeScriptSemanticProject } from '../typescript-semantic/contracts';
@@ -19,7 +19,7 @@ export interface TypeEnvironmentRecord {
 
 function typeRootInput(root: string, types: readonly string[] | undefined) {
   const physical = inputStat(root)?.isDirectory()
-    ? normalizeAbsolutePath(realpathSync.native(root))
+    ? resolvePhysicalPath(root)
     : root;
   const isInstalled = [root, physical].some((file) =>
     file.split('/').includes('node_modules'),

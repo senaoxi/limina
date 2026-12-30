@@ -153,6 +153,19 @@ export function canonicalFileBinding(file: string): unknown {
   return [file, 'file', file, emptyLinks];
 }
 
+function seedCanonicalAncestorLinks(file: string): void {
+  const ancestors = bindingRounds.getStore()?.ancestors;
+  if (ancestors === undefined) return;
+  let cursor = normalizedParentDirectory(file);
+  while (cursor !== file) {
+    if (ancestors.has(cursor)) break;
+    ancestors.set(cursor, emptyLinks as unknown as LinkBindings);
+    const next = normalizedParentDirectory(cursor);
+    if (next === cursor) break;
+    cursor = next;
+  }
+}
+
 export function pathBinding(file: string): unknown {
   const leaves = bindingRounds.getStore()?.leaves;
   const previous = leaves?.get(file);
@@ -166,12 +179,24 @@ export function pathBinding(file: string): unknown {
   if (previous !== undefined) return previous;
   const stat = readReplayLstat(file);
   const physical = physicalBindingFromStat(file, stat);
-  const links = pathLinkBindingsWithStat(file, stat);
+  const isCanonicalPosixPath =
+    process.platform !== 'win32' &&
+    stat !== undefined &&
+    !stat.isSymbolicLink() &&
+    physical[1] === file &&
+    file === normalizeAbsolutePath(file);
+  let links: LinkBindings;
+  if (isCanonicalPosixPath) {
+    seedCanonicalAncestorLinks(file);
+    links = emptyLinks as unknown as LinkBindings;
+  } else {
+    links = pathLinkBindingsWithStat(file, stat);
+  }
   const value = [
     file,
     physical[0],
     physical[1],
-    leaves !== undefined && links.length === 0 ? emptyLinks : links,
+    links.length === 0 ? (leaves === undefined ? [] : emptyLinks) : links,
   ];
   if (leaves !== undefined) {
     if (links.length > 0) {

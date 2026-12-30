@@ -6,6 +6,7 @@ import { reserveEvidenceBytes } from '#utils/evidence-budget';
 import { shadowComparison, workflowMode } from '#utils/workflow-mode';
 import { randomUUID } from 'node:crypto';
 import {
+  type BigIntStats,
   closeSync,
   constants,
   fstatSync,
@@ -192,6 +193,39 @@ async function ensurePrefixAsync(
     const stats = await lstat(cursor);
     assertArtifactPathStatsSafe(cursor, stats, parentDirectoryRoles);
   }
+}
+
+function inspectFileBigInt(
+  namespace: LiminaArtifactNamespace,
+  file: string,
+): BigIntStats {
+  const target = assertProjectedCanonicalContainment(namespace, file);
+  let cursor = namespace.rootDir;
+  let stats: BigIntStats | undefined;
+  for (const segment of ['', ...getRelativeSegments(namespace, target)]) {
+    cursor = path.join(cursor, segment);
+    const roles = cursor === target ? targetFileRoles : parentDirectoryRoles;
+    stats = lstatSync(cursor, { bigint: true });
+    assertArtifactPathStatsSafe(cursor, stats, roles);
+  }
+  return stats!;
+}
+
+function inspectScopedFileBigIntSync(
+  namespace: LiminaArtifactNamespace,
+  scopesDirectory: string,
+  file: string,
+): BigIntStats {
+  const target = assertProjectedCanonicalContainment(namespace, file);
+  const ownerDirectory = path.dirname(target);
+  if (path.dirname(ownerDirectory) !== scopesDirectory) {
+    return inspectFileBigInt(namespace, file);
+  }
+  const ownerStats = lstatSync(ownerDirectory);
+  assertArtifactPathStatsSafe(ownerDirectory, ownerStats, parentDirectoryRoles);
+  const fileStats = lstatSync(target, { bigint: true });
+  assertArtifactPathStatsSafe(target, fileStats, targetFileRoles);
+  return fileStats;
 }
 
 function inspectScopedFileSync(
@@ -467,14 +501,13 @@ function readBoundedFile(
   }
 }
 
-export function readAnalysisCacheFile(
-  namespace: LiminaArtifactNamespace,
+function readCheckedAnalysisFile(
   file: string,
+  stats: Stats,
   operation: SnapshotReadOperation,
   expectedBytes?: number,
   onStamp?: (stamp: string) => void,
 ): Buffer {
-  const stats = inspectFile(namespace, file, true)!;
   const { size } = stats;
   if (
     expectedBytes !== undefined &&
@@ -507,6 +540,23 @@ export function readAnalysisCacheFile(
   }
 }
 
+export function readAnalysisCacheFile(
+  namespace: LiminaArtifactNamespace,
+  file: string,
+  operation: SnapshotReadOperation,
+  expectedBytes?: number,
+  onStamp?: (stamp: string) => void,
+): Buffer {
+  const stats = inspectFile(namespace, file, true)!;
+  return readCheckedAnalysisFile(
+    file,
+    stats,
+    operation,
+    expectedBytes,
+    onStamp,
+  );
+}
+
 export interface AnalysisCacheGcReport {
   readonly activeReferencedBytes: number;
   readonly retainedBytes: number;
@@ -535,6 +585,8 @@ export const DEFAULT_ANALYSIS_CACHE_GC_GRACE_MS: number = 10 * 60 * 1000;
 export class AnalysisCacheBlocks {
   readonly #namespace: LiminaArtifactNamespace;
   readonly #directory: string;
+  #verifiedScopesDirectory: string | undefined;
+  #readSessionDepth = 0;
   constructor(namespace: LiminaArtifactNamespace, directory: string) {
     this.#namespace = namespace;
     this.#directory = directory;
@@ -713,21 +765,62 @@ export class AnalysisCacheBlocks {
       reservation?.release();
     }
   }
+  withVerifiedReadSession<T>(operation: () => T): T {
+    if (this.#readSessionDepth > 0) return operation();
+    const scopesDirectory = this.#scopesDirectory();
+    const hasVerifiedScopes = hasSafePrefixSync(
+      this.#namespace,
+      scopesDirectory,
+    );
+    this.#readSessionDepth += 1;
+    this.#verifiedScopesDirectory = hasVerifiedScopes
+      ? scopesDirectory
+      : undefined;
+    try {
+      return operation();
+    } finally {
+      this.#readSessionDepth -= 1;
+      if (this.#readSessionDepth === 0) {
+        this.#verifiedScopesDirectory = undefined;
+      }
+    }
+  }
   matchesStamp(block: AnalysisBlockReference, expected: string): boolean {
     const file = this.#path(block);
-    inspectFile(this.#namespace, file, true);
-    return (
-      formatConfigFileStamp(lstatSync(file, { bigint: true })) === expected
-    );
+    const stats =
+      this.#verifiedScopesDirectory === undefined
+        ? inspectFileBigInt(this.#namespace, file)
+        : inspectScopedFileBigIntSync(
+            this.#namespace,
+            this.#verifiedScopesDirectory,
+            file,
+          );
+    return formatConfigFileStamp(stats) === expected;
   }
   read(
     block: AnalysisBlockReference,
     operation: 'read-block' | 'check-block',
     onStamp?: (stamp: string) => void,
   ): Buffer {
+    const file = this.#path(block);
+    if (this.#verifiedScopesDirectory !== undefined) {
+      const stats = inspectScopedFileSync(
+        this.#namespace,
+        this.#verifiedScopesDirectory,
+        file,
+        true,
+      )!;
+      return readCheckedAnalysisFile(
+        file,
+        stats,
+        operation,
+        block.bytes,
+        onStamp,
+      );
+    }
     return readAnalysisCacheFile(
       this.#namespace,
-      this.#path(block),
+      file,
       operation,
       block.bytes,
       onStamp,

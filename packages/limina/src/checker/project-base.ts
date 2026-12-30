@@ -8,6 +8,10 @@ import { cloneCompilerOptions } from '#utils/compiler-options';
 import { normalizeAbsolutePath } from '#utils/path';
 import { parseLiveConfig } from '#utils/resolved-config-cache';
 import { readSourceConfigText } from '#utils/source-config-text';
+import {
+  getTypeScriptDirectoriesWithReplay,
+  readTypeScriptDirectoryWithReplay,
+} from '#utils/typescript-directory-replay';
 import ts from 'typescript';
 import { currentDaemonGovernanceCollector } from '../application/analysis/daemon-governance-profile';
 import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
@@ -110,7 +114,13 @@ export function createProjectParseHost(
     getDirectories: (fileName) =>
       readAnalysisInput(
         fileName,
-        () => base.getDirectories(fileName),
+        () =>
+          getTypeScriptDirectoriesWithReplay(
+            compiler,
+            compiler === ts &&
+              base.getDirectories === projectParseSystem.getDirectories,
+            fileName,
+          ),
         'directories',
       ),
     realpath:
@@ -123,7 +133,14 @@ export function createProjectParseHost(
         )),
     readDirectory: (...arguments_) => {
       config?.rootSelectors?.push(arguments_);
-      const read = () => base.readDirectory(...arguments_);
+      const read = () =>
+        readTypeScriptDirectoryWithReplay(
+          compiler,
+          compiler === ts &&
+            base.readDirectory === projectParseSystem.readDirectory &&
+            base.realpath === projectParseSystem.realpath,
+          arguments_,
+        );
       const value = read();
       observeAnalysisRead({
         path: arguments_[0],

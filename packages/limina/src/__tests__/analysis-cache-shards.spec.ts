@@ -2704,4 +2704,49 @@ it('rejects symlinked cache scopes, owner directories, and target block files du
   );
   expect(replayWrite.writtenPaths).toHaveLength(0);
   expect(replayWrite.writtenBytes).toBe(0);
+
+  // 5. Verified read sessions match stamps, detect content edits, and reject
+  // symlink swaps on owner scope directories and individual block files.
+  const stamps = new Map<AnalysisBlockReference, string>();
+  cleanBlocks.withVerifiedReadSession(() => {
+    for (const block of staged.index.storage.blocks) {
+      const bytes = cleanBlocks.read(block, 'read-block', (stamp) => {
+        stamps.set(block, stamp);
+      });
+      expect(bytes.length).toBe(block.bytes);
+      const stamp = stamps.get(block);
+      if (stamp !== undefined) {
+        expect(cleanBlocks.matchesStamp(block, stamp)).toBe(true);
+      }
+    }
+  });
+  const targetBlock = staged.index.storage.blocks.find(
+    (block) => block.scope === scopeA,
+  )!;
+  const targetPath = analysisBlockPath(
+    path.join(cleanDirectory, 'index.liminainfo'),
+    targetBlock,
+  );
+  const originalStamp = stamps.get(targetBlock);
+  if (originalStamp !== undefined) {
+    writeFileSync(
+      targetPath,
+      Buffer.concat([readFileSync(targetPath), Buffer.from('x')]),
+    );
+    expect(
+      cleanBlocks.withVerifiedReadSession(() =>
+        cleanBlocks.matchesStamp(targetBlock, originalStamp),
+      ),
+    ).toBe(false);
+  }
+  expect(() =>
+    linkedOwnerBlocks.withVerifiedReadSession(() =>
+      linkedOwnerBlocks.read(scopeAReference, 'read-block'),
+    ),
+  ).toThrow(ArtifactNamespaceContainmentError);
+  expect(() =>
+    linkedFileBlocks.withVerifiedReadSession(() =>
+      linkedFileBlocks.read(scopeAReference, 'read-block'),
+    ),
+  ).toThrow(ArtifactNamespaceContainmentError);
 });
