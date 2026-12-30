@@ -7,12 +7,6 @@ export type AddTypeScriptImport = (
   kind: ImportRecordKind,
 ) => void;
 
-type NodeCollector = (
-  node: ts.Node,
-  add: AddTypeScriptImport,
-  tsModule: typeof ts,
-) => void;
-
 function getStringLiteralValue(
   node: ts.Node | undefined,
   tsModule: typeof ts,
@@ -136,19 +130,6 @@ function collectImportTypeNode(
   addNodeSpecifier({ add, kind: 'import-type', node: literal, tsModule });
 }
 
-function collectDynamicImport(
-  node: ts.Node,
-  add: AddTypeScriptImport,
-  tsModule: typeof ts,
-): void {
-  if (
-    !tsModule.isCallExpression(node) ||
-    node.expression.kind !== tsModule.SyntaxKind.ImportKeyword
-  )
-    return;
-  addNodeSpecifier({ add, kind: 'dynamic', node: node.arguments[0], tsModule });
-}
-
 function collectImportEquals(
   node: ts.Node,
   add: AddTypeScriptImport,
@@ -162,24 +143,53 @@ function collectImportEquals(
   addNodeSpecifier({ add, kind: 'import-equals', node: expression, tsModule });
 }
 
-const NODE_COLLECTORS: readonly NodeCollector[] = [
-  collectImportDeclaration,
-  collectExportDeclaration,
-  collectImportTypeNode,
-  collectDynamicImport,
-  collectImportEquals,
-];
-
 export function visitTypeScriptImportNodes(options: {
   add: AddTypeScriptImport;
-  collectRequireCall: (node: ts.CallExpression) => void;
+  collectRequireCall?: (node: ts.CallExpression) => void;
   node: ts.Node;
   tsModule: typeof ts;
 }): void {
   const { add, collectRequireCall, tsModule } = options;
+  const { SyntaxKind } = tsModule;
+  const lastToken = SyntaxKind.LastToken;
   const visit = (node: ts.Node): void => {
-    for (const collect of NODE_COLLECTORS) collect(node, add, tsModule);
-    if (tsModule.isCallExpression(node)) collectRequireCall(node);
+    const kind = node.kind;
+    if (kind <= lastToken) return;
+    switch (kind) {
+      case SyntaxKind.ImportDeclaration: {
+        collectImportDeclaration(node, add, tsModule);
+        return;
+      }
+      case SyntaxKind.ExportDeclaration: {
+        collectExportDeclaration(node, add, tsModule);
+        return;
+      }
+      case SyntaxKind.ImportEqualsDeclaration: {
+        collectImportEquals(node, add, tsModule);
+        return;
+      }
+      case SyntaxKind.ImportType: {
+        collectImportTypeNode(node, add, tsModule);
+        break;
+      }
+      case SyntaxKind.CallExpression: {
+        const call = node as ts.CallExpression;
+        if (call.expression.kind === SyntaxKind.ImportKeyword) {
+          addNodeSpecifier({
+            add,
+            kind: 'dynamic',
+            node: call.arguments[0],
+            tsModule,
+          });
+        } else {
+          collectRequireCall?.(call);
+        }
+        break;
+      }
+      default: {
+        break;
+      }
+    }
     tsModule.forEachChild(node, visit);
   };
   visit(options.node);

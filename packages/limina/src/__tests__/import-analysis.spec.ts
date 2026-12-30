@@ -1050,7 +1050,7 @@ describe('import analysis', () => {
       ts.forEachChild(node, walk);
     };
     walk(sourceFile);
-    expect(forEachChild.mock.calls.length).toBe(singleWalkNodes);
+    expect(forEachChild.mock.calls.length).toBeLessThanOrEqual(singleWalkNodes);
   });
 
   it.each(['types.d.ts', 'types.d.mts', 'types.d.cts'])(
@@ -1181,6 +1181,61 @@ describe('import analysis', () => {
         specifier: './a.js',
         token: '"./a.js"',
       },
+    ]);
+  });
+
+  it('skips scanner for code-only import() with triple-slash comments and preserves Unicode-escaped require aliases', () => {
+    const createScanner = vi.fn(ts.createScanner);
+    const tsModule = { ...ts, createScanner } as unknown as typeof ts;
+    const codeOnlyText = [
+      '/// <reference path="./ambient.d.ts" />',
+      "export const load = () => import('./widget.js');",
+      "const formatted = format('hello');",
+    ].join('\n');
+    const codeOnlyImports = collectTypeScriptSourceTextImports({
+      filePath: '/virtual/code-only.mts',
+      sourceText: codeOnlyText,
+      tsModule,
+    });
+    expect(createScanner).not.toHaveBeenCalled();
+    expect(summarizeKindAndSpecifier(codeOnlyImports)).toEqual([
+      { kind: 'triple-slash-path', specifier: './ambient.d.ts' },
+      { kind: 'dynamic', specifier: './widget.js' },
+    ]);
+
+    // Trailing JSDoc comment after function bodies must still be collected.
+    const trailingComment = [
+      "const value = require('./first.cjs');",
+      'function helper() { return value; }',
+      "/** @import { Late } from './late.js' */",
+    ].join('\n');
+    expect(
+      summarizeKindAndSpecifier(
+        collectTypeScriptSourceTextImports({
+          filePath: '/virtual/trailing.cjs',
+          sourceText: trailingComment,
+        }),
+      ),
+    ).toEqual([
+      { kind: 'commonjs', specifier: './first.cjs' },
+      { kind: 'jsdoc-import', specifier: './late.js' },
+    ]);
+
+    // Unicode-escaped createRequire and require identifiers must fall back to full scope tracking.
+    const escapedText = [
+      "import { create\\u0052equire as loadReq } from 'node:module';",
+      'const alias = loadReq(import.meta.url);',
+      "const a = alias('./from-escaped-create-require');",
+      "const b = \\u0072equire('./from-escaped-require');",
+      'void [a, b];',
+    ].join('\n');
+    const escapedRecords = collectTypeScriptSourceTextImports({
+      filePath: '/virtual/escaped.mts',
+      sourceText: escapedText,
+    });
+    expect(summarizeTuples(filterCommonJsRecords(escapedRecords))).toEqual([
+      ['commonjs', './from-escaped-create-require'],
+      ['commonjs', './from-escaped-require'],
     ]);
   });
 });

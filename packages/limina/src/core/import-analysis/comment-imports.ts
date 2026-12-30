@@ -112,13 +112,33 @@ function getSyntaxKindSets(tsModule: typeof ts): SyntaxKindSets {
   return sets;
 }
 
-function hasCommentPragmaCandidate(sourceText: string): boolean {
+function hasPragmaSubstring(text: string): boolean {
   return (
-    sourceText.includes('import(') ||
-    sourceText.includes('@import') ||
-    sourceText.includes('@jsxImportSource') ||
-    sourceText.includes('-environment')
+    text.includes('import(') ||
+    text.includes('@import') ||
+    text.includes('@jsxImportSource') ||
+    text.includes('-environment')
   );
+}
+
+function hasCommentPragmaCandidate(sourceText: string): boolean {
+  if (!hasPragmaSubstring(sourceText)) return false;
+  if (sourceText.includes('/*')) return true;
+  // Without block comments, every comment starts with `//` and ends at the
+  // line break. Skip creating a TypeScript scanner when no `//` line contains
+  // a pragma substring (e.g. code-only `import(...)` with `///` directives).
+  let cursor = sourceText.indexOf('//');
+  while (cursor !== -1) {
+    const lineEnd = sourceText.indexOf('\n', cursor + 2);
+    const slice =
+      lineEnd === -1
+        ? sourceText.slice(cursor + 2)
+        : sourceText.slice(cursor + 2, lineEnd);
+    if (hasPragmaSubstring(slice)) return true;
+    if (lineEnd === -1) break;
+    cursor = sourceText.indexOf('//', lineEnd + 1);
+  }
+  return false;
 }
 
 function getMatchedSpecifier(
@@ -298,7 +318,10 @@ interface CommentScanContext {
   tsModule: typeof ts;
 }
 
-function scanCommentTokens(context: CommentScanContext): void {
+function scanCommentTokens(
+  context: CommentScanContext,
+  lastCommentPos: number,
+): void {
   const { triviaKinds, commentKinds } = getSyntaxKindSets(context.tsModule);
   let hasSeenNonTrivia = false;
   for (
@@ -310,6 +333,7 @@ function scanCommentTokens(context: CommentScanContext): void {
       processCommentToken(context, !hasSeenNonTrivia);
     } else if (!triviaKinds.has(token)) {
       hasSeenNonTrivia = true;
+      if (context.scanner.getTokenPos() > lastCommentPos) break;
     }
   }
 }
@@ -322,7 +346,11 @@ export function collectCommentImports(
   options: CommentImportInput,
 ): CollectedImportRecord[] {
   const { sourceText, tsModule } = options;
-  if (!sourceText.includes('//') && !sourceText.includes('/*')) return [];
+  const lastCommentPos = Math.max(
+    sourceText.lastIndexOf('//'),
+    sourceText.lastIndexOf('/*'),
+  );
+  if (lastCommentPos === -1) return [];
   const records: CollectedImportRecord[] = [];
   if (hasCommentPragmaCandidate(sourceText)) {
     const scanner = tsModule.createScanner(
@@ -331,15 +359,18 @@ export function collectCommentImports(
       tsModule.LanguageVariant.Standard,
       sourceText,
     );
-    scanCommentTokens({
-      filePath: options.filePath,
-      lineOffset: getLineOffset(options.lineOffset),
-      getLineStarts: options.getLineStarts,
-      records,
-      scanner,
-      sourceOffset: getLineOffset(options.sourceOffset),
-      tsModule,
-    });
+    scanCommentTokens(
+      {
+        filePath: options.filePath,
+        lineOffset: getLineOffset(options.lineOffset),
+        getLineStarts: options.getLineStarts,
+        records,
+        scanner,
+        sourceOffset: getLineOffset(options.sourceOffset),
+        tsModule,
+      },
+      lastCommentPos,
+    );
   }
   const directives = collectReferenceDirectives(options);
   if (directives.length > 0) records.push(...directives);

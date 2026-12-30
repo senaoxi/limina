@@ -97,7 +97,7 @@ export function collectTypeScriptImports(
     options.filePath,
     options.sourceText,
     tsModule.ScriptTarget.Latest,
-    true,
+    false,
     options.scriptKind,
   );
   return collectTypeScriptImportsFromSourceFile({
@@ -180,7 +180,6 @@ export function collectTypeScriptSourceFileImports(options: {
 }): ImportRecord[] {
   const tsModule = options.tsModule ?? ts;
   if ((options.sourceFile.flags & tsModule.NodeFlags.JsonFile) !== 0) return [];
-  ensureParentPointers(options.sourceFile, tsModule);
   return finalizeImportRecords(
     collectTypeScriptImportsFromSourceFile({
       filePath: options.filePath,

@@ -62,46 +62,6 @@ function isDirectCreateRequireCall(
   );
 }
 
-function isConstDeclaration(
-  node: ts.VariableDeclaration,
-  tsModule: typeof ts,
-): boolean {
-  return (
-    tsModule.isVariableDeclarationList(node.parent) &&
-    (node.parent.flags & tsModule.NodeFlags.Const) !== 0
-  );
-}
-
-function hasDirectCreateRequireInitializer(
-  graph: RequireScopeGraph,
-  node: ts.VariableDeclaration,
-  tsModule: typeof ts,
-): boolean {
-  return (
-    node.initializer !== undefined &&
-    isConstDeclaration(node, tsModule) &&
-    isDirectCreateRequireCall(graph, node.initializer, tsModule)
-  );
-}
-
-function getRequireAliasDeclaration(
-  graph: RequireScopeGraph,
-  node: ts.Node,
-  tsModule: typeof ts,
-): ts.VariableDeclaration | null {
-  if (!isIdentifierVariableDeclaration(node, tsModule)) return null;
-  return hasDirectCreateRequireInitializer(graph, node, tsModule) ? node : null;
-}
-
-function isIdentifierVariableDeclaration(
-  node: ts.Node,
-  tsModule: typeof ts,
-): node is ts.VariableDeclaration & { name: ts.Identifier } {
-  return (
-    tsModule.isVariableDeclaration(node) && tsModule.isIdentifier(node.name)
-  );
-}
-
 function isOnlyBindingDeclaration(
   binding: RequireBinding,
   name: ts.Identifier,
@@ -109,27 +69,54 @@ function isOnlyBindingDeclaration(
   return binding.declarations.length === 1 && binding.declarations[0] === name;
 }
 
-function markRequireAlias(
+function didMarkRequireAlias(
   graph: RequireScopeGraph,
   node: ts.VariableDeclaration,
-): void {
+): boolean {
   const name = node.name as ts.Identifier;
   const binding = resolveRequireBinding(graph, name, name.text);
-  if (binding === undefined) return;
-  if (isOnlyBindingDeclaration(binding, name)) binding.kind = 'require-alias';
+  if (binding === undefined || !isOnlyBindingDeclaration(binding, name)) {
+    return false;
+  }
+  binding.kind = 'require-alias';
+  return true;
 }
 
-function registerRequireAliases(
+function hasRegisteredRequireAliases(
   graph: RequireScopeGraph,
   sourceFile: ts.SourceFile,
   tsModule: typeof ts,
-): void {
+): boolean {
+  const { SyntaxKind, NodeFlags } = tsModule;
+  const lastToken = SyntaxKind.LastToken;
+  const variableListKind = SyntaxKind.VariableDeclarationList;
+  let hasAlias = false;
   const visit = (node: ts.Node): void => {
-    const declaration = getRequireAliasDeclaration(graph, node, tsModule);
-    if (declaration !== null) markRequireAlias(graph, declaration);
+    const kind = node.kind;
+    if (kind <= lastToken) return;
+    if (kind === variableListKind) {
+      const list = node as ts.VariableDeclarationList;
+      if ((list.flags & NodeFlags.Const) !== 0) {
+        for (const declaration of list.declarations) {
+          if (
+            tsModule.isIdentifier(declaration.name) &&
+            declaration.initializer !== undefined &&
+            isDirectCreateRequireCall(
+              graph,
+              declaration.initializer,
+              tsModule,
+            ) &&
+            didMarkRequireAlias(graph, declaration)
+          ) {
+            hasAlias = true;
+          }
+        }
+      }
+    }
     tsModule.forEachChild(node, visit);
   };
   visit(sourceFile);
+  return hasAlias;
 }
 
 function isAssignmentOperator(
@@ -142,51 +129,32 @@ function isAssignmentOperator(
   );
 }
 
-function getBinaryAssignmentTarget(
-  node: ts.Node,
-  tsModule: typeof ts,
-): ts.Expression | null {
-  return !tsModule.isBinaryExpression(node) ||
-    !isAssignmentOperator(node.operatorToken.kind, tsModule)
-    ? null
-    : node.left;
-}
-
-function isUpdateOperator(kind: ts.SyntaxKind, tsModule: typeof ts): boolean {
-  return [
-    tsModule.SyntaxKind.PlusPlusToken,
-    tsModule.SyntaxKind.MinusMinusToken,
-  ].includes(kind);
-}
-
-function getUnaryAssignmentTarget(
-  node: ts.Node,
-  tsModule: typeof ts,
-): ts.Expression | null {
-  return !isUnaryUpdateExpression(node, tsModule) ||
-    !isUpdateOperator(node.operator, tsModule)
-    ? null
-    : node.operand;
-}
-
-function isUnaryUpdateExpression(
-  node: ts.Node,
-  tsModule: typeof ts,
-): node is ts.PrefixUnaryExpression | ts.PostfixUnaryExpression {
-  return (
-    tsModule.isPrefixUnaryExpression(node) ||
-    tsModule.isPostfixUnaryExpression(node)
-  );
-}
-
 function getAssignmentTarget(
   node: ts.Node,
   tsModule: typeof ts,
 ): ts.Expression | null {
-  return (
-    getBinaryAssignmentTarget(node, tsModule) ??
-    getUnaryAssignmentTarget(node, tsModule)
-  );
+  const { SyntaxKind } = tsModule;
+  switch (node.kind) {
+    case SyntaxKind.BinaryExpression: {
+      const binary = node as ts.BinaryExpression;
+      return isAssignmentOperator(binary.operatorToken.kind, tsModule)
+        ? binary.left
+        : null;
+    }
+    case SyntaxKind.PrefixUnaryExpression:
+    case SyntaxKind.PostfixUnaryExpression: {
+      const unary = node as
+        | ts.PrefixUnaryExpression
+        | ts.PostfixUnaryExpression;
+      return unary.operator === SyntaxKind.PlusPlusToken ||
+        unary.operator === SyntaxKind.MinusMinusToken
+        ? unary.operand
+        : null;
+    }
+    default: {
+      return null;
+    }
+  }
 }
 
 function recordReassignedBinding(options: {
@@ -220,13 +188,17 @@ function asRequireAlias(
   return binding.kind === 'require-alias' ? binding : undefined;
 }
 
+const emptyReassignedBindings: ReadonlySet<RequireBinding> = new Set();
+
 function collectReassignedBindings(
   graph: RequireScopeGraph,
   sourceFile: ts.SourceFile,
   tsModule: typeof ts,
 ): Set<RequireBinding> {
   const reassigned = new Set<RequireBinding>();
+  const lastToken = tsModule.SyntaxKind.LastToken;
   const visit = (node: ts.Node): void => {
+    if (node.kind <= lastToken) return;
     const target = getAssignmentTarget(node, tsModule);
     if (target !== null)
       recordReassignedBinding({ graph, node: target, reassigned, tsModule });
@@ -239,11 +211,17 @@ function collectReassignedBindings(
 export function prepareRequireBindings(
   sourceFile: ts.SourceFile,
   tsModule: typeof ts,
+  targetName?: string,
 ): PreparedRequireBindings {
-  const graph = createRequireScopeGraph(sourceFile, tsModule);
-  registerRequireAliases(graph, sourceFile, tsModule);
+  const graph = createRequireScopeGraph(sourceFile, tsModule, targetName);
+  if (!graph.hasCreateRequireImport) {
+    return { graph, reassigned: emptyReassignedBindings };
+  }
+  const hasAlias = hasRegisteredRequireAliases(graph, sourceFile, tsModule);
   return {
     graph,
-    reassigned: collectReassignedBindings(graph, sourceFile, tsModule),
+    reassigned: hasAlias
+      ? collectReassignedBindings(graph, sourceFile, tsModule)
+      : emptyReassignedBindings,
   };
 }

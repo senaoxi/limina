@@ -5,32 +5,39 @@ import type {
   RequireBinding,
 } from './require-binding-scope';
 
-export function getBindingNames(
+export function visitBindingNames(
   name: ts.BindingName,
   tsModule: typeof ts,
-): ts.Identifier[] {
-  return tsModule.isIdentifier(name)
-    ? [name]
-    : name.elements.flatMap((element) =>
-        tsModule.isOmittedExpression(element)
-          ? []
-          : getBindingNames(element.name, tsModule),
-      );
+  visitor: (identifier: ts.Identifier) => void,
+): void {
+  if (name.kind === tsModule.SyntaxKind.Identifier) {
+    visitor(name as ts.Identifier);
+    return;
+  }
+  const elements = (name as ts.ArrayBindingPattern | ts.ObjectBindingPattern)
+    .elements;
+  for (const element of elements) {
+    if (element.kind === tsModule.SyntaxKind.OmittedExpression) continue;
+    visitBindingNames(element.name, tsModule, visitor);
+  }
 }
 
 export function registerBinding(
   scope: LexicalScope,
   identifier: ts.Identifier,
   kind: BindingKind = 'normal',
-): RequireBinding {
-  const existing = scope.bindings.get(identifier.text);
+  targetName?: string,
+): RequireBinding | undefined {
+  const name = identifier.text;
+  if (targetName !== undefined && name !== targetName) return undefined;
+  const existing = scope.bindings.get(name);
   if (existing !== undefined) {
     existing.declarations.push(identifier);
     existing.kind = 'normal';
     return existing;
   }
   const binding = { declarations: [identifier], kind };
-  scope.bindings.set(identifier.text, binding);
+  scope.bindings.set(name, binding);
   return binding;
 }
 
@@ -42,35 +49,19 @@ function getFunctionScope(scope: LexicalScope): LexicalScope {
   return current;
 }
 
-function isVariableDeclaration(
-  node: ts.VariableDeclaration,
-  tsModule: typeof ts,
-): boolean {
-  return (
-    tsModule.isVariableDeclarationList(node.parent) &&
-    (node.parent.flags & tsModule.NodeFlags.BlockScoped) === 0
-  );
-}
-
-function registerVariableDeclaration(
-  node: ts.VariableDeclaration,
+function registerVariableDeclarationList(
+  node: ts.VariableDeclarationList,
   scope: LexicalScope,
   tsModule: typeof ts,
+  targetName?: string,
 ): void {
-  const target = isVariableDeclaration(node, tsModule)
-    ? getFunctionScope(scope)
-    : scope;
-  for (const identifier of getBindingNames(node.name, tsModule)) {
-    registerBinding(target, identifier);
+  const isBlockScoped = (node.flags & tsModule.NodeFlags.BlockScoped) !== 0;
+  const target = isBlockScoped ? scope : getFunctionScope(scope);
+  for (const declaration of node.declarations) {
+    visitBindingNames(declaration.name, tsModule, (identifier) => {
+      registerBinding(target, identifier, 'normal', targetName);
+    });
   }
-}
-
-function getImportDeclaration(
-  node: ts.ImportSpecifier,
-  tsModule: typeof ts,
-): ts.ImportDeclaration | null {
-  const declaration = node.parent.parent.parent;
-  return tsModule.isImportDeclaration(declaration) ? declaration : null;
 }
 
 function isCreateRequireModule(
@@ -79,143 +70,102 @@ function isCreateRequireModule(
 ): boolean {
   return (
     tsModule.isStringLiteral(declaration.moduleSpecifier) &&
-    ['module', 'node:module'].includes(declaration.moduleSpecifier.text)
+    (declaration.moduleSpecifier.text === 'module' ||
+      declaration.moduleSpecifier.text === 'node:module')
   );
 }
 
-function isCreateRequireImport(
-  node: ts.ImportSpecifier,
-  tsModule: typeof ts,
-): boolean {
-  const declaration = getImportDeclaration(node, tsModule);
-  return (
-    isCreateRequireImportDeclaration(declaration, tsModule) &&
-    getImportedName(node) === 'createRequire'
-  );
-}
-
-function isCreateRequireImportDeclaration(
-  declaration: ts.ImportDeclaration | null,
-  tsModule: typeof ts,
-): declaration is ts.ImportDeclaration {
-  return declaration !== null && isCreateRequireModule(declaration, tsModule);
-}
-
-function getImportedName(node: ts.ImportSpecifier): string {
-  return node.propertyName?.text ?? node.name.text;
-}
-
-function getImportSpecifierKind(
-  node: ts.ImportSpecifier,
-  tsModule: typeof ts,
-): BindingKind {
-  return isCreateRequireImport(node, tsModule)
-    ? 'create-require-import'
-    : 'normal';
-}
-
-function registerImportSpecifier(
-  element: ts.ImportSpecifier,
-  scope: LexicalScope,
-  tsModule: typeof ts,
-): void {
-  if (element.isTypeOnly) return;
-  registerBinding(
-    scope,
-    element.name,
-    getImportSpecifierKind(element, tsModule),
-  );
-}
-
-function registerImportSpecifiers(
-  named: ts.NamedImports,
-  scope: LexicalScope,
-  tsModule: typeof ts,
-): void {
-  for (const element of named.elements) {
-    registerImportSpecifier(element, scope, tsModule);
-  }
-}
-
-function registerNamedImportBindings(
-  named: ts.NamedImportBindings | undefined,
-  scope: LexicalScope,
-  tsModule: typeof ts,
-): void {
-  if (named === undefined) return;
-  if (tsModule.isNamespaceImport(named)) {
-    registerBinding(scope, named.name);
-    return;
-  }
-  registerImportSpecifiers(named, scope, tsModule);
-}
-
-function registerDefaultImportBinding(
-  clause: ts.ImportClause,
-  scope: LexicalScope,
-): void {
-  if (clause.name !== undefined) registerBinding(scope, clause.name);
-}
-
-function registerImportBindings(
+function hasCreateRequireImportBindings(
   node: ts.ImportDeclaration,
   scope: LexicalScope,
   tsModule: typeof ts,
-): void {
+  targetName?: string,
+): boolean {
   const clause = node.importClause;
-  if (clause === undefined || clause.isTypeOnly) return;
-  registerDefaultImportBinding(clause, scope);
-  registerNamedImportBindings(clause.namedBindings, scope, tsModule);
+  if (clause === undefined || clause.isTypeOnly) return false;
+  if (clause.name !== undefined) {
+    registerBinding(scope, clause.name, 'normal', targetName);
+  }
+  const named = clause.namedBindings;
+  if (named === undefined) return false;
+  if (tsModule.isNamespaceImport(named)) {
+    registerBinding(scope, named.name, 'normal', targetName);
+    return false;
+  }
+  const isModuleImport =
+    targetName === undefined && isCreateRequireModule(node, tsModule);
+  let hasCreateRequireImport = false;
+  for (const element of named.elements) {
+    if (element.isTypeOnly) continue;
+    const isCreateRequire =
+      isModuleImport &&
+      (element.propertyName?.text ?? element.name.text) === 'createRequire';
+    if (isCreateRequire) hasCreateRequireImport = true;
+    registerBinding(
+      scope,
+      element.name,
+      isCreateRequire ? 'create-require-import' : 'normal',
+      targetName,
+    );
+  }
+  return hasCreateRequireImport;
 }
 
-type DeclarationRegistrar = (
+export function hasRegisteredCreateRequireDeclaration(
   node: ts.Node,
   scope: LexicalScope,
   tsModule: typeof ts,
-) => boolean;
-
-const declarationRegistrars: readonly DeclarationRegistrar[] = [
-  (node, scope, tsModule) => {
-    if (!tsModule.isVariableDeclaration(node)) return false;
-    registerVariableDeclaration(node, scope, tsModule);
-    return true;
-  },
-  (node, scope, tsModule) => {
-    if (!tsModule.isFunctionDeclaration(node) || node.name === undefined)
+  targetName?: string,
+): boolean {
+  const { SyntaxKind } = tsModule;
+  switch (node.kind) {
+    case SyntaxKind.VariableDeclarationList: {
+      registerVariableDeclarationList(
+        node as ts.VariableDeclarationList,
+        scope,
+        tsModule,
+        targetName,
+      );
       return false;
-    registerBinding(scope, node.name);
-    return true;
-  },
-  (node, scope, tsModule) => {
-    if (!tsModule.isClassDeclaration(node) || node.name === undefined)
+    }
+    case SyntaxKind.FunctionDeclaration: {
+      const name = (node as ts.FunctionDeclaration).name;
+      if (name !== undefined)
+        registerBinding(scope, name, 'normal', targetName);
       return false;
-    registerBinding(scope, node.name);
-    return true;
-  },
-  (node, scope, tsModule) => {
-    if (!tsModule.isEnumDeclaration(node)) return false;
-    registerBinding(scope, node.name);
-    return true;
-  },
-  (node, scope, tsModule) => {
-    if (!tsModule.isImportDeclaration(node)) return false;
-    registerImportBindings(node, scope, tsModule);
-    return true;
-  },
-  (node, scope, tsModule) => {
-    if (!tsModule.isImportEqualsDeclaration(node) || node.isTypeOnly)
+    }
+    case SyntaxKind.ClassDeclaration: {
+      const name = (node as ts.ClassDeclaration).name;
+      if (name !== undefined)
+        registerBinding(scope, name, 'normal', targetName);
       return false;
-    registerBinding(scope, node.name);
-    return true;
-  },
-];
-
-export function registerDeclaration(
-  node: ts.Node,
-  scope: LexicalScope,
-  tsModule: typeof ts,
-): void {
-  for (const register of declarationRegistrars) {
-    if (register(node, scope, tsModule)) return;
+    }
+    case SyntaxKind.EnumDeclaration: {
+      registerBinding(
+        scope,
+        (node as ts.EnumDeclaration).name,
+        'normal',
+        targetName,
+      );
+      return false;
+    }
+    case SyntaxKind.ImportDeclaration: {
+      return hasCreateRequireImportBindings(
+        node as ts.ImportDeclaration,
+        scope,
+        tsModule,
+        targetName,
+      );
+    }
+    case SyntaxKind.ImportEqualsDeclaration: {
+      const declaration = node as ts.ImportEqualsDeclaration;
+      if (!declaration.isTypeOnly) {
+        registerBinding(scope, declaration.name, 'normal', targetName);
+      }
+      return false;
+    }
+    default: {
+      return false;
+    }
   }
 }
