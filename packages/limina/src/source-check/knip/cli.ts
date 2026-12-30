@@ -23,17 +23,28 @@ function ensureKnipCliPathExists(cliPath: string): string {
   return cliPath;
 }
 
+const defaultKnipCliState: { path: string | undefined } = {
+  path: undefined,
+};
+
 export function resolveKnipCliPath(
-  resolvePackage: (
-    specifier: string,
-  ) => string = requireFromLimina.resolve.bind(requireFromLimina),
+  resolvePackage?: (specifier: string) => string,
 ): string {
+  if (resolvePackage === undefined && defaultKnipCliState.path !== undefined) {
+    return defaultKnipCliState.path;
+  }
+  const resolver =
+    resolvePackage ?? requireFromLimina.resolve.bind(requireFromLimina);
   try {
-    const knipEntryPath = resolvePackage('knip');
+    const knipEntryPath = resolver('knip');
     const cliPath = normalizeAbsolutePath(
       path.resolve(path.dirname(knipEntryPath), '../bin/knip.js'),
     );
-    return ensureKnipCliPathExists(cliPath);
+    const verified = ensureKnipCliPathExists(cliPath);
+    if (resolvePackage === undefined) {
+      defaultKnipCliState.path = verified;
+    }
+    return verified;
   } catch (error) {
     throw new LiminaOptionalToolMissingError({
       command: 'source check',

@@ -235,6 +235,7 @@ import type {
   RequestGovernanceTask,
   RequestGovernanceTaskResponse,
   SourceImportPolicyData,
+  SourceKnipPackageFilesBatchData,
   SourceKnipPackageFilesData,
   SourceKnipPackagesData,
 } from './protocol';
@@ -5260,7 +5261,10 @@ export class DaemonComputeService {
       };
       return { payload, telemetry: knip.telemetry };
     }
-    if (request.kind === 'source-knip-package-files') {
+    if (
+      request.kind === 'source-knip-package-files' ||
+      request.kind === 'source-knip-package-files-batch'
+    ) {
       if (!this.#boundConfig || !isSourceKnipEnabled(this.#boundConfig))
         throw new Error('Knip is disabled.');
       const knipRead = this.#reads.get('source-knip-plan');
@@ -5272,21 +5276,47 @@ export class DaemonComputeService {
         throw new Error('Unknown Knip governance read.');
       }
       const registry = knipRead.entry.payload as SourceKnipRegistry;
-      const packageDirectory = normalizeAbsolutePath(request.packageDirectory);
-      const entry = registry.byDirectory.get(packageDirectory);
-      if (entry === undefined) {
-        throw new Error(`Unknown Knip workspace package: ${packageDirectory}.`);
-      }
-      const payload: SourceKnipPackageFilesData = {
-        generatedFiles: entry.generatedFiles,
-        ...(entry.generatedKnipConfig !== undefined && {
-          generatedKnipConfig: entry.generatedKnipConfig,
-        }),
-        ...(entry.ownerModuleSet !== undefined && {
-          ownerModuleSet: entry.ownerModuleSet,
-        }),
-        packageDirectory: entry.packageDirectory,
+      const readPackageFiles = (
+        rawDirectory: string,
+      ): SourceKnipPackageFilesData => {
+        const packageDirectory = normalizeAbsolutePath(rawDirectory);
+        const entry = registry.byDirectory.get(packageDirectory);
+        if (entry === undefined) {
+          throw new Error(
+            `Unknown Knip workspace package: ${packageDirectory}.`,
+          );
+        }
+        return {
+          generatedFiles: entry.generatedFiles,
+          ...(entry.generatedKnipConfig !== undefined && {
+            generatedKnipConfig: entry.generatedKnipConfig,
+          }),
+          ...(entry.ownerModuleSet !== undefined && {
+            ownerModuleSet: entry.ownerModuleSet,
+          }),
+          packageDirectory: entry.packageDirectory,
+        };
       };
+      if (request.kind === 'source-knip-package-files') {
+        return { payload: readPackageFiles(request.packageDirectory) };
+      }
+      if (
+        request.packageDirectories.length === 0 ||
+        request.packageDirectories.length > sourcePageSize
+      ) {
+        throw new Error('Invalid Knip package batch.');
+      }
+      const seen = new Set<string>();
+      const packages: SourceKnipPackageFilesData[] = [];
+      for (const rawDirectory of request.packageDirectories) {
+        const normalized = normalizeAbsolutePath(rawDirectory);
+        if (seen.has(normalized)) {
+          throw new Error('Invalid Knip package batch.');
+        }
+        seen.add(normalized);
+        packages.push(readPackageFiles(normalized));
+      }
+      const payload: SourceKnipPackageFilesBatchData = { packages };
       return { payload };
     }
     const inputs = read.entry.inputs!;

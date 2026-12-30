@@ -174,6 +174,10 @@ export interface SourceKnipPackageFilesData {
   readonly packageDirectory: string;
 }
 
+export interface SourceKnipPackageFilesBatchData {
+  readonly packages: readonly SourceKnipPackageFilesData[];
+}
+
 export interface ReportKnipPackagesRequest extends GovernanceRead {
   readonly cacheRefreshed: readonly string[];
   readonly completed: readonly {
@@ -238,6 +242,11 @@ export type ReadGovernanceDataRequest = GovernanceRead &
         readonly graphVersion: number;
         readonly packageDirectory: string;
       }
+    | {
+        readonly kind: 'source-knip-package-files-batch';
+        readonly graphVersion: number;
+        readonly packageDirectories: readonly string[];
+      }
     | { readonly kind: 'source-import-policy'; readonly graphVersion: number }
     | {
         readonly kind: 'source-project-facts';
@@ -253,6 +262,7 @@ export interface ReadGovernanceDataResponse {
     | SourceImportPolicyData
     | SourceKnipPackagesData
     | SourceKnipPackageFilesData
+    | SourceKnipPackageFilesBatchData
     | SourceFactsPage
     | RegionFileOwnersData;
   readonly telemetry?: DaemonProfileTelemetry;

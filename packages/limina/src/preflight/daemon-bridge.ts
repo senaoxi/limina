@@ -349,7 +349,8 @@ export async function readGovernanceData<T>(
   if (collector && rpcId !== undefined) {
     switch (options.kind) {
       case 'source-knip-packages':
-      case 'source-knip-package-files': {
+      case 'source-knip-package-files':
+      case 'source-knip-package-files-batch': {
         collector.recordSubscribedData('source', 'source-knip-plan');
         collector.attachKnipRpc(rpcId);
         break;

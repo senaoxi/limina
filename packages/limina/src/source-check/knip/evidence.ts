@@ -8,13 +8,13 @@ import { stampedDigestFile } from '#utils/file-digest';
 import {
   isPathInsideDirectory,
   normalizeAbsolutePath,
+  normalizedJoinChild,
   toRelativePath,
 } from '#utils/path';
 import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'pathe';
 import picomatch from 'picomatch';
-import { escapePath, globSync } from 'tinyglobby';
 import { currentProfile } from '../../application/analysis/observability';
 import { AnalysisInputDriftError } from '../../core/analysis-cache/contracts';
 import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-context';
@@ -46,9 +46,26 @@ export interface KnipPackageEvidence {
   readonly reusable: boolean;
 }
 
+const SKIPPED_KNIP_SCAN_ENTRIES = new Set([
+  '.git',
+  '.limina',
+  '.tsbuild',
+  '.gitignore',
+  'node_modules',
+]);
+const KNIP_EVIDENCE_FILE_PATTERN =
+  /^(?:package\.json|tsconfig\.json|tsconfig\..*\.json|.*\.(?:ts|tsx|cts|mts|js|jsx|cjs|mjs|vue|svelte|astro))$/iu;
+
+type ObservedContentRow =
+  | readonly [string, null]
+  | readonly [string, 'non-file']
+  | readonly [string, string, string];
+
 // Stamps only guard a live run. They do not form part of a reusable verdict:
 // equal bytes in a later command can still validate a previous result.
 class KnipObservation {
+  readonly #cacheDependenciesValidated = new Set<string>();
+  readonly #contentRows = new Map<string, ObservedContentRow>();
   readonly stamps = new Map<string, string>();
 
   observe(file: string) {
@@ -65,13 +82,29 @@ class KnipObservation {
 
   content(files: Iterable<string>, kind?: 'cache-dependency') {
     return sorted(files).map((file) => {
+      const cached = this.#contentRows.get(file);
+      if (
+        cached !== undefined &&
+        (kind !== 'cache-dependency' ||
+          this.#cacheDependenciesValidated.has(file))
+      ) {
+        return cached;
+      }
       const info = this.observe(file);
-      if (kind === 'cache-dependency')
+      if (kind === 'cache-dependency') {
         assertKnipCacheDependencyFile(file, info);
-      if (!info) return [file, null];
-      return info.isFile()
-        ? [file, realpathSync.native(file), stampedDigestFile(file).hash]
-        : [file, 'non-file'];
+        this.#cacheDependenciesValidated.add(file);
+      }
+      let row: ObservedContentRow;
+      if (info === undefined) {
+        row = [file, null];
+      } else if (info.isFile()) {
+        row = [file, realpathSync.native(file), stampedDigestFile(file).hash];
+      } else {
+        row = [file, 'non-file'];
+      }
+      this.#contentRows.set(file, row);
+      return row;
     });
   }
 }
@@ -123,15 +156,19 @@ function packageIndex(context: KnipEvidenceContext) {
     context.ownerModuleSets.map((set) => [set.owner.directory, set]),
   );
   const internal = new Set(rawPackages.map((item) => item.name));
-  const children = new Map<string, string[]>();
+  const children = new Map<string, Set<string>>();
   function recordNestedPackage(directory: string) {
+    const normalizedDirectory = normalizeAbsolutePath(directory);
     let current = directory;
     while (path.dirname(current) !== current) {
       current = path.dirname(current);
       if (current !== root && !packages.has(current)) continue;
-      const ignored = children.get(current) ?? [];
-      ignored.push(`${escapePath(toRelativePath(current, directory))}/**`);
-      children.set(current, ignored);
+      let ignored = children.get(current);
+      if (ignored === undefined) {
+        ignored = new Set<string>();
+        children.set(current, ignored);
+      }
+      ignored.add(normalizedDirectory);
       return;
     }
   }
@@ -271,72 +308,55 @@ function packageInputs(
     observation.observe(project.configPath);
     for (const file of project.configClosure) observation.observe(file);
   }
-  const ignore = [
-    '**/.git/**',
-    '**/.limina/**',
-    '**/node_modules/**',
-    '**/.tsbuild/**',
-    '**/.gitignore',
-    ...(index.children.get(directory) ?? []),
-  ];
-  // tinyglobby omits directory links when following is off. Inspect the
-  // original entries so an opaque link or unreadable directory cannot prove
-  // that every potential plugin input was observed.
+  const normalizedRoot = normalizeAbsolutePath(directory);
+  const childDirectories = index.children.get(directory);
+  const configPath = context.config.configPath;
+  const rootKnipConfigPath = getRootKnipConfigPath(context.config);
   let isComplete = true;
   let directories = 0;
-  const entries = (targetDirectory: string) => {
+  const files: string[] = [];
+
+  function scanDirectory(targetDirectory: string): void {
+    directories++;
+    let items;
     try {
-      directories++;
-      const items = readdirSync(targetDirectory, { withFileTypes: true });
-      if (
-        items.some(
-          (item) =>
-            item.isSymbolicLink() &&
-            ![
-              '.git',
-              '.limina',
-              '.tsbuild',
-              '.gitignore',
-              'node_modules',
-            ].includes(item.name),
-        )
-      )
-        isComplete = false;
-      return items;
-    } catch (error) {
+      items = readdirSync(targetDirectory, { withFileTypes: true });
+    } catch {
       isComplete = false;
-      throw error;
+      return;
     }
-  };
-  // Keep the automatic inventory narrow. An arbitrary resource under the
-  // root would otherwise change the shared digest for every package.
-  const files = globSync(
-    [
-      '**/*.{ts,tsx,cts,mts,js,jsx,cjs,mjs,vue,svelte,astro}',
-      '**/package.json',
-      '**/tsconfig.json',
-      '**/tsconfig.*.json',
-    ],
-    {
-      cwd: directory,
-      absolute: true,
-      onlyFiles: true,
-      caseSensitiveMatch: false,
-      dot: true,
-      followSymbolicLinks: false,
-      // fdir always requests UTF-8 Dirents. The adapter type exposes all
-      // Node overloads, including Buffer names that this walk never requests.
-      fs: { readdirSync: entries as unknown as typeof readdirSync },
-      ignore,
-    },
-  )
-    .map(normalizeAbsolutePath)
-    .filter(
-      (file) =>
-        !members.has(file) &&
-        file !== context.config.configPath &&
-        file !== getRootKnipConfigPath(context.config),
-    );
+    for (const item of items) {
+      const name = item.name;
+      if (item.isSymbolicLink()) {
+        if (!SKIPPED_KNIP_SCAN_ENTRIES.has(name)) {
+          isComplete = false;
+        }
+        continue;
+      }
+      if (SKIPPED_KNIP_SCAN_ENTRIES.has(name)) {
+        continue;
+      }
+      const childPath = normalizedJoinChild(targetDirectory, name);
+      if (item.isDirectory()) {
+        if (childDirectories?.has(childPath)) {
+          continue;
+        }
+        scanDirectory(childPath);
+        continue;
+      }
+      if (
+        childPath !== configPath &&
+        childPath !== rootKnipConfigPath &&
+        item.isFile() &&
+        !members.has(childPath) &&
+        KNIP_EVIDENCE_FILE_PATTERN.test(name)
+      ) {
+        files.push(childPath);
+      }
+    }
+  }
+
+  scanDirectory(normalizedRoot);
   const profile = currentProfile();
   profile?.metric(
     'governance.source.knip.directories',

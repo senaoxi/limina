@@ -3202,6 +3202,56 @@ export default {
           files: [workspace.file('packages/pkg-b/src/index.ts')],
         },
       });
+      const batchedFiles = await service.readGovernanceData(
+        {
+          checkId: 'knip-cold',
+          kind: 'source-knip-package-files-batch',
+          graphVersion: coldKnip.graphVersion,
+          packageDirectories: [packageA, packageB],
+        },
+        signal,
+      );
+      expect(batchedFiles.payload).toMatchObject({
+        packages: [
+          {
+            packageDirectory: packageA,
+            ownerModuleSet: {
+              files: [
+                workspace.file('packages/pkg-a/src/helper.ts'),
+                workspace.file('packages/pkg-a/src/index.ts'),
+              ],
+            },
+          },
+          {
+            packageDirectory: packageB,
+            ownerModuleSet: {
+              files: [workspace.file('packages/pkg-b/src/index.ts')],
+            },
+          },
+        ],
+      });
+      await expect(
+        service.readGovernanceData(
+          {
+            checkId: 'knip-cold',
+            kind: 'source-knip-package-files-batch',
+            graphVersion: coldKnip.graphVersion,
+            packageDirectories: [packageA, packageA],
+          },
+          signal,
+        ),
+      ).rejects.toThrow(/Invalid Knip package batch/);
+      await expect(
+        service.readGovernanceData(
+          {
+            checkId: 'knip-cold',
+            kind: 'source-knip-package-files-batch',
+            graphVersion: coldKnip.graphVersion,
+            packageDirectories: [],
+          },
+          signal,
+        ),
+      ).rejects.toThrow(/Invalid Knip package batch/);
       // Reject malformed or unknown package reports.
       expect(
         service.reportKnipPackages({

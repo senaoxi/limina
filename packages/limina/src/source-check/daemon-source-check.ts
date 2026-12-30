@@ -10,7 +10,7 @@ import type { ValidatedWorkspaceContext } from '../core/workspace/validated-cont
 import type {
   SourceFactsPage,
   SourceImportPolicyData,
-  SourceKnipPackageFilesData,
+  SourceKnipPackageFilesBatchData,
   SourceKnipPackagesData,
   SourceProjectsManifestData,
   SourceRoutesData,
@@ -627,24 +627,38 @@ export async function isRunDaemonSourceCheck(
       const generatedKnipConfigs: GeneratedTsconfigGraphResult['generatedKnipConfigs'] =
         [];
       let fetchedPackages = 0;
-      for (const packageDirectory of fetchDirectories) {
-        const packageFiles =
-          await readGovernanceData<SourceKnipPackageFilesData>({
+      const directoriesToFetch = [...fetchDirectories];
+      for (
+        let offset = 0;
+        offset < directoriesToFetch.length;
+        offset += sourcePageSize
+      ) {
+        const batchDirectories = directoriesToFetch.slice(
+          offset,
+          offset + sourcePageSize,
+        );
+        const batch = await readGovernanceData<SourceKnipPackageFilesBatchData>(
+          {
             ...binding,
             graphVersion,
-            kind: 'source-knip-package-files',
-            packageDirectory,
-          });
-        if (!packageFiles) return undefined;
-        fetchedPackages++;
-        if (packageFiles.ownerModuleSet !== undefined) {
-          ownerModuleSets.push(packageFiles.ownerModuleSet);
+            kind: 'source-knip-package-files-batch',
+            packageDirectories: batchDirectories,
+          },
+        );
+        if (!batch || batch.packages.length !== batchDirectories.length) {
+          return undefined;
         }
-        if (packageFiles.generatedKnipConfig !== undefined) {
-          generatedKnipConfigs.push(packageFiles.generatedKnipConfig);
-        }
-        for (const [file, content] of packageFiles.generatedFiles) {
-          generatedFiles.set(file, content);
+        for (const packageFiles of batch.packages) {
+          fetchedPackages++;
+          if (packageFiles.ownerModuleSet !== undefined) {
+            ownerModuleSets.push(packageFiles.ownerModuleSet);
+          }
+          if (packageFiles.generatedKnipConfig !== undefined) {
+            generatedKnipConfigs.push(packageFiles.generatedKnipConfig);
+          }
+          for (const [file, content] of packageFiles.generatedFiles) {
+            generatedFiles.set(file, content);
+          }
         }
       }
       currentProfile()?.metric(
