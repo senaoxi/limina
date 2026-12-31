@@ -1,12 +1,11 @@
 import { formatConfigFileStamp } from '#utils/config-file-stamp';
 import { digestFile, verifiedCheckFileDigest } from '#utils/file-digest';
-import { isInsideNodeModules, normalizeAbsolutePath } from '#utils/path';
+import { normalizeAbsolutePath } from '#utils/path';
 import { ResidentAnalysis } from '#utils/resident-analysis';
 import { type BigIntStats, lstatSync, realpathSync, statSync } from 'node:fs';
 import path from 'pathe';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import {
-  isIgnoredWatchPath,
   type ValidatedWorkspaceContext,
   type WorkspaceRegionPathIndex,
   WorkspaceWatchScope,
@@ -260,7 +259,6 @@ export class WorkspaceSession {
 
   #notify(directory: string, name: string, event: WatchEvent): void {
     const file = path.join(directory, name);
-    if (isIgnoredWatchPath(file)) return;
     const targets = this.#sourceChanges(file);
     const members = new Set<string>();
     const lost = new Set<string>();
@@ -270,14 +268,13 @@ export class WorkspaceSession {
       const logical =
         parent && parent !== directory ? path.join(parent, name) : file;
       const role = plan.scope?.classifyEvent(file, logical);
-      if (role === 'ignored') continue;
       const matches = plan.targets(file) ?? [];
       for (const target of matches) {
         const physical = plan.linkedRoots.get(target);
         if (physical) lost.add(physical);
-        else targets.add(target);
+        else if (role !== 'ignored') targets.add(target);
       }
-      if (plan.sourceLinks?.has(logical)) continue;
+      if (role === 'ignored' || plan.sourceLinks?.has(logical)) continue;
       if (parent && role === 'member') members.add(logical);
       else if (plan.contains(file)) targets.add(file);
     }
@@ -493,6 +490,7 @@ export class WorkspaceSession {
           ),
           this.#current,
           () => this.#draft === draft,
+          this.#root,
         );
       } catch (error) {
         if (this.#draft !== draft) throw error;
@@ -554,13 +552,6 @@ export class WorkspaceSession {
       this.#watches.retain(this.#current.required, this.#current.trees);
     };
     const root = this.#root;
-    try {
-      if (root)
-        this.#install(() => draft.observe(path.join(root, 'knip.json')));
-    } catch (error) {
-      finish();
-      throw error;
-    }
     return {
       prepare: async () => {
         try {
@@ -779,8 +770,8 @@ export class WorkspaceSession {
 
   /**
   Watch local `tsconfig` `extends` closure entries (including symlinked local
-  workspace config packages) while skipping external packages whose `realpath`
-  lives inside `node_modules` (aligned with `tsc -b`). Maintains a reverse index
+  workspace config packages) while skipping installed dependencies outside
+  activated roots. Maintains a reverse index
   `baseConfig -> Set<dependentConfig>` for targeted invalidation, and tracks the
   nearest existing ancestor directory when an `extends` target is missing.
   */
@@ -793,8 +784,9 @@ export class WorkspaceSession {
     const dependent = normalizeAbsolutePath(dependentConfig);
     // Admission can find unresolved bases before the resolved graph adds
     // its closure. Both own this generation until the next batch replaces it.
-    const link = (basePath: string) => {
-      if (basePath === dependent || this.#writing.ignores(basePath)) return;
+    const link = (basePath: string, physical = basePath) => {
+      if (basePath === dependent || this.#writing.ignores(physical, basePath))
+        return;
       const dependents =
         this.#writing.extendedDependents.get(basePath) ?? new Set<string>();
       dependents.add(dependent);
@@ -808,25 +800,14 @@ export class WorkspaceSession {
         realPath = normalizeAbsolutePath(realpathSync.native(normalized));
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
-        if (
-          (code === 'ENOENT' || code === 'ENOTDIR') &&
-          !isInsideNodeModules(normalized)
-        ) {
-          link(normalized);
-        }
+        if (code === 'ENOENT' || code === 'ENOTDIR') link(normalized);
         continue;
       }
-      if (isInsideNodeModules(realPath)) continue;
       link(realPath);
-      if (realPath !== normalized && !isInsideNodeModules(normalized)) {
-        link(normalized);
-      }
+      if (realPath !== normalized) link(normalized, realPath);
     }
-    for (const rawMissing of unresolvedFiles) {
-      const missing = normalizeAbsolutePath(rawMissing);
-      if (isInsideNodeModules(missing)) continue;
-      link(missing);
-    }
+    for (const rawMissing of unresolvedFiles)
+      link(normalizeAbsolutePath(rawMissing));
   }
 
   getExtendedDependents(baseConfig: string): readonly string[] {

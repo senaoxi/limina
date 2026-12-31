@@ -1,3 +1,5 @@
+import { analysisHash } from '#utils/analysis-hash';
+import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath, normalizedParentDirectory } from '#utils/path';
 import {
   optionalLstat,
@@ -13,10 +15,11 @@ import { type BigIntStats, lstatSync, realpathSync } from 'node:fs';
 import path from 'pathe';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import {
+  ignoredWatchNames,
   isIgnoredWatchPath,
   type WorkspaceWatchScope,
 } from '../core/workspace/validated-context';
-import type { DirectoryWatches } from './directory-watches';
+import { type DirectoryWatches, hasRootBinding } from './directory-watches';
 import type { WatchBindings } from './region-watches';
 import type { SourceLinks } from './source-links';
 
@@ -108,6 +111,7 @@ export class WatchInputs {
   readonly #anchorNames = new Map<string, Set<string>>();
   readonly #pending = new Set<string>();
   #deferSubscriptions: boolean;
+  #planKey?: string;
   #pendingRegions?: () => Promise<void>;
   readonly generation: symbol = Symbol();
   readonly trees: WatchBindings = { regions: new Map(), anchors: new Map() };
@@ -150,17 +154,22 @@ export class WatchInputs {
     let child = file;
     for (;;) {
       const parent = normalizedParentDirectory(child);
-      if (parent === child || isIgnoredWatchPath(parent))
-        return { follow: false };
+      if (parent === child) return { follow: false };
       const directory = resolveAnchorDirectory(parent, cache);
       if (directory === null) {
         child = parent;
         continue;
       }
-      if (this.ignores(directory, parent)) return { follow: false };
       const basename = path.basename(child);
       const name = path.join(directory, basename);
-      if (this.ignores(name, child)) return { follow: false };
+      // Check the exact child, since its parent may be ignored. An ignored
+      // link itself is eligible only as a binding of a validated activation.
+      const isLink = isAnchorNameSymlink(name, cache);
+      if (
+        this.ignores(name, child) &&
+        !(isLink && this.linkedRoots.has(target))
+      )
+        return { follow: false };
       this.#subscribe(directory);
       const names = this.#anchorNames.get(directory) ?? new Set<string>();
       if (!names.has(basename)) {
@@ -175,7 +184,7 @@ export class WatchInputs {
       const targets = anchors.get(id) ?? new Set<string>();
       targets.add(target);
       anchors.set(id, targets);
-      if (isAnchorNameSymlink(name, cache)) {
+      if (isLink) {
         return { follow: true, isProbeSymlink: true, probeRoot: child };
       }
       const isAliasedParent =
@@ -213,7 +222,7 @@ export class WatchInputs {
       current = normalizeAbsolutePath(
         path.resolve(resolvedLinkParent, path.relative(link, current)),
       );
-      if (this.ignores(current)) return;
+      if (!this.linkedRoots.has(target) && this.ignores(current)) return;
       if (probeRoot === undefined) continue;
       if (probeRoot === link) {
         probeRoot = isProbeSymlink ? undefined : resolvedLinkParent;
@@ -233,6 +242,28 @@ export class WatchInputs {
       this.#anchorName(current, target, key, cache);
   }
 
+  #retargetedLinks(file: string): Set<string> | undefined {
+    if (this.linkedRoots.size === 0 || process.platform === 'linux')
+      return undefined;
+    const basename = path.basename(file);
+    if (!isIgnoredWatchPath(basename)) return undefined;
+    const directory = normalizedParentDirectory(file);
+    const names = this.#anchorNames.get(directory);
+    if (!names) return undefined;
+    const folded = basename.toLowerCase();
+    const changed = new Set<string>();
+    for (const name of names) {
+      if (name.toLowerCase() !== folded) continue;
+      const targets = this.#anchors.get(path.join(directory, name));
+      if (!targets) continue;
+      for (const target of targets) {
+        const physical = this.linkedRoots.get(target);
+        if (physical && !hasRootBinding(target, physical)) changed.add(target);
+      }
+    }
+    return changed;
+  }
+
   // Parcel has attached inotify to this exact directory before delivering
   // create. Never infer that a populated directory's descendants are covered.
   noteArrival(file: string, entry: BigIntStats): void {
@@ -247,8 +278,10 @@ export class WatchInputs {
     scope: WorkspaceWatchScope,
     previous: WatchInputs,
     isActive: () => boolean,
+    workspaceRoot?: string,
   ): Promise<void> {
     this.scope = scope;
+    if (workspaceRoot) this.observe(path.join(workspaceRoot, 'knip.json'));
     const reopen = new Set<string>();
     for (const [directory, { stamp, logical }] of scope.directories) {
       // The same physical handle may have covered only one filename, or
@@ -275,38 +308,6 @@ export class WatchInputs {
       }
       this.#subscribe(directory, stamp);
     }
-    const installRegions = async () => {
-      if (
-        scope.plan.planKey === previous.scope?.plan.planKey &&
-        !this.shouldRefresh &&
-        reopen.size === 0 &&
-        previous.trees.regions.size === scope.plan.roots.length &&
-        this.#watches.canReuse(previous.trees.regions)
-      ) {
-        this.trees.regions = previous.trees.regions;
-      } else {
-        await Promise.all(
-          scope.plan.roots.map(async ({ rootDir: root, ignores }) => {
-            const tree = await this.#watches.open(
-              {
-                root,
-                kind: 'region',
-                names: new Set(ignores),
-                shouldReopen: reopen.has(root),
-              },
-              isActive,
-            );
-            this.trees.regions.set(root, tree);
-          }),
-        );
-      }
-      if (!isActive())
-        throw new AnalysisInputDriftError(
-          scope.roots.keys().next().value ?? '',
-        );
-    };
-    if (this.#deferSubscriptions) this.#pendingRegions = installRegions;
-    else await installRegions();
     for (const [physical, logical] of scope.roots) {
       // A re-entering package can lose an unowned ancestor. Keep those
       // identities for moves only, without admitting their files or adding
@@ -329,6 +330,55 @@ export class WatchInputs {
       this.linkedRoots.set(logical, physical);
       this.#anchor(logical, logical);
     }
+    const bindings = new Map<string, string[]>();
+    for (const file of this.#anchors.keys()) {
+      if (!isIgnoredWatchPath(path.basename(file))) continue;
+      const root = scope.plan.rootFor(normalizedParentDirectory(file));
+      if (!root) continue;
+      const paths = bindings.get(root) ?? [];
+      paths.push(path.relative(root, file));
+      bindings.set(root, paths);
+    }
+    for (const paths of bindings.values()) paths.sort(compareCodeUnits);
+    this.#planKey = analysisHash([
+      ignoredWatchNames,
+      scope.plan.roots,
+      scope.plan.roots.map(({ rootDir }) => bindings.get(rootDir)),
+    ]);
+    const installRegions = async () => {
+      if (
+        this.#planKey === previous.#planKey &&
+        !this.shouldRefresh &&
+        reopen.size === 0 &&
+        previous.trees.regions.size === scope.plan.roots.length &&
+        this.#watches.canReuse(previous.trees.regions)
+      ) {
+        this.trees.regions = previous.trees.regions;
+      } else {
+        await Promise.all(
+          scope.plan.roots.map(async ({ rootDir: root, ignores }) => {
+            const links = bindings.get(root);
+            const tree = await this.#watches.open(
+              {
+                root,
+                kind: 'region',
+                names: new Set(ignores),
+                ...(links && { links }),
+                shouldReopen: reopen.has(root),
+              },
+              isActive,
+            );
+            this.trees.regions.set(root, tree);
+          }),
+        );
+      }
+      if (!isActive())
+        throw new AnalysisInputDriftError(
+          scope.roots.keys().next().value ?? '',
+        );
+    };
+    if (this.#deferSubscriptions) this.#pendingRegions = installRegions;
+    else await installRegions();
     for (const file of scope.descriptors) this.observe(file);
     // Keep an exact restoration probe while a former member directory remains.
     // A deleted directory will be rediscovered at the next workspace admission.
@@ -522,7 +572,11 @@ export class WatchInputs {
     }).run(() => {
       for (const set of paths) {
         for (const raw of set) {
-          if (!path.isAbsolute(raw) || isIgnoredWatchPath(raw)) continue;
+          if (
+            !path.isAbsolute(raw) ||
+            (this.scope?.ignoresName(raw) ?? isIgnoredWatchPath(raw))
+          )
+            continue;
           const file = key(raw);
           const isKnown = this.#lookupPaths.has(file);
           if (members.has(file) || (isKnown && !shouldFollowMemberLinks))
@@ -547,8 +601,8 @@ export class WatchInputs {
             throw error;
           }
           if (
-            this.scope?.excludesLookup(physical) ||
-            this.ignores(physical, file)
+            this.scope?.excludesLookup(physical, raw) ??
+            this.ignores(physical, raw)
           )
             continue;
           this.#anchor(raw, raw, key, anchorCache);
@@ -559,7 +613,7 @@ export class WatchInputs {
   }
 
   targets(file: string): ReadonlySet<string> | undefined {
-    const exact = this.#anchors.get(file);
+    const exact = this.#anchors.get(file) ?? this.#retargetedLinks(file);
     const probes =
       this.#lookupKey && this.#lookupAnchors.get(this.#lookupKey(file));
     return exact && probes ? exact.union(probes) : (exact ?? probes);

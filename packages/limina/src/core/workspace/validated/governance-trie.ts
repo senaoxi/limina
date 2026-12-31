@@ -1,8 +1,5 @@
 import { normalizedBaseName, normalizedParentDirectory } from '#utils/path';
-import {
-  directorySegmentPattern,
-  skippedDiscoveryDirectories,
-} from '../../discovery-patterns';
+import { skippedDirectory } from '../../discovery-patterns';
 import type { WorkspaceRegionBoundary } from '../regions';
 import type {
   WorkspaceIndexMetricsRecorder,
@@ -264,51 +261,48 @@ function findDeepestNode(
   return node;
 }
 
-const skippedDirectory = directorySegmentPattern(
-  skippedDiscoveryDirectories,
-  'u',
-);
-
-function hasActivatedPackageLink(
+export function isActivationRoot(
   root: GovernanceTrieNode,
-  file: string,
+  directory: string,
   projections: ReadonlyMap<string, string>,
   metrics: WorkspaceIndexMetricsRecorder | undefined,
 ): boolean {
-  for (let directory = file; ; ) {
-    const physical = projections.get(directory);
-    if (
-      physical !== undefined &&
-      physical !== directory &&
-      findDeepestNode(root, physical, metrics).owner?.package.directory ===
-        directory
-    )
-      return true;
-    const parent = normalizedParentDirectory(directory);
-    if (
-      parent === directory ||
-      skippedDiscoveryDirectories.has(normalizedBaseName(directory))
-    )
-      return false;
-    directory = parent;
+  const physical = projections.get(directory);
+  if (physical === undefined) return false;
+  const { owner } = findDeepestNode(root, physical, metrics);
+  return (
+    owner?.canonicalDirectory === directory ||
+    owner?.package.directory === directory
+  );
+}
+
+export function findCoveringRoot(
+  file: string,
+  ignored: RegExp,
+  isRoot: (directory: string) => boolean,
+): string | undefined {
+  for (let current = file; ; ) {
+    if (isRoot(current)) return current;
+    if (ignored.test(normalizedBaseName(current))) return undefined;
+    const parent = normalizedParentDirectory(current);
+    if (parent === current) return undefined;
+    current = parent;
   }
 }
 
 export function isSkippedDiscoveryPath(
   root: GovernanceTrieNode,
   file: string,
+  knownOwnerRoot: string | undefined,
   metrics: WorkspaceIndexMetricsRecorder | undefined,
-  lexicalProjections?: ReadonlyMap<string, string>,
 ): boolean {
   if (!skippedDirectory.test(file)) return false;
-  const { owner } = findDeepestNode(root, file, metrics);
-  const isSkipped =
-    owner === null ||
-    skippedDirectory.test(file.slice(owner.canonicalDirectory.length));
+  const ownerRoot =
+    knownOwnerRoot ??
+    findDeepestNode(root, file, metrics).owner?.canonicalDirectory;
   return (
-    isSkipped &&
-    (!lexicalProjections ||
-      !hasActivatedPackageLink(root, file, lexicalProjections, metrics))
+    ownerRoot === undefined ||
+    skippedDirectory.test(file.slice(ownerRoot.length))
   );
 }
 

@@ -23,6 +23,14 @@ interface WatchEvents {
   unknown(): void;
 }
 
+export function hasRootBinding(logical: string, physical: string): boolean {
+  try {
+    return normalizeAbsolutePath(realpathSync.native(logical)) === physical;
+  } catch {
+    return false;
+  }
+}
+
 function readDirectory(directory: string) {
   const info = lstatSync(directory, { bigint: true, throwIfNoEntry: false });
   if (
@@ -128,12 +136,7 @@ export class DirectoryWatches {
   }
 
   checkRoot(logical: string, physical: string): void {
-    try {
-      if (normalizeAbsolutePath(realpathSync.native(logical)) === physical)
-        return;
-    } catch {
-      // No parent event is required for a link that moved during admission.
-    }
+    if (hasRootBinding(logical, physical)) return;
     if (this.has(physical)) this.#events.lost(physical);
     throw new AnalysisInputDriftError(logical);
   }

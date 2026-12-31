@@ -336,6 +336,8 @@ describe('validated workspace context', () => {
     const fixture = await createFixture({
       [`${root}/package.json`]: privateManifest('repo'),
       [`${root}/.git/separate/package.json`]: privateManifest('separate'),
+      [`${root}/.git/separate/src/index.ts`]: '',
+      [`${root}/.git/separate/child/package.json`]: privateManifest('child'),
     });
     const context = await validateFixture(fixture, [
       [root, 'repo'],
@@ -354,6 +356,57 @@ describe('validated workspace context', () => {
       'new/deep/.github/file.ts': true,
       'new/deep/.limina-local/file.ts': true,
     });
+    const scope = new WorkspaceWatchScope(
+      context,
+      new WorkspaceRegionPathIndex(context),
+    );
+    const nested = createFixturePathResolver(
+      fixture.path(root, '.git/separate'),
+    );
+    expect(scope.plan.roots.map(({ rootDir }) => rootDir)).toEqual([
+      fixture.path(root),
+      nested(),
+    ]);
+    expect(scope.plan.rootFor(nested('src'))).toBe(nested());
+    expect(scope.descriptors.has(nested('child/package.json'))).toBe(true);
+    expect(scope.ignores(nested('src/index.ts'))).toBe(false);
+    expect(scope.ignores(nested('.limina/new.ts'))).toBe(true);
+  });
+
+  it('applies the same platform case policy to discovery, missing paths and events', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/NODE_MODULES/tsconfig.json': '{}',
+      'packages/app/NODE_MODULES/a.ts': '',
+      'packages/app/NODE_MODULES-x/b.ts': '',
+    });
+    const context = await validateFixture(fixture);
+    const index = new WorkspaceRegionPathIndex(context);
+    const scope = new WorkspaceWatchScope(context, index);
+    const app = (name: string) => fixture.path('packages/app', name);
+    const isCaseSensitive = process.platform === 'linux';
+    expect(
+      context.sourceConfigPaths.includes(app('NODE_MODULES/tsconfig.json')),
+    ).toBe(isCaseSensitive);
+    const sources = await collectExpectedSourceFiles(
+      fixture.config,
+      undefined,
+      context,
+      { pathIndex: index },
+    );
+    expect(sources.has(app('NODE_MODULES/a.ts'))).toBe(isCaseSensitive);
+    expect(sources.has(app('NODE_MODULES-x/b.ts'))).toBe(true);
+    for (const name of [
+      'NODE_MODULES/a.ts',
+      '.LIMINA/missing.ts',
+      'src/.GiT',
+    ]) {
+      const file = app(name);
+      expect(index.isInsideActivatedRegion(file)).toBe(isCaseSensitive);
+      expect(scope.classifyEvent(file, file)).toBe(
+        isCaseSensitive ? 'member' : 'ignored',
+      );
+    }
   });
 
   it('projects a linked external activation onto its physical directories only', async () => {
@@ -407,6 +460,23 @@ describe('validated workspace context', () => {
       '.git/ordinary/new.ts': false,
       'other/new.ts': true,
     });
+    const scope = new WorkspaceWatchScope(
+      context,
+      new WorkspaceRegionPathIndex(context),
+    );
+    const target = fixture.path('other/new.ts');
+    expect(
+      scope.classifyEvent(target, fixture.path('.git/linked/to-other/new.ts')),
+    ).toBe('member');
+    expect(
+      scope.classifyEvent(
+        target,
+        fixture.path('.git/linked/.LIMINA/to-other/new.ts'),
+      ),
+    ).toBe(process.platform === 'linux' ? 'member' : 'ignored');
+    expect(
+      scope.classifyEvent(target, fixture.path('.git/ordinary/new.ts')),
+    ).toBe('ignored');
   });
 
   it('blocks lexical package aliases with the same canonical identity', async () => {

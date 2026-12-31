@@ -4,6 +4,7 @@ import type {
   BackendType,
   SubscribeCallback,
 } from '@parcel/watcher';
+import { fixedDirectoryPattern } from '../core/discovery-patterns';
 import { ignoredWatchNames } from '../core/workspace/validated-context';
 
 const backends: Partial<Record<NodeJS.Platform, BackendType>> = {
@@ -17,42 +18,41 @@ function literalPattern(value: string): string {
   return value.replaceAll(/[.*+?^${}()|[\]\\]/gu, String.raw`\$&`);
 }
 
-function insensitivePattern(literal: string): string {
-  return literal.replaceAll(
-    /[a-z]/giu,
-    (char) => `[${char.toLowerCase()}${char.toUpperCase()}]`,
-  );
-}
-
 function nativeIgnore(
   names: readonly string[],
   isAnchor: boolean,
+  links?: readonly string[],
 ): (string | RegExp)[] {
   // 2.6.0 guesses whether strings are globs, even for absolute paths.
   // A flagless RegExp is matched against a native, root-relative path.
   const separator = process.platform === 'win32' ? String.raw`[\\/]` : '/';
-  const excluded = ignoredWatchNames.map((name) => {
-    const literal = literalPattern(name);
-    return process.platform === 'linux' ? literal : insensitivePattern(literal);
-  });
-  const ignore: (string | RegExp)[] = [
-    ...ignoredWatchNames,
-    new RegExp(`(?:^|${separator})(?:${excluded.join('|')})(?:${separator}|$)`),
-  ];
+  const ignore: (string | RegExp)[] = [];
   if (isAnchor) {
     // Parcel is recursive. Reject all but these immediate names before
     // descending or delivering. Core applies the compiler's exact casing policy.
     const allowed = names.map((name) =>
-      insensitivePattern(literalPattern(name)),
+      fixedDirectoryPattern(literalPattern(name), false),
     );
     ignore.push(new RegExp(`^(?!(?:${allowed.join('|')})$)`));
-  } else if (names.length > 0) {
-    const paths = names.map((cut) => {
-      const literal = literalPattern(cut);
-      return (
-        process.platform === 'linux' ? literal : insensitivePattern(literal)
-      ).replaceAll('/', () => separator);
-    });
+    return ignore;
+  }
+  const relativePattern = (name: string) =>
+    fixedDirectoryPattern(literalPattern(name)).replaceAll(
+      '/',
+      () => separator,
+    );
+  const excluded = ignoredWatchNames.map(relativePattern);
+  const fixed = `(?:^|${separator})(?:${excluded.join('|')})(?:${separator}|$)`;
+  if (links) {
+    const bindings = links.map(relativePattern);
+    ignore.push(
+      new RegExp(String.raw`^(?!(?:${bindings.join('|')})$)[\s\S]*${fixed}`),
+    );
+  } else {
+    ignore.push(...ignoredWatchNames, new RegExp(fixed));
+  }
+  if (names.length > 0) {
+    const paths = names.map(relativePattern);
     ignore.push(new RegExp(`^(?:${paths.join('|')})(?:${separator}|$)`));
   }
   return ignore;
@@ -64,6 +64,7 @@ export interface WatcherBackend {
     names: ReadonlySet<string>,
     isAnchor: boolean,
     notify: SubscribeCallback,
+    links?: readonly string[],
   ): Promise<AsyncSubscription>;
 }
 
@@ -71,10 +72,14 @@ export interface WatcherBackend {
 export async function loadWatcherBackend(): Promise<WatcherBackend> {
   const { subscribe } = await import('@parcel/watcher');
   return {
-    subscribe(root, names, isAnchor, notify) {
+    subscribe(root, names, isAnchor, notify, links) {
       return subscribe(root, notify, {
         backend: backends[process.platform],
-        ignore: nativeIgnore([...names].sort(compareCodeUnits), isAnchor),
+        ignore: nativeIgnore(
+          [...names].sort(compareCodeUnits),
+          isAnchor,
+          links,
+        ),
       });
     },
   };

@@ -7,11 +7,15 @@ import {
 import {
   type CanonicalProjectedPathCache,
   createCanonicalProjectedPathCache,
+  projectNormalizedPathSync,
 } from '#utils/physical-file-identity';
+import { skippedDirectory } from '../../discovery-patterns';
 import type { WorkspacePackage } from '../actions';
 import type { WorkspaceRegionBoundary } from '../regions';
 import {
   classifyGovernancePath,
+  findCoveringRoot,
+  isActivationRoot,
   isSkippedDiscoveryPath,
 } from './governance-trie';
 import { RegionPackageScopes } from './package-scopes';
@@ -19,13 +23,21 @@ import {
   createWorkspacePathIndexState,
   type WorkspacePathIndexState,
 } from './path-index-build';
-import { canonicalProjectedPathSync } from './shared';
 import type {
   ValidatedWorkspaceContext,
   WorkspaceIndexMetricsRecorder,
   WorkspacePathClassification,
 } from './types';
-import { buildRegionWatchPlan, type RegionWatchPlan } from './watch-plan';
+import {
+  buildRegionWatchPlan,
+  ignoredWatchDirectory,
+  type RegionWatchPlan,
+} from './watch-plan';
+
+interface CachedClassification {
+  readonly location: WorkspacePathClassification;
+  readonly insideActivatedRegion: boolean;
+}
 
 interface WorkspaceMetricMeasurement {
   count?: number;
@@ -68,10 +80,7 @@ export class WorkspaceRegionPathIndex {
 
   readonly #canonicalPathCache = new Map<string, string>();
 
-  readonly #classificationCache = new Map<
-    string,
-    WorkspacePathClassification
-  >();
+  readonly #classificationCache = new Map<string, CachedClassification>();
 
   readonly #metrics: WorkspaceIndexMetricsRecorder | undefined;
 
@@ -88,10 +97,14 @@ export class WorkspaceRegionPathIndex {
   ) {
     this.#metrics = metrics;
     for (const identity of context.packageIdentities) {
-      this.#canonicalCache.existing.set(
-        normalizeAbsolutePath(identity.package.directory),
-        identity.canonicalDirectory,
-      );
+      const { canonicalDirectory } = identity;
+      const directory = normalizeAbsolutePath(identity.package.directory);
+      this.#canonicalCache.existing.set(directory, canonicalDirectory);
+      if (directory !== canonicalDirectory)
+        this.#canonicalCache.existing.set(
+          canonicalDirectory,
+          canonicalDirectory,
+        );
     }
     for (const candidate of context.descriptorCandidates) {
       if (candidate.kind !== 'tsconfig') continue;
@@ -109,7 +122,7 @@ export class WorkspaceRegionPathIndex {
       this.#canonicalProjectedPath(filePath),
     );
     this.packageScopes = new RegionPackageScopes(context, (file) =>
-      this.#canonicalProjectedPath(file),
+      this.#projectNormalizedPath(file),
     );
     this.packages = this.#state.packages;
     this.rootDir = this.#state.rootDir;
@@ -118,14 +131,17 @@ export class WorkspaceRegionPathIndex {
   }
 
   #canonicalProjectedPath(targetPath: string): string {
-    const normalizedTarget = normalizeAbsolutePath(targetPath);
+    return this.#projectNormalizedPath(normalizeAbsolutePath(targetPath));
+  }
+
+  #projectNormalizedPath(normalizedTarget: string): string {
     const cached = this.#canonicalPathCache.get(normalizedTarget);
     if (cached !== undefined) {
       this.#recordCanonicalCache('canonical-path-cache-hit');
       return cached;
     }
     this.#recordCanonicalCache('canonical-path-cache-miss');
-    const canonicalPath = canonicalProjectedPathSync(
+    const canonicalPath = projectNormalizedPathSync(
       normalizedTarget,
       this.#canonicalCache,
     );
@@ -179,6 +195,70 @@ export class WorkspaceRegionPathIndex {
     });
   }
 
+  #isIgnoredName(
+    file: string,
+    ignored: RegExp,
+    workspaceRoot?: string,
+  ): boolean {
+    return (
+      ignored.test(file) &&
+      findCoveringRoot(
+        file,
+        ignored,
+        (directory) =>
+          directory === workspaceRoot ||
+          isActivationRoot(
+            this.#state.root,
+            directory,
+            this.#canonicalCache.existing,
+            this.#metrics,
+          ),
+      ) === undefined
+    );
+  }
+
+  #isMember(
+    normalized: string,
+    location: WorkspacePathClassification,
+  ): boolean {
+    const { canonicalPath } = location;
+    return (
+      location.package !== null &&
+      location.output === undefined &&
+      !isSkippedDiscoveryPath(
+        this.#state.root,
+        canonicalPath,
+        this.#canonicalCache.existing.get(location.package.directory),
+        this.#metrics,
+      ) &&
+      (normalized === canonicalPath ||
+        !this.#isIgnoredName(normalized, skippedDirectory))
+    );
+  }
+
+  #classifyNormalizedPath(file: string): CachedClassification {
+    const cached = this.#classificationCache.get(file);
+    if (cached !== undefined) {
+      this.#recordClassification('hit', cached.location);
+      return cached;
+    }
+    const location = this.classifyPhysicalPath(
+      this.#projectNormalizedPath(file),
+      file,
+    );
+    const entry = {
+      location,
+      insideActivatedRegion: this.#isMember(file, location),
+    };
+    this.#classificationCache.set(file, entry);
+    this.#recordClassification('miss', location);
+    return entry;
+  }
+
+  ignoresWatchName(file: string): boolean {
+    return this.#isIgnoredName(file, ignoredWatchDirectory, this.rootDir);
+  }
+
   buildWatchPlan(
     outputs: readonly string[],
     active: ReadonlyMap<string, string>,
@@ -211,26 +291,15 @@ export class WorkspaceRegionPathIndex {
   }
 
   classifyPath(filePath: string): WorkspacePathClassification {
-    const normalizedFilePath = normalizeAbsolutePath(filePath);
-    const cached = this.#classificationCache.get(normalizedFilePath);
-    if (cached !== undefined) {
-      this.#recordClassification('hit', cached);
-      return cached;
-    }
-    const classification = this.classifyPhysicalPath(
-      this.#canonicalProjectedPath(normalizedFilePath),
-      normalizedFilePath,
-    );
-    this.#classificationCache.set(normalizedFilePath, classification);
-    this.#recordClassification('miss', classification);
-    return classification;
+    return this.#classifyNormalizedPath(normalizeAbsolutePath(filePath))
+      .location;
   }
 
   // Owned roots have already passed source package admission in this index.
   // A graph restored from a mirror can be the first reader in this generation.
   sourceAlias(file: string): WorkspacePathClassification | undefined {
     const location =
-      this.#classificationCache.get(file) ?? this.classifyPath(file);
+      this.#classificationCache.get(file)?.location ?? this.classifyPath(file);
     return location.canonicalPath === file ? undefined : location;
   }
 
@@ -242,9 +311,9 @@ export class WorkspaceRegionPathIndex {
   }
 
   compilerPackageScopeForFile(file: string): string | undefined {
-    const location = this.classifyPath(file);
-    if (location.package === null) return undefined;
     const normalized = normalizeAbsolutePath(file);
+    const { location } = this.#classifyNormalizedPath(normalized);
+    if (location.package === null) return undefined;
     if (normalized === location.canonicalPath)
       return this.packageScopes.forFile(location.canonicalPath);
     return this.packageScopes.forCompilerFile(normalized, (directory) => {
@@ -266,27 +335,22 @@ export class WorkspaceRegionPathIndex {
     return (
       isPathInsideDirectory(normalized, this.rootDir) &&
       !isInsideNodeModules(normalized) &&
-      this.findPackageForPath(normalized) === null
+      this.#classifyNormalizedPath(normalized).location.package === null
     );
   }
 
   isInsideActivatedRegion(
     filePath: string,
-    location: WorkspacePathClassification = this.classifyPath(filePath),
+    location?: WorkspacePathClassification,
   ): boolean {
-    const { canonicalPath } = location;
-    return (
-      location.package !== null &&
-      location.output === undefined &&
-      !isSkippedDiscoveryPath(this.#state.root, canonicalPath, this.#metrics) &&
-      (filePath === canonicalPath ||
-        !isSkippedDiscoveryPath(
-          this.#state.root,
-          normalizeAbsolutePath(filePath),
-          this.#metrics,
-          this.#canonicalCache.existing,
-        ))
-    );
+    const file =
+      filePath === location?.canonicalPath
+        ? filePath
+        : normalizeAbsolutePath(filePath);
+    // A supplied physical binding may be newer than this index's lexical snapshot.
+    return location === undefined
+      ? this.#classifyNormalizedPath(file).insideActivatedRegion
+      : this.#isMember(file, location);
   }
 
   isInsideDeclarationRegion(filePath: string): boolean {
@@ -301,10 +365,11 @@ export class WorkspaceRegionPathIndex {
   }
 
   isSourceConfigPath(filePath: string): boolean {
-    const location = this.classifyPath(filePath);
+    const file = normalizeAbsolutePath(filePath);
+    const entry = this.#classifyNormalizedPath(file);
     return (
-      this.#state.sourceConfigIdentities.has(location.canonicalPath) &&
-      this.isInsideActivatedRegion(filePath, location)
+      entry.insideActivatedRegion &&
+      this.#state.sourceConfigIdentities.has(entry.location.canonicalPath)
     );
   }
 }

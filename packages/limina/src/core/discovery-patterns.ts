@@ -1,20 +1,39 @@
 import rawPicomatch from 'picomatch';
 
-export const skippedDiscoveryDirectories: ReadonlySet<string> = new Set([
+export const skippedDiscoveryDirectories = [
   'node_modules',
   '.git',
   '.limina',
-]);
+] as const;
 
-export function directorySegmentPattern(
-  names: Iterable<string>,
-  flags: 'u' | 'iu',
-): RegExp {
+const isCaseSensitive = process.platform === 'linux';
+
+// Native watcher patterns and glob ignores cannot carry RegExp flags.
+export function fixedDirectoryPattern(
+  name: string,
+  shouldMatchCase: boolean = isCaseSensitive,
+): string {
+  return shouldMatchCase
+    ? name
+    : name.replaceAll(
+        /[a-z]/giu,
+        (char) => `[${char.toLowerCase()}${char.toUpperCase()}]`,
+      );
+}
+
+export function directorySegmentPattern(names: Iterable<string>): RegExp {
   const literals = Array.from(names, (name) =>
     name.replaceAll(/[.*+?^${}()|[\]\\]/gu, String.raw`\$&`),
   );
-  return new RegExp(`(?:^|/)(?:${literals.join('|')})(?:/|$)`, flags);
+  return new RegExp(
+    `(?:^|/)(?:${literals.join('|')})(?:/|$)`,
+    isCaseSensitive ? 'u' : 'iu',
+  );
 }
+
+export const skippedDirectory: RegExp = directorySegmentPattern(
+  skippedDiscoveryDirectories,
+);
 
 const picomatch = rawPicomatch as unknown as (
   pattern: string,

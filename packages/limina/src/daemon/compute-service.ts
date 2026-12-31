@@ -21,11 +21,7 @@ import {
   isBarePackageSpecifier,
   isPackageImportSpecifier,
 } from '#utils/module-specifier';
-import {
-  isInsideNodeModules,
-  isPathInsideDirectory,
-  normalizeAbsolutePath,
-} from '#utils/path';
+import { isPathInsideDirectory, normalizeAbsolutePath } from '#utils/path';
 import {
   CallerEnvironmentRequired,
   missingCallerEnvironment,
@@ -184,6 +180,7 @@ import {
   type CachedSourceProjectFacts,
   captureStamps,
   collectSourceRows,
+  isIgnoredGovernanceInput,
   isTransientLiminaPath,
   relocateSourceFacts,
   type SourceDirectory,
@@ -959,6 +956,7 @@ function hasSameConfigInputs(
 
 function collectDerivedObservedPaths(
   snapshot: ComputedSnapshot,
+  index: WorkspaceRegionPathIndex,
   root: string,
   graphOnly?: Set<string>,
   stagedWrites?: Set<string>,
@@ -967,8 +965,7 @@ function collectDerivedObservedPaths(
   const files = new Set<string>();
   const addFile = (rawPath: string, probes?: Set<string>) => {
     const normalized = normalizeAbsolutePath(rawPath);
-    if (isTransientLiminaPath(normalized) || isInsideNodeModules(normalized))
-      return;
+    if (isIgnoredGovernanceInput(normalized, index)) return;
     if (probes && !files.has(normalized)) probes.add(normalized);
     files.add(normalized);
   };
@@ -1801,6 +1798,7 @@ export class DaemonComputeService {
     const derivedStamps = captureStamps(
       collectDerivedObservedPaths(
         snapshot,
+        await snapshot.preflight.ensureWorkspacePathIndex(),
         this.#root,
         undefined,
         stagedWrites,
@@ -3369,10 +3367,7 @@ export class DaemonComputeService {
       const filtered = new Set<string>();
       for (const rawPath of rawObserved) {
         const normalized = normalizeAbsolutePath(rawPath);
-        if (
-          !isTransientLiminaPath(normalized) &&
-          !isInsideNodeModules(normalized)
-        ) {
+        if (!isIgnoredGovernanceInput(normalized, pathIndex)) {
           filtered.add(normalized);
         }
       }
@@ -3934,8 +3929,11 @@ export class DaemonComputeService {
         await activeSnapshot.preflight.ensureWorkspaceLookupIndex();
       const graphOnly =
         dataKind === 'source-knip-plan' ? new Set<string>() : undefined;
+      const workspacePathIndex =
+        await activeSnapshot.preflight.ensureWorkspacePathIndex();
       const baseObservedPaths = collectDerivedObservedPaths(
         activeSnapshot,
+        workspacePathIndex,
         this.#root,
         graphOnly,
       );
@@ -4057,8 +4055,6 @@ export class DaemonComputeService {
         (await runScoped(() =>
           activeSnapshot.preflight.ensureSourceGraphProjectExtensions(),
         ));
-      const workspacePathIndex =
-        await activeSnapshot.preflight.ensureWorkspacePathIndex();
 
       if (dataKind === 'source-knip-plan') {
         const changeVersion = this.#session.changes.version;

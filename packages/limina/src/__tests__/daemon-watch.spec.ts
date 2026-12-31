@@ -50,7 +50,7 @@ vi.mock('../daemon/watcher-backend', async (importOriginal) => {
   return {
     ...actual,
     loadWatcherBackend: async (): Promise<WatcherBackend> => ({
-      subscribe: async (directory, names, isAnchor, notify) => {
+      subscribe: async (directory, names, isAnchor, notify, links) => {
         registering(directory);
         const register =
           path.basename(directory) === 'project'
@@ -61,6 +61,7 @@ vi.mock('../daemon/watcher-backend', async (importOriginal) => {
           names,
           isAnchor,
           notify,
+          links,
         );
         const callbacks =
           streams.get(directory) ?? new Set<SubscribeCallback>();
@@ -103,9 +104,12 @@ function emit(
 
 async function fixture(
   setup?: (file: ReturnType<typeof createFixturePathResolver>) => void,
+  location = '.',
 ) {
   const temporary = mkdtempSync(path.join(tmpdir(), 'limina-watch-'));
-  const root = toPortablePath(realpathSync.native(temporary));
+  const root = createFixturePathResolver(realpathSync.native(temporary))(
+    location,
+  );
   const file = createFixturePathResolver(root);
   const project = file('project');
   const sourceDirectory = file('project', 'src');
@@ -124,7 +128,7 @@ async function fixture(
     vi.useRealTimers();
     await vi.waitFor(() => expect(streams.size).toBe(0));
     await Promise.all(releases);
-    rmSync(root, { recursive: true, force: true });
+    rmSync(temporary, { recursive: true, force: true });
     registering.mockReset();
   });
   const config = withFixtureGovernanceRoot({
@@ -173,6 +177,52 @@ async function fixture(
     refresh,
   };
 }
+
+it('observes delivered edits and replays missed saves in a workspace under node_modules', async () => {
+  const { file, session, source } = await fixture((at) => {
+    mkdirSync(at('project', 'src', 'node_modules'));
+  }, 'node_modules/workspace');
+  const ignored = file('project', 'src', 'node_modules', 'nested.ts');
+  writeFileSync(ignored, 'export {}');
+  session.observePaths([ignored]);
+  await session.flushWatches();
+  const before = session.changes.version;
+  emit(ignored, 'create');
+  emit(file('project', 'src', 'node_modules'), 'create');
+  writeFileSync(source, 'export const value = 1');
+  emit(source);
+  expect(session.changes.since(before).files).toEqual([source]);
+
+  const changeVersion = session.changes.version;
+  const stamps = captureStamps([source, ignored]);
+  writeFileSync(ignored, 'export const ignored = 2');
+  writeFileSync(source, 'export const value = 20');
+  session.reconcileInputs([{ changeVersion, stamps }]);
+  expect(session.changes.since(changeVersion).files).toEqual([source]);
+});
+
+it('keeps precise workspace inputs under node_modules outside source membership', async () => {
+  const { root, file, session } = await fixture(
+    undefined,
+    'node_modules/workspace',
+  );
+  const knip = file('knip.json');
+  const config = file('project', 'tsconfig.json');
+  const base = file('base.json');
+  const probe = file('theme.css');
+  writeFileSync(base, '{}');
+  session.observeExtendedConfigs(config, [base]);
+  await session.observeLookups([new Set([probe])], (value) => value);
+  expect(session.membershipDirectories()).not.toContain(root);
+  const version = session.changes.version;
+  for (const candidate of [knip, base, probe, file('unrelated.css')]) {
+    writeFileSync(candidate, '{}');
+    emit(candidate);
+  }
+  expect(new Set(session.changes.since(version).files)).toEqual(
+    new Set([knip, base, config, probe]),
+  );
+});
 
 it('detects a new source when an ignored directory shares its timestamp', async () => {
   const { file, session, sourceDirectory, refresh } = await fixture();
@@ -1640,6 +1690,82 @@ it('routes new names in a linked activation and retires the physical handle on r
   expect(session.changes.since(version).files).toEqual([source]);
 });
 
+it.each(['package', 'ancestor', 'aliased parent'])(
+  'retires an activation under .limina when its %s link moves',
+  async (kind) => {
+    const { config, project, session, file } = await fixture();
+    const parent = file('project', '.limina');
+    const root = kind === 'aliased parent' ? 'alias' : 'project';
+    if (root === 'alias') symlinkSync(project, file(root), 'junction');
+    const shared = file(root, '.limina', 'shared');
+    const subscribe = vi.fn(async () => ({ unsubscribe: async () => {} }));
+    native.subscribe = subscribe;
+    const link = kind === 'package' ? shared : parent;
+    const physical = (root: string, ...parts: string[]) =>
+      file(root, kind === 'package' ? '.' : 'shared', ...parts);
+    if (kind === 'package') mkdirSync(parent);
+    for (const directory of ['first', 'second']) {
+      mkdirSync(physical(directory, 'src'), { recursive: true });
+      writeFileSync(physical(directory, 'package.json'), '{"name":"shared"}');
+    }
+    symlinkSync(file('first'), link, 'junction');
+    const install = async () => {
+      const context = await collectValidatedWorkspaceContext({
+        config: { ...config, regions: undefined },
+        rawPackages: [
+          {
+            directory: file(root),
+            name: 'project',
+            manifest: { name: 'project' },
+          },
+          { directory: shared, name: 'shared', manifest: { name: 'shared' } },
+        ],
+      });
+      await session.observeRegions(
+        context,
+        new WorkspaceRegionPathIndex(context),
+      );
+    };
+    await install();
+    expect(session.membershipDirectories()).not.toContain(parent);
+    if (kind === 'package') expect(streams.has(parent)).toBe(true);
+    else
+      expect(subscribe).toHaveBeenCalledWith(
+        project,
+        expect.any(Set),
+        false,
+        expect.any(Function),
+        ['.limina'],
+      );
+    const reportedLink =
+      kind === 'aliased parent' && process.platform !== 'linux'
+        ? file('project', '.LIMINA')
+        : link;
+    if (reportedLink !== link) {
+      emit(reportedLink, 'create');
+      expect(session.isDegraded).toBe(false);
+    }
+    const first = stream(physical('first'));
+    const start = session.changes.version;
+    emit(file('project', '.limina', 'unrelated.ts'), 'create');
+    emit(physical('first', 'src', 'new.ts'), 'create', first);
+    expect(session.changes.since(start).files).toEqual([
+      file(root, '.limina', 'shared', 'src', 'new.ts'),
+    ]);
+    rmSync(link);
+    symlinkSync(file('second'), link, 'junction');
+    emit(reportedLink, 'create');
+    expect(session.isDegraded).toBe(true);
+    await install();
+    const version = session.changes.version;
+    emit(physical('first', 'src', 'stale.ts'), 'create', first);
+    emit(physical('second', 'src', 'next.ts'), 'create');
+    expect(session.changes.since(version).files).toEqual([
+      file(root, '.limina', 'shared', 'src', 'next.ts'),
+    ]);
+  },
+);
+
 it('tracks each link of an external extends chain, including a dangling target', async () => {
   const { file, session, prepare } = await fixture();
   const config = file('project', 'tsconfig.json');
@@ -2067,6 +2193,7 @@ it('keeps case-folded Windows drive lookup probes inside member directories with
     ]),
     excludesLookup: () => false,
     ignores: () => false,
+    ignoresName: () => false,
   } as unknown as WatchInputs['scope'];
   const key = (value: string) => value.toLowerCase();
   const lookup = key(`${memberDirectory}/local.ts`);

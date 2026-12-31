@@ -2,9 +2,9 @@ import type { ResolvedLiminaConfig } from '#config/runner';
 import { formatConfigFileStamp } from '#utils/config-file-stamp';
 import { digestFile } from '#utils/file-digest';
 import {
-  isInsideNodeModules,
   isPathInsideDirectory,
   normalizeAbsolutePath,
+  normalizedBaseName,
 } from '#utils/path';
 import { lstatSync, realpathSync, statSync } from 'node:fs';
 import path from 'pathe';
@@ -104,17 +104,6 @@ export function changedKnipDependency(
   return retiredProbes.length > 0
     ? firstUnconfirmedAbsence(retiredProbes, 'validation')
     : undefined;
-}
-
-function isIgnoredKnipPath(filePath: string): boolean {
-  if (isInsideNodeModules(filePath)) return true;
-  const segments = filePath.split('/');
-  return (
-    segments.includes('.git') ||
-    segments.includes('.limina') ||
-    segments.includes('.tsbuild') ||
-    segments.at(-1) === '.gitignore'
-  );
 }
 
 // Knip compares only size and mtime rounded to milliseconds. A rewrite or
@@ -251,7 +240,11 @@ export class KnipGovernanceTracker {
         this.resetAll(undefined, 'root-config');
         return true;
       }
-      if (isIgnoredKnipPath(file)) continue;
+      if (
+        normalizedBaseName(file) === '.gitignore' ||
+        pathIndex.ignoresWatchName(file)
+      )
+        continue;
       const input: KnipTraceInput | undefined =
         trace &&
         (options.via === 'stamp'
@@ -328,7 +321,11 @@ export class KnipGovernanceTracker {
     }
     for (const rawDirectory of directories) {
       const directory = normalizeAbsolutePath(rawDirectory);
-      if (isIgnoredKnipPath(directory)) continue;
+      if (
+        normalizedBaseName(directory) === '.gitignore' ||
+        pathIndex.ignoresWatchName(directory)
+      )
+        continue;
       const input =
         trace && options.via !== 'stamp'
           ? { via: options.via, path: directory }

@@ -14,6 +14,7 @@ export interface WatchRequest {
   readonly root: string;
   readonly kind: 'anchor' | 'region';
   readonly names: ReadonlySet<string>;
+  readonly links?: readonly string[];
   readonly shouldReopen?: boolean;
 }
 
@@ -162,6 +163,11 @@ export class RegionWatches {
           tree.subscription !== undefined &&
           tree.identity === identity &&
           tree.kind === request.kind &&
+          tree.links?.length === request.links?.length &&
+          (!tree.links ||
+            tree.links.every(
+              (name, index) => name === request.links?.[index],
+            )) &&
           request.names.size === tree.names.size &&
           request.names.values().every((name) => tree.names.has(name)),
       );
@@ -192,7 +198,7 @@ export class RegionWatches {
     this.#watcher ??= loadWatcherBackend();
     const watcher = await this.#watcher;
     if (!isActive()) throw new AnalysisInputDriftError(root);
-    const tree: WatchTree = { root, kind, identity, names: new Set(names) };
+    const tree: WatchTree = { ...request, identity, names: new Set(names) };
     const peers = this.#live.get(root) ?? new Set<WatchTree>();
     if (kind === 'region') this.#committed = undefined;
     else this.#anchors.add(tree);
@@ -214,6 +220,7 @@ export class RegionWatches {
             this.#deliver(root, normalizeAbsolutePath(event.path), event.type);
           }
         },
+        tree.links,
       );
       if (!peers.has(tree) || !isActive()) {
         await this.#close(subscription, true);

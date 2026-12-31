@@ -16,7 +16,7 @@ import {
   isSourceCandidate,
 } from './source-inventory';
 import type { ValidatedWorkspaceContext } from './types';
-import { isIgnoredWatchPath, type RegionWatchPlan } from './watch-plan';
+import type { RegionWatchPlan } from './watch-plan';
 
 export interface RegionDirectory {
   readonly logical: string;
@@ -72,7 +72,7 @@ export class WorkspaceWatchScope {
       package: owner,
     } of context.packageIdentities) {
       const root = normalizeAbsolutePath(owner.directory);
-      if (this.ignores(canonicalDirectory, root)) continue;
+      if (index.classifyPhysicalPath(canonicalDirectory, root).output) continue;
       const island = findSourceInventory(context.descriptorStamps, root);
       if (!island)
         throw new Error('Missing validated workspace directory inventory.');
@@ -127,19 +127,27 @@ export class WorkspaceWatchScope {
     }
   }
 
+  #watchLocation(physical: string, logical: string) {
+    const location =
+      this.ignoresName(physical) ||
+      (logical !== physical && this.ignoresName(logical))
+        ? undefined
+        : this.#index.classifyPhysicalPath(physical, logical);
+    return location?.output ? undefined : location;
+  }
+
+  ignoresName(file: string): boolean {
+    return this.#index.ignoresWatchName(file);
+  }
+
   // An active parent can have a child at a package cut. Use the physical
   // event path even when the entry has already disappeared from disk.
   classifyEvent(
     physical: string,
     logical: string,
   ): 'ignored' | 'member' | 'outside' {
-    if (
-      isIgnoredWatchPath(physical) ||
-      (logical !== physical && isIgnoredWatchPath(logical))
-    )
-      return 'ignored';
-    const location = this.#index.classifyPhysicalPath(physical, logical);
-    if (location.output) return 'ignored';
+    const location = this.#watchLocation(physical, logical);
+    if (!location) return 'ignored';
     return location.package ? 'member' : 'outside';
   }
 
@@ -149,9 +157,9 @@ export class WorkspaceWatchScope {
 
   // Exact resolution probes may be outside a region. Do not turn the
   // excluded part of the workspace into a second source subscription.
-  excludesLookup(file: string): boolean {
-    if (this.ignores(file)) return true;
-    const location = this.#index.classifyPhysicalPath(file);
+  excludesLookup(file: string, logical: string = file): boolean {
+    const location = this.#watchLocation(file, logical);
+    if (!location) return true;
     if (location.package) return false;
     if (location.boundary) return true;
     for (let parent = normalizedParentDirectory(file); ; ) {

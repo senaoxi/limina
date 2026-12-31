@@ -3,10 +3,7 @@ import { normalizedBaseName } from '#utils/path';
 import { lstatSync, readdirSync } from 'node:fs';
 import path from 'pathe';
 import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
-import {
-  isIgnoredWatchPath,
-  type WorkspaceWatchScope,
-} from '../core/workspace/validated-context';
+import type { WorkspaceWatchScope } from '../core/workspace/validated-context';
 import type { WorkspaceChangeKind } from './change-journal';
 import { statStamp } from './governance-data';
 
@@ -111,6 +108,7 @@ function didCompareListing(
 }
 
 function latestContentOrBinding(
+  scope: WorkspaceWatchScope,
   entries: readonly PublishedInputs[],
   pending: ReadonlySet<string>,
 ): Map<string, string> {
@@ -125,7 +123,7 @@ function latestContentOrBinding(
     for (const [file, stamp] of entry.stamps) {
       const prior = expected.get(file);
       if (prior !== undefined && !prior.startsWith('b:')) continue;
-      if (pending.has(file) || isIgnoredWatchPath(file)) continue;
+      if (pending.has(file) || scope.ignoresName(file)) continue;
       expected.set(file, stamp);
     }
   }
@@ -153,13 +151,12 @@ export function checkCommandInputs(
     if (!pending.has(manifest)) notifications.changed(manifest);
   }
   const report: RecordChange = (file, kind) => {
-    if (pending.has(file) || isIgnoredWatchPath(file) || scope.ignores(file))
-      return;
+    if (pending.has(file) || scope.ignores(file)) return;
     pending.add(file);
     notifications.changed(file);
     record(file, kind);
   };
-  const expected = latestContentOrBinding(entries, pending);
+  const expected = latestContentOrBinding(scope, entries, pending);
   for (const { logical, stamp } of scope.directories.values()) {
     if (!stamp || expected.has(logical) || pending.has(logical)) continue;
     const [device, inode, mtime, ctime] = stamp.split(':', 4);

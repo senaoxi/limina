@@ -110,7 +110,7 @@ Knip 公开契约用 `source.knip.root` 配置已经激活的治理根包，用 
 
 [WorkspaceRegionPathIndex](../../../packages/limina/src/core/workspace/validated/path-index.ts) 只消费最终 `ValidatedWorkspaceContext`。校验阶段确定激活包身份、稳定边界、源码配置和输出根；[索引构建器](../../../packages/limina/src/core/workspace/validated/path-index-build.ts) 不重新扫描 manifest/workspace、不重新解释 exclusions 或 extended scopes。否则一次查询就可能重新赋予 validation 已经排除的 authority。
 
-用 `isInsideActivatedRegion(path)` 判断路径是否在默认源码发现范围内。[Lookup](../../../packages/limina/src/core/workspace/lookup/workspace-index.ts) 和[语义分析](../../../packages/limina/src/core/typescript-semantic/workspace-source-boundary.ts)复用同一棵治理树。路径必须归属激活包。原路径和物理路径都要从各自的激活包根往下检查，任一侧命中完整的 `node_modules`、`.git`、`.limina` 目录段或生效的输出根都返回 `false`。检查覆盖目录本身和未创建的后代。独立激活的包会重置固定目录的检查起点，普通软链接不会。该判断不保证文件已被枚举或被编译器选中。
+用 `isInsideActivatedRegion(path)` 判断路径是否在默认源码发现范围内。[Lookup](../../../packages/limina/src/core/workspace/lookup/workspace-index.ts) 和[语义分析](../../../packages/limina/src/core/typescript-semantic/workspace-source-boundary.ts)复用同一棵治理树。路径必须归属激活包。原路径和物理路径都要从各自的激活包根往下检查，任一侧命中完整的 `node_modules`、`.git`、`.limina` 目录段或生效的输出根都返回 `false`。源码发现和监听在 Linux 上区分这些固定目录名的大小写，在其他平台上忽略大小写。检查覆盖目录本身和未创建的后代。独立激活的包会重置固定目录的检查起点，普通软链接不会。该判断不保证文件已被枚举或被编译器选中。
 
 运行时 activated-package 与 boundary authority 只能来自这层 trie-backed index，直接查询或通过 [WorkspaceLookupIndex](../../../packages/limina/src/core/workspace/lookup/workspace-index.ts)。它的 package/owner lookup 只选择 classification 返回的精确目录，不回退到最近的 containing package 或 owner。即使文件物理上仍位于 activated 祖先下，boundary 结果也必须保持 null ownership。内部 export 不得以兼容 alias 保留 package-array 或 owner-array classifier。
 
@@ -126,7 +126,7 @@ Knip 公开契约用 `source.knip.root` 配置已经激活的治理根包，用 
 
 节点只保存一个路径段；只有多个 child 才分配 Map，单 child 直接连接，owner/boundary 内联保存。这样减少稀疏链的保留对象，而不引入 radix compression 或另一套查询后端。activation/cut 事件表与 DFS 归因栈仅在构建期存在。200–300 包、少量边界、较深源码目录是性能评估的代表模型；密集边界仍需独立压力检查，不能用访问次数或其中一个样本概括所有运行成本。
 
-lexical exact cache 仍位于 canonicalization 之前；未命中才使用原 canonicalProjectedPathSync 和 instance canonical cache。source config 继续独立保存 canonical Set，并先要求文件位于 activated region；trie 不参与 importer 的 lexical matching。`workspace-path-trie-segment-visit` 计量尝试的段查找（含第一个缺失段），不再以 ancestor visit 命名。缓存保留具体边界对象和负查询结果。
+[路径索引](../../../packages/limina/src/core/workspace/validated/path-index.ts)以规范化的词法路径为键，缓存分类和源码发现范围的判断结果，包括具体边界和否定结果。命中后跳过物理路径投影和查树。软链换绑后，如果调用方传入物理路径分类，就按该分类重新判断，保留原来的缓存。[索引测试](../../../packages/limina/src/__tests__/workspace-directory-index.spec.ts)覆盖这两条路径。源码配置仍先检查区域归属，再查询规范路径集合。导入方匹配仍使用词法路径。`workspace-path-trie-segment-visit` 计量尝试查找的路径段数，包括首个未命中的段。
 
 其他 path algorithm 各有独立职责：builder 在发布 trie 前归因 boundary cuts；candidate glob ignores 先剪枝枚举，再由 index 最终检查 membership；importer matching 保留 lexical 语义；project ownership 与已知 package 的 artifact/config grouping 仍是局部关系。[Package-scope lookup](../../../packages/limina/src/core/workspace/lookup/package-scope.ts) 先从 trie 获得 activated package，再搜索 manifest。在向上遍历祖先前，它利用查询路径和已选包根的 canonical path，将查询转换到该包保留的 lexical directory 下。因此，搜索路径与停止根使用同一种路径写法，即使 alias 直接指向包内子目录，或查询带有尚不存在的尾部路径，也能成立。无名称的 activated root 会让 named-scope lookup 返回 null，不能借用包外祖先的名称。返回的 manifest 路径保留 exact package-path map 使用的包身份。这一转换发生在 trie 准入之后，不会选择另一个 owner；未激活的路径仍被拒绝，独立的 node_modules lookup 保留 lexical search。[Package-scope guards](../../../packages/limina/src/__tests__/workspace-package-scope.spec.ts) 覆盖 alias 双向查询、查询与缓存顺序、nested scopes、boundary 拒绝及 resolved-target facade。
 

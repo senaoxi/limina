@@ -1,25 +1,25 @@
-import { analysisHash } from '#utils/analysis-hash';
 import { compareCodeUnits } from '#utils/collections';
-import { normalizedParentDirectory } from '#utils/path';
 import path from 'pathe';
 import {
   directorySegmentPattern,
   skippedDiscoveryDirectories,
 } from '../../discovery-patterns';
-import { childNodes, type GovernanceTrieNode } from './governance-trie';
+import {
+  childNodes,
+  findCoveringRoot,
+  type GovernanceTrieNode,
+} from './governance-trie';
 
 export const ignoredWatchNames: readonly string[] = [
   ...skippedDiscoveryDirectories,
   '.tsbuild',
 ];
 
-const ignore = directorySegmentPattern(
-  ignoredWatchNames,
-  process.platform === 'linux' ? 'u' : 'iu',
-);
+export const ignoredWatchDirectory: RegExp =
+  directorySegmentPattern(ignoredWatchNames);
 
 export function isIgnoredWatchPath(file: string): boolean {
-  return ignore.test(file);
+  return ignoredWatchDirectory.test(file);
 }
 
 export interface RegionWatchRootSpec {
@@ -30,7 +30,6 @@ export interface RegionWatchRootSpec {
 }
 
 export interface RegionWatchPlan {
-  readonly planKey: string;
   readonly roots: readonly RegionWatchRootSpec[];
   readonly membershipDirectories: readonly string[];
   rootFor(directory: string): string | undefined;
@@ -40,15 +39,21 @@ function collectRoots(
   node: GovernanceTrieNode,
   active: ReadonlyMap<string, string>,
   roots: Map<string, Set<string>>,
+  isCovered = false,
 ): void {
-  if (node.owner !== null) {
-    // The first owner already stores the complete physical path, including
-    // the drive or UNC prefix. Its stream covers re-entry below any cut.
-    const root = node.owner.canonicalDirectory;
-    if (active.has(root)) roots.set(root, new Set());
-    return;
+  for (const child of childNodes(node)) {
+    // A parent stream stops at an ignored segment, even when a deeper
+    // package is independently active.
+    let isChildCovered = isCovered && !isIgnoredWatchPath(child.segment);
+    if (!isChildCovered && child.owner && child.owner !== node.owner) {
+      const root = child.owner.canonicalDirectory;
+      if (active.has(root)) {
+        roots.set(root, new Set());
+        isChildCovered = true;
+      }
+    }
+    collectRoots(child, active, roots, isChildCovered);
   }
-  for (const child of childNodes(node)) collectRoots(child, active, roots);
 }
 
 export function buildRegionWatchPlan(
@@ -60,12 +65,9 @@ export function buildRegionWatchPlan(
   const byRoot = new Map<string, Set<string>>();
   collectRoots(trie, active, byRoot);
   function rootFor(directory: string): string | undefined {
-    for (let current = directory; ; ) {
-      if (byRoot.has(current)) return current;
-      const parent = normalizedParentDirectory(current);
-      if (parent === current) return undefined;
-      current = parent;
-    }
+    return findCoveringRoot(directory, ignoredWatchDirectory, (current) =>
+      byRoot.has(current),
+    );
   }
   for (const output of outputs) {
     const root = rootFor(output);
@@ -80,7 +82,5 @@ export function buildRegionWatchPlan(
     roots,
     rootFor,
     membershipDirectories,
-    // Internal package cuts can change the gate without changing the stream.
-    planKey: analysisHash([ignoredWatchNames, roots]),
   };
 }

@@ -2,11 +2,7 @@ import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
 import type { WorkspacePackage } from '#core/workspace/actions';
 import { compareCodeUnits } from '#utils/collections';
 import { digestFile } from '#utils/file-digest';
-import {
-  isInsideNodeModules,
-  isPathInsideDirectory,
-  normalizeAbsolutePath,
-} from '#utils/path';
+import { isPathInsideDirectory, normalizeAbsolutePath } from '#utils/path';
 import {
   canonicalProjectedPathSync,
   readPhysicalDirectoryListing,
@@ -29,13 +25,17 @@ import {
   EpochInputs,
 } from '../core/analysis-cache/epoch-inputs';
 import type { SourceImportMove } from '../core/analysis-cache/source-impact';
+import { directorySegmentPattern } from '../core/discovery-patterns';
 import { prepareSourceProjectEntries } from '../core/facts/source-projects';
 import type { WorkspaceDependencyDeclaration } from '../core/packages/authority';
 import { createUnitByProjectPath } from '../core/project-dependencies/project-alignment';
 import { nativeFingerprint } from '../core/typescript-semantic/native-file-identity';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import { getPackageOwnerIdentity } from '../core/workspace/owner-identity';
-import type { WorkspaceRegionPathIndex } from '../core/workspace/validated-context';
+import {
+  isIgnoredWatchPath,
+  type WorkspaceRegionPathIndex,
+} from '../core/workspace/validated-context';
 import {
   hashGovernanceInput,
   packageScopeVersion,
@@ -84,6 +84,7 @@ import type {
 } from './protocol';
 import { type SnapshotFacts, takePrewarmedSource } from './snapshot-facts';
 
+const installedDependency = directorySegmentPattern(['node_modules']);
 const transientLiminaSegments = new Set([
   '.state',
   'cache',
@@ -91,12 +92,6 @@ const transientLiminaSegments = new Set([
   'profiles',
   'source-check',
   'tsbuildinfo',
-]);
-const ignoredStampDirectories = new Set([
-  '.git',
-  '.limina',
-  '.tsbuild',
-  'node_modules',
 ]);
 
 export interface CachedSourceProjectFacts {
@@ -160,12 +155,7 @@ function collectDirectoryAncestors(
       return;
     }
     const relative = path.relative(normalizedRoot, directory);
-    if (
-      relative === '' ||
-      relative
-        .split('/')
-        .every((segment) => !ignoredStampDirectories.has(segment))
-    ) {
+    if (!isIgnoredWatchPath(relative)) {
       observed.add(directory);
     }
     if (!shouldIncludeAncestors) return;
@@ -218,7 +208,7 @@ function directoryEntriesDigest(
       : readdirSync(directory, { withFileTypes: true });
   const entries: string[] = [];
   for (const entry of dirents) {
-    if (!ignoredStampDirectories.has(entry.name)) {
+    if (!isIgnoredWatchPath(entry.name)) {
       entries.push(`${entry.name}\t${directoryEntryKind(entry)}`);
     }
   }
@@ -501,11 +491,21 @@ export function collectStaleFileStamps(
   return changed;
 }
 
-function addFilteredPath(target: Set<string>, rawPath: string): void {
-  const normalized = normalizeAbsolutePath(rawPath);
-  if (!isTransientLiminaPath(normalized) && !isInsideNodeModules(normalized)) {
-    target.add(normalized);
-  }
+export function isIgnoredGovernanceInput(
+  file: string,
+  index: WorkspaceRegionPathIndex,
+): boolean {
+  return (
+    index.ignoresWatchName(file) &&
+    (installedDependency.test(file) || isTransientLiminaPath(file))
+  );
+}
+
+function observeInputs(index: WorkspaceRegionPathIndex, target: Set<string>) {
+  return (rawPath: string) => {
+    const file = normalizeAbsolutePath(rawPath);
+    if (!isIgnoredGovernanceInput(file, index)) target.add(file);
+  };
 }
 
 export async function buildProofCoverageEntry(options: {
@@ -546,7 +546,11 @@ export async function buildProofCoverageEntry(options: {
   // Stamp the visited directories, including empty ones. A path missing from
   // all Checker roots can appear in any of them, even without a watch event.
   const descriptors = context.descriptorStamps?.keys() ?? [];
-  for (const file of descriptors) addFilteredPath(observed, file);
+  const observe = observeInputs(
+    await preflight.ensureWorkspacePathIndex(),
+    observed,
+  );
+  for (const file of descriptors) observe(file);
   for (const file of inputs.paths)
     if (!isTransientLiminaPath(file)) observed.add(file);
   for (const candidate of context.descriptorCandidates)
@@ -712,9 +716,10 @@ export async function buildSourceDirectory(options: {
   });
 
   const observed = new Set(baseObservedPaths);
-  addFilteredPath(observed, root);
-  for (const file of configPaths) addFilteredPath(observed, file);
-  for (const file of inputs.paths) addFilteredPath(observed, file);
+  const observe = observeInputs(workspacePathIndex, observed);
+  observe(root);
+  for (const file of configPaths) observe(file);
+  for (const file of inputs.paths) observe(file);
   const units = createUnitByProjectPath(graph);
   const governed = new Set(configPaths);
   const byTarget = new Map<string, SourceProjectManifestEntry>();
@@ -744,10 +749,10 @@ export async function buildSourceDirectory(options: {
         dataVersion: digest,
       },
     );
-    addFilteredPath(observed, configPath);
-    addFilteredPath(observed, resolverConfigPath);
-    for (const file of fileNames) addFilteredPath(observed, file);
-    for (const file of companionFileNames) addFilteredPath(observed, file);
+    observe(configPath);
+    observe(resolverConfigPath);
+    for (const file of fileNames) observe(file);
+    for (const file of companionFileNames) observe(file);
   }
   const manifest = {
     graphVersion,
@@ -839,7 +844,11 @@ export async function collectSourceRows(options: {
   }
   await live.complete();
   const observed = new Set<string>();
-  for (const file of live.observedPaths()) addFilteredPath(observed, file);
+  const observe = observeInputs(
+    await snapshot.preflight.ensureWorkspacePathIndex(),
+    observed,
+  );
+  for (const file of live.observedPaths()) observe(file);
   return {
     rows,
     metrics: live.manifest.metrics,
@@ -1020,33 +1029,27 @@ export async function buildSourceKnipPlanEntry(options: {
     .sort(compareCodeUnits);
 
   const observed = new Set<string>();
-  addFilteredPath(observed, root);
-  addFilteredPath(observed, config.governanceRoot.rootDir);
-  addFilteredPath(observed, rootKnipPath);
-  for (const file of allClosure) addFilteredPath(observed, file);
+  const observe = observeInputs(workspacePathIndex, observed);
+  observe(root);
+  observe(config.governanceRoot.rootDir);
+  observe(rootKnipPath);
+  for (const file of allClosure) observe(file);
   for (const { project, fileNames } of sourceProjectEntries) {
-    addFilteredPath(observed, project.configPath);
-    addFilteredPath(observed, project.resolverConfigPath);
-    for (const item of project.configClosure)
-      addFilteredPath(observed, item.filePath);
-    for (const file of fileNames) addFilteredPath(observed, file);
+    observe(project.configPath);
+    observe(project.resolverConfigPath);
+    for (const item of project.configClosure) observe(item.filePath);
+    for (const file of fileNames) observe(file);
   }
   for (const entry of workspaceContext.descriptorCandidates)
-    addFilteredPath(observed, entry.path);
+    observe(entry.path);
   for (const workspacePackage of workspacePackages) {
-    addFilteredPath(
-      observed,
-      path.join(workspacePackage.directory, 'package.json'),
-    );
+    observe(path.join(workspacePackage.directory, 'package.json'));
     for (const rawTarget of collectPackageManifestEntryTargets(
       workspacePackage.manifest,
     )) {
       const relative = normalizeManifestTargetPath(rawTarget);
       if (relative !== null) {
-        addFilteredPath(
-          observed,
-          path.join(workspacePackage.directory, relative),
-        );
+        observe(path.join(workspacePackage.directory, relative));
       }
     }
   }

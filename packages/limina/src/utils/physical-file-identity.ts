@@ -713,7 +713,13 @@ export function canonicalProjectedPathSync(
   targetPath: string,
   cache?: CanonicalProjectedPathCache,
 ): string {
-  const normalizedTarget = normalizeAbsolutePath(targetPath);
+  return projectNormalizedPathSync(normalizeAbsolutePath(targetPath), cache);
+}
+
+export function projectNormalizedPathSync(
+  normalizedTarget: string,
+  cache?: CanonicalProjectedPathCache,
+): string {
   const suffix: string[] = [];
   let cursor = normalizedTarget;
   for (;;) {

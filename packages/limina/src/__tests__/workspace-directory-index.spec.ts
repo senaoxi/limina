@@ -406,6 +406,57 @@ describe('workspace canonical directory indexes', () => {
         declaration,
       );
     }
+
+    const file = fixture.path('linked/a.d.ts');
+    await rm(fixture.path('linked'));
+    await createDirectorySymlink(
+      fixture.path('nested/.git'),
+      fixture.path('linked'),
+    );
+    const rebound = pathIndex.classifyPhysicalPath(
+      canonicalProjectedPathSync(file),
+      file,
+    );
+    expect(rebound.canonicalPath).toBe(fixture.path('nested/.git/a.d.ts'));
+    expect(pathIndex.isInsideActivatedRegion(file, rebound)).toBe(false);
+    expect(pathIndex.isInsideActivatedRegion(file)).toBe(true);
+  });
+
+  it('reuses normalized source membership without sharing it across aliases', async () => {
+    const fixture = await createFixture();
+    const app = fixture.package('node_modules/app', 'app');
+    const source = 'node_modules/app/src';
+    const alias = 'node_modules/app/.limina';
+    const config = fixture.path(source, 'tsconfig.json');
+    await mkdir(fixture.path(source), { recursive: true });
+    await writeFile(config, '{}');
+    await createDirectorySymlink(fixture.path(source), fixture.path(alias));
+    const metrics = createTestMetricsRecorder();
+    const pathIndex = new WorkspaceRegionPathIndex(
+      fixture.context({
+        packages: [app],
+        sourceConfigPaths: [config],
+      }),
+      metrics,
+    );
+    const lookup = fixture.lookup({ packages: [app], pathIndex });
+    for (const [directory, expected] of [
+      [source, true],
+      [alias, false],
+    ] as const) {
+      const file = fixture.path(directory, 'tsconfig.json');
+      const raw = `${fixture.path(directory)}/./tsconfig.json`;
+      expect(pathIndex.classifyPath(raw).canonicalPath).toBe(config);
+      const visits = metricCount(metrics, 'workspace-path-trie-segment-visit');
+      const hits = metricCount(metrics, 'workspace-path-classification-hit');
+      expect(pathIndex.isInsideActivatedRegion(raw)).toBe(expected);
+      expect(lookup.isSourceConfigPath(file)).toBe(expected);
+      expect(lookup.isInsideActivatedRegion(file)).toBe(expected);
+      expectMetrics(metrics, [
+        ['workspace-path-classification-hit', hits + 3],
+        ['workspace-path-trie-segment-visit', visits],
+      ]);
+    }
   });
 
   it('matches the old linear package and boundary selection oracle', async () => {

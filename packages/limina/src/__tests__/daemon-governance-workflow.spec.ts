@@ -614,6 +614,32 @@ export default {
       service.releaseSnapshot(response.snapshotId);
     });
 
+    it('rechecks a repaired config under node_modules before its notification arrives', async () => {
+      const folder = 'node_modules/repo';
+      const entry = { compilerOptions: tsOptions(), files: ['index.ts'] };
+      const workspace = createWorkspace({
+        [`${folder}/package.json`]: '{"name":"app","private":true}',
+        [`${folder}/limina.config.mjs`]: 'export default {}',
+        [`${folder}/tsconfig.json`]: JSON.stringify({
+          ...entry,
+          references: [],
+        }),
+        [`${folder}/index.ts`]: 'export {}',
+      });
+      const rootDirectory = workspace.file(folder);
+      const { service } = startService(rootDirectory);
+      const signal = new AbortController().signal;
+      const config = transferConfig(makeConfig(rootDirectory))!;
+      const request = { config, configHash: 'h1', rootDir: rootDirectory };
+      await service.bindWorkspace(request, signal);
+      await expect(service.validateWorkspace(signal)).rejects.toBeInstanceOf(
+        LiminaStructuredError,
+      );
+      workspace.write(`${folder}/tsconfig.json`, JSON.stringify(entry));
+      await service.bindWorkspace(request, signal);
+      await expect(service.validateWorkspace(signal)).resolves.toBeUndefined();
+    });
+
     it('enforces B-2 inside daemon before delivering any graph and blocks downstream tasks until repaired', async () => {
       const workspace = createWorkspace({
         'package.json': JSON.stringify({ name: 'root', private: true }),
@@ -3418,17 +3444,16 @@ export default {
       expect(openFactsSpy).toHaveBeenCalledTimes(0);
     });
 
-    async function knipStampFixture() {
+    async function knipStampFixture(folder = '.') {
       const manifest = { name: '@ws/app' };
       const workspace = createWorkspace({
-        'package.json': JSON.stringify(manifest),
+        [`${folder}/package.json`]: JSON.stringify(manifest),
       });
-      const config = makeConfig(workspace.root, { source: { knip: true } });
+      const directory = workspace.file(folder);
+      const config = makeConfig(directory, { source: { knip: true } });
       const context = await collectValidatedWorkspaceContext({
         config,
-        rawPackages: [
-          { directory: workspace.root, name: manifest.name, manifest },
-        ],
+        rawPackages: [{ directory, name: manifest.name, manifest }],
       });
       const tracker = new KnipGovernanceTracker();
       const options = {
@@ -3437,7 +3462,7 @@ export default {
         journal: new ChangeJournal(),
         packageFingerprints: new Map([
           [
-            workspace.root,
+            directory,
             { membersDigest: 'members', structureDigest: 'structure' },
           ],
         ]),
@@ -3446,6 +3471,31 @@ export default {
       };
       return { options, tracker, workspace };
     }
+
+    it('invalidates Knip for edits below an activated root under node_modules', async () => {
+      const folder = 'node_modules/repo';
+      const { options, tracker, workspace } = await knipStampFixture(folder);
+      const directory = workspace.file(folder);
+      tracker.syncBeforeQuery(options);
+      tracker.commitReport({
+        cacheRefreshed: [directory],
+        completed: [{ packageDirectory: directory, checks: 1 }],
+      });
+      const trace = new IncrementalTrace(randomUUID(), directory);
+      runWithIncrementalTrace(trace, () => {
+        options.journal.record(
+          workspace.file(folder, 'node_modules/dep/index.ts'),
+          'updated',
+        );
+        tracker.syncBeforeQuery(options);
+        expect(trace.drain().events).toEqual([]);
+        options.journal.record(workspace.file(folder, 'index.ts'), 'updated');
+        tracker.syncBeforeQuery(options);
+      });
+      expect(trace.drain().events.map((row) => row.event)).toMatchObject([
+        { action: 'invalidated', input: { via: 'journal', path: 'index.ts' } },
+      ]);
+    });
 
     it('invalidates Knip when a dangling link with a colon in its target is redirected or repaired', async () => {
       const { options, tracker, workspace } = await knipStampFixture();

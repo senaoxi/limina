@@ -3,7 +3,7 @@ import { normalizedJoinChild } from '#utils/path';
 import type { Dirent } from 'node:fs';
 import { lstat, readdir, stat } from 'node:fs/promises';
 import { currentProfile } from '../../../../application/analysis/observability';
-import { skippedDiscoveryDirectories } from '../../../discovery-patterns';
+import { skippedDirectory } from '../../../discovery-patterns';
 import { descriptorStamp } from '../descriptor-stamp';
 import { isMissingFsError } from '../shared';
 import { isJavaScriptCandidate, isSourceCandidate } from '../source-inventory';
@@ -64,7 +64,7 @@ async function readListing(directory: string, watchFiles?: string[]) {
       markers.add(name);
       (symlinkMarkers ??= new Set()).add(name);
     } else if (kind.isDirectory()) {
-      if (!skippedDiscoveryDirectories.has(name)) children.push(name);
+      if (!skippedDirectory.test(name)) children.push(name);
     } else if (kind.isFile()) {
       if (isBoundaryDescriptorName(name)) markers.add(name);
       if (tsconfigNamePattern.test(name)) configs.push(name);

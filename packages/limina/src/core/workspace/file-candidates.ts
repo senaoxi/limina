@@ -5,7 +5,10 @@ import { canonicalProjectedPathSync } from '#utils/physical-file-identity';
 import path from 'pathe';
 import { escapePath, glob } from 'tinyglobby';
 import { currentProfile } from '../../application/analysis/observability';
-import { skippedDiscoveryDirectories } from '../discovery-patterns';
+import {
+  fixedDirectoryPattern,
+  skippedDiscoveryDirectories,
+} from '../discovery-patterns';
 import {
   type ValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
@@ -140,7 +143,9 @@ async function collectPackageCandidates(
   const scan = async () => {
     const extraIgnores = selection.ignoreForPackage?.(normalizedPackage) ?? [];
     const ignore = [
-      ...Array.from(skippedDiscoveryDirectories, (name) => `**/${name}/**`),
+      ...skippedDiscoveryDirectories.map(
+        (name) => `**/${fixedDirectoryPattern(name)}/**`,
+      ),
       ...collectStructuralIgnores(normalizedRoots, normalizedPackage),
       ...extraIgnores,
     ];
