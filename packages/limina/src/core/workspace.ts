@@ -310,7 +310,6 @@ export class WorkspaceCore {
           owners,
           packages,
           pathIndex,
-          rootDir: this.rootDir,
           metrics: this.#metrics,
         }),
     );

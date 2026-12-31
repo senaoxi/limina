@@ -1,6 +1,5 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
-import { toRelativePath } from '#utils/path';
-import { isNodeModulesPath } from '../workspace/lookup/shared';
+import { isInsideNodeModules, toRelativePath } from '#utils/path';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 
 export function sourcePackageScopeProblems(
@@ -40,7 +39,7 @@ export function sourcePackageScopeProblems(
           '  reason: source projects cannot directly own files in an output directory.',
         ].join('\n'),
       ];
-    const target = isNodeModulesPath(canonicalPath)
+    const target = isInsideNodeModules(canonicalPath)
       ? undefined
       : regions.packageScopeForFile(file);
     const compilerTarget = regions.compilerPackageScopeForFile(file);

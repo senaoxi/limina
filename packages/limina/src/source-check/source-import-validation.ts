@@ -145,7 +145,7 @@ export function hasEvaluatedImport(options: {
       () => [
         resolvedFilePath,
         pathIndex.findBoundaryForPath(resolvedFilePath),
-        workspaceLookup.isLocalPathOutsideActivatedRegion(resolvedFilePath),
+        pathIndex.isUnownedLocalPath(resolvedFilePath),
       ],
       () => checkRegion(input),
     );

@@ -110,6 +110,8 @@ Knip 公开契约用 `source.knip.root` 配置已经激活的治理根包，用 
 
 [WorkspaceRegionPathIndex](../../../packages/limina/src/core/workspace/validated/path-index.ts) 只消费最终 `ValidatedWorkspaceContext`。校验阶段确定激活包身份、稳定边界、源码配置和输出根；[索引构建器](../../../packages/limina/src/core/workspace/validated/path-index-build.ts) 不重新扫描 manifest/workspace、不重新解释 exclusions 或 extended scopes。否则一次查询就可能重新赋予 validation 已经排除的 authority。
 
+用 `isInsideActivatedRegion(path)` 判断路径是否在默认源码发现范围内。[Lookup](../../../packages/limina/src/core/workspace/lookup/workspace-index.ts) 和[语义分析](../../../packages/limina/src/core/typescript-semantic/workspace-source-boundary.ts)复用同一棵治理树。路径必须归属激活包。原路径和物理路径都要从各自的激活包根往下检查，任一侧命中完整的 `node_modules`、`.git`、`.limina` 目录段或生效的输出根都返回 `false`。检查覆盖目录本身和未创建的后代。独立激活的包会重置固定目录的检查起点，普通软链接不会。该判断不保证文件已被枚举或被编译器选中。
+
 运行时 activated-package 与 boundary authority 只能来自这层 trie-backed index，直接查询或通过 [WorkspaceLookupIndex](../../../packages/limina/src/core/workspace/lookup/workspace-index.ts)。它的 package/owner lookup 只选择 classification 返回的精确目录，不回退到最近的 containing package 或 owner。即使文件物理上仍位于 activated 祖先下，boundary 结果也必须保持 null ownership。内部 export 不得以兼容 alias 保留 package-array 或 owner-array classifier。
 
 这层索引承载高频的文件级 membership predicate。同一 provider 内，[source candidate 收集](../../../packages/limina/src/core/workspace/file-candidates.ts) 逐文件过滤，[graph check](../../../packages/limina/src/graph-check/check-context.ts) 与 [source check](../../../packages/limina/src/core/facts/source-entries.ts) 分别过滤 project fileNames / ownedFileNames；[owned sources 校验](../../../packages/limina/src/core/build-graph/source-projects.ts)、[framework source root](../../../packages/limina/src/core/build-graph/framework-file-root.ts)、[source config ownership](../../../packages/limina/src/core/build-graph/source-config-collection.ts) 和 [local import governance](../../../packages/limina/src/source-check/import-record-validation.ts) 继续依赖这些分类。下游通过同一 index 的 classifyPath、isInsideActivatedRegion、findPackageForPath、isSourceConfigPath 或 lookup facade 反复查询，因此评估应包括整批新文件的首次分类、跨步骤的 exact-cache 重用和 provider 总生命周期成本。单次 cwd 查询仍是实际边界场景，但不代表这些治理流程的主调用性质。
@@ -118,7 +120,7 @@ Knip 公开契约用 `source.knip.root` 配置已经激活的治理根包，用 
 
 构建索引前，[配置与边界文件筛选](../../../packages/limina/src/core/workspace/validated/descriptors/stability.ts)也按所属工作区判断。如果 B 截断 A 的管辖范围，而 B 内有独立激活的 C，就要保留 C 的源码配置、包边界和输出声明。否则 C 的源码进入了 Proof，所属项目却不可见，输出目录也会被当成源码候选。[工作区校验测试](../../../packages/limina/src/__tests__/workspace-validation.spec.ts)覆盖根包启用与排除两种情况，并按字面匹配 `dist[beta]` 路径。
 
-同一份路径分类单独记录命中的输出根。其所有后代都禁止[直接归属源码项目](../../../packages/limina/src/core/build-graph/source-package-scope.ts)，即使更深层的包能重新取得包归属。保留包身份和输出声明来源，供导入解析与诊断使用。清空包归属会把合法的产物导入误报为越界。
+输出边界只取自校验后的 `outputRoots`，包括 `package.entries[].outDir` 和生效的 `liminaOptions.outputs`。如果只登记了 `app/dist`，同名的 `other/dist` 不受影响。仅指定 TypeScript 的 `compilerOptions.outDir` 不会登记输出根。路径分类保留包身份和声明来源，[直接选中输出文件](../../../packages/limina/src/core/build-graph/source-package-scope.ts)时仍能给出诊断，[本地导入检查](../../../packages/limina/src/source-check/import-record-validation.ts)也不会把合法的产物导入误报为越界。[声明展开](../../../packages/limina/src/core/declaration-governance/regions.ts)按物理包归属判断，允许读取产物声明，在物理包根下的安装依赖树停止。
 
 例如 A activation → B cut(A) → C activation → D cut(C)，四个子树分别得到 A、boundary B、C、boundary D。DFS 仍保留最近 activated identity 的归因：如果 B 后还有更深的 cut(A)，诊断必须返回更深 boundary，不能因 B 已将有效 owner 置空而漏掉它。沿分支保存并回退 owner cuts 也覆盖 symlink 把某 cut 的 canonical root 投影到 owner activation 上方的情况。归因身份不等于当前治理权限；boundary 仍使该 owner 的分类返回 null。
 

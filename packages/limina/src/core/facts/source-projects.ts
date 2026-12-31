@@ -74,8 +74,7 @@ export async function collectSourceProjectFacts(
     ? providers.facts.getWorkspaceSourceBoundary()
     : createWorkspaceSourceBoundaryFromProjects(entries, {
         membership: new FileOwnerLookup(entries.map((entry) => entry.project)),
-        isWorkspaceFile: (file) =>
-          options.pathIndex.findPackageForPath(file) !== null,
+        regions: options.pathIndex,
       });
   const view = providers.facts.createSubscribedView(
     planRuleSubscriptions(['source:import-authority']),

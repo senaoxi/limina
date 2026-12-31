@@ -9,7 +9,6 @@ import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { getBuildGraphWorkspace } from '../core/build-graph/workspace-input';
 import { createWorkspaceLookupIndex } from '../core/workspace/lookup';
 import { WorkspacePackageScopeLookup } from '../core/workspace/lookup/package-scope';
-import { WorkspaceLookupRegion } from '../core/workspace/lookup/region';
 import {
   collectValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
@@ -115,14 +114,13 @@ async function createLookups(options: {
     packagesByPackageJsonPath: new Map([
       [owner.packageJsonPath, workspacePackage],
     ]),
-    region: new WorkspaceLookupRegion(options.rootDir, pathIndex),
+    region: pathIndex,
   });
   const lookup = createWorkspaceLookupIndex({
     importers: [],
     owners: [owner],
     packages: [workspacePackage],
     pathIndex,
-    rootDir: options.rootDir,
   });
   return { lookup, owner, pathIndex, scope, workspacePackage };
 }

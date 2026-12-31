@@ -83,10 +83,7 @@ export class WorkspaceWatchScope {
           root === canonicalDirectory
             ? logical
             : path.join(canonicalDirectory, path.relative(root, logical));
-        if (isIgnoredWatchPath(directory) || isIgnoredWatchPath(logical))
-          continue;
-        const location = index.classifyPhysicalPath(directory, logical);
-        if (location.output || location.package === null) continue;
+        if (this.classifyEvent(directory, logical) !== 'member') continue;
         if (logical !== directory) this.#aliases.set(logical, directory);
         this.directories.set(directory, {
           logical,

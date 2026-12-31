@@ -16,11 +16,8 @@ import type { WorkspaceLookupIndexOptions } from './types';
 export class WorkspaceLookupIndex {
   readonly #state: WorkspaceLookupState;
 
-  readonly rootDir: string;
-
   constructor(options: WorkspaceLookupIndexOptions) {
     this.#state = createWorkspaceLookupState(options);
-    this.rootDir = this.#state.region.rootDir;
   }
 
   findPackageForFile(filePath: string): WorkspacePackage | null {
@@ -49,10 +46,6 @@ export class WorkspaceLookupIndex {
 
   isSourceConfigPath(filePath: string): boolean {
     return this.#state.region.isSourceConfigPath(filePath);
-  }
-
-  isLocalPathOutsideActivatedRegion(filePath: string): boolean {
-    return this.#state.region.isLocalPathOutsideActivatedRegion(filePath);
   }
 
   findPackageForSpecifier(specifier: string): NamedWorkspacePackage | null {

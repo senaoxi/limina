@@ -4,15 +4,14 @@ import {
   readJsonFile,
   type WorkspacePackage,
 } from '#core/workspace/actions';
-import { normalizeAbsolutePath } from '#utils/path';
+import { isInsideNodeModules, normalizeAbsolutePath } from '#utils/path';
 import { existsSync } from 'node:fs';
 import path from 'pathe';
 import type { NearestPackageInfo } from '../../packages/owners';
-import type { WorkspaceLookupRegion } from './region';
+import type { WorkspaceRegionPathIndex } from '../validated-context';
 import {
   getManifestPackageName,
   isNodeModulesPackageRoot,
-  isNodeModulesPath,
   setCachedPackageInfo,
 } from './shared';
 import type { NearestPackageLookupOptions, PackageLookupBounds } from './types';
@@ -36,12 +35,12 @@ export class WorkspacePackageScopeLookup {
     NearestPackageInfo
   >();
   readonly #packagesByPackageJsonPath: ReadonlyMap<string, WorkspacePackage>;
-  readonly #region: WorkspaceLookupRegion;
+  readonly #region: WorkspaceRegionPathIndex;
 
   constructor(options: {
     namedPackagesByName: ReadonlyMap<string, NamedWorkspacePackage>;
     packagesByPackageJsonPath: ReadonlyMap<string, WorkspacePackage>;
-    region: WorkspaceLookupRegion;
+    region: WorkspaceRegionPathIndex;
   }) {
     this.#namedPackagesByName = options.namedPackagesByName;
     this.#packagesByPackageJsonPath = options.packagesByPackageJsonPath;
@@ -199,11 +198,11 @@ export class WorkspacePackageScopeLookup {
   }
 
   #createLookupBounds(directory: string): PackageLookupBounds {
-    if (isNodeModulesPath(directory)) {
+    if (isInsideNodeModules(directory)) {
       return { activatedPackageRoot: null, allowNodeModulesPackage: true };
     }
 
-    const activatedPackage = this.#region.classifyPath(directory).package;
+    const activatedPackage = this.#region.findPackageForPath(directory);
     return {
       activatedPackageRoot:
         activatedPackage === null

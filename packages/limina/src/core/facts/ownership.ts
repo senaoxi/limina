@@ -105,6 +105,7 @@ export class CoreOwnershipProvider {
                     .values()
                     .map((frozen) => frozen.project)
                     .toArray(),
+                  { regions: workspacePathIndex },
                 ),
             );
           }

@@ -2,17 +2,19 @@ import { analysisHash } from '#utils/analysis-hash';
 import { compareCodeUnits } from '#utils/collections';
 import { normalizedParentDirectory } from '#utils/path';
 import path from 'pathe';
+import {
+  directorySegmentPattern,
+  skippedDiscoveryDirectories,
+} from '../../discovery-patterns';
 import { childNodes, type GovernanceTrieNode } from './governance-trie';
 
 export const ignoredWatchNames: readonly string[] = [
-  'node_modules',
-  '.git',
-  '.limina',
+  ...skippedDiscoveryDirectories,
   '.tsbuild',
 ];
 
-const ignore = new RegExp(
-  `(?:^|/)(?:${ignoredWatchNames.map((name) => name.replace('.', String.raw`\.`)).join('|')})(?:/|$)`,
+const ignore = directorySegmentPattern(
+  ignoredWatchNames,
   process.platform === 'linux' ? 'u' : 'iu',
 );
 

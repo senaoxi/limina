@@ -1,6 +1,8 @@
-import { normalizeAbsolutePath } from '#utils/path';
-import type { WorkspaceIndexMetricsRecorder } from '../validated-context';
-import type { WorkspaceLookupRegion } from './region';
+import { isInsideNodeModules, normalizeAbsolutePath } from '#utils/path';
+import type {
+  WorkspaceIndexMetricsRecorder,
+  WorkspaceRegionPathIndex,
+} from '../validated-context';
 import { recordLookupMetric } from './shared';
 
 export class GovernedDirectoryLookup<T extends { directory: string }> {
@@ -12,13 +14,13 @@ export class GovernedDirectoryLookup<T extends { directory: string }> {
 
   readonly #metrics: WorkspaceIndexMetricsRecorder | undefined;
 
-  readonly #region: WorkspaceLookupRegion;
+  readonly #region: WorkspaceRegionPathIndex;
 
   constructor(options: {
     itemsByDirectory: ReadonlyMap<string, T>;
     kind: string;
     metrics: WorkspaceIndexMetricsRecorder | undefined;
-    region: WorkspaceLookupRegion;
+    region: WorkspaceRegionPathIndex;
   }) {
     this.#itemsByDirectory = options.itemsByDirectory;
     this.#kind = options.kind;
@@ -38,10 +40,9 @@ export class GovernedDirectoryLookup<T extends { directory: string }> {
   }
 
   #findUncached(filePath: string): T | null {
-    const classification = this.#region.classifyPath(filePath);
-    const workspacePackage = classification.package;
-    return workspacePackage === null ||
-      this.#region.isOutsideGovernedRegion(filePath, classification)
+    if (isInsideNodeModules(filePath)) return null;
+    const workspacePackage = this.#region.findPackageForPath(filePath);
+    return workspacePackage === null
       ? null
       : this.#findExactDirectoryItem(workspacePackage.directory);
   }

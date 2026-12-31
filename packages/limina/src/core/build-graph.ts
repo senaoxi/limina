@@ -142,12 +142,16 @@ export class BuildGraphCore {
           workspaceContext,
           workspacePathIndex,
         });
-        return { graph, ownership: precomputedCheckerSelection };
+        return {
+          graph,
+          ownership: precomputedCheckerSelection,
+          workspacePathIndex,
+        };
       },
     );
     return (async () => {
       try {
-        const { graph, ownership } = await graphPromise;
+        const { graph, ownership, workspacePathIndex } = await graphPromise;
         this.#facts.publishWorkspaceSourceBoundary(
           createWorkspaceSourceBoundaryFromProjects(
             graph.governedSources
@@ -158,8 +162,10 @@ export class BuildGraphCore {
                 fileNames: source.ownedFileNames,
               }))
               .toArray(),
-            undefined,
-            graph.sourceConfigCoverage,
+            {
+              regions: workspacePathIndex,
+              sourceConfigCoverage: graph.sourceConfigCoverage,
+            },
           ),
         );
         const subscription = this.#facts.getSubscriptionPlan();

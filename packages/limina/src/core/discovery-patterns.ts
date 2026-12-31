@@ -1,10 +1,20 @@
 import rawPicomatch from 'picomatch';
 
 export const skippedDiscoveryDirectories: ReadonlySet<string> = new Set([
+  'node_modules',
   '.git',
   '.limina',
-  'node_modules',
 ]);
+
+export function directorySegmentPattern(
+  names: Iterable<string>,
+  flags: 'u' | 'iu',
+): RegExp {
+  const literals = Array.from(names, (name) =>
+    name.replaceAll(/[.*+?^${}()|[\]\\]/gu, String.raw`\$&`),
+  );
+  return new RegExp(`(?:^|/)(?:${literals.join('|')})(?:/|$)`, flags);
+}
 
 const picomatch = rawPicomatch as unknown as (
   pattern: string,

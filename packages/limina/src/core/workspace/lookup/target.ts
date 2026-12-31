@@ -1,5 +1,5 @@
 import type { PackageOwner } from '#core/workspace/actions';
-import { normalizeAbsolutePath } from '#utils/path';
+import { isInsideNodeModules, normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import type {
   NearestPackageInfo,
@@ -8,7 +8,7 @@ import type {
 import type { WorkspaceIndexMetricsRecorder } from '../validated-context';
 import type { GovernedDirectoryLookup } from './directory';
 import type { WorkspacePackageScopeLookup } from './package-scope';
-import { isPackageInfoInsideNodeModules, recordLookupMetric } from './shared';
+import { recordLookupMetric } from './shared';
 
 function toCurrentOwnerPackageInfo(owner: PackageOwner): NearestPackageInfo {
   return {
@@ -45,7 +45,7 @@ function isCurrentOwnerSourceTarget(options: {
 }): boolean {
   return (
     isSameOwner(options.owner, options.targetOwner) &&
-    !isPackageInfoInsideNodeModules(options.packageInfo)
+    !isInsideNodeModules(options.packageInfo.directory)
   );
 }
 

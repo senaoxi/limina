@@ -69,10 +69,9 @@ export async function visitGraphProjectDependencies(
     projects,
     {
       membership: new FileOwnerLookup(projects),
-      isWorkspaceFile: (file) =>
-        workspaceLookup.findOwnerForFile(file) !== null,
+      regions: workspaceLookup,
+      sourceConfigCoverage: generatedGraph.sourceConfigCoverage,
     },
-    generatedGraph.sourceConfigCoverage,
   );
   const leafProjection = new GeneratedLeafProjectionIndex(
     generatedGraph,
@@ -208,7 +207,7 @@ export async function* prepareDependencyGraphProjects(options: {
     projects,
     {
       membership: new FileOwnerLookup(projects),
-      isWorkspaceFile: (file) => pathIndex.findPackageForPath(file) !== null,
+      regions: pathIndex,
     },
   );
   for (const project of projects) {

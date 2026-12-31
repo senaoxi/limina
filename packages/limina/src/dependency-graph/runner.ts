@@ -71,7 +71,6 @@ async function createWorkspaceLookup(options: {
     owners: [],
     packages: options.workspacePackages,
     pathIndex,
-    rootDir: options.config.rootDir,
   });
   return {
     workspaceLookup,

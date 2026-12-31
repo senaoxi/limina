@@ -44,7 +44,7 @@ export function checkRelativeImport(options: ImportRecordOptions): void {
 }
 
 export function checkRegion(options: ImportRecordOptions): void {
-  const { pathIndex, resolvedFilePath, workspaceLookup } = options;
+  const { pathIndex, resolvedFilePath } = options;
   if (!resolvedFilePath) return;
   const boundary = pathIndex.findBoundaryForPath(resolvedFilePath);
   if (boundary) {
@@ -55,7 +55,7 @@ export function checkRegion(options: ImportRecordOptions): void {
     });
     return;
   }
-  if (workspaceLookup.isLocalPathOutsideActivatedRegion(resolvedFilePath)) {
+  if (pathIndex.isUnownedLocalPath(resolvedFilePath)) {
     addSourceImportOutsideActivatedRegionProblem({
       ...options,
       resolvedFilePath,

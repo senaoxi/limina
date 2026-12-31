@@ -4,11 +4,7 @@ export {
 } from './validated/create';
 export type { DirectoryReplay } from './validated/descriptors/types';
 export { readWorkspaceTsconfigOutputRoot } from './validated/outputs/read';
-export {
-  WorkspaceRegionPathIndex,
-  classifyPathWithinContext,
-  isPathInsideValidatedPackage,
-} from './validated/path-index';
+export { WorkspaceRegionPathIndex } from './validated/path-index';
 export { bindWorkspaceSelection } from './validated/source-inventory';
 export type {
   ReadableWorkspaceTsconfigCandidate,

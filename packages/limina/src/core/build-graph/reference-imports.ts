@@ -40,7 +40,6 @@ import {
   resolveUsableProvider,
 } from './reference-target-resolution';
 import { recordReferenceSourceWork } from './source-completeness-seal';
-import { isLocalPathOutsideActivatedRegions } from './source-projects';
 import { collectSupplementalReferenceInputs } from './supplemental-reference-inputs';
 import type { GovernedSourceUnit, SourceProject } from './types';
 
@@ -57,11 +56,7 @@ function recordRequestGovernanceProblems(
   if (
     activatedRegions.findBoundaryForPath(resolvedFilePath) !== null ||
     (isNativeSourceObservation &&
-      isLocalPathOutsideActivatedRegions({
-        config,
-        activatedRegions,
-        filePath: resolvedFilePath,
-      }))
+      activatedRegions.isUnownedLocalPath(resolvedFilePath))
   ) {
     options.context.problems.push(
       formatReferenceBoundaryProblem({

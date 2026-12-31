@@ -190,7 +190,6 @@ source: { knip: { root: {} } }};`,
     expect(dependencyIssues[0]?.ownerIdentity).toBe(ownerIdentity);
     const pathIndex = new WorkspaceRegionPathIndex(context);
     const workspaceLookup = createWorkspaceLookupIndex({
-      rootDir: config.rootDir,
       pathIndex,
       packages: [...context.packages],
       owners: await collectPackageOwners(config),

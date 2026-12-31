@@ -124,8 +124,7 @@ export function outputSemanticProject(
   if (workspaceSourceBoundary === undefined) {
     workspaceSourceBoundary = createWorkspaceSourceBoundaryFromProjects(
       new Set(owners.values()),
-      undefined,
-      state.sourceConfigCoverage,
+      { sourceConfigCoverage: state.sourceConfigCoverage },
     );
     cachedOutputBoundary.set(owners, workspaceSourceBoundary);
   }

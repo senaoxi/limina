@@ -4433,7 +4433,7 @@ export class DaemonComputeService {
         file,
         path.join(this.#root, LIMINA_ARTIFACT_DIR_NAME),
       ) ||
-      (!this.#regions?.isInsideSourceRegion(file) &&
+      (!this.#regions?.isInsideActivatedRegion(file) &&
         !this.#session.isObservedInput(file))
     )
       return;

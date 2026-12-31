@@ -92,6 +92,7 @@ export function producerReferenceVersion(
     inputs.paths.map((path) => [
       context.fileOwnerLookup.get(path),
       context.activatedRegions.isInsideActivatedRegion(path),
+      context.activatedRegions.isUnownedLocalPath(path),
     ]),
   ]);
 }

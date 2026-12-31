@@ -3,7 +3,6 @@ import type { ResolvedLiminaInputs } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
 import {
   isInsideNodeModules,
-  isPathInsideDirectory,
   normalizeAbsolutePath,
   toRelativePath,
 } from '#utils/path';
@@ -98,33 +97,16 @@ export function createSourceProject(options: {
   };
 }
 
-export function isLocalPathOutsideActivatedRegions(options: {
-  activatedRegions: WorkspaceRegionPathIndex;
-  config: ResolvedLiminaInputs;
-  filePath: string;
-}): boolean {
-  const filePath = normalizeAbsolutePath(options.filePath);
-  return (
-    isPathInsideDirectory(filePath, options.config.rootDir) &&
-    !isInsideNodeModules(filePath) &&
-    !options.activatedRegions.isInsideActivatedRegion(filePath)
-  );
-}
-
 function getOutOfRegionTypeInputs(options: {
   activatedRegions: WorkspaceRegionPathIndex;
   cache?: NativeAnalysisCache;
-  config: ResolvedLiminaInputs;
   project: SourceProject;
 }): string[] {
   return sourceTypeInputs(options.project, options.cache).flatMap((entry) => {
     if (entry.target === null) return [];
     const isOutside =
       options.activatedRegions.findBoundaryForPath(entry.target) !== null ||
-      isLocalPathOutsideActivatedRegions({
-        ...options,
-        filePath: entry.target,
-      });
+      options.activatedRegions.isUnownedLocalPath(entry.target);
     return isOutside ? [entry.target] : [];
   });
 }

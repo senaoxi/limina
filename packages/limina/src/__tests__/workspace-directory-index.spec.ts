@@ -183,7 +183,6 @@ async function createFixture() {
         owners: options.owners ?? options.packages.map(createOwner),
         packages: options.packages,
         pathIndex: options.pathIndex,
-        rootDir: rootDirectory,
       }),
     package: (relativeDirectory: string, name?: string) =>
       createPackage(rootDirectory, relativeDirectory, name),
@@ -334,7 +333,9 @@ describe('workspace canonical directory indexes', () => {
       ...fixture.context({ packages: [owner] }),
       outputRoots: [output, fixture.path('product/nested/types')],
     });
+    const lookup = fixture.lookup({ packages: [owner], pathIndex: index });
     for (const file of fixture.paths(
+      'product',
       'product/unseen.ts',
       'product/nested/manual.ts',
       'from-source/unseen.ts',
@@ -344,14 +345,67 @@ describe('workspace canonical directory indexes', () => {
         package: owner,
         output: { rootDir: output },
       });
-      expect(index.isInsideSourceRegion(file)).toBe(true);
+      expect(index.isInsideActivatedRegion(file), file).toBe(false);
+      expect(lookup.isInsideActivatedRegion(file), file).toBe(false);
+      expect(lookup.findPackageForFile(file), file).toBe(owner);
+      expect(index.isInsideDeclarationRegion(file), file).toBe(true);
     }
     expect(
       index.classifyPath(fixture.path('product/nested/types/a.d.ts')).output
         ?.rootDir,
     ).toBe(fixture.path('product/nested/types'));
-    for (const file of fixture.paths('product-2/unseen.ts', 'src/unseen.ts'))
+    for (const file of fixture.paths('product-2/unseen.ts', 'src/unseen.ts')) {
       expect(index.classifyPath(file).output).toBeUndefined();
+      expect(index.isInsideActivatedRegion(file), file).toBe(true);
+      expect(lookup.isInsideActivatedRegion(file), file).toBe(true);
+    }
+  });
+
+  it('checks both spellings for discovery but follows the physical package for declarations', async () => {
+    const fixture = await createFixture();
+    const app = fixture.package('.', 'app');
+    const library = fixture.package('packages/lib', 'lib');
+    const packages = [app, library];
+    for (const directory of fixture.paths(
+      'packages/lib/src',
+      'node_modules/dep',
+      'nested/.git',
+      '.limina',
+      'src',
+    )) {
+      await mkdir(directory, { recursive: true });
+    }
+    for (const [target, link] of [
+      ['packages/lib', 'node_modules/lib'],
+      ['node_modules/dep', 'src/dep'],
+      ['nested/.git', 'src/history'],
+      ['src', '.limina/alias'],
+      ['src', 'linked'],
+    ] as const) {
+      await createDirectorySymlink(fixture.path(target), fixture.path(link));
+    }
+    const pathIndex = new WorkspaceRegionPathIndex(
+      fixture.context({ packages }),
+    );
+    const lookup = fixture.lookup({ packages, pathIndex });
+    for (const [relative, owner, discoverable, declaration] of [
+      ['node_modules/lib/src/a.d.ts', library, false, true],
+      ['packages/lib/src/a.d.ts', library, true, true],
+      ['src/dep/a.d.ts', app, false, false],
+      ['src/history/a.d.ts', app, false, true],
+      ['.limina/alias/a.d.ts', app, false, true],
+      ['linked/a.d.ts', app, true, true],
+    ] as const) {
+      const file = fixture.path(relative);
+      expect(pathIndex.findPackageForPath(file), relative).toBe(owner);
+      expect(pathIndex.isInsideActivatedRegion(file), relative).toBe(
+        discoverable,
+      );
+      expect(lookup.isInsideActivatedRegion(file), relative).toBe(discoverable);
+      expect(pathIndex.isInsideDeclarationRegion(file), relative).toBe(
+        declaration,
+      );
+    }
   });
 
   it('matches the old linear package and boundary selection oracle', async () => {

@@ -1,3 +1,8 @@
+import { normalizedBaseName, normalizedParentDirectory } from '#utils/path';
+import {
+  directorySegmentPattern,
+  skippedDiscoveryDirectories,
+} from '../../discovery-patterns';
 import type { WorkspaceRegionBoundary } from '../regions';
 import type {
   WorkspaceIndexMetricsRecorder,
@@ -257,6 +262,54 @@ function findDeepestNode(
     start = slash + 1;
   }
   return node;
+}
+
+const skippedDirectory = directorySegmentPattern(
+  skippedDiscoveryDirectories,
+  'u',
+);
+
+function hasActivatedPackageLink(
+  root: GovernanceTrieNode,
+  file: string,
+  projections: ReadonlyMap<string, string>,
+  metrics: WorkspaceIndexMetricsRecorder | undefined,
+): boolean {
+  for (let directory = file; ; ) {
+    const physical = projections.get(directory);
+    if (
+      physical !== undefined &&
+      physical !== directory &&
+      findDeepestNode(root, physical, metrics).owner?.package.directory ===
+        directory
+    )
+      return true;
+    const parent = normalizedParentDirectory(directory);
+    if (
+      parent === directory ||
+      skippedDiscoveryDirectories.has(normalizedBaseName(directory))
+    )
+      return false;
+    directory = parent;
+  }
+}
+
+export function isSkippedDiscoveryPath(
+  root: GovernanceTrieNode,
+  file: string,
+  metrics: WorkspaceIndexMetricsRecorder | undefined,
+  lexicalProjections?: ReadonlyMap<string, string>,
+): boolean {
+  if (!skippedDirectory.test(file)) return false;
+  const { owner } = findDeepestNode(root, file, metrics);
+  const isSkipped =
+    owner === null ||
+    skippedDirectory.test(file.slice(owner.canonicalDirectory.length));
+  return (
+    isSkipped &&
+    (!lexicalProjections ||
+      !hasActivatedPackageLink(root, file, lexicalProjections, metrics))
+  );
 }
 
 export function classifyGovernancePath(options: {

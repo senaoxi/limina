@@ -408,15 +408,11 @@ export async function collectCheckerDependencyFacts(options: {
   const membership = createActualMembershipIndex(projects);
   const workspaceSourceBoundary = createWorkspaceSourceBoundaryFromProjects(
     projects.values(),
-    options.discovery.activatedRegions
-      ? {
-          membership,
-          isWorkspaceFile: (file) =>
-            options.discovery.activatedRegions!.findPackageForPath(file) !==
-            null,
-        }
-      : undefined,
-    options.discovery.sourceConfigCoverage,
+    {
+      membership,
+      regions: options.discovery.activatedRegions,
+      sourceConfigCoverage: options.discovery.sourceConfigCoverage,
+    },
   );
   const caches =
     options.projectDependencyCaches ?? createProjectDependencyCaches();
@@ -436,7 +432,7 @@ export async function collectCheckerDependencyFacts(options: {
   const start = profile?.now();
   const collected = await collectAllProjectFacts({
     ...options,
-    membership: workspaceSourceBoundary.governance!.membership,
+    membership,
     projectDependencyCaches: caches,
     workspaceSourceBoundary,
   });

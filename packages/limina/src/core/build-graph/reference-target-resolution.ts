@@ -14,7 +14,6 @@ import type {
   ReferenceTarget,
   ResolvedProvider,
 } from './reference-import-types';
-import { isLocalPathOutsideActivatedRegions } from './source-projects';
 
 const FRAMEWORK_SOURCE_EXTENSIONS = ['.astro', '.svelte', '.vue'];
 
@@ -233,11 +232,7 @@ function legacyReferenceTarget(options: {
   const resolvedFilePath =
     options.provider.typeScriptResolution.resolvedFileName;
   if (
-    isLocalPathOutsideActivatedRegions({
-      activatedRegions: options.base.context.activatedRegions,
-      config: options.base.context.config,
-      filePath: resolvedFilePath,
-    })
+    options.base.context.activatedRegions.isUnownedLocalPath(resolvedFilePath)
   ) {
     options.base.context.problems.push(
       formatReferenceBoundaryProblem({

@@ -9,8 +9,8 @@ import {
   type NativeFrontierDecision,
 } from '../../domain/analysis/native-evidence';
 import {
-  hasDeclarationRegions,
   inDeclarationRegion,
+  regionsForCoverage,
 } from '../declaration-governance/regions';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import { deriveCompilerCoverage } from './compiler-coverage';
@@ -59,7 +59,7 @@ export class NativeProgramFrontier {
     this.index = index;
     this.validation = validation;
     if (role === undefined && validation === undefined)
-      this.declarationScope = hasDeclarationRegions(index)
+      this.declarationScope = regionsForCoverage(index)
         ? 'regions'
         : 'standalone';
     this.fileKey = fileKey;

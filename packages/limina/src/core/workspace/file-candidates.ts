@@ -110,43 +110,27 @@ async function collectPackageCandidates(
   stamps: ValidatedWorkspaceContext['descriptorStamps'],
 ): Promise<string[]> {
   const normalizedPackage = normalizeAbsolutePath(packageDirectory);
-  const isSelectedCandidate = (filePath: string): boolean => {
+  const isSelectedCandidate = (
+    filePath: string,
+    inventoryRoot?: string,
+  ): boolean => {
     if (!selection.matches(filePath, normalizedPackage)) return false;
-    // The cheap lexical ignores cannot see an alias of an output directory.
-    const location = pathIndex.classifyPath(filePath);
-    return location.package !== null && location.output === undefined;
+    const canonicalFile =
+      inventoryRoot === undefined
+        ? undefined
+        : projectInventoryFile(filePath, normalizedPackage, inventoryRoot);
+    return pathIndex.isInsideActivatedRegion(
+      filePath,
+      canonicalFile === undefined
+        ? undefined
+        : pathIndex.classifyPhysicalPath(canonicalFile, filePath),
+    );
   };
-  // Validated inventory files were enumerated via non-symlink readdir under
-  // the package root with verified current directory stamps, so their
-  // canonical path derives directly from the canonical package root without
-  // issuing per-file realpath syscalls.
-  const isSelectedInventoryCandidate = (filePath: string): boolean => {
-    if (!selection.matches(filePath, normalizedPackage)) return false;
-    if (canonicalPackage !== undefined) {
-      const canonicalFile = projectInventoryFile(
-        filePath,
-        normalizedPackage,
-        canonicalPackage,
-      );
-      if (canonicalFile !== undefined) {
-        const location = pathIndex.classifyPhysicalPath(
-          canonicalFile,
-          filePath,
-        );
-        return location.package !== null && location.output === undefined;
-      }
-    }
-    const location = pathIndex.classifyPath(filePath);
-    return location.package !== null && location.output === undefined;
-  };
-  const select = (
-    files: readonly string[],
-    isSelected: (filePath: string) => boolean,
-  ) => {
+  const select = (files: readonly string[], inventoryRoot?: string) => {
     const selected: string[] = [];
     for (const rawFile of files) {
       const filePath = normalizeAbsolutePath(rawFile);
-      if (isSelected(filePath)) selected.push(filePath);
+      if (isSelectedCandidate(filePath, inventoryRoot)) selected.push(filePath);
     }
     return uniqueCodeUnitSortedStrings(selected);
   };
@@ -168,7 +152,7 @@ async function collectPackageCandidates(
       ignore,
       onlyFiles: true,
     };
-    return select(await glob('**/*', globOptions), isSelectedCandidate);
+    return select(await glob('**/*', globOptions));
   };
   // The descriptor walk visits this package once, before Checker inference.
   // Reuse its unfiltered inventory only while all directory stamps agree.
@@ -177,7 +161,7 @@ async function collectPackageCandidates(
       ? inventory
       : undefined;
   const value = current
-    ? select(current.sourceCandidates, isSelectedInventoryCandidate)
+    ? select(current.sourceCandidates, canonicalPackage)
     : await scan();
   currentProfile()?.metric(
     'governance.proof.candidates',

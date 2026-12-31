@@ -1,11 +1,19 @@
-import { normalizeAbsolutePath, normalizedParentDirectory } from '#utils/path';
+import {
+  isInsideNodeModules,
+  isPathInsideDirectory,
+  normalizeAbsolutePath,
+  normalizedParentDirectory,
+} from '#utils/path';
 import {
   type CanonicalProjectedPathCache,
   createCanonicalProjectedPathCache,
 } from '#utils/physical-file-identity';
 import type { WorkspacePackage } from '../actions';
 import type { WorkspaceRegionBoundary } from '../regions';
-import { classifyGovernancePath } from './governance-trie';
+import {
+  classifyGovernancePath,
+  isSkippedDiscoveryPath,
+} from './governance-trie';
 import { RegionPackageScopes } from './package-scopes';
 import {
   createWorkspacePathIndexState,
@@ -79,23 +87,13 @@ export class WorkspaceRegionPathIndex {
     metrics?: WorkspaceIndexMetricsRecorder,
   ) {
     this.#metrics = metrics;
-    const canonicalByPackageDirectory = new Map<string, string>();
     for (const identity of context.packageIdentities) {
-      canonicalByPackageDirectory.set(
+      this.#canonicalCache.existing.set(
         normalizeAbsolutePath(identity.package.directory),
         identity.canonicalDirectory,
       );
     }
     for (const candidate of context.descriptorCandidates) {
-      if (candidate.kind === 'package-json') {
-        const rootDirectory = normalizeAbsolutePath(candidate.rootDir);
-        const canonicalDirectory =
-          canonicalByPackageDirectory.get(rootDirectory);
-        if (canonicalDirectory !== undefined) {
-          this.#canonicalCache.existing.set(rootDirectory, canonicalDirectory);
-        }
-        continue;
-      }
       if (candidate.kind !== 'tsconfig') continue;
       const normalized = normalizeAbsolutePath(candidate.path);
       this.#canonicalCache.existing.set(normalized, candidate.canonicalPath);
@@ -263,13 +261,35 @@ export class WorkspaceRegionPathIndex {
     return this.classifyPath(filePath).boundary;
   }
 
-  isInsideActivatedRegion(filePath: string): boolean {
-    return this.findPackageForPath(filePath) !== null;
+  isUnownedLocalPath(filePath: string): boolean {
+    const normalized = normalizeAbsolutePath(filePath);
+    return (
+      isPathInsideDirectory(normalized, this.rootDir) &&
+      !isInsideNodeModules(normalized) &&
+      this.findPackageForPath(normalized) === null
+    );
   }
 
-  /** Workspace discovery skips installed trees beneath each package. Resolve
-   * links first so a workspace dependency keeps its actual region. */
-  isInsideSourceRegion(filePath: string): boolean {
+  isInsideActivatedRegion(
+    filePath: string,
+    location: WorkspacePathClassification = this.classifyPath(filePath),
+  ): boolean {
+    const { canonicalPath } = location;
+    return (
+      location.package !== null &&
+      location.output === undefined &&
+      !isSkippedDiscoveryPath(this.#state.root, canonicalPath, this.#metrics) &&
+      (filePath === canonicalPath ||
+        !isSkippedDiscoveryPath(
+          this.#state.root,
+          normalizeAbsolutePath(filePath),
+          this.#metrics,
+          this.#canonicalCache.existing,
+        ))
+    );
+  }
+
+  isInsideDeclarationRegion(filePath: string): boolean {
     const location = this.classifyPath(filePath);
     if (location.package === null) return false;
     const installed = location.canonicalPath.lastIndexOf('/node_modules/');
@@ -283,28 +303,8 @@ export class WorkspaceRegionPathIndex {
   isSourceConfigPath(filePath: string): boolean {
     const location = this.classifyPath(filePath);
     return (
-      location.package !== null &&
-      location.output === undefined &&
-      this.#state.sourceConfigIdentities.has(location.canonicalPath)
+      this.#state.sourceConfigIdentities.has(location.canonicalPath) &&
+      this.isInsideActivatedRegion(filePath, location)
     );
   }
-}
-
-export function classifyPathWithinContext(options: {
-  context: ValidatedWorkspaceContext;
-  filePath: string;
-  metrics?: WorkspaceIndexMetricsRecorder;
-}): WorkspacePathClassification {
-  return new WorkspaceRegionPathIndex(
-    options.context,
-    options.metrics,
-  ).classifyPath(options.filePath);
-}
-
-export function isPathInsideValidatedPackage(options: {
-  context: ValidatedWorkspaceContext;
-  filePath: string;
-  metrics?: WorkspaceIndexMetricsRecorder;
-}): boolean {
-  return classifyPathWithinContext(options).package !== null;
 }

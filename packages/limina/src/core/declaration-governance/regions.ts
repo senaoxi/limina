@@ -17,16 +17,15 @@ export function bindDeclarationRegions(
   return coverage;
 }
 
-export function hasDeclarationRegions(
-  coverage: SourceConfigCoverageIndex,
-): boolean {
-  return regionsByCoverage.has(coverage);
+export function regionsForCoverage(
+  coverage: SourceConfigCoverageIndex | undefined,
+): WorkspaceRegionPathIndex | undefined {
+  return coverage && regionsByCoverage.get(coverage);
 }
 
 export function inDeclarationRegion(
   coverage: SourceConfigCoverageIndex | undefined,
   file: string,
 ): boolean | undefined {
-  const regions = coverage && regionsByCoverage.get(coverage);
-  return regions?.isInsideSourceRegion(file);
+  return regionsForCoverage(coverage)?.isInsideDeclarationRegion(file);
 }
