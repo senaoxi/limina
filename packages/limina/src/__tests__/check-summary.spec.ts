@@ -1060,6 +1060,8 @@ describe('check run summary reporting', () => {
               unit: 'targets',
             }),
             phaseItem('validate reused Svelte producer receipt', 1200),
+            phaseItem('prepare Svelte consumer inputs', 60),
+            phaseItem('verify build inputs', 70),
           ],
           checksTotal: 1,
           completedAt: '2026-07-17T00:00:30.300Z',
@@ -1078,7 +1080,7 @@ describe('check run summary reporting', () => {
         'Checks:',
         'Finalize:',
         '✓ publish analysis cache',
-        '· prepare graph check inputs',
+        '✓ astro: examples/astro/tsconfig.json',
         '<1ms',
         '17 projects',
         '690 checks',
@@ -1088,6 +1090,13 @@ describe('check run summary reporting', () => {
       ],
       excludes: [
         'discover checker ownership',
+        'prepare graph check inputs',
+        'prepare source check inputs',
+        'prepare proof inputs',
+        'validate reused Svelte producer receipt',
+        'prepare Svelte consumer inputs',
+        'verify build inputs',
+        'setup & overhead',
         '0ms',
         '715 ',
         '13.4K checks',
@@ -1105,6 +1114,14 @@ describe('check run summary reporting', () => {
         'proof allowlist',
         '· reused 2 producer entries',
         '2.3s (cmd 1.4s)',
+      ],
+      matches: [
+        /· prepare graph check inputs\s+3\.8s/u,
+        /· prepare source check inputs\s+60ms/u,
+        /· prepare proof inputs\s+2\.9s/u,
+        /· validate reused Svelte producer receipt\s+1\.2s/u,
+        /· prepare Svelte consumer inputs\s+60ms/u,
+        /· verify build inputs\s+70ms/u,
       ],
     });
     expect(verbose.match(/source graph routes/gu)).toHaveLength(2);
@@ -1160,6 +1177,7 @@ describe('check run summary reporting', () => {
         }),
         taskSummary('task:build', 'checker:build', {
           checkItems: [
+            { ...phaseItem('verify build inputs', 20), status: 'failed' },
             targetItem('d', 'svelte-check: examples/svelte/tsconfig.json', {
               status: 'blocked',
               unit: 'targets',
@@ -1190,6 +1208,7 @@ describe('check run summary reporting', () => {
       excludes: ['◇ checker:typecheck (no framework targets)'],
       matches: [
         /✕ checker check\s+500ms/u,
+        /✕ verify build inputs\s+20ms/u,
         /✓ prettier --check \.\s+1 command\s+100ms/u,
         /✕ eslint \.\s+1 command\s+1 issue\s+200ms/u,
       ],

@@ -178,6 +178,8 @@ pnpm exec limina check --package @scope/pkg
 
 默认检查、命名流水线和独立的 Graph、Source、Proof 检查都用 `Duration` 表示从命令分发到收尾完成的墙钟耗时。它包括加载配置、等待 Daemon 启动或更新工作区、发布结果和清理资源的时间。Node.js 和 CLI 的启动、命令分发前已完成的后台工作以及打印摘要的时间不计入其中。
 
+检查摘要默认只列出失败的内部阶段。用 `limina check --verbose` 查看准备输入、校验构建输入等步骤的耗时。要同时生成性能报告，运行 `limina check --profile --verbose`。
+
 `Checks` 右侧显示从第一项检查开始到最后一项检查结束的耗时。它包含检查之间的等待时间，并行区间只计算一次。没有检查启动时，该行不显示耗时。
 
 默认检查准备好后可以并行执行，所以不能把每行耗时相加当成总时间。使用工作区 Daemon 时，摘要头部还会展示一行 `Daemon:` 总览，汇总本次是否冷启动、解析模式与耗时（`init`、`incremental`、`prewarm hit` 或 `warm hit` 及涉及的项目/文件数）、显著排队等待以及去重后的 IPC 通讯耗时（调用次数与字节量）。传入 `--verbose` 可进一步展开准备、复用已有结果、检查器命令、Daemon 的 `lifecycle:`/`transport:` 明细，以及每个治理任务下的 `· daemon:` 计算、IPC/编解码、调用次数、传输量与规则缓存命中数（成对检查器任务合并显示在 `checker check` 下）。这些运行级 `run.daemon` 与任务级 `daemon` 指标会持久化保存在 `.limina/check/last-run.json` 中，并可通过 `limina check --issues --format json` 读取。耗时不到一毫秒时，完全命中缓存的治理项显示 `cached`，其他情况显示 `<1ms`。`outside reported phases` 是没有归入已列阶段的时间。

@@ -44,7 +44,6 @@ function formatCheckCount(count: number): string {
 }
 
 const TASK_DISPLAY_LIMIT = 12;
-const MIN_COMPACT_PHASE_DURATION_MS = 100;
 const MIN_CMD_DURATION_DIFF_MS = 50;
 const ANSI_DIM = '\u{1B}[2m';
 const ANSI_GREEN = '\u{1B}[32m';
@@ -203,29 +202,14 @@ function createPhaseRows(
   shouldShowAllPhases: boolean,
 ): SummaryRow[] {
   const rows: SummaryRow[] = [];
-  let minorDurationMs = 0;
   for (const phase of phases) {
-    const durationMs = phase.durationMs ?? 0;
-    if (
-      shouldShowAllPhases ||
-      phase.status === 'failed' ||
-      durationMs >= MIN_COMPACT_PHASE_DURATION_MS
-    ) {
-      rows.push({
-        duration:
-          phase.durationMs === undefined
-            ? undefined
-            : formatDuration(phase.durationMs),
-        label: `  ${getPhaseMarker(phase)} ${phase.name}`,
-      });
-    } else {
-      minorDurationMs += durationMs;
-    }
-  }
-  if (minorDurationMs >= MIN_COMPACT_PHASE_DURATION_MS) {
+    if (!shouldShowAllPhases && phase.status !== 'failed') continue;
     rows.push({
-      duration: formatDuration(minorDurationMs),
-      label: '  · setup & overhead',
+      duration:
+        phase.durationMs === undefined
+          ? undefined
+          : formatDuration(phase.durationMs),
+      label: `  ${getPhaseMarker(phase)} ${phase.name}`,
     });
   }
   return rows;

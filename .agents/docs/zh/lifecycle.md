@@ -44,7 +44,9 @@ Svelte 生产者的编译器视图可能比原提供者存活更久。应对[既
 
 对调度任务，[任务计时](../../../packages/limina/src/execution/trace.ts)分别记录调度器启动至派发、依赖与执行代次全部就绪至派发的时间。前者包括等待前置任务的时间。派发至 runner 入口的区间覆盖进入任务体之前的工作。检查结果中的 runner 耗时也使用任务体入口和完成时间戳。阻塞任务可以结束而没有进入 runner。[计时回归](../../../packages/limina/src/__tests__/execution-timing.spec.ts)覆盖依赖顺序、代次变化、观测器延迟及未启动的任务。
 
-[独立产物构建](../../../packages/limina/src/cli/register/build.ts)与 Graph、Source、Proof 检查共用单次请求的 Flow 任务树和单任务汇总。界面显示 `build`，问题仍归属 `checker:build`。一个检查器入口代表对选中配置的一次调用，包含传递依赖的输出项目。检查器实际运行后才计入入口数。[输出图准备](../../../packages/limina/src/typecheck/build/runner.ts)、前置检查、输入校验和声明发布分别记为计时阶段。短阶段可能在两次屏幕刷新之间就已完成，因此默认汇总保留本次构建记录的所有阶段。其他检查继续按原有时长阈值折叠。延后汇总时仍需显示编译器诊断。交互终端中，前台进程收集托管进程或直接启动的子进程的标准输出与错误输出，在 Flow 关闭后、汇总前回放，防止光标重绘擦除诊断。[构建回归测试](../../../packages/limina/integration/tests/daemon-build.spec.ts)覆盖这两条路径。
+[检查摘要](../../../packages/limina/src/check-reporting/summary/task-stats.ts)默认只列出失败的内部阶段。传入 `--verbose` 可查看其他阶段。[摘要测试](../../../packages/limina/src/__tests__/check-summary.spec.ts)覆盖单个长阶段和多个短阶段，确保摘要不会随阶段耗时的波动增减行数。实时进度、任务耗时和阶段记录不受影响。
+
+[独立产物构建](../../../packages/limina/src/cli/register/build.ts)与 Graph、Source、Proof 检查共用单次请求的 Flow 任务树和单任务汇总。界面显示 `build`，问题仍归属 `checker:build`。一个检查器入口代表对选中配置的一次调用，包含传递依赖的输出项目。检查器实际运行后才计入入口数。[输出图准备](../../../packages/limina/src/typecheck/build/runner.ts)、前置检查、输入校验和声明发布分别记为计时阶段。短阶段可能在两次屏幕刷新之间就已完成，因此默认汇总保留本次构建记录的所有阶段。延后汇总时仍需显示编译器诊断。交互终端中，前台进程收集托管进程或直接启动的子进程的标准输出与错误输出，在 Flow 关闭后、汇总前回放，防止光标重绘擦除诊断。[构建回归测试](../../../packages/limina/integration/tests/daemon-build.spec.ts)覆盖这两条路径。
 
 Flow 的 `default check` 和命名流水线行计量从执行已准备的计划到结果发布完成的区间，启用持久化分析缓存时包含 `publish analysis cache` 行。任务行使用 runner 墙钟。[进度子项](../../../packages/limina/src/execution/progress.ts)计量其描述的操作，包括其中等待输入或准入的时间，并把阶段条目记录给检查摘要。`outside reported phases` 显示直接子阶段的区间并集以外的显著 runner 耗时。[物化进度](../../../packages/limina/src/execution/graph-materialization-progress.ts)从实际凭据槽区分发起物化、等待正在执行的物化和复用已完成的凭据。复用行只显示状态。禁用的框架任务显示原因，目标发现保留自己的耗时。跳过和阻塞行显示状态与原因。耗时不足一毫秒时，Flow 和检查摘要仅在整项治理检查复用缓存结果时显示 `cached`。部分命中、实际执行的检查和其他计时仍显示 `<1ms`。每行按各自的实测耗时判断。Daemon 处于热状态或任务级命中数都不能证明某一项命中。[运行记录器](../../../packages/limina/src/execution/run-recorder.ts)仅在内存中传递显示标记，快照保留数值耗时和原始状态。
 
