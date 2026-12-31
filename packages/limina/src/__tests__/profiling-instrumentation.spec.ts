@@ -2,19 +2,13 @@ import {
   createImportAnalysisContext,
   type ImportResolveContextFields,
 } from '#core/import-analysis/runner';
-import type { ProjectInfo } from '#core/import-graph/context';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
 import {
   AnalysisObserver,
   runWithProfile,
 } from '../application/analysis/observability';
-import {
-  TYPE_EVIDENCE_METRIC_NAMES,
-  TypeEvidenceCore,
-  type TypeEvidenceCoreOptions,
-} from '../core/type-evidence';
-import { createWorkspaceSourceBoundary } from '../core/typescript-semantic';
+import { classifyImportRuntime } from '../core/import-analysis/runtime-evidence';
 import { withAnalysisProfileMetrics } from '../preflight/profile-metrics';
 import {
   createFixtureWriter,
@@ -22,46 +16,7 @@ import {
 } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createTestMetricsRecorder, metricCount } from './helpers/metrics';
-import { readFixtureSourceCoverage } from './helpers/native-coverage';
 import { toPortablePath } from './helpers/path';
-
-const workspaceSourceBoundaryProvider: TypeEvidenceCoreOptions['workspaceSourceBoundaryProvider'] =
-  (project) =>
-    createWorkspaceSourceBoundary(
-      project.fileNames,
-      undefined,
-      readFixtureSourceCoverage([project.configPath]),
-    );
-
-function createTypeEvidenceProject(options: {
-  configPath: string;
-  fileNames: string[];
-}): Pick<
-  ProjectInfo,
-  | 'checkerPresets'
-  | 'configPath'
-  | 'extensions'
-  | 'fileNames'
-  | 'options'
-  | 'resolverConfigPath'
-> {
-  return {
-    checkerPresets: ['tsc'],
-    configPath: options.configPath,
-    extensions: ['.ts', '.tsx', '.mts', '.cts'],
-    fileNames: options.fileNames,
-    options: {
-      allowArbitraryExtensions: true,
-      configFilePath: options.configPath,
-      module: ts.ModuleKind.ESNext,
-      moduleResolution: ts.ModuleResolutionKind.Bundler,
-      strict: true,
-      target: ts.ScriptTarget.ES2023,
-      types: [],
-    },
-    resolverConfigPath: options.configPath,
-  };
-}
 
 describe('module resolution profiling instrumentation', () => {
   it('keeps outer-index, native TS cache, and Oxc factory counters distinct', async () => {
@@ -357,346 +312,58 @@ describe('module resolution profiling instrumentation', () => {
   });
 });
 
-describe('type evidence profiling instrumentation', () => {
-  it('registers every type-evidence metric even when all counts are zero', () => {
-    const metrics = createTestMetricsRecorder();
-    const typeEvidenceMetricNames = new Set<string>(TYPE_EVIDENCE_METRIC_NAMES);
-    const core = new TypeEvidenceCore({
-      generation: 0,
-      importAnalysis: createImportAnalysisContext({
-        projectRootDir: process.cwd(),
-      }),
-      metrics,
-      workspaceSourceBoundaryProvider,
-    });
-
-    expect(
-      metrics
-        .snapshot()
-        .filter((metric) => typeEvidenceMetricNames.has(metric.name))
-        .map((metric) => metric.name),
-    ).toEqual(
-      [...TYPE_EVIDENCE_METRIC_NAMES].sort(
-        (left, right) => Number(left > right) - Number(left < right),
-      ),
-    );
-    expect(
-      metrics
-        .snapshot()
-        .filter((metric) => typeEvidenceMetricNames.has(metric.name))
-        .every((metric) => metric.count === 0),
-    ).toBe(true);
-    core.dispose();
-  });
-
-  it('creates no Program when source imports contain no resources', async () => {
+it.each([
+  ['./target', 'target.ts'],
+  ['./target.fixtures', 'target.fixtures.ts'],
+  ['missing.package', undefined],
+] as const)(
+  'classifies %s without starting a native Program',
+  async (specifier, target) => {
     await withTemporaryDirectory(
-      'limina-no-resource-metrics-',
+      'limina-classification-',
       async (rootDirectory) => {
         const write = createFixtureWriter(rootDirectory);
         const configPath = await write('tsconfig.json', '{}\n');
         const indexPath = await write(
           'src/index.ts',
-          "import { value } from './target';\nexport { value };\n",
+          `import '${specifier}';\n`,
         );
-        const targetPath = await write(
-          'src/target.ts',
-          'export const value = true;\n',
-        );
+        if (target)
+          await write(`src/${target}`, 'export const value = true;\n');
         const metrics = createTestMetricsRecorder();
-        const imports = createImportAnalysisContext({
-          projectRootDir: rootDirectory,
-        }).collectImportsFromFile(indexPath, rootDirectory);
-        const core = new TypeEvidenceCore({
-          generation: 0,
-          importAnalysis: createImportAnalysisContext({
-            metrics,
-            projectRootDir: rootDirectory,
-          }),
-          metrics,
-          workspaceSourceBoundaryProvider,
-        });
-        const project = createTypeEvidenceProject({
-          configPath,
-          fileNames: [indexPath, targetPath],
-        });
-
-        for (const importRecord of imports) {
-          expect(
-            core.classifyImportRuntime({
-              checkerName: 'tsc',
-              importRecord,
-              project,
-            }).classification,
-          ).toBe('ordinary-module');
-        }
-
-        expect(core.cache.programCache.size).toBe(0);
-        expect(
-          metricCount(metrics.snapshot(), 'typescript-program-create'),
-        ).toBe(0);
-        expect(metricCount(metrics.snapshot(), 'resource-import-count')).toBe(
-          0,
-        );
-        core.dispose();
-      },
-    );
-  });
-
-  it('keeps a dotted extensionless specifier ordinary when it resolves to TypeScript', async () => {
-    await withTemporaryDirectory(
-      'limina-dotted-typescript-import-',
-      async (rootDirectory) => {
-        const write = createFixtureWriter(rootDirectory);
-        const configPath = await write('tsconfig.json', '{}\n');
-        const indexPath = await write(
-          'src/index.ts',
-          "import { value } from './target.fixtures';\nexport { value };\n",
-        );
-        const targetPath = await write(
-          'src/target.fixtures.ts',
-          'export const value = true;\n',
-        );
-        const importAnalysis = createImportAnalysisContext({
-          projectRootDir: rootDirectory,
-        });
-        const [importRecord] = importAnalysis.collectImportsFromFile(
-          indexPath,
-          rootDirectory,
-        );
-        const core = new TypeEvidenceCore({
-          generation: 0,
-          importAnalysis,
-          workspaceSourceBoundaryProvider,
-        });
-
-        expect(
-          core.classifyImportRuntime({
-            checkerName: 'tsc',
-            importRecord: importRecord!,
-            project: createTypeEvidenceProject({
-              configPath,
-              fileNames: [indexPath, targetPath],
-            }),
-          }).classification,
-        ).toBe('ordinary-module');
-        expect(core.cache.programCache.size).toBe(0);
-        core.dispose();
-      },
-    );
-  });
-
-  it('keeps an unresolved dotted bare package specifier ordinary', async () => {
-    await withTemporaryDirectory(
-      'limina-dotted-package-import-',
-      async (rootDirectory) => {
-        const write = createFixtureWriter(rootDirectory);
-        const configPath = await write('tsconfig.json', '{}\n');
-        const indexPath = await write(
-          'src/index.ts',
-          "import value from 'missing.package';\nexport { value };\n",
-        );
-        const importAnalysis = createImportAnalysisContext({
-          projectRootDir: rootDirectory,
-        });
-        const [importRecord] = importAnalysis.collectImportsFromFile(
-          indexPath,
-          rootDirectory,
-        );
-        const core = new TypeEvidenceCore({
-          generation: 0,
-          importAnalysis,
-          workspaceSourceBoundaryProvider,
-        });
-
-        expect(
-          core.classifyImportRuntime({
-            checkerName: 'tsc',
-            importRecord: importRecord!,
-            project: createTypeEvidenceProject({
-              configPath,
-              fileNames: [indexPath],
-            }),
-          }).classification,
-        ).toBe('ordinary-module');
-        expect(core.cache.programCache.size).toBe(0);
-        core.dispose();
-      },
-    );
-  });
-
-  it('records concrete resource queries through one shared Program and native provider', async () => {
-    await withTemporaryDirectory(
-      'limina-concrete-metrics-',
-      async (rootDirectory) => {
-        const write = createFixtureWriter(rootDirectory);
-        const configPath = await write('tsconfig.json', '{}\n');
-        const indexPath = await write(
-          'src/index.ts',
-          "import './style.css';\n",
-        );
-        await write('src/style.css', '.root {}\n');
-        const declarationPath = await write(
-          'src/style.d.css.ts',
-          'declare const styles: string;\nexport default styles;\n',
-        );
-        const metrics = createTestMetricsRecorder();
-        const importAnalysis = createImportAnalysisContext({
+        const analysis = createImportAnalysisContext({
           metrics,
           projectRootDir: rootDirectory,
         });
-        const [importRecord] = importAnalysis.collectImportsFromFile(
-          indexPath,
-          rootDirectory,
-        );
-        const core = new TypeEvidenceCore({
-          generation: 0,
-          importAnalysis,
-          metrics,
-          workspaceSourceBoundaryProvider,
-        });
-
-        expect(
-          core.resolveImportEvidence({
-            checkerName: 'tsc',
-            importRecord: importRecord!,
-            project: createTypeEvidenceProject({
-              configPath,
-              fileNames: [indexPath, declarationPath],
-            }),
-          }).type.kind,
-        ).toBe('concrete-declaration');
-
-        const snapshot = metrics.snapshot();
-        expect(metricCount(snapshot, 'resource-import-count')).toBe(1);
-        expect(metricCount(snapshot, 'type-evidence-query')).toBe(1);
-        expect(metricCount(snapshot, 'affected-source-config-count')).toBe(1);
-        expect(metricCount(snapshot, 'type-evidence-provider-create')).toBe(1);
-        expect(metricCount(snapshot, 'typescript-program-create')).toBe(1);
-        core.dispose();
-      },
-    );
-  });
-
-  it('reports one provider and Program for repeated ambient resource queries', async () => {
-    await withTemporaryDirectory(
-      'limina-ambient-metrics-',
-      async (rootDirectory) => {
-        const write = createFixtureWriter(rootDirectory);
-        const configPath = await write('tsconfig.json', '{}\n');
-        const indexPath = await write(
-          'src/index.ts',
-          ["import './style.css';", "import './style.css';", ''].join('\n'),
-        );
-        const ambientPath = await write(
-          'src/assets.d.ts',
-          "declare module '*.css';\n",
-        );
-        await write('src/style.css', '.root {}\n');
-        const metrics = createTestMetricsRecorder();
-        const importAnalysis = createImportAnalysisContext({
-          metrics,
-          projectRootDir: rootDirectory,
-        });
-        const imports = importAnalysis.collectImportsFromFile(
-          indexPath,
-          rootDirectory,
-        );
-        const core = new TypeEvidenceCore({
-          generation: 0,
-          importAnalysis,
-          metrics,
-          workspaceSourceBoundaryProvider,
-        });
-        const project = createTypeEvidenceProject({
-          configPath,
-          fileNames: [indexPath, ambientPath],
-        });
-
-        for (const importRecord of [...imports, imports[0]!]) {
-          expect(
-            core.resolveImportEvidence({
-              checkerName: 'tsc',
-              importRecord,
-              project,
-            }).type.kind,
-          ).toBe('ambient');
-        }
-
-        const snapshot = metrics.snapshot();
-        expect(metricCount(snapshot, 'resource-import-count')).toBe(3);
-        expect(metricCount(snapshot, 'type-evidence-query')).toBe(3);
-        expect(metricCount(snapshot, 'affected-source-config-count')).toBe(1);
-        expect(metricCount(snapshot, 'type-evidence-provider-create')).toBe(1);
-        expect(metricCount(snapshot, 'type-evidence-provider-hit')).toBe(1);
-        expect(metricCount(snapshot, 'typescript-program-create')).toBe(1);
-        expect(metricCount(snapshot, 'program-create-duration')).toBe(1);
-        expect(
-          metricCount(snapshot, 'program-source-file-count'),
-        ).toBeGreaterThan(1);
-        expect(metricCount(snapshot, 'type-evidence-cache-hit')).toBe(1);
-        expect(metricCount(snapshot, 'ambient-symbol-miss')).toBe(1);
-        expect(metricCount(snapshot, 'ambient-symbol-hit')).toBe(1);
-        core.dispose();
-      },
-    );
-  });
-
-  it('keeps provider and Program caches separate across source configs', async () => {
-    await withTemporaryDirectory(
-      'limina-multi-config-metrics-',
-      async (rootDirectory) => {
-        const write = createFixtureWriter(rootDirectory);
-        const metrics = createTestMetricsRecorder();
-        const importAnalysis = createImportAnalysisContext({
-          metrics,
-          projectRootDir: rootDirectory,
-        });
-        const core = new TypeEvidenceCore({
-          generation: 0,
-          importAnalysis,
-          metrics,
-          workspaceSourceBoundaryProvider,
-        });
-
-        for (const projectName of ['a', 'b']) {
-          const configPath = await write(
-            `${projectName}/tsconfig.json`,
-            '{}\n',
-          );
-          const indexPath = await write(
-            `${projectName}/src/index.ts`,
-            "import './style.css';\n",
-          );
-          const ambientPath = await write(
-            `${projectName}/src/assets.d.ts`,
-            "declare module '*.css';\n",
-          );
-          await write(`${projectName}/src/style.css`, '.root {}\n');
-          const [importRecord] = importAnalysis.collectImportsFromFile(
+        try {
+          const [record] = analysis.collectImportsFromFile(
             indexPath,
             rootDirectory,
           );
-
+          const result = classifyImportRuntime(
+            analysis.resolveCheckerImportEvidence,
+            record!,
+            {
+              checkerPresets: ['tsc'],
+              configPath,
+              extensions: ['.ts', '.tsx', '.mts', '.cts'],
+              options: {
+                configFilePath: configPath,
+                module: ts.ModuleKind.ESNext,
+                moduleResolution: ts.ModuleResolutionKind.Bundler,
+                types: [],
+              },
+              resolverConfigPath: configPath,
+            },
+          );
+          expect(result.classification).toBe('ordinary-module');
           expect(
-            core.resolveImportEvidence({
-              checkerName: 'tsc',
-              importRecord: importRecord!,
-              project: createTypeEvidenceProject({
-                configPath,
-                fileNames: [indexPath, ambientPath],
-              }),
-            }).type.kind,
-          ).toBe('ambient');
+            metricCount(metrics.snapshot(), 'bounded-program-create'),
+          ).toBe(0);
+        } finally {
+          analysis.dispose?.();
         }
-
-        const snapshot = metrics.snapshot();
-        expect(metricCount(snapshot, 'affected-source-config-count')).toBe(2);
-        expect(metricCount(snapshot, 'type-evidence-provider-create')).toBe(2);
-        expect(metricCount(snapshot, 'typescript-program-create')).toBe(2);
-        expect(core.cache.programCache.size).toBe(2);
-        core.dispose();
       },
     );
-  });
-});
+  },
+);

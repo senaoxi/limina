@@ -21,7 +21,6 @@ import type { RequirementDecision } from '../dependency-semantics';
 import type { PreparedDependencyFact } from '../framework-semantic/contracts';
 import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
 import type { SvelteSemanticProject } from '../svelte-semantic/types';
-import type { TypeEvidence } from '../type-evidence/cache';
 import type {
   TypeScriptSemanticDependencyContext,
   WorkspaceSourceBoundary,
@@ -71,7 +70,6 @@ interface ProjectDependencyBase {
   resolutionMode: string;
   resolvedFilePath: string;
   targetKind: 'declaration' | 'source';
-  typeEvidence?: TypeEvidence;
 }
 
 export interface DirectSourceDependency extends ProjectDependencyBase {
@@ -99,22 +97,11 @@ export type ProjectDependencyObservation = {
       importRecord: ImportRecord;
       resolutionMode: string;
       kind: 'missing';
-      typeEvidence?: Extract<TypeEvidence, { kind: 'missing' }>;
     }
   | {
       importRecord: ImportRecord;
       resolutionMode: string;
       kind: 'resource';
-      typeEvidence?: Extract<TypeEvidence, { kind: 'checker-source' }>;
-    }
-  | {
-      // The checker provides types through an ambient module declaration and
-      // requires no compiler relation. This proves nothing about a runtime
-      // resource; the complete specifier was never reinterpreted as a path.
-      importRecord: ImportRecord;
-      resolutionMode: string;
-      kind: 'semantic-only';
-      typeEvidence: Extract<TypeEvidence, { kind: 'ambient' }>;
     }
   | {
       generatedFilePath: string;

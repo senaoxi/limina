@@ -842,7 +842,7 @@ jobs:
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' && steps.admit.outcome == 'success' && steps.restore.outcome == 'success' && steps.admit.outputs.run_windows_transactions == 'true' }}
       - name: ci/windows_paths
         id: windows_paths
-        run: pnpm --filter limina run test:unit src/__tests__/path.spec.ts src/__tests__/framework-config-inputs.spec.ts src/__tests__/type-evidence.spec.ts
+        run: pnpm --filter limina run test:unit src/__tests__/path.spec.ts src/__tests__/framework-config-inputs.spec.ts src/__tests__/import-runtime.spec.ts
         shell: bash
         if: ${{ !cancelled() && steps.checkout.outcome == 'success' && steps.setup.outcome == 'success' && steps.admit.outcome == 'success' && steps.restore.outcome == 'success' && steps.admit.outputs.run_windows_paths == 'true' }}
       - name: ci/windows_framework

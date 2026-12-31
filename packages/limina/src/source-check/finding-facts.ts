@@ -154,14 +154,6 @@ export interface SourceRelativeImportEscapesScopeFacts {
   readonly targetPackageManifestPath?: string;
 }
 
-export type SourceResourceTypeEvidenceKind =
-  | 'unobserved'
-  | 'ambient'
-  | 'checker-source'
-  | 'concrete-declaration'
-  | 'missing'
-  | 'unsupported-checker';
-
 export interface SourceResourceModuleNotFoundFacts {
   readonly checkedPath?: string;
   readonly checkerName: string;
@@ -170,7 +162,6 @@ export interface SourceResourceModuleNotFoundFacts {
   readonly kind: 'resource-module-not-found';
   readonly line: number;
   readonly specifier: string;
-  readonly typeEvidenceKind: SourceResourceTypeEvidenceKind;
 }
 
 export interface SourceRuleInvalidFacts {

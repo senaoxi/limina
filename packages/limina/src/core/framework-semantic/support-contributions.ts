@@ -33,7 +33,7 @@ import {
 import {
   createPreparedFact,
   type ResolvedFrameworkCandidate,
-} from './prepared-type-evidence';
+} from './prepared-fact';
 
 export interface SupportContributionObserver {
   onEnvironmentEntries?(
@@ -126,9 +126,9 @@ function sourceModuleFact(
   };
   const resolved = { candidate, ...options.resolve(candidate) };
   return createPreparedFact({
-    ...options,
+    program: options.program,
+    tsModule: options.tsModule,
     resolved,
-    managedOutputLookup: options.managedOutputLookup,
   });
 }
 

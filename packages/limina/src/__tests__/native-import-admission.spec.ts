@@ -1,15 +1,10 @@
-import { createImportAnalysisContext } from '#core/import-analysis/runner';
 import ts from 'typescript';
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { TypeEvidenceCore } from '../core/type-evidence';
-import { createAmbientTypeEvidence } from '../core/type-evidence/ambient-symbol';
-import type { ResolveImportEvidenceOptions } from '../core/type-evidence/resolution';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   createBoundedTypeScriptSemanticContext,
   createTypeScriptSemanticDependencySnapshot,
   createWorkspaceSourceBoundary,
 } from '../core/typescript-semantic';
-import { collectNativeProviderEvidence } from '../core/typescript-semantic/provider-evidence';
 import { readFixtureSourceCoverage } from './helpers/native-coverage';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
@@ -60,7 +55,7 @@ async function createCase(options: {
   return { fixture, target };
 }
 
-function evidenceCore(
+function observeImport(
   fixture: Awaited<ReturnType<typeof createSemanticRepairFixture>>,
   target: string,
   extraConfigs: string[] = [],
@@ -74,57 +69,25 @@ function evidenceCore(
       ...extraConfigs.map((name) => fixture.path(name)),
     ]),
   );
-  const measurements: { name: string; count?: number }[] = [];
-  const core = new TypeEvidenceCore({
-    generation: 1,
-    importAnalysis: createImportAnalysisContext({
-      projectRootDir: fixture.root,
-    }),
-    workspaceSourceBoundaryProvider: () => boundary,
-    metrics: {
-      record: (measurement) => {
-        measurements.push(measurement);
-      },
-    },
-  });
-  const project: ResolveImportEvidenceOptions['project'] = {
-    checkerPresets: ['tsc'],
+  const project = {
     configPath: fixture.path('tsconfig.json'),
-    extensions: [],
     fileNames: parsed.fileNames,
     options: parsed.options,
     projectReferences: parsed.projectReferences,
-    resolverConfigPath: fixture.path('tsconfig.json'),
+    workspaceSourceBoundary: boundary,
   };
-  const context = core.getTypeScriptSemanticContext({
-    checkerName: 'tsc',
-    project,
-  });
+  const context = createBoundedTypeScriptSemanticContext(project);
   const record = context.getImportRecords(fixture.path('main.ts'))[0]!;
-  return { context, core, measurements, project, record };
+  return { context, project, record };
 }
 
-function explicitProviderEvidence(
-  context: ReturnType<typeof evidenceCore>['context'],
-  record: ReturnType<typeof evidenceCore>['record'],
-) {
-  return collectNativeProviderEvidence({
-    context,
-    record,
-    resolution: context.resolveImportRecord(record),
-    tsModule: ts,
-    getAmbientEvidence: createAmbientTypeEvidence,
-  });
-}
-
-describe('bounded native provider evidence', () => {
+describe('native import admission and reference boundaries', () => {
   it.each([
     {
       specifier: 'mapped?raw',
       target: 'foo.ts',
       ambient: false,
       admitted: true,
-      type: 'checker-source',
       relation: null,
     },
     {
@@ -132,7 +95,6 @@ describe('bounded native provider evidence', () => {
       target: 'foo.ts',
       ambient: false,
       admitted: false,
-      type: 'missing',
       relation: null,
     },
     {
@@ -140,7 +102,6 @@ describe('bounded native provider evidence', () => {
       target: 'foo.ts',
       ambient: true,
       admitted: false,
-      type: 'ambient',
       relation: null,
     },
     {
@@ -148,7 +109,6 @@ describe('bounded native provider evidence', () => {
       target: 'foo.d.ts',
       ambient: false,
       admitted: true,
-      type: 'concrete-declaration',
       relation: null,
     },
   ])(
@@ -174,105 +134,63 @@ describe('bounded native provider evidence', () => {
         'env.d.ts': `declare module '${specifier}' { export const value: 42; }`,
       });
       cleanups.push(fixture.cleanup);
-      const { core, context, record } = evidenceCore(fixture, target);
+      const { context, record } = observeImport(fixture, target);
       try {
         const fact = context.getDependencyFact(record);
         expect(fact.resolution.target?.resolvedFileName).toBe(
           fixture.path(target),
         );
-        expect(explicitProviderEvidence(context, record).kind).toBe(
-          testCase.type,
-        );
         expect(fact.referenceRequirement?.kind ?? null).toBe(testCase.relation);
         expect(fact.admission).toBe(admitted ? 'admitted' : 'excluded');
       } finally {
-        core.dispose();
+        context.dispose();
       }
     },
   );
 
   it.each([
-    { admitted: false, declaration: false, expected: 'missing' },
-    { admitted: true, declaration: false, expected: 'checker-source' },
-    { admitted: true, declaration: false, script: true, expected: 'missing' },
-    { admitted: false, declaration: true, expected: 'missing' },
-    { admitted: true, declaration: true, expected: 'concrete-declaration' },
-    { admitted: true, declaration: true, ambient: true, expected: 'ambient' },
-    { admitted: false, declaration: true, ambient: true, expected: 'ambient' },
-    { admitted: false, declaration: false, ambient: true, expected: 'ambient' },
-  ])('proves the occurrence provider for %j', async (options) => {
-    const { fixture, target } = await createCase(options);
-    const { core, context, project, record, measurements } = evidenceCore(
-      fixture,
-      target,
-      ['tsconfig.target.json'],
-    );
-    try {
-      const fact = context.getDependencyFact(record);
-      expect(fact.resolution.target?.resolvedFileName).toBe(
-        fixture.path(target),
-      );
-      expect(fact.admission).toBe(options.admitted ? 'admitted' : 'excluded');
-      expect(explicitProviderEvidence(context, record).kind).toBe(
-        options.expected,
-      );
-      expect(fact.referenceRequirement).toBeNull();
-      const symbol = context.getSymbolAtImportRecord(record);
-      if (options.expected === 'missing') expect(symbol).toBeUndefined();
-      if (
-        ['checker-source', 'concrete-declaration'].includes(options.expected)
-      ) {
-        expect(symbol?.declarations).toContain(
-          context.getSourceFile(fixture.path(target)),
+    { admitted: false, declaration: false },
+    { admitted: true, declaration: false },
+    { admitted: true, declaration: false, script: true },
+    { admitted: false, declaration: true },
+    { admitted: true, declaration: true },
+    { admitted: true, declaration: true, ambient: true },
+    { admitted: false, declaration: true, ambient: true },
+    { admitted: false, declaration: false, ambient: true },
+  ])(
+    'keeps root admission independent of matching declarations for %j',
+    async (options) => {
+      const { fixture, target } = await createCase(options);
+      const { context, project, record } = observeImport(fixture, target, [
+        'tsconfig.target.json',
+      ]);
+      try {
+        const fact = context.getDependencyFact(record);
+        expect(fact.resolution.target?.resolvedFileName).toBe(
+          fixture.path(target),
         );
-        expect(explicitProviderEvidence(context, record)).toEqual({
-          kind: options.expected,
-          filePath: fixture.path(target),
+        expect(fact.admission).toBe(options.admitted ? 'admitted' : 'excluded');
+        expect(fact.referenceRequirement).toBeNull();
+        if (options.script)
+          expect(
+            ts
+              .getPreEmitDiagnostics(context.program)
+              .map((diagnostic) => diagnostic.code),
+          ).toContain(2306);
+        const snapshot = createTypeScriptSemanticDependencySnapshot({
+          context,
+          fileNames: project.fileNames,
         });
+        context.dispose();
+        expect(snapshot.getDependencyFact(record)).toEqual(fact);
+        expect(() => context.getSourceFile(record.filePath)).toThrow(
+          'disposed',
+        );
+      } finally {
+        context.dispose();
       }
-      const request = { checkerName: 'tsc', project, importRecord: record };
-      expect(core.resolveImportEvidence(request).type).toEqual(
-        explicitProviderEvidence(context, record),
-      );
-      expect(core.resolveImportEvidence(request).type).toEqual(
-        explicitProviderEvidence(context, record),
-      );
-      expect(core.cache.programCache.size).toBe(1);
-      expect(core.cache.importTypeEvidenceCache.size).toBe(1);
-      expect(
-        measurements.filter(
-          (entry) =>
-            entry.name === 'typescript-program-create' && entry.count !== 0,
-        ),
-      ).toHaveLength(1);
-      expect(
-        measurements.some(
-          (entry) =>
-            entry.name === 'type-evidence-cache-hit' && entry.count !== 0,
-        ),
-      ).toBe(true);
-      if (options.script)
-        expect(
-          ts
-            .getPreEmitDiagnostics(context.program)
-            .map((diagnostic) => diagnostic.code),
-        ).toContain(2306);
-      const snapshot = createTypeScriptSemanticDependencySnapshot({
-        context,
-        fileNames: project.fileNames,
-      });
-      core.completeProject(project.configPath);
-      expect(core.cache.programCache.size).toBe(0);
-      expect(core.cache.typeEvidenceProviderCache.size).toBe(0);
-      expect(snapshot.getDependencyFact(record)).toEqual(fact);
-      expect(() => context.getSourceFile(record.filePath)).toThrow('disposed');
-      expect(() => core.resolveImportEvidence(request)).toThrow(
-        'already completed',
-      );
-    } finally {
-      core.dispose();
-    }
-  });
+    },
+  );
 
   it.each(['early', 'late', 'jsx'] as const)(
     'keeps non-root implementations outside the frontier even when %s declarations request them',
@@ -323,9 +241,6 @@ describe('bounded native provider evidence', () => {
         expect(context.getDependencyFact(record)).toMatchObject({
           admission: 'excluded',
           referenceRequirement: null,
-        });
-        expect(explicitProviderEvidence(context, record)).toEqual({
-          kind: 'missing',
         });
         expect(context.program.getRootFileNames()).not.toContain(
           fixture.path('foreign.ts'),
@@ -379,24 +294,13 @@ describe('bounded native provider evidence', () => {
             .build(),
         ).toBe(0);
       }
-      const { core, context, project, record } = evidenceCore(
-        fixture,
-        'b/value.ts',
-      );
+      const { context, project, record } = observeImport(fixture, 'b/value.ts');
       try {
         const fact = context.getDependencyFact(record);
         expect(fact.resolution.target?.resolvedFileName).toBe(
           fixture.path('b/value.ts'),
         );
         expect(fact.admission).toBe(built ? 'admitted' : 'excluded');
-        expect(explicitProviderEvidence(context, record)).toEqual(
-          built
-            ? {
-                kind: 'concrete-declaration',
-                filePath: fixture.path('b/out/value.d.ts'),
-              }
-            : { kind: 'missing' },
-        );
         expect(fact.referenceRequirement).toBeNull();
         expect(fact.redirect).toEqual({
           originalTarget: fixture.path('b/value.ts'),
@@ -412,9 +316,6 @@ describe('bounded native provider evidence', () => {
             .getSourceFiles()
             .some((source) => source.fileName === fixture.path('b/value.ts')),
         ).toBe(false);
-        expect(context.getSymbolAtImportRecord(record) !== undefined).toBe(
-          built,
-        );
         const oracle = ts.createProgram({
           rootNames: project.fileNames,
           options: project.options,
@@ -431,23 +332,8 @@ describe('bounded native provider evidence', () => {
               .map((diagnostic) => diagnostic.code),
           ).toContain(6305);
         }
-        const resolve = vi.fn(() => null);
-        expect(
-          core.resolveImportEvidence({
-            checkerName: 'tsc',
-            importRecord: record,
-            project,
-            managedOutputLookup: { resolve },
-          }).type,
-        ).toEqual(explicitProviderEvidence(context, record));
-        if (built)
-          expect(resolve).toHaveBeenCalledWith(
-            fixture.path('b/out/value.d.ts'),
-            'tsc',
-          );
-        else expect(resolve).not.toHaveBeenCalled();
       } finally {
-        core.dispose();
+        context.dispose();
       }
     },
   );
@@ -470,31 +356,19 @@ describe('bounded native provider evidence', () => {
           'declare module "*?raw" { const value: string; export default value; }',
       });
       cleanups.push(fixture.cleanup);
-      const { core, context, record } = evidenceCore(fixture, 'foo.ts');
+      const { context, record } = observeImport(fixture, 'foo.ts');
       try {
         const fact = context.getDependencyFact(record);
         // The complete specifier reached TypeScript and did not resolve.
         expect(fact.resolution.target).toBeNull();
         expect(fact.admission).toBe('unresolved');
         expect(fact.referenceRequirement).toBeNull();
-        expect(explicitProviderEvidence(context, record)).toEqual(
-          ambient
-            ? {
-                declarationFilePaths: [fixture.path('env.d.ts')],
-                kind: 'ambient',
-                modulePattern: '*?raw',
-              }
-            : { kind: 'missing' },
-        );
         // foo.ts is a Program member because it is a root, not because the
         // queried occurrence imported it.
         const member = context.getSourceFile(fixture.path('foo.ts'));
         expect(member?.fileName).toBe(fixture.path('foo.ts'));
-        const declarations =
-          context.getSymbolAtImportRecord(record)?.declarations ?? [];
-        expect(declarations).not.toContain(member);
       } finally {
-        core.dispose();
+        context.dispose();
       }
     },
   );

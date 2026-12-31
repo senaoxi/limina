@@ -99,7 +99,7 @@ Flow 的 `default check` 和命名流水线行计量从执行已准备的计划�
 | Astro                                                                      | [context](../../../packages/limina/src/core/astro-semantic/context.ts) 按 project seed/toolchain 管理，Program lazy                                                                           | snapshot 结合当前 source text；manager dispose 回收 context。外部文件变化仍受整体 provider lifetime 限定                                                                                                                            |
 | Svelte                                                                     | [context](../../../packages/limina/src/core/svelte-semantic/context.ts) 单 active project，project identity 含 adapter/options/config closure/package/files/generation/profile                | leaf-owned toolchain；per-file sourceText 缓存与 managed lookup identity 分开；不是通用增量 watcher                                                                                                                                 |
 
-Native 建图通过有界 Program 取得编译器的完整请求清单。每份成功准备的 TypeScript 源配置有一个锁定源码上下文，其中可以有多轮有界采集。构建染色保留已冻结语义。编译器对象在依赖采集构造完成后释放；返回的复制数据保留历史，不授予新 epoch 资格。显式 TypeEvidence 的 Program/Symbol 按需创建且单独计时。完整 DTO 恢复、冷采集和最终 Checker build 必须分别计数。[Native 增量回归](../../../packages/limina/src/__tests__/native-context-incremental.spec.ts)和[独立进程缓存回归](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)保护删除入口、负候选出现和恢复边界。
+Native 建图通过有界 Program 取得编译器的完整请求清单。每份成功准备的 TypeScript 源配置有一个锁定源码上下文，其中可以有多轮有界采集。构建染色保留已冻结语义。编译器对象在依赖采集构造完成后释放；返回的复制数据保留历史，不授予新 epoch 资格。完整 DTO 恢复、冷采集和最终 Checker build 必须分别计数。[Native 增量回归](../../../packages/limina/src/__tests__/native-context-incremental.spec.ts)和[独立进程缓存回归](../../../packages/limina/src/__tests__/full-analysis-cache.spec.ts)保护删除入口、负候选出现和恢复边界。
 
 [建图准备](../../../packages/limina/src/core/build-graph/prepare.ts)在异步 Checker 发现之后，从锁定归属到引用投影共用同一同步只读阶段内的依赖集合。私有集合以完整语义身份为键，在暂存配置和检查暂存回执前销毁，失败时也销毁。首次收集读取当前根文件并查询合格 provider，后续执行与发布重新观测输入。返回集合保留防御性副本。
 
@@ -353,7 +353,7 @@ Vue 声明闭包投影仅在一次[支撑贡献收集](../../../packages/limina/
 
 ## 原生持久化分析缓存
 
-[分析事实适配器](../../../packages/limina/src/core/analysis-cache/contracts.ts)使用 `analysis-facts-v5` 与 snapshot schema 23，[存储](../../../packages/limina/src/core/analysis-cache/snapshot-shards.ts)使用 `analysis-v2` 目录和 storage version 6。旧快照可能漏掉经转义的 CommonJS 绑定或本地 Astro 声明引入的依赖，必须重新采集。Runtime-only 的 TypeScript 模块解析持久化在按 `configPath` 作用域分片（位于 `proj` 子分片）的独立 `runtimeQueries` 表中，其失效集合（`runtimeResolutionDirty`）与 Native `semanticDirty`、`importers` 和 `contexts` 严格隔离；查询通过 `resolveModuleWithOrigin` 附带声明 `resolutionOrigin` 回执，确保 `.d.ts`/`.d.cts` 目标具备暖命中资格，同时 Checker 专属扩展回退（`.vue`/`.svelte`/`.astro`）在缓存的 TypeScript 未命中结果之外执行，保证新增或删除框架文件即时可见。遇到不兼容的 header 或存储版本时执行冷分析。Native 与 Vue context 绑定 Compiler Host 的目录、大小写策略与 `toPath` 身份。恢复事实由当前 Coverage、物理绑定及输入校验取得资格。当前生成候选由适用的 Checker 校验。
+[分析事实适配器](../../../packages/limina/src/core/analysis-cache/contracts.ts)使用 `analysis-facts-v6` 与 snapshot schema 24，[存储](../../../packages/limina/src/core/analysis-cache/snapshot-shards.ts)使用 `analysis-v2` 目录和 storage version 6。Native 事实结构和 Vue 查询集合已变更，旧快照需重新采集。原地升级或降级时，Daemon 握手也会区分这些格式。Runtime-only 的 TypeScript 模块解析持久化在按 `configPath` 作用域分片（位于 `proj` 子分片）的独立 `runtimeQueries` 表中，其失效集合（`runtimeResolutionDirty`）与 Native `semanticDirty`、`importers` 和 `contexts` 严格隔离；查询通过 `resolveModuleWithOrigin` 附带声明 `resolutionOrigin` 回执，确保 `.d.ts`/`.d.cts` 目标具备暖命中资格，同时 Checker 专属扩展回退（`.vue`/`.svelte`/`.astro`）在缓存的 TypeScript 未命中结果之外执行，保证新增或删除框架文件即时可见。遇到不兼容的 header 或存储版本时执行冷分析。Native 与 Vue context 绑定 Compiler Host 的目录、大小写策略与 `toPath` 身份。恢复事实由当前 Coverage、物理绑定及输入校验取得资格。当前生成候选由适用的 Checker 校验。
 
 Native／Vue snapshot 将声明解析 receipt、结果与类型环境入口一起保存。Adapter identity 使旧解释失效，缺失或不兼容的必要 receipt 触发重新分析。每次收集按当前根 membership 与入口可达性决定治理投影，包括无 membership 的负向判断。Manifest 内容、symlink 绑定、有效 types／typeRoots、实际消费的声明内容和失败候选仍属于观察输入。引用推导在每次建图时根据当前请求与声明归属生成边。
 
@@ -761,7 +761,7 @@ Finding producer 保留 typed semantic facts，issue projector 按域组成稳�
 
 ## 统一依赖观察的覆盖要求
 
-Resolution、preparation、显式 TypeEvidence、依赖观察及支持输入枚举具有独立查询覆盖；恢复一种查询不能满足另一种查询。Native 捕获完整性时不会在 dispose 为填满缓存强制补查证据。完整依赖快照包含合法非 Root 贡献，以及 requirement 所依赖的输入和查找观察。Vue 增加独立的 dependency-observation、support-inputs 查询；旧版依据路径生成正向证据的记录经适配器身份门禁冷回退。未决关系保留不完整状态，不能伪装完整，也不自动裁为违规。合格的 Native/Vue context 复用保留请求事实和 requirement，供本次推导权威与关系。
+Resolution、preparation、依赖观察及支持输入枚举具有独立查询覆盖；恢复一种查询不能满足另一种查询。Native 捕获完整性时不会在 dispose 为填满缓存强制补查证据。完整依赖快照包含合法非 Root 贡献，以及 requirement 所依赖的输入和查找观察。Vue 增加独立的 dependency-observation、support-inputs 查询；旧版依据路径生成正向证据的记录经适配器身份门禁冷回退。未决关系保留不完整状态，不能伪装完整，也不自动裁为违规。合格的 Native/Vue context 复用保留请求事实和 requirement，供本次推导权威与关系。
 
 普通 Astro 或 Svelte 图为每个框架目标保留[消费收据](../../../packages/limina/src/core/analysis-cache/framework-execution-inputs.ts)。每次收集按本轮配置解析、组件与配套源码的根集合、工具链文件和文件系统查找观测绑定目标。框架配套的物理 TypeScript 源码还按本次收集使用的工作区源码边界绑定 Native 上下文。框架收集器在各自的阶段复核锁定的所有权事实和出向关系。带预处理逻辑的可执行 Svelte 配置，以及使用无法观测的嵌入式编辑器集成的 Astro 组件，仍需现场收集。托管 Svelte 检查还会先取得本轮生产者收据，再生成声明镜像和消费端检查配置。[跨进程回归](../../../packages/limina/src/__tests__/framework-analysis-cache.spec.ts)覆盖跨调用的源码配置和执行前输入校验。
 
@@ -782,7 +782,7 @@ Checker-qualified evidence v5 与 receipt v3 绑定源分析／执行权威、�
 
 建图准备使用当前选择与合格事实生成政策引用，随后在持久化源分析复用之外校验适用的候选上下文。源 Program 数为零不代表候选 Program 数为零。候选子进程的内容读取、文件／目录查找、目录枚举和 realpath 绑定会重新绑定消费者执行范围；输入漂移使观察被拒绝。候选观察和执行准入同时绑定实际 CLI 入口内容。凭据保留实际引用／输出映射，本身不能授权执行。执行要求当前 Node、已解析的绝对 `tsc` 或 `vue-tsc` 入口，以及已验证生成闭包。工具链、目标、source/output 用途、owner 编译器选项或命令覆盖变化均不能兑换旧凭据。 声明执行凭据还绑定实际构建配置与已取得资格的 build/watch 参数。在准入前追加检查选项或改选另一份配置，也不能兑换先前的候选证明。
 
-Vue 上下文身份包含 Coverage 和加载用途。graph、output、type-provider 查询不交换 Program 对象或 Symbol。后到的 provider 查询可以用必要加载许可替换唯一受管理上下文；不会建立常驻第二 Program，也不授予图遍历权。冷／热测量必须纳入候选和 provider 重建次数。增量 Checker 成功不能证明刚执行了声明检查，缓存命中也不能代替当前候选验证。
+Vue 上下文身份包含 Coverage 和加载用途。建图和产物检查各自使用对应的加载许可。冷启动与暖启动测量都要记录 Vue Program 创建和声明候选重建次数。增量 Checker 成功不能证明刚执行了声明检查，缓存命中也不能代替当前候选验证。
 
 ## Source ownership 与入口覆盖
 

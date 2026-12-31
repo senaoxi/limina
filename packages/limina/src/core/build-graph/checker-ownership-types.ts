@@ -82,12 +82,6 @@ export interface CheckerDependencyFact {
   importRecord: ImportRecord;
   physicalTargetPath: string | null;
   physicalTargetProvenance: 'checker-source' | null;
-  typeEvidenceKind:
-    | 'ambient'
-    | 'checker-source'
-    | 'concrete-declaration'
-    | 'missing'
-    | 'unobserved';
 }
 
 export interface CheckerOwnershipPlan {

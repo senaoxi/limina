@@ -17,10 +17,6 @@ export interface WorkspaceConsumptionFailure {
   resolvedFilePath: string | null;
 }
 
-function isSemanticOnly(consumption: WorkspaceConsumption): boolean {
-  return 'kind' in consumption && consumption.kind === 'semantic-only';
-}
-
 function isUntypedExport(options: {
   resolvedFilePath: string;
   targetPackage: WorkspacePackage;
@@ -47,7 +43,6 @@ function hasUntypedTarget(options: {
 
 function isIgnoresConsumption(consumption: WorkspaceConsumption): boolean {
   return [
-    isSemanticOnly(consumption),
     // TypeScript has no module-resolution occurrence for require.resolve.
     consumption.importRecord.kind === 'require-resolve',
     consumption.evidence.checker.kind === 'unobserved',

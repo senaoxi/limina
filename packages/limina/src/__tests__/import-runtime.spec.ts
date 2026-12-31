@@ -6,8 +6,11 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
-import { TypeEvidenceCore } from '../core/type-evidence';
-import { createWorkspaceSourceBoundary } from '../core/typescript-semantic';
+import { classifyImportRuntime } from '../core/import-analysis/runtime-evidence';
+import {
+  createBoundedTypeScriptSemanticContext,
+  createWorkspaceSourceBoundary,
+} from '../core/typescript-semantic';
 import { createNativeObservationContext } from '../core/typescript-semantic/native-observation-context';
 import {
   nativeObservedProgram,
@@ -26,7 +29,7 @@ async function createFixture(files: Record<string, string>): Promise<{
   path: (...segments: string[]) => string;
 }> {
   const temporaryDirectory = await mkdtemp(
-    path.join(tmpdir(), 'limina-type-evidence-'),
+    path.join(tmpdir(), 'limina-import-runtime-'),
   );
   const rootDirectory = realpathSync.native(temporaryDirectory);
 
@@ -75,18 +78,14 @@ function createProject(options: {
   };
 }
 
-function createCore(rootDirectory: string): TypeEvidenceCore {
-  return new TypeEvidenceCore({
-    generation: 0,
-    importAnalysis: createImportAnalysisContext({
-      projectRootDir: rootDirectory,
-    }),
-    workspaceSourceBoundaryProvider: (project) =>
-      createWorkspaceSourceBoundary(
-        project.fileNames,
-        undefined,
-        readFixtureSourceCoverage([project.configPath]),
-      ),
+function createContext(project: ReturnType<typeof createProject>) {
+  return createBoundedTypeScriptSemanticContext({
+    ...project,
+    workspaceSourceBoundary: createWorkspaceSourceBoundary(
+      project.fileNames,
+      undefined,
+      readFixtureSourceCoverage([project.configPath]),
+    ),
   });
 }
 
@@ -230,53 +229,47 @@ describe.each(['win32', 'posix'] as const)(
   },
 );
 
-describe('TypeScript resource type evidence', () => {
+describe('runtime import classification', () => {
   it.each([
     {
       ambient: true,
       classification: 'ordinary-module',
       runtime: 'unsupported',
       specifier: './foo.ts?raw',
-      type: 'ambient',
     },
     {
       ambient: false,
       classification: 'ordinary-module',
       runtime: 'unsupported',
       specifier: './foo.ts?unknown',
-      type: 'missing',
     },
     {
       ambient: false,
       classification: 'ordinary-module',
       runtime: 'unsupported',
       specifier: './foo.ts#fragment',
-      type: 'missing',
     },
     {
       ambient: false,
       classification: 'ordinary-module',
       runtime: 'missing',
       specifier: './foo.js',
-      type: 'checker-source',
     },
     ...['pkg?raw/style.css', '@scope/pkg#part/style.css'].map((specifier) => ({
       ambient: false,
       classification: 'ordinary-module',
       runtime: 'unsupported',
       specifier,
-      type: 'missing',
     })),
     {
       ambient: true,
       classification: 'resource',
       runtime: 'file',
       specifier: './style.css',
-      type: 'ambient',
     },
   ] as const)(
     'hands the complete specifier $specifier to the checker (ambient=$ambient)',
-    async ({ ambient, classification, runtime, specifier, type }) => {
+    async ({ ambient, classification, runtime, specifier }) => {
       const fixture = await createFixture({
         ...(ambient && {
           'src/assets.d.ts': [
@@ -291,7 +284,6 @@ describe('TypeScript resource type evidence', () => {
       });
       const indexPath = path.join(fixture.rootDir, 'src/index.ts');
       const fooPath = path.join(fixture.rootDir, 'src/foo.ts');
-      const core = createCore(fixture.rootDir);
       const project = createProject({
         fileNames: [
           indexPath,
@@ -301,25 +293,21 @@ describe('TypeScript resource type evidence', () => {
         rootDir: fixture.rootDir,
       });
 
+      const context = createContext(project);
+      const analysis = createImportAnalysisContext({
+        projectRootDir: fixture.rootDir,
+      });
       try {
-        const [record] = createImportAnalysisContext({
-          projectRootDir: fixture.rootDir,
-        }).collectImportsFromFile(indexPath, fixture.rootDir);
-        const fact = core
-          .getTypeScriptSemanticContext({ checkerName: 'tsc', project })
-          .getDependencyFact(record!);
-        const evidence = core.resolveImportEvidence({
-          checkerName: 'tsc',
-          importRecord: record!,
+        const [record] = context.getImportRecords(indexPath);
+        const fact = context.getDependencyFact(record!);
+        const evidence = classifyImportRuntime(
+          analysis.resolveCheckerImportEvidence,
+          record!,
           project,
-          resolutionMode: 'checker-only',
-        });
-
-        expect(evidence.type.kind).toBe(type);
-        expect(fact.typeEvidence).toBeUndefined();
+        );
         expect(evidence.classification).toBe(classification);
         expect(evidence.runtime.kind).toBe(runtime);
-        if (type === 'checker-source') {
+        if (specifier === './foo.js') {
           expect(fact.resolution.target?.resolvedFileName).toBe(
             toPortablePath(fooPath),
           );
@@ -338,106 +326,14 @@ describe('TypeScript resource type evidence', () => {
           );
         }
       } finally {
-        core.dispose();
+        context.dispose();
+        analysis.dispose?.();
         await fixture.cleanup();
       }
     },
   );
 
-  it('classifies a resolved TypeScript implementation as checker source', async () => {
-    const fixture = await createFixture({
-      'src/index.ts': "import { value } from './provider';\nvoid value;\n",
-      'src/provider.ts': 'export const value = 1;\n',
-    });
-    const indexPath = path.join(fixture.rootDir, 'src/index.ts');
-    const providerPath = path.join(fixture.rootDir, 'src/provider.ts');
-    const core = createCore(fixture.rootDir);
-    const project = createProject({
-      fileNames: [indexPath, providerPath],
-      rootDir: fixture.rootDir,
-    });
-
-    try {
-      const [importRecord] = createImportAnalysisContext({
-        projectRootDir: fixture.rootDir,
-      }).collectImportsFromFile(indexPath, fixture.rootDir);
-
-      expect(
-        core.resolveImportEvidence({
-          checkerName: 'tsc',
-          importRecord: importRecord!,
-          project,
-        }).type,
-      ).toEqual({
-        filePath: toPortablePath(providerPath),
-        kind: 'checker-source',
-      });
-      expect(core.cache.typeEvidenceProviderCache.size).toBe(1);
-      expect(core.cache.programCache.size).toBe(1);
-    } finally {
-      core.dispose();
-      await fixture.cleanup();
-    }
-  });
-
-  it('finds local ambient evidence and reuses one Program for duplicate imports', async () => {
-    const fixture = await createFixture({
-      'src/assets.d.ts': [
-        "declare module '*.css' {",
-        '  const className: string;',
-        '  export default className;',
-        '}',
-        '',
-      ].join('\n'),
-      'src/index.ts': [
-        "import './style.css';",
-        "import './style.css';",
-        '',
-      ].join('\n'),
-      'src/style.css': '.root {}\n',
-    });
-    const indexPath = path.join(fixture.rootDir, 'src/index.ts');
-    const ambientPath = path.join(fixture.rootDir, 'src/assets.d.ts');
-    const core = createCore(fixture.rootDir);
-    const project = createProject({
-      fileNames: [indexPath, ambientPath],
-      rootDir: fixture.rootDir,
-    });
-
-    try {
-      const imports = createImportAnalysisContext({
-        projectRootDir: fixture.rootDir,
-      }).collectImportsFromFile(indexPath, fixture.rootDir);
-      const evidence = imports.map((importRecord) =>
-        core.resolveImportEvidence({
-          checkerName: 'tsc',
-          importRecord,
-          project,
-        }),
-      );
-
-      expect(evidence.map((item) => item.type)).toEqual([
-        {
-          declarationFilePaths: [toPortablePath(ambientPath)],
-          kind: 'ambient',
-          modulePattern: '*.css',
-        },
-        {
-          declarationFilePaths: [toPortablePath(ambientPath)],
-          kind: 'ambient',
-          modulePattern: '*.css',
-        },
-      ]);
-      expect(core.cache.typeEvidenceProviderCache.size).toBe(1);
-      expect(core.cache.programCache.size).toBe(1);
-      expect(core.cache.importTypeEvidenceCache.size).toBe(2);
-    } finally {
-      core.dispose();
-      await fixture.cleanup();
-    }
-  });
-
-  it('retains configured unmanaged vite/client requests and their ambient providers', async () => {
+  it('retains the configured vite/client request in the compiler inventory', async () => {
     const fixture = await createFixture({
       'node_modules/vite/client.d.ts': [
         "declare module '*.css' {",
@@ -454,33 +350,14 @@ describe('TypeScript resource type evidence', () => {
       'src/style.css': '.root {}\n',
     });
     const indexPath = path.join(fixture.rootDir, 'src/index.ts');
-    const core = createCore(fixture.rootDir);
     const project = createProject({
       fileNames: [indexPath],
       rootDir: fixture.rootDir,
       types: ['vite/client'],
     });
 
+    const context = createContext(project);
     try {
-      const [importRecord] = createImportAnalysisContext({
-        projectRootDir: fixture.rootDir,
-      }).collectImportsFromFile(indexPath, fixture.rootDir);
-
-      expect(
-        core.resolveImportEvidence({
-          checkerName: 'tsc',
-          importRecord: importRecord!,
-          project,
-        }).type,
-      ).toEqual({
-        kind: 'ambient',
-        modulePattern: '*.css',
-        declarationFilePaths: [fixture.path('node_modules/vite/client.d.ts')],
-      });
-      const context = core.getTypeScriptSemanticContext({
-        checkerName: 'tsc',
-        project,
-      });
       expect(context.program.getCompilerOptions().types).toEqual([
         'vite/client',
       ]);
@@ -500,38 +377,7 @@ describe('TypeScript resource type evidence', () => {
         ),
       ).toBeDefined();
     } finally {
-      core.dispose();
-      await fixture.cleanup();
-    }
-  });
-
-  it('rejects ambient declarations that are not part of the current Program', async () => {
-    const fixture = await createFixture({
-      'src/excluded.d.ts': "declare module '*.css';\n",
-      'src/index.ts': "import './style.css';\n",
-      'src/style.css': '.root {}\n',
-    });
-    const indexPath = path.join(fixture.rootDir, 'src/index.ts');
-    const core = createCore(fixture.rootDir);
-    const project = createProject({
-      fileNames: [indexPath],
-      rootDir: fixture.rootDir,
-    });
-
-    try {
-      const [importRecord] = createImportAnalysisContext({
-        projectRootDir: fixture.rootDir,
-      }).collectImportsFromFile(indexPath, fixture.rootDir);
-
-      expect(
-        core.resolveImportEvidence({
-          checkerName: 'tsc',
-          importRecord: importRecord!,
-          project,
-        }).type,
-      ).toEqual({ kind: 'missing' });
-    } finally {
-      core.dispose();
+      context.dispose();
       await fixture.cleanup();
     }
   });
@@ -549,119 +395,28 @@ describe('TypeScript resource type evidence', () => {
       });
       const indexPath = path.join(fixture.rootDir, 'src/index.ts');
       const ambientPath = path.join(fixture.rootDir, 'src/assets.d.ts');
-      const core = createCore(fixture.rootDir);
       const project = createProject({
         fileNames: [indexPath, ...(withAmbient ? [ambientPath] : [])],
         rootDir: fixture.rootDir,
       });
 
+      const context = createContext(project);
+      const analysis = createImportAnalysisContext({
+        projectRootDir: fixture.rootDir,
+      });
       try {
-        const [importRecord] = createImportAnalysisContext({
-          projectRootDir: fixture.rootDir,
-        }).collectImportsFromFile(indexPath, fixture.rootDir);
-        const evidence = core.resolveImportEvidence({
-          checkerName: 'tsc',
-          importRecord: importRecord!,
+        const [importRecord] = context.getImportRecords(indexPath);
+        const evidence = classifyImportRuntime(
+          analysis.resolveCheckerImportEvidence,
+          importRecord!,
           project,
-        });
-
+        );
         expect(evidence.runtime.kind).toBe(expectedRuntime);
-        expect(evidence.type.kind).toBe(withAmbient ? 'ambient' : 'missing');
       } finally {
-        core.dispose();
+        context.dispose();
+        analysis.dispose?.();
         await fixture.cleanup();
       }
     },
   );
-
-  it('resolves raw, url, worker, and exact ambient module symbols', async () => {
-    const fixture = await createFixture({
-      'src/assets.d.ts': [
-        "declare module '*?raw';",
-        "declare module '*?url';",
-        "declare module '*?worker';",
-        "declare module 'virtual:exact';",
-        '',
-      ].join('\n'),
-      'src/index.ts': [
-        "import './data.txt?raw';",
-        "import './icon.svg?url';",
-        "import './worker.ts?worker';",
-        "import 'virtual:exact';",
-        '',
-      ].join('\n'),
-      'src/data.txt': 'data\n',
-      'src/icon.svg': '<svg />\n',
-      'src/worker.ts': 'export {};\n',
-    });
-    const indexPath = path.join(fixture.rootDir, 'src/index.ts');
-    const core = createCore(fixture.rootDir);
-    const project = createProject({
-      fileNames: [indexPath, path.join(fixture.rootDir, 'src/assets.d.ts')],
-      rootDir: fixture.rootDir,
-    });
-
-    try {
-      const imports = createImportAnalysisContext({
-        projectRootDir: fixture.rootDir,
-      }).collectImportsFromFile(indexPath, fixture.rootDir);
-      const evidence = imports.map((importRecord) =>
-        core.resolveImportEvidence({
-          checkerName: 'tsc',
-          importRecord,
-          project,
-        }),
-      );
-
-      expect(evidence.map((item) => item.type)).toEqual([
-        expect.objectContaining({ modulePattern: '*?raw' }),
-        expect.objectContaining({ modulePattern: '*?url' }),
-        expect.objectContaining({ modulePattern: '*?worker' }),
-        expect.objectContaining({ modulePattern: 'virtual:exact' }),
-      ]);
-      expect(core.cache.programCache.size).toBe(1);
-    } finally {
-      core.dispose();
-      await fixture.cleanup();
-    }
-  });
-
-  it('returns concrete arbitrary-extension declarations from the shared Program context', async () => {
-    const fixture = await createFixture({
-      'src/button.css': '.button {}\n',
-      'src/button.d.css.ts':
-        'declare const value: string;\nexport default value;\n',
-      'src/index.ts': "import value from './button.css';\nvoid value;\n",
-    });
-    const indexPath = path.join(fixture.rootDir, 'src/index.ts');
-    const core = createCore(fixture.rootDir);
-    const project = createProject({
-      fileNames: [indexPath, path.join(fixture.rootDir, 'src/button.d.css.ts')],
-      rootDir: fixture.rootDir,
-    });
-
-    try {
-      const [importRecord] = createImportAnalysisContext({
-        projectRootDir: fixture.rootDir,
-      }).collectImportsFromFile(indexPath, fixture.rootDir);
-
-      expect(
-        core.resolveImportEvidence({
-          checkerName: 'tsc',
-          importRecord: importRecord!,
-          project,
-        }).type,
-      ).toEqual({
-        filePath: toPortablePath(
-          path.join(fixture.rootDir, 'src/button.d.css.ts'),
-        ),
-        kind: 'concrete-declaration',
-      });
-      expect(core.cache.typeEvidenceProviderCache.size).toBe(1);
-      expect(core.cache.programCache.size).toBe(1);
-    } finally {
-      core.dispose();
-      await fixture.cleanup();
-    }
-  });
 });

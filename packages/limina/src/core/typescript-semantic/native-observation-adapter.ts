@@ -36,7 +36,6 @@ export interface NativeProgramObservationOptions {
   observationRootNames?: readonly string[];
   metrics?: AnalysisMetricsRecorder;
   queries?: BoundedResolutionQueries;
-  profileRole?: 'type-evidence';
   collectSyntaxParents?: boolean;
   syntaxFiles?: ReadonlySet<string>;
 }
@@ -80,7 +79,6 @@ export class NativeObservationAdapter {
       coverage,
       project.declarationContextValidation,
       fileKey,
-      options.profileRole,
     );
     const observationRootNames = [
       ...(options.observationRootNames ?? project.fileNames),

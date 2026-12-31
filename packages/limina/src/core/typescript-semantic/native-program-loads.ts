@@ -37,7 +37,6 @@ export class NativeProgramLoads {
   readonly #candidates = new Set<string>();
   readonly #pathCandidates = new Set<string>();
   readonly #redirects = new Map<string, NativeReferenceObservation>();
-  readonly #skipBuiltInLibraries: boolean;
   readonly #defaultLibraryDirectory: string;
   readonly #defaultLibraryDirectoryKey: string;
   #referenceProgram: ts.Program | undefined;
@@ -54,7 +53,6 @@ export class NativeProgramLoads {
     compiler: typeof ts;
     frontier: NativeProgramFrontier;
     failures: NativeHostFailures;
-    skipBuiltInLibraries?: boolean;
   }) {
     const { project, observationRootNames, compiler, frontier, failures } =
       input;
@@ -62,7 +60,6 @@ export class NativeProgramLoads {
     this.compiler = compiler;
     this.frontier = frontier;
     this.failures = failures;
-    this.#skipBuiltInLibraries = input.skipBuiltInLibraries === true;
     this.#defaultLibraryDirectory = normalizeAbsolutePath(
       path.dirname(compiler.getDefaultLibFilePath(project.options)),
     );
@@ -106,7 +103,6 @@ export class NativeProgramLoads {
   ): boolean {
     if (
       isExternalLibrary === true ||
-      !this.#skipBuiltInLibraries ||
       this.project.options.libReplacement === true
     )
       return false;

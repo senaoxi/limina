@@ -367,17 +367,15 @@ describe('Svelte public bounded semantic adapter', () => {
     expect(preparation.directSourceRecords).toEqual([]);
     expect(
       preparation.facts.map((fact) => ({
-        evidence: fact.typeEvidence?.kind,
         resolvedBy: fact.target?.resolvedBy ?? null,
         specifier: fact.importRecord.specifier,
       })),
     ).toEqual([
       {
-        evidence: undefined,
         resolvedBy: 'checker-source',
         specifier: './Child.svelte',
       },
-      { evidence: undefined, resolvedBy: null, specifier: './theme.css' },
+      { resolvedBy: null, specifier: './theme.css' },
     ]);
     expect(
       preparation.facts.every(
@@ -708,7 +706,6 @@ describe('Svelte public bounded semantic adapter', () => {
       (fact) => fact.semanticSpecifier === './theme.css',
     );
     expect(css?.target).toBeNull();
-    expect(css?.typeEvidence).toBeUndefined();
   });
 
   it('only opts into TSX generation for an explicit script lang', () => {

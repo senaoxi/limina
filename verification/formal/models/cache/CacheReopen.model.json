@@ -125,7 +125,7 @@
     "packages/limina/src/__tests__/daemon-governance-workflow.spec.ts": "updates resident Proof coverage",
     "packages/limina/src/core/analysis-cache/native-evidence-schema.ts": "const stopReason",
     "packages/limina/src/core/analysis-cache/inputs.ts": "observeToolBytes",
-    "packages/limina/src/core/analysis-cache/contracts.ts": "analysis-facts-v5",
+    "packages/limina/src/core/analysis-cache/contracts.ts": "analysis-facts-v6",
     "packages/limina/src/core/analysis-cache/analysis-record-origin.ts": "markRestoredAnalysisRow",
     "packages/limina/src/core/analysis-cache/snapshot-schema.ts": "sealResidentRecords",
     "packages/limina/src/__tests__/analysis-cache-paged-reader.spec.ts": "matches the physical decoder",
@@ -135,6 +135,7 @@
     "packages/limina/src/core/facts/graph-projects.ts": "visitGraphProjectDependencies(",
     "packages/limina/src/core/facts/source-projects.ts": "collectSourceProjectFacts(",
     "packages/limina/src/core/facts/resource.ts": "class ResourceFactCollector",
+    "packages/limina/src/core/import-analysis/runtime-evidence.ts": "function classifyImportRuntime(",
     "packages/limina/src/governance/impact.ts": "affectedProjects(",
     "packages/limina/src/daemon/governance-evidence.ts": "class GovernanceEvidence",
     "verification/formal/evidence/governance/replay.mjs": "runImplementationReplay('governance')",
@@ -409,7 +410,7 @@
   "driftReview": {
     "baseline": "9e18fbbfc6eb0f3697938abd4ef89ea67d70b249",
     "committedSourceHash": "17f14a50e5726ba8edb46aac649ed86e20f8b2ca44cbd32352b9f0bccbf36a5f",
-    "sourceHash": "c5c351dd3e97ffba9c51a8eba491935772ac6b86a47d3cd1d814b267dc224970",
+    "sourceHash": "1e6874a82499f03ad788ce51f82c73854334285377d98288a79a4f69bcd3a567",
     "modelHash": "e4e16db69c582dbfa4dd00086d8ffa430104868085ddd233c019848bcd71b3ef"
   }
 }

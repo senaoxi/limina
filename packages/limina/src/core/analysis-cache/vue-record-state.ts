@@ -261,14 +261,12 @@ function hasCurrentVueCoverage(
     const current = evaluateDeclarationLoading(plan, rootNames, fileKey, file);
     if (!hasSameDeclarationDecision(previous, current)) return false;
   }
-  if (plan.purpose !== 'type-provider') {
-    for (const file of identity.fileNames) {
-      if (
-        isDeclarationFile(file) &&
-        !evaluateDeclarationLoading(plan, rootNames, fileKey, file).allowed
-      )
-        return false;
-    }
+  for (const file of identity.fileNames) {
+    if (
+      isDeclarationFile(file) &&
+      !evaluateDeclarationLoading(plan, rootNames, fileKey, file).allowed
+    )
+      return false;
   }
   if (moduleOwners && moduleOwners === vueModuleOwnerVersion(identity, record))
     return true;

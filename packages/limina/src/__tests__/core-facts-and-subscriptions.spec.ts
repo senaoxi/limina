@@ -1620,22 +1620,6 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
       ),
     ).toBeUndefined();
 
-    const typeEvidenceWithParents = new NativeObservationAdapter({
-      ...inputs,
-      collectSyntaxParents: true,
-      profileRole: 'type-evidence',
-    });
-    const defaultLibrary = typeEvidenceWithParents.program.getSourceFile(
-      ts.getDefaultLibFilePath(project.options),
-    );
-    expect(defaultLibrary).toBeDefined();
-    expect(defaultLibrary!.endOfFileToken.parent).toBeUndefined();
-    const externalLibrary = typeEvidenceWithParents.program.getSourceFile(
-      fixture.path('packages/a/node_modules/ext-pkg/index.d.ts'),
-    );
-    expect(externalLibrary).toBeDefined();
-    expect(externalLibrary!.endOfFileToken.parent).toBeUndefined();
-
     const facts = extractFileDependencyFacts(
       indexFile,
       indexWith.text,

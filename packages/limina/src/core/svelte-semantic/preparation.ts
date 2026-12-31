@@ -21,7 +21,7 @@ import {
 import {
   requiresReferenceStructure,
   type ResolvedFrameworkCandidate,
-} from '../framework-semantic/prepared-type-evidence';
+} from '../framework-semantic/prepared-fact';
 import { collectGeneratedRuntimeFacts } from '../framework-semantic/runtime-dependencies';
 import {
   collectFrameworkSupportContributions,
@@ -120,9 +120,7 @@ function prepareProjectedCandidates(options: {
       'toolchain-compatibility',
     );
   const prepared = prepareResolvedFrameworkCandidates({
-    checkerName: 'svelte-check',
     framework: 'svelte',
-    managedOutputLookup: options.managedOutputLookup,
     getProgram,
     resolved: options.resolved,
     tsModule: options.toolchain.tsModule,

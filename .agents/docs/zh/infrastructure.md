@@ -92,7 +92,7 @@ Artifact 绑定仓库、Run、producer attempt、plan/contract hash、目标 SHA
 
 [发布](../../../.github/workflows/publish-npm.yml)保留最新精确 SHA 的 main push CI/Security/CodeQL 查询，只增加 CI 收据校验。所选 Run、当前 attempt、SHA、合同、完整执行清单和 unaffected 历史证明必须一致；收据缺失、过期或出现较新实际失败时拒绝。手动 CI 不替代 push 证据。本地控制器、真实 Git 与固定 Action 测试不证明 GitHub Matrix 取消、rerun 分组、排队时间或原生 Windows/Linux 行为。远程 canary、shadow/full 对照及 wall-clock/runner 时间测量仍是启用增量模式的验收条件，不预设性能收益已实现。
 
-既有 Windows focused job 还选择路径 helper、框架配置收集和 type-evidence 回归，随后执行两个 Svelte 执行准入用例，覆盖已消费输入及受管刷新间的实时 CommonJS 证明。[`ci-workflow.spec.ts`](../../../packages/limina/src/__tests__/ci-workflow.spec.ts)保护这一选择。快速 job 补充完整平台 matrix；macOS 或 Linux 上的合成 Windows 路径不能替代原生 Windows loader、文件系统和进程验收。
+既有 Windows focused job 还选择路径 helper、框架配置收集和 运行时导入回归，随后执行两个 Svelte 执行准入用例，覆盖已消费输入及受管刷新间的实时 CommonJS 证明。[`ci-workflow.spec.ts`](../../../packages/limina/src/__tests__/ci-workflow.spec.ts)保护这一选择。快速 job 补充完整平台 matrix；macOS 或 Linux 上的合成 Windows 路径不能替代原生 Windows loader、文件系统和进程验收。
 
 [Daemon 集成测试](../../../packages/limina/integration/helpers/daemon-workspace.ts)按服务生命周期、检查、Source、Knip 和策略分到五个文件。每个用例单独创建工作区并登记清理动作，测试结束时先停止对应的 Daemon，再删除工作区。Limina 集成测试、Tooling 和迁移单测各用 runner 临时目录中的独立 Node 编译缓存，互不共享运行时状态。
 

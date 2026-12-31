@@ -272,31 +272,6 @@ function isValidQueryRecord(value: unknown): boolean {
   );
 }
 
-function isValidTypeEvidence(value: unknown): boolean {
-  if (!isPlainRecord(value)) return false;
-  switch (value.kind) {
-    case 'missing': {
-      return Object.keys(value).length === 1;
-    }
-    case 'ambient': {
-      return (
-        Object.keys(value).length === 3 &&
-        isStringArray(value.declarationFilePaths) &&
-        typeof value.modulePattern === 'string'
-      );
-    }
-    case 'concrete-declaration':
-    case 'checker-source': {
-      return (
-        Object.keys(value).length === 2 && typeof value.filePath === 'string'
-      );
-    }
-    default: {
-      return false;
-    }
-  }
-}
-
 function isValidFactRecord(value: Record<string, unknown>): boolean {
   let expectedKeys = 3;
   if (value.nativeEvidence !== undefined) {
@@ -324,10 +299,6 @@ function isValidFactRecord(value: Record<string, unknown>): boolean {
       typeof elig.expansion !== 'boolean'
     )
       return false;
-  }
-  if (value.typeEvidence !== undefined) {
-    expectedKeys += 1;
-    if (!isValidTypeEvidence(value.typeEvidence)) return false;
   }
   if (value.redirect !== undefined) {
     expectedKeys += 1;

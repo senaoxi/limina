@@ -6,14 +6,9 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import ts from 'typescript';
 import { describe, expect, it } from 'vitest';
-import { TypeEvidenceCore } from '../core/type-evidence';
-import { isSupportedVueTypeEvidenceVersionTuple } from '../core/type-evidence/vue-provider';
-import { createWorkspaceSourceBoundary } from '../core/typescript-semantic';
+import { isSupportedVueSemanticVersionTuple } from '../checker/vue-semantic-compatibility';
 import { VueSemanticContextManager } from '../core/vue-semantic/context';
-import {
-  observeVueDependency,
-  observeVueGraphDependency,
-} from '../core/vue-semantic/dependency-observation';
+import { observeVueGraphDependency } from '../core/vue-semantic/dependency-observation';
 import { prepareVueSemanticDependencies } from '../core/vue-semantic/preparation';
 import { resolveVueSemanticImport } from '../core/vue-semantic/resolution';
 import { createTemporaryDirectory, writeFiles } from './helpers/fixture-files';
@@ -41,9 +36,7 @@ async function createFixture(files: Record<string, string>): Promise<{
   cleanup: () => Promise<void>;
   rootDir: string;
 }> {
-  const rootDirectory = await createTemporaryDirectory(
-    'limina-vue-type-evidence-',
-  );
+  const rootDirectory = await createTemporaryDirectory('limina-vue-imports-');
 
   await writeFiles(rootDirectory, {
     'node_modules/vue/package.json':
@@ -114,12 +107,12 @@ function tsconfig(types: string[] = []): string {
   )}\n`;
 }
 
-describe('Vue resource type evidence', () => {
+describe('Vue import mapping and compiler obligations', () => {
   it('accepts supported vue-tsc and TypeScript peer versions regardless of indirect dependency versions', () => {
     expect(
       ['2.4.10', '2.4.11', '2.4.14', '2.4.28', '2.4.29', '2.5.0'].map(
         (volarTypeScript) =>
-          isSupportedVueTypeEvidenceVersionTuple({
+          isSupportedVueSemanticVersionTuple({
             languageCore: '2.2.12',
             typeScript: '5.4.5',
             volarTypeScript,
@@ -128,7 +121,7 @@ describe('Vue resource type evidence', () => {
       ),
     ).toEqual([true, true, true, true, true, true]);
     expect(
-      isSupportedVueTypeEvidenceVersionTuple({
+      isSupportedVueSemanticVersionTuple({
         languageCore: '2.2.12',
         typeScript: '5.9.3',
         volarTypeScript: '2.4.28',
@@ -136,7 +129,7 @@ describe('Vue resource type evidence', () => {
       }),
     ).toBe(true);
     expect(
-      isSupportedVueTypeEvidenceVersionTuple({
+      isSupportedVueSemanticVersionTuple({
         languageCore: '3.2.4',
         typeScript: '6.0.3',
         volarTypeScript: '2.4.27',
@@ -144,7 +137,7 @@ describe('Vue resource type evidence', () => {
       }),
     ).toBe(true);
     expect(
-      isSupportedVueTypeEvidenceVersionTuple({
+      isSupportedVueSemanticVersionTuple({
         languageCore: '3.2.5',
         typeScript: '6.0.3',
         volarTypeScript: '2.4.33',
@@ -152,7 +145,7 @@ describe('Vue resource type evidence', () => {
       }),
     ).toBe(true);
     expect(
-      isSupportedVueTypeEvidenceVersionTuple({
+      isSupportedVueSemanticVersionTuple({
         languageCore: '3.4.1',
         typeScript: '6.0.3',
         volarTypeScript: '2.4.33',
@@ -160,7 +153,7 @@ describe('Vue resource type evidence', () => {
       }),
     ).toBe(true);
     expect(
-      isSupportedVueTypeEvidenceVersionTuple({
+      isSupportedVueSemanticVersionTuple({
         languageCore: '2.1.2',
         typeScript: '5.4.5',
         volarTypeScript: '2.4.1',
@@ -168,7 +161,7 @@ describe('Vue resource type evidence', () => {
       }),
     ).toBe(false);
     expect(
-      isSupportedVueTypeEvidenceVersionTuple({
+      isSupportedVueSemanticVersionTuple({
         languageCore: '3.0.0-alpha.0',
         typeScript: '6.0.3',
         volarTypeScript: '2.4.28',
@@ -176,7 +169,7 @@ describe('Vue resource type evidence', () => {
       }),
     ).toBe(false);
     expect(
-      isSupportedVueTypeEvidenceVersionTuple({
+      isSupportedVueSemanticVersionTuple({
         languageCore: '3.1.8',
         typeScript: '6.0.3',
         volarTypeScript: '2.4.28',
@@ -184,7 +177,7 @@ describe('Vue resource type evidence', () => {
       }),
     ).toBe(false);
     expect(
-      isSupportedVueTypeEvidenceVersionTuple({
+      isSupportedVueSemanticVersionTuple({
         languageCore: '4.0.0-alpha.0',
         typeScript: '6.0.3',
         volarTypeScript: '2.5.0',
@@ -192,7 +185,7 @@ describe('Vue resource type evidence', () => {
       }),
     ).toBe(false);
     expect(
-      isSupportedVueTypeEvidenceVersionTuple({
+      isSupportedVueSemanticVersionTuple({
         languageCore: '4.0.0',
         typeScript: '6.0.3',
         volarTypeScript: '2.5.0',
@@ -200,7 +193,7 @@ describe('Vue resource type evidence', () => {
       }),
     ).toBe(false);
     expect(
-      isSupportedVueTypeEvidenceVersionTuple({
+      isSupportedVueSemanticVersionTuple({
         languageCore: '3.2.4',
         typeScript: '5.10.0',
         volarTypeScript: '2.4.27',
@@ -208,7 +201,7 @@ describe('Vue resource type evidence', () => {
       }),
     ).toBe(false);
     expect(
-      isSupportedVueTypeEvidenceVersionTuple({
+      isSupportedVueSemanticVersionTuple({
         languageCore: '3.2.4',
         typeScript: '6.1.0',
         volarTypeScript: '2.4.27',
@@ -217,7 +210,7 @@ describe('Vue resource type evidence', () => {
     ).toBe(false);
   });
 
-  it('maps script-setup duplicates and query imports to canonical ambient symbols', async () => {
+  it('retains duplicate script-setup imports and the complete query string', async () => {
     const fixture = await createFixture({
       'src/App.vue': [
         '<template><div>資源😀</div></template>',
@@ -251,34 +244,25 @@ describe('Vue resource type evidence', () => {
       });
       expect(preparation.kind).toBe('supported');
       if (preparation.kind === 'unsupported') return;
-      expect(
-        preparation.facts.every((fact) => fact.typeEvidence === undefined),
-      ).toBe(true);
       const mappedFacts = preparation.facts.filter(
         (fact) => fact.provenance === 'strict-source-map',
       );
-      const evidence = mappedFacts.map(
-        (fact) =>
-          observeVueDependency({
-            context,
-            importRecord: fact.importRecord,
-            target: fact.target,
-          }).typeEvidence,
-      );
-
-      expect(evidence.map((item) => item?.kind)).toEqual([
-        'ambient',
-        'ambient',
-        'ambient',
-      ]);
       expect(
-        evidence.map((item) =>
-          item?.kind === 'ambient' ? item.modulePattern : null,
-        ),
-      ).toEqual(['*.css', '*.css', '*?raw']);
+        mappedFacts.map(({ importRecord }) => [
+          importRecord.specifier,
+          importRecord.line,
+          importRecord.locator.occurrence,
+        ]),
+      ).toEqual([
+        ['./style.css', 3, 0],
+        ['./style.css', 4, 1],
+        ['./data.txt?raw', 5, 0],
+      ]);
       const metricSnapshot = metrics.snapshot();
       expect(metricCount(metricSnapshot, 'vue-program-create')).toBe(1);
-      expect(metricCount(metricSnapshot, 'typescript-program-create')).toBe(0);
+      expect(
+        metricCount(metricSnapshot, 'program-source-file-count'),
+      ).toBeGreaterThan(0);
       contexts.dispose();
     } finally {
       await fixture.cleanup();
@@ -315,71 +299,18 @@ describe('Vue resource type evidence', () => {
       );
       expect(mappedFacts).toHaveLength(1);
       const fact = mappedFacts[0]!;
-      expect(fact.typeEvidence).toBeUndefined();
-      expect(
-        observeVueDependency({
-          context,
-          importRecord: fact.importRecord,
-          target: fact.target,
-        }).typeEvidence,
-      ).toMatchObject({ kind: 'ambient', modulePattern: '*.css' });
+      expect(fact.importRecord).toMatchObject({
+        specifier: './style.css',
+        line: 2,
+      });
+      expect(fact.target).toBeNull();
       contexts.dispose();
     } finally {
       await fixture.cleanup();
     }
   });
 
-  it('maps native TypeScript imports through the current Vue Language Service Program', async () => {
-    const fixture = await createFixture({
-      'src/assets.d.ts': "declare module '*.css';\n",
-      'src/index.ts': "import './style.css';\n",
-      'src/style.css': '.root {}\n',
-      'tsconfig.json': tsconfig(),
-    });
-    let core: TypeEvidenceCore | undefined;
-
-    try {
-      await linkVueToolchain(fixture.rootDir);
-      const project = createVueProject(fixture.rootDir);
-      const filePath = path.join(fixture.rootDir, 'src/index.ts');
-      const metrics = createTestMetricsRecorder();
-      const contexts = new VueSemanticContextManager(metrics);
-      const importAnalysis = createImportAnalysisContext({
-        metrics,
-        projectRootDir: fixture.rootDir,
-        vueSemanticContexts: contexts,
-      });
-      const [importRecord] = importAnalysis.collectImportsFromFile(
-        filePath,
-        fixture.rootDir,
-      );
-      core = new TypeEvidenceCore({
-        generation: 0,
-        importAnalysis,
-        metrics,
-        vueSemanticContexts: contexts,
-        workspaceSourceBoundaryProvider: (project) =>
-          createWorkspaceSourceBoundary(project.fileNames),
-      });
-
-      expect(
-        core.resolveImportEvidence({
-          checkerName: 'vue-tsc',
-          importRecord: importRecord!,
-          project,
-        }).type.kind,
-      ).toBe('ambient');
-      expect(metricCount(metrics.snapshot(), 'vue-program-create')).toBe(1);
-      expect(metricCount(metrics.snapshot(), 'typescript-program-create')).toBe(
-        0,
-      );
-    } finally {
-      core?.dispose();
-      await fixture.cleanup();
-    }
-  });
-
-  it('rejects standalone Vue evidence lookup before any plain Program fallback', async () => {
+  it('requires project context for Vue source imports', async () => {
     const fixture = await createFixture({
       'src/App.vue':
         '<script setup lang="ts">import \'./style.css\';</script>\n',
@@ -453,13 +384,6 @@ describe('Vue resource type evidence', () => {
         if (resolved.kind !== 'resolved') return;
         const target = resolved.resolution;
         expect(target).not.toBeNull();
-        expect(
-          observeVueDependency({
-            context,
-            importRecord: moduleRecord,
-            target,
-          }).compilerMembership,
-        ).toBe('covered');
         expect(
           observeVueGraphDependency({
             context,

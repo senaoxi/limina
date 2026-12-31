@@ -36,7 +36,6 @@ export function addResourceModuleProblems(
           `  checked path: ${toRelativePath(options.config.rootDir, checkedPath)}`,
         ]
       : []),
-    '  type evidence: unobserved',
   ];
 
   options.findings.push(
@@ -51,7 +50,6 @@ export function addResourceModuleProblems(
         kind: 'resource-module-not-found',
         line: options.importRecord.line,
         specifier: options.importRecord.specifier,
-        typeEvidenceKind: 'unobserved',
       },
       filePath: options.importRecord.filePath,
       fix: 'Create the referenced resource at the resolved path or correct the import specifier.',
@@ -66,7 +64,7 @@ export function addResourceModuleProblems(
       ownerName: options.owner.name,
       packageJsonPath: options.owner.packageJsonPath,
       reason:
-        'Ambient or concrete type evidence cannot establish that a physical resource exists at runtime.',
+        'The imported resource must exist on disk at runtime, even when a declaration supplies its type.',
       title,
     }),
   );

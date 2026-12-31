@@ -20,6 +20,11 @@ import type {
   ImportRuntimeResolutionEvidence,
   RuntimeEvidence,
 } from './evidence';
+import type { ImportRecord } from './records';
+import type {
+  ImportAnalysisContext,
+  ImportResolveContextFields,
+} from './types';
 import { isKnownFrameworkVirtualSpecifier } from './virtual-modules';
 
 // The complete specifier is the runtime identity. Limina does not split a
@@ -279,6 +284,19 @@ function createRuntimeEvidence(
         filePath: context.runtimeFilePath,
         kind: 'file',
       };
+}
+
+// A missing runtime observation must use the same Checker and occurrence.
+// The resource pass has no live native Program to attach to this lookup.
+export function classifyImportRuntime(
+  resolve: ImportAnalysisContext['resolveCheckerImportEvidence'],
+  importRecord: ImportRecord,
+  project: ImportResolveContextFields & { options: ts.CompilerOptions },
+): ImportRuntimeResolutionEvidence {
+  return resolve(importRecord, importRecord.filePath, project.options, {
+    ...project,
+    typeScriptSemanticContext: undefined,
+  }).runtimeEvidence;
 }
 
 export function classifyImportRuntimeEvidence(

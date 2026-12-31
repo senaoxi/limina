@@ -100,5 +100,4 @@ export interface TypeScriptSemanticContext
   getCollectedDependencyFacts?(): ReadonlyMap<string, NativeDependencyFact>;
   dispose(): void;
   getSourceFile(fileName: string): ts.SourceFile | undefined;
-  getSymbolAtImportRecord(importRecord: ImportRecord): ts.Symbol | undefined;
 }

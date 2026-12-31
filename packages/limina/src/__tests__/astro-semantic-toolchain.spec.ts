@@ -658,7 +658,6 @@ describe('Astro semantic toolchain', () => {
       provenance: 'strict-source-map',
       target: { resolvedFileName: componentPath },
     });
-    expect(fact?.typeEvidence).toBeUndefined();
     const expectedEntries = [
       expect.objectContaining({
         framework: 'astro',

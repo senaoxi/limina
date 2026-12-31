@@ -204,7 +204,6 @@ const findingByCode = {
       kind: 'resource-module-not-found',
       line: 7,
       specifier: './missing.css',
-      typeEvidenceKind: 'ambient',
     },
   },
   [LIMINA_CHECK_ISSUE_CODES.sourceRuleInvalid]: {

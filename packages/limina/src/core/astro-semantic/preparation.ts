@@ -15,7 +15,7 @@ import {
   mergePreparedRuntimeFacts,
   prepareResolvedFrameworkCandidates,
 } from '../framework-semantic/prepared-dependency';
-import { requiresReferenceStructure } from '../framework-semantic/prepared-type-evidence';
+import { requiresReferenceStructure } from '../framework-semantic/prepared-fact';
 import { collectGeneratedRuntimeFacts } from '../framework-semantic/runtime-dependencies';
 import {
   collectFrameworkSupportContributions,
@@ -255,9 +255,7 @@ function extractAstroBase(options: AstroFileInput) {
       'toolchain-compatibility',
     );
   const prepared = prepareResolvedFrameworkCandidates({
-    checkerName: 'astro',
     framework: 'astro',
-    managedOutputLookup: options.managedOutputLookup,
     getProgram: () => getStructuralProgram(options.context, resolved),
     resolved,
     tsModule: options.context.toolchain.tsModule,

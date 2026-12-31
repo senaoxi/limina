@@ -5,7 +5,6 @@ import type {
   CompilerMembership,
   ProjectReferenceRedirect,
 } from '../dependency-semantics';
-import type { TypeEvidence } from '../type-evidence/cache';
 import type { DeclarationClosure } from '../typescript-semantic/declaration-closure';
 
 export type FrameworkSemanticKind = 'astro' | 'svelte' | 'vue';
@@ -46,13 +45,6 @@ export interface PreparedDependencyFact {
   eligibility?: { governance: boolean; expansion: boolean };
   redirect?: ProjectReferenceRedirect;
   compilerMembership?: CompilerMembership;
-  // Recorded by the adapter after querying the mapped literal in its Program.
-  typeEvidenceOrigin?: {
-    contextIdentity: string;
-    fileName: string;
-    start: number;
-    end: number;
-  };
   framework: FrameworkSemanticKind;
   importRecord: ImportRecord;
   provenance: FrameworkSemanticProvenance;
@@ -60,7 +52,6 @@ export interface PreparedDependencyFact {
   runtimeOnly?: true;
   semanticSpecifier: string;
   target: ResolvedCheckerModuleName | null;
-  typeEvidence?: TypeEvidence;
 }
 
 export interface FrameworkSemanticUnmappedGeneratedDependency {

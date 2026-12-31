@@ -51,7 +51,6 @@ export function declarationLoadingCeiling(
   const rootNames = new Set(roots.map(fileKey));
   const decisions = new Map<string, boolean>();
   return (file) => {
-    if (plan.purpose === 'type-provider') return true;
     if (!isDeclarationFile(file)) return rootNames.has(fileKey(file));
     const prior = decisions.get(file);
     if (prior !== undefined) return prior;

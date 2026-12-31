@@ -288,12 +288,10 @@ describe('native reference repair independent Program evidence', () => {
         expect(symbol.declarations?.some(ts.isSourceFile)).toBe(
           variant.startsWith('augmentation'),
         );
-        expect(fact.typeEvidence).toBeUndefined();
-        const boundedSymbol = bounded.getSymbolAtImportRecord(record);
         if (variant === 'augmentation-admitted') {
-          expect(boundedSymbol?.declarations).toContain(
+          expect(
             bounded.getSourceFile(f.path('provider/index.ts')),
-          );
+          ).toBeDefined();
           expect(fact.admission).toBe('admitted');
           expect(new Set(bounded.program.getRootFileNames())).toEqual(
             new Set(parsed.fileNames),
@@ -344,7 +342,6 @@ describe('native reference repair independent Program evidence', () => {
       );
       try {
         const record = bounded.getImportRecords(f.path('main.ts'))[1]!;
-        expect(bounded.getDependencyFact(record).typeEvidence).toBeUndefined();
         expect(bounded.getDependencyFact(record).resolution.target).toBeNull();
         expect(
           bounded.getDependencyFact(record).referenceRequirement,

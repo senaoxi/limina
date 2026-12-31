@@ -32,11 +32,7 @@ import {
 
 type NativeReferenceDependency = Pick<
   ProjectDependency,
-  | 'importRecord'
-  | 'resolvedFilePath'
-  | 'targetKind'
-  | 'referenceRequirement'
-  | 'typeEvidence'
+  'importRecord' | 'resolvedFilePath' | 'targetKind' | 'referenceRequirement'
 > & {
   readonly nativeFact: {
     readonly nativeEvidence: NativeFileRequest['evidence'];

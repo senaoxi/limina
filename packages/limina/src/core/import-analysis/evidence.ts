@@ -1,6 +1,5 @@
 import type { ResolvedCheckerModuleName } from '#checkers';
 import type ts from 'typescript';
-import type { TypeEvidence } from '../type-evidence/cache';
 
 export type ImportModuleClassification =
   | 'checker-source'
@@ -29,11 +28,6 @@ export type RuntimeEvidence =
 export interface ImportRuntimeResolutionEvidence {
   classification: ImportModuleClassification;
   runtime: RuntimeEvidence;
-}
-
-export interface ImportResolutionEvidence
-  extends ImportRuntimeResolutionEvidence {
-  type: TypeEvidence;
 }
 
 export interface ClassifyImportRuntimeEvidenceOptions {

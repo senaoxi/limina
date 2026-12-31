@@ -2,6 +2,7 @@ import type { VueProjectSemanticIdentity } from '#checkers';
 import { availableEvidenceMemoryBytes } from '#utils/evidence-budget';
 import { normalizeAbsolutePath } from '#utils/path';
 import type ts from 'typescript';
+import type { AnalysisMetricsRecorder } from '../../application/analysis/analysis-run';
 import { currentProfile } from '../../application/analysis/observability';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import type {
@@ -14,7 +15,6 @@ import type { VueGraphFactReader } from '../analysis-cache/vue-graph-facts';
 import type { VueInputTrace } from '../analysis-cache/vue-inputs';
 import { observeWork } from '../analysis-profile';
 import type { ImportRecord } from '../import-analysis/records';
-import type { TypeEvidenceMetricsRecorder } from '../type-evidence/cache';
 import { VueSemanticContext } from './context-handle';
 import { vueProfileConfigPath } from './output-identity';
 
@@ -78,7 +78,7 @@ function evictStaleOrExcessContexts(
 
 function recordProgramCreation(options: {
   elapsedMs: number;
-  metrics: TypeEvidenceMetricsRecorder | undefined;
+  metrics: AnalysisMetricsRecorder | undefined;
   program: ts.Program;
 }): void {
   if (options.metrics === undefined) return;
@@ -117,13 +117,13 @@ function releaseAllManagerOwners(manager: VueSemanticContextManager): void {
 }
 
 export class VueSemanticContextManager {
-  readonly #metrics: TypeEvidenceMetricsRecorder | undefined;
+  readonly #metrics: AnalysisMetricsRecorder | undefined;
 
   #disposed = false;
 
   readonly analysisCache: NativeAnalysisCache | undefined;
   constructor(
-    metrics?: TypeEvidenceMetricsRecorder,
+    metrics?: AnalysisMetricsRecorder,
     analysisCache?: NativeAnalysisCache,
   ) {
     this.analysisCache = analysisCache;

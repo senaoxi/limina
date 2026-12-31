@@ -109,11 +109,7 @@ describe('Svelte route exclusion', () => {
           metrics
             .snapshot()
             .filter(({ name }) =>
-              [
-                'bounded-program-create',
-                'typescript-program-create',
-                'vue-program-create',
-              ].includes(name),
+              ['bounded-program-create', 'vue-program-create'].includes(name),
             )
             .reduce((total, metric) => total + metric.count, 0),
         ).toBe(0);

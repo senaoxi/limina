@@ -1058,7 +1058,6 @@ describe('reference graph repair compiler differentials', () => {
         if (kind === 'ambient-membership') {
           expect(generated.ownershipPlan.dependencyFacts).toContainEqual(
             expect.objectContaining({
-              typeEvidenceKind: 'unobserved',
               referenceRequirement: expect.objectContaining({
                 kind: 'compiler-membership',
               }),
@@ -1173,7 +1172,6 @@ describe('ambient references and compiler membership', () => {
           );
           expect(facts).toHaveLength(variant === 'augmentation' ? 3 : 1);
           for (const fact of facts) {
-            expect(fact.typeEvidenceKind).toBe('unobserved');
             const obligation = fact.nativeEvidence!.obligation!;
             expect(fact.referenceRequirement?.kind).toBe(
               obligation.existence.state === 'present'

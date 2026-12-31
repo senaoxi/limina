@@ -2,22 +2,15 @@ import type { ResolvedCheckerModuleName } from '#checkers';
 import { normalizeAbsolutePathIdentity } from '#utils/path';
 import type ts from 'typescript';
 import type { ImportRecord } from '../import-analysis/records';
-import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
 import type {
   FrameworkSemanticDependencyPreparation,
   FrameworkSemanticKind,
   PreparedDependencyFact,
 } from './contracts';
 import {
-  cloneTypeEvidence,
   createPreparedFact,
   type ResolvedFrameworkCandidate,
-} from './prepared-type-evidence';
-
-export {
-  canonicalTypeEvidenceIdentity,
-  cloneTypeEvidence,
-} from './prepared-type-evidence';
+} from './prepared-fact';
 
 export function createPreparationFailure(
   reason: string,
@@ -156,11 +149,6 @@ function clonePreparedFact(
       locator: { ...fact.importRecord.locator },
     },
     target: fact.target === null ? null : { ...fact.target },
-    typeEvidence: cloneTypeEvidence(fact.typeEvidence),
-    typeEvidenceOrigin:
-      fact.typeEvidenceOrigin === undefined
-        ? undefined
-        : { ...fact.typeEvidenceOrigin },
   };
 }
 
@@ -208,22 +196,18 @@ export function mergePreparedRuntimeFacts(
 }
 
 export function prepareResolvedFrameworkCandidates(options: {
-  checkerName: string;
   framework: FrameworkSemanticKind;
-  managedOutputLookup?: ManagedOutputDeclarationLookup;
   program?: ts.Program;
   getProgram?: () => ts.Program | undefined;
   resolved: readonly ResolvedFrameworkCandidate[];
   tsModule: typeof ts;
 }): PreparedDependencyMergeResult {
-  const { checkerName, managedOutputLookup, tsModule, framework } = options;
+  const { tsModule, framework } = options;
   const prepare = (program: ts.Program | undefined) =>
     mergePreparedGroups(
       framework,
       options.resolved.map((resolved) =>
         createPreparedFact({
-          checkerName,
-          managedOutputLookup,
           program,
           resolved,
           tsModule,

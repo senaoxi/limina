@@ -129,13 +129,13 @@ export async function collectSourceProjectFacts(
         collection: runtime,
         project: governingProject,
         checkerNames: entry.checkerNames,
-        typeEvidence: providers.typeEvidence,
+        resolveCheckerImportEvidence:
+          providers.imports.context.resolveCheckerImportEvidence,
       });
       consume(entry, { runtime, resources });
     } finally {
       if (!sharedResources) collector.dispose();
     }
-    providers.typeEvidence.completeProject(governingProject.configPath);
   }
   try {
     for (const entry of entries) {

@@ -706,7 +706,6 @@ it.each([true, false])(
           },
           physicalTargetPath: null,
           physicalTargetProvenance: null,
-          typeEvidenceKind: 'missing',
         },
       ],
     });

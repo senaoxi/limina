@@ -42,7 +42,7 @@ function commonFindingFields(title: string) {
     checkerName: 'tsc',
     evidence: [
       {
-        label: 'semantic-only evidence',
+        label: 'compiler observation',
         value: title,
       },
     ],

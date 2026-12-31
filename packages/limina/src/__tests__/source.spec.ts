@@ -723,7 +723,7 @@ describe('runSourceCheck package authority', () => {
     );
   });
 
-  it('reports a missing physical resource even when ambient type evidence exists', async () => {
+  it('reports a missing physical resource even when an ambient declaration exists', async () => {
     await withFixture(
       {
         ...createPackageFixture({
@@ -752,7 +752,6 @@ describe('runSourceCheck package authority', () => {
             importerPath: fixture.path('app/src/index.ts'),
             kind: 'resource-module-not-found',
             specifier: './missing.css',
-            typeEvidenceKind: 'unobserved',
           },
           task: 'source:check',
         });
@@ -1758,7 +1757,7 @@ describe('runSourceCheck package authority', () => {
           name: 'resource-fixture',
         }),
       }),
-      name: 'accepts an existing resource located through require.resolve without type evidence',
+      name: 'accepts an existing resource located through require.resolve without a declaration',
       options: { source: { knip: false } },
     },
     {
@@ -1771,7 +1770,7 @@ describe('runSourceCheck package authority', () => {
         'app/src/assets.d.ts': "declare module '*.css';\n",
         'app/src/style.css': '.root { color: green; }\n',
       }),
-      name: 'accepts a physical resource with ambient type evidence from its checker project',
+      name: 'accepts a physical resource with an ambient declaration in the checker project',
       options: { source: { knip: false } },
     },
     {

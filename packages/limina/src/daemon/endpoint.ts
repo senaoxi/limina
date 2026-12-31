@@ -179,7 +179,7 @@ export function runtimeEnvironmentDigest(): string {
   return digest([
     // Keep one owner across in-place upgrades. Change the handshake when
     // either peer needs a new request or snapshot format before admission.
-    'indexed-preparation-v1',
+    'indexed-preparation-v2',
     'execution-selection-v1',
     'output-build-v1',
     'vue-worker-work-v1',

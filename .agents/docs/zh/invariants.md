@@ -77,20 +77,20 @@
 
 **Compiler-request 守卫**：[生成图用例](../../../packages/limina/src/__tests__/generated-graph.spec.ts)区分 SFC 合成请求、JS service 输入资格及 augmentation-only 声明消费。[Vue 矩阵](../../../packages/limina/fixtures/vue-semantic-matrix/cross-project.mjs)覆盖跨配置 module/path 通道；[缓存测试](../../../packages/limina/src/__tests__/vue-analysis-cache.spec.ts)保护重放中的请求身份。
 
-## I05 — TypeEvidence 不控制依赖存在性或引用投影
+## I05 — 编译边需要独立的义务证明
 
-- **Statement / Applies when**：TypeEvidence 仅证明类型供给。Native 与 Vue 编译边需要合格 locked 事实中的独立义务存在性证明；解析、owner、加载和 Symbol 都不能单独代替。
+- **Statement / Applies when**：Native 与 Vue 编译边需要合格 locked 事实中的独立义务存在性证明；解析、owner、加载和 Symbol 都不能单独代替。
 - **Problem**：类型供给或 owner 命中被误用为编译关系，或者普通建图被迫创建 TypeChecker。
 - **Root cause**：类型可用性、runtime-use、project-use 与编译义务不是同一命题。
 - **Enforcement / Why it works**：[义务合同](../../../packages/limina/src/domain/analysis/native-obligation.ts)保留存在性、结构满足、产物可用性三维；[资格检查](../../../packages/limina/src/core/typescript-semantic/native-fact-qualification.ts)限定 locked 消费；Native 投影不用旧 source-semantic owner 推导。
 - **Concrete example**：无 composite 的源码选项、noResolve 或 augmentation 可以解析到同一实现，却不能据此产生 required。已有 reference 且输出缺失可同时是 already-satisfied 与 missing；最终 Checker 决定真实编译诊断。
 - **Protected property**：义务证明与类型供给分离，普通分析不查询 Symbol。
-- **Evidence / Strength / Confidence**：[领域合同](../../../packages/limina/src/__tests__/native-evidence-contract.spec.ts)、[Native provider](../../../packages/limina/src/__tests__/native-provider-evidence.spec.ts)、[reference 修复](../../../packages/limina/src/__tests__/native-reference-repair.spec.ts)和[TypeEvidence](../../../packages/limina/src/__tests__/type-evidence.spec.ts)覆盖独立消费者。
+- **Evidence / Strength / Confidence**：[领域合同](../../../packages/limina/src/__tests__/native-evidence-contract.spec.ts)、[Native 导入准入](../../../packages/limina/src/__tests__/native-import-admission.spec.ts)、[reference 修复](../../../packages/limina/src/__tests__/native-reference-repair.spec.ts)和[运行时导入](../../../packages/limina/src/__tests__/import-runtime.spec.ts)覆盖独立消费者。
 - **Boundaries**：unknown 不伪装成 not-required 或完整空图，也不自动等于违规/构建失败。框架映射与能力由各自适配器负责。
 
 ## I06 — 声明、调度与 artifact attribution 不互相升级
 
-- **Statement / Applies when**：declaration-provider 可产生 generated TypeScript references；framework-schedule 只表达 source execution dependency；生成声明产物与真实原始 reference redirect 保留消费边界。受管源码声明使用独立上下文政策，不通过 TypeEvidence 推断生产者。
+- **Statement / Applies when**：declaration-provider 可产生 generated TypeScript references；framework-schedule 只表达 source execution dependency；生成声明产物与真实原始 reference redirect 保留消费边界。受管源码声明使用独立的上下文策略确定生产者。
 - **Problem**：把所有“依赖”画成一种边，会给 Astro/Svelte 制造不存在的 declaration project，或把已经产出的 `.d.ts` 重新连回 source 形成伪依赖。
 - **Root cause**：类型供给、源码编译需求、执行先后和输出归属需要不同消费者。
 - **Enforcement / Why it works**：[reference-recording](../../../packages/limina/src/core/build-graph/reference-recording.ts) 要求 normalized compiler/semantic requirement；declaration-context-references 提供单独标记的政策贡献；[framework inference](../../../packages/limina/src/core/build-graph/framework-reference-inference.ts) 仅接受符合条件的 source implementation；[framework edge](../../../packages/limina/src/core/build-graph/framework-dependency-edge.ts) 拒绝 declaration path。各 edge type 拥有不同字段和投影。
@@ -206,7 +206,7 @@
 | I02       | authority state / freeze assertions / coloring tests                    | TS semantic + Vue final owner、依赖顺序与冲突                                   | 直接声明的框架意图锁定检查器。继承设置和源码成员关系不参与选择。                                                                   |
 | I03       | effective roots / inclusion ledger / native compiler differential tests | relative types、external closure、source excluded 但可 resolution               | built/unbuilt reference 的 provider identity 与原 source admission                                                                 |
 | I04       | occurrence identity / locked dispatch / prepared consistency assertions | import/require condition、mapping ambiguity、kind mismatch、query/fragment      | 完整 specifier 到达 checker；query 与 fragment 不被拆分，也不经 Oxc 救回                                                           |
-| I05       | 结构依赖事实与独立显式 proof 测试                                       | Ambient 实现、redirect、augmentation、完整 query source                         | 显式 Program/Symbol proof、结构 redirect、ambient 实现候选、完整 miss                                                              |
+| I05       | 结构依赖事实与编译义务测试                                              | Ambient 实现、redirect、augmentation、请求身份                                  | 编译器请求、结构 redirect、ambient 实现候选、完整 miss                                                                             |
 | I06       | edge union / reference-recording requirement / declaration guards       | concrete managed output、framework-only schedule、implicit ref、带 query 的组件 | 物理 declaration companion 阻止 bootstrap；missing source 保留真实 schedule edge；已证明 requirement 不被 resource 样 runtime 取消 |
 | I07       | equality coloring / final graph guard / SCC declaration guard           | exact checker conflict、pure schedule cycle                                     | 无：局部 helper 与终态 guard 的差异应解释，不误改 helper                                                                           |
 | I08       | 直接成员、独立文件清单、入口祖先                                        | 未覆盖的文件、未启用的框架、分处不同目录的入口                                  | 无：配置边界必须由人审，不增 blanket exclusion                                                                                     |

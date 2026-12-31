@@ -35,8 +35,6 @@ import {
 } from './project-dependencies/runner';
 import { SvelteSemanticContextManager } from './svelte-semantic/context';
 import { TsconfigCore } from './tsconfig';
-import { TypeEvidenceCore } from './type-evidence';
-import type { TypeEvidenceMetricsRecorder } from './type-evidence/cache';
 import { VueSemanticContextManager } from './vue-semantic/context';
 import {
   WorkspaceCore,
@@ -45,7 +43,6 @@ import {
 } from './workspace';
 
 type AnalysisCoreMetricsRecorder = ImportAnalysisMetricsRecorder &
-  TypeEvidenceMetricsRecorder &
   WorkspaceCoreMetricsRecorder &
   AnalysisMetricsRecorder;
 
@@ -87,16 +84,6 @@ export { PackageDomainCore } from './packages';
 export type { PackageDomain } from './packages';
 export { TsconfigCore } from './tsconfig';
 export type { SourceGraphProjects } from './tsconfig';
-export { TypeEvidenceCore } from './type-evidence';
-export type {
-  AmbientSymbolLookupCache,
-  ImportTypeEvidenceCache,
-  ProgramCache,
-  TypeEvidence,
-  TypeEvidenceProgramHandle,
-  TypeEvidenceProvider,
-  TypeEvidenceProviderCache,
-} from './type-evidence';
 export { WorkspaceCore, type WorkspaceValidatedHandoff } from './workspace';
 
 export interface AnalysisProviderSetDependencies {
@@ -128,7 +115,6 @@ export class AnalysisProviderSet {
   readonly projectDependencies: ProjectDependencyCaches;
   readonly svelteSemanticContexts: SvelteSemanticContextManager;
   readonly tsconfig: TsconfigCore;
-  readonly typeEvidence: TypeEvidenceCore;
   readonly workspace: WorkspaceCore;
   readonly vueSemanticContexts: VueSemanticContextManager;
 
@@ -191,14 +177,6 @@ export class AnalysisProviderSet {
       vueSemanticContexts: this.vueSemanticContexts,
       workspaceSourceBoundaryProvider: this.facts.getWorkspaceSourceBoundary,
     });
-    this.typeEvidence = new TypeEvidenceCore({
-      analysisCache: options.dependencies.analysisCache,
-      generation: options.artifactNamespace.generation,
-      importAnalysis: this.imports.context,
-      metrics: options.metrics,
-      vueSemanticContexts: this.vueSemanticContexts,
-      workspaceSourceBoundaryProvider: this.facts.getWorkspaceSourceBoundary,
-    });
     this.ownership = new CoreOwnershipProvider({
       outputBuildTarget: options.dependencies.outputBuildTarget,
       config: options.config,
@@ -246,7 +224,6 @@ export class AnalysisProviderSet {
     try {
       this.facts.dispose();
       this.packageArtifacts.dispose();
-      this.typeEvidence.dispose();
       this.astroSemanticContexts.dispose();
       this.svelteSemanticContexts.dispose();
       this.vueSemanticContexts.dispose();

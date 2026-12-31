@@ -572,7 +572,6 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
             importRecord: expect.objectContaining({
               specifier: '../../b/src/Widget.svelte',
             }),
-            typeEvidenceKind: 'unobserved',
             referenceRequirement: {
               kind: 'source-semantic',
               targetFileName: fixture.path('packages/b/src/Widget.svelte'),
@@ -2920,7 +2919,6 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
             preserveSymlinks
               ? {
                   physicalTargetProvenance: null,
-                  typeEvidenceKind: 'unobserved',
                   referenceRequirement: null,
                   nativeEvidence: {
                     obligation: { existence: { state: 'absent' } },
@@ -2928,7 +2926,6 @@ describe('prepareGeneratedTsconfigGraph scenarios', () => {
                 }
               : {
                   physicalTargetProvenance: 'checker-source',
-                  typeEvidenceKind: 'unobserved',
                   referenceRequirement: {
                     kind: 'compiler-membership',
                     targetFileName: providerSourcePath,

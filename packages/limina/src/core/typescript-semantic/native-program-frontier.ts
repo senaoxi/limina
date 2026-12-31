@@ -47,7 +47,6 @@ export class NativeProgramFrontier {
     index: SourceConfigCoverageIndex,
     validation?: TypeScriptSemanticProject['declarationContextValidation'],
     fileKey: (file: string) => string = nativeCompilerPathPolicy().key,
-    role?: 'type-evidence',
   ) {
     const coverageMemo = nativeCoverageMemo(index, fileKey);
     this.#coverageMemo = coverageMemo;
@@ -58,7 +57,7 @@ export class NativeProgramFrontier {
     this.configId = configId;
     this.index = index;
     this.validation = validation;
-    if (role === undefined && validation === undefined)
+    if (validation === undefined)
       this.declarationScope = regionsForCoverage(index)
         ? 'regions'
         : 'standalone';

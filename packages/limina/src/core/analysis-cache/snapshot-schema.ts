@@ -33,22 +33,11 @@ const target = z.object({
   resolvedBy: z.literal('typescript'),
   isExternalLibraryImport: z.boolean(),
 });
-const typeEvidence = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('missing') }),
-  z.object({
-    kind: z.literal('ambient'),
-    declarationFilePaths: texts,
-    modulePattern: text,
-  }),
-  z.object({ kind: z.literal('concrete-declaration'), filePath: text }),
-  z.object({ kind: z.literal('checker-source'), filePath: text }),
-]);
 const fact = z
-  .object({
+  .strictObject({
     nativeEvidence: nativeFactEvidenceSchema.optional(),
     eligibility: requestEligibilitySchema.optional(),
     admission: z.enum(['admitted', 'excluded', 'unresolved']),
-    typeEvidence: typeEvidence.optional(),
     redirect: z
       .object({
         originalTarget: text,

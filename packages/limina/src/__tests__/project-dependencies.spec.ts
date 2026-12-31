@@ -21,7 +21,7 @@ import { parseVueQuery } from '../core/analysis-cache/vue-schema';
 import type { CompilationObligationProof } from '../core/dependency-semantics';
 import type { PreparedDependencyFact } from '../core/framework-semantic/contracts';
 import { prepareResolvedFrameworkCandidates } from '../core/framework-semantic/prepared-dependency';
-import { createPreparedFact } from '../core/framework-semantic/prepared-type-evidence';
+import { createPreparedFact } from '../core/framework-semantic/prepared-fact';
 import { cloneProjectDependencyPreparation } from '../core/project-dependencies/cache';
 import type { ProjectDependencyCollection } from '../core/project-dependencies/contracts';
 import { collectPreparedProjectDependencyFact } from '../core/project-dependencies/dependency-record';
@@ -159,17 +159,8 @@ function createFact(options: {
   record: ImportRecord;
   semanticSpecifier?: string;
   target?: ResolvedCheckerModuleName | null;
-  typeEvidence?: PreparedDependencyFact['typeEvidence'];
 }): PreparedDependencyFact {
   const target = options.target ?? null;
-  const typeEvidence =
-    options.typeEvidence ??
-    (target === null
-      ? { kind: 'missing' as const }
-      : {
-          filePath: target.resolvedFileName,
-          kind: 'checker-source' as const,
-        });
   const semanticSpecifier = options.semanticSpecifier ?? './target.js';
   return {
     compilationObligation: compilerProof(
@@ -182,7 +173,6 @@ function createFact(options: {
     resolutionMode: 'import',
     semanticSpecifier,
     target,
-    typeEvidence,
   };
 }
 
@@ -492,7 +482,6 @@ describe('project dependency authority', () => {
         provenance: 'direct-source',
         resolvedFilePath: fixture.path('target.ts'),
         targetKind: 'source',
-        typeEvidence: undefined,
         referenceRequirement: null,
       },
     ]);
@@ -707,57 +696,15 @@ describe('project dependency authority', () => {
     expect(first.observations).toMatchObject([{ kind: 'missing' }]);
   });
 
-  const ambientTypeEvidence = {
-    kind: 'ambient' as const,
-    modulePattern: 'dep',
-    declarationFilePaths: ['/virtual/env.d.ts'],
-  };
-  it.each<{
-    evidence: PreparedDependencyFact['typeEvidence'];
-    membership: PreparedDependencyFact['compilerMembership'];
-    need: string | undefined;
-    requirement: string | null | undefined;
-  }>([
-    {
-      evidence: undefined,
-      membership: undefined,
-      requirement: undefined,
-      need: 'type-evidence',
-    },
-    {
-      evidence: { kind: 'missing' },
-      membership: undefined,
-      requirement: 'source-semantic',
-      need: undefined,
-    },
-    {
-      evidence: ambientTypeEvidence,
-      membership: undefined,
-      requirement: undefined,
-      need: 'compiler-membership',
-    },
-    {
-      evidence: ambientTypeEvidence,
-      membership: 'covered',
-      requirement: null,
-      need: undefined,
-    },
-    {
-      evidence: ambientTypeEvidence,
-      membership: 'not-covered',
-      requirement: 'compiler-membership',
-      need: undefined,
-    },
-  ])(
-    'keeps resolved implementation obligations independent of optional type evidence: %j',
-    ({ evidence, membership }) => {
+  it.each([undefined, 'unobserved', 'covered', 'not-covered'] as const)(
+    'uses the compiler obligation independently of membership %s',
+    (membership) => {
       const source = '/virtual/decision/App.vue';
       const target = '/virtual/decision/foreign.ts';
       const fact = createFact({
         record: createRecord(source, 'dep'),
         target: createTarget(target),
       });
-      fact.typeEvidence = evidence;
       fact.compilerMembership = membership;
       const { collection } = collectVueFact({
         fact,
@@ -801,53 +748,47 @@ describe('project dependency authority', () => {
         importRecord: { filePath: sourceFile, specifier: './target.ts' },
         provenance: 'strict-source-map',
         resolvedFilePath: targetFile,
-        typeEvidence: { filePath: targetFile, kind: 'checker-source' },
       },
     ]);
     expectNoFallbackResolution(analysis);
   });
 
-  it('classifies target-null ambient evidence as a semantic-only observation', () => {
-    const fixturePath = createFixturePathResolver('/virtual/ambient-vue');
-    const sourceFile = fixturePath('App.vue');
+  it('classifies a runtime-only resource without creating a structural edge', () => {
+    const file = createFixturePathResolver('/virtual/runtime-vue');
+    const sourceFile = file('App.vue');
     const fact = createFact({
       record: createRecord(sourceFile, './theme.css'),
       semanticSpecifier: './theme.css',
       target: null,
-      typeEvidence: {
-        declarationFilePaths: [fixturePath('env.d.ts')],
-        kind: 'ambient',
-        modulePattern: '*.css',
-      },
     });
-    const { analysis, collection } = collectVueFact({
-      fact,
-      fileName: sourceFile,
-      rootDirectory: fixturePath(),
+    fact.runtimeOnly = true;
+    const { context } = withPreparedFact(fact);
+    const collection = collectRuntimeProjectDependencies({
+      context: createSemanticContext({
+        family: 'vue',
+        fileName: sourceFile,
+        rootDir: file(),
+      }),
+      importAnalysis: context,
     });
-
     expect(collection.dependencies).toEqual([]);
     expect(collection.failures).toEqual([]);
-    // Ambient provision proves types, not a physical runtime resource.
     expect(collection.observations).toMatchObject([
       {
         importRecord: { specifier: './theme.css' },
-        kind: 'semantic-only',
+        kind: 'resource',
         resolutionMode: 'import',
-        typeEvidence: { kind: 'ambient', modulePattern: '*.css' },
       },
     ]);
-    expectNoFallbackResolution(analysis);
   });
 
-  it('keeps an existing resource missing without checker type evidence', async () => {
+  it('keeps an unresolved compiler target separate from the existing physical resource', async () => {
     const fixture = await createFixture({ 'theme.css': '.app {}\n' });
     const sourceFile = fixture.path('App.vue');
     const fact = createFact({
       record: createRecord(sourceFile, './theme.css'),
       semanticSpecifier: './theme.css',
       target: null,
-      typeEvidence: { kind: 'missing' },
     });
     const { analysis, collection } = collectVueFact({
       fact,
@@ -863,7 +804,7 @@ describe('project dependency authority', () => {
     expectNoFallbackResolution(analysis);
   });
 
-  it('retains a resolved mapped dependency without asking the Program for type evidence', async () => {
+  it('retains a resolved mapped dependency without consulting the TypeChecker', async () => {
     const fixture = await createFixture({
       'main.ts': 'import { value } from "./target";',
       'target.ts': 'export const value = 1;',
@@ -878,7 +819,6 @@ describe('project dependency authority', () => {
     const { literal, record } = extractImportLiteralRecord(source, './target');
     const target = createTarget(fixture.path('target.ts'));
     const preparation = prepareResolvedFrameworkCandidates({
-      checkerName: 'vue-tsc',
       framework: 'vue',
       tsModule: ts,
       program: ts.createProgram({
@@ -973,8 +913,6 @@ describe('project dependency authority', () => {
     const source = program.getSourceFile(fixture.path('main.ts'))!;
     const { literal, record } = extractImportLiteralRecord(source, 'dep');
     const fact = createPreparedFact({
-      checkerName: 'vue-tsc',
-      managedOutputLookup: undefined,
       program,
       tsModule: ts,
       resolved: {
@@ -1001,7 +939,6 @@ describe('project dependency authority', () => {
       declarationTarget: fixture.path('b/out/value.d.ts'),
       availability: 'present',
     });
-    expect(fact.typeEvidence).toBeUndefined();
     const collection = collectSinglePreparedFact({
       fact,
       fileName: source.fileName,
@@ -1013,66 +950,17 @@ describe('project dependency authority', () => {
       {
         resolvedFilePath: fixture.path('b/value.ts'),
         referenceRequirement: null,
-        typeEvidence: fact.typeEvidence,
       },
     ]);
   });
 
-  it('does not replace a resolved target with an unrelated optional type provider', () => {
-    const file = createFixturePathResolver('/virtual/mismatch-vue');
-    const sourceFile = file('App.vue');
-    const fact = createFact({
-      record: createRecord(sourceFile, './target'),
-      target: createTarget(file('target.ts')),
-      typeEvidence: {
-        filePath: file('other.ts'),
-        kind: 'checker-source',
-      },
-    });
-    const { analysis, collection } = collectVueFact({
-      fact,
-      fileName: sourceFile,
-      rootDirectory: file(),
-    });
-
-    expect(collection.dependencies).toMatchObject([
-      {
-        resolvedFilePath: file('target.ts'),
-        referenceRequirement: {
-          kind: 'source-semantic',
-          targetFileName: file('target.ts'),
-        },
-      },
-    ]);
-    expect(collection.failures).toEqual([]);
-    expectNoFallbackResolution(analysis);
-  });
-
-  it.each<{
-    evidenceKind: 'checker-source' | 'concrete-declaration';
-    fileName: string;
-    name: string;
-    resolvedBy?: ResolvedCheckerModuleName['resolvedBy'];
-  }>([
-    {
-      name: 'source target with declaration evidence',
-      fileName: 'target.ts',
-      evidenceKind: 'concrete-declaration',
-    },
-    {
-      name: 'declaration target with source evidence',
-      fileName: 'target.d.ts',
-      evidenceKind: 'checker-source',
-    },
-    {
-      name: '.d.mts target with source evidence',
-      fileName: 'target.d.mts',
-      evidenceKind: 'checker-source',
-      resolvedBy: 'typescript',
-    },
-  ])(
-    'uses the structural target for $name at the same path',
-    ({ evidenceKind, fileName, resolvedBy }) => {
+  it.each([
+    { fileName: 'target.ts', resolvedBy: 'checker-source' },
+    { fileName: 'target.d.ts', resolvedBy: 'checker-source' },
+    { fileName: 'target.d.mts', resolvedBy: 'typescript' },
+  ] as const)(
+    'derives the structural requirement from $fileName',
+    ({ fileName, resolvedBy }) => {
       const rootDirectory = '/virtual/mismatch-kind-vue';
       const sourceFile = `${rootDirectory}/App.vue`;
       const targetPath = `${rootDirectory}/${fileName}`;
@@ -1080,7 +968,6 @@ describe('project dependency authority', () => {
       const fact = createFact({
         record: createRecord(sourceFile, './target'),
         target,
-        typeEvidence: { filePath: targetPath, kind: evidenceKind },
       });
       const { analysis, collection } = collectVueFact({
         fact,
@@ -1105,21 +992,10 @@ describe('project dependency authority', () => {
     },
   );
 
-  it('deep-clones prepared targets, ambient declarations, and managed sources', () => {
+  it('deep-clones prepared targets, compiler obligations and resource observations', () => {
     const fact = createFact({
       record: createRecord('/workspace/App.vue', './types'),
       target: createTarget('/workspace/types.d.ts', 'typescript'),
-      typeEvidence: {
-        filePath: '/workspace/types.d.ts',
-        kind: 'concrete-declaration',
-        managedSource: {
-          checkerNames: ['vue-tsc', 'tsc'],
-          declarationFilePath: '/workspace/types.d.ts',
-          mappedSourceFilePath: '/workspace/types.ts',
-          reason: 'owned-source',
-          sourceConfigPath: '/workspace/tsconfig.json',
-        },
-      },
     });
     const preparation: ProjectDependencyPreparation = {
       directSourceRecords: [],
@@ -1137,12 +1013,7 @@ describe('project dependency authority', () => {
           }),
           importRecord: createRecord('/workspace/App.vue', './foo.ts?raw'),
           resolutionMode: 'import',
-          kind: 'semantic-only',
-          typeEvidence: {
-            kind: 'ambient',
-            modulePattern: '*?raw',
-            declarationFilePaths: ['/workspace/env.d.ts'],
-          },
+          kind: 'missing',
         },
       ],
       ready: true,
@@ -1152,32 +1023,18 @@ describe('project dependency authority', () => {
 
     expect(cloned).toEqual(preparation);
     const observation = cloned.observations[0]!;
-    expect(observation.kind).toBe('semantic-only');
-    if (observation.kind === 'semantic-only') {
-      observation.typeEvidence.declarationFilePaths.push(
-        '/workspace/changed.d.ts',
-      );
+    expect(observation.kind).toBe('missing');
+    if (observation.kind === 'missing') {
       observation.importRecord.specifier = './changed';
     }
     expect(preparation.observations[0]).toMatchObject({
       importRecord: { specifier: './foo.ts?raw' },
-      typeEvidence: { declarationFilePaths: ['/workspace/env.d.ts'] },
     });
     expect(cloned.facts[0]).not.toBe(fact);
     expect(cloned.facts[0]!.target).not.toBe(fact.target);
-    expect(cloned.facts[0]!.typeEvidence).not.toBe(fact.typeEvidence);
     cloned.facts[0]!.compilationObligation!.requests[0]!.target = '/changed';
     expect(fact.compilationObligation!.requests[0]!.target).toBe(
       '/workspace/types.d.ts',
-    );
-    expect(
-      cloned.facts[0]!.typeEvidence?.kind === 'concrete-declaration'
-        ? cloned.facts[0]!.typeEvidence.managedSource?.checkerNames
-        : null,
-    ).not.toBe(
-      fact.typeEvidence?.kind === 'concrete-declaration'
-        ? fact.typeEvidence.managedSource?.checkerNames
-        : null,
     );
   });
 
@@ -1322,7 +1179,7 @@ describe('project dependency authority', () => {
     },
   );
 
-  it('preserves a framework resource target and provenance without fabricating runtime evidence', () => {
+  it('keeps a framework target on a missing observation when runtime classification is absent', () => {
     const fixturePath = createFixturePathResolver('/virtual/resource-evidence');
     const sourceFile = fixturePath('App.vue');
     const targetFile = fixturePath('theme.css');
@@ -1346,7 +1203,7 @@ describe('project dependency authority', () => {
     expect(first.dependencies).toEqual([]);
     expect(cached.observations).toMatchObject([
       {
-        kind: 'resource',
+        kind: 'missing',
         evidence: {
           checker: {
             kind: 'framework',

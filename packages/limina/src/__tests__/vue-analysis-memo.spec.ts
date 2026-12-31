@@ -32,26 +32,24 @@ function fixture() {
 describe('Vue query reuse within an analysis invocation', () => {
   it('isolates collected and returned data and stops reusing after domain invalidation', () => {
     const f = fixture();
-    const evidence: VueQueryResults['evidence'] = {
-      kind: 'ambient',
-      declarationFilePaths: [f.path('vue/src/ambient.d.ts')],
-      modulePattern: '*.css',
-    };
+    const evidence: VueQueryResults['support-inputs'] = [
+      { filePath: f.path('vue/src/index.ts'), records: [] },
+    ];
     const collect = vi.fn(() => evidence);
     const query = {
       identity: f.identity,
-      kind: 'evidence' as const,
-      request: 'theme.css',
+      kind: 'support-inputs' as const,
+      request: [],
       collect,
     };
     const expected = structuredClone(evidence);
     expect(f.cache.vue.query(query)).toEqual(expected);
     const decode = vi.spyOn(vueSchema, 'decodeVueQuery');
     const identity = vi.spyOn(vueIdentity, 'vueContextId');
-    evidence.declarationFilePaths.length = 0;
+    evidence[0]!.filePath = f.path('vue/src/changed.ts');
     const restored = f.cache.vue.query(query);
     expect(restored).toEqual(expected);
-    if (restored?.kind === 'ambient') restored.declarationFilePaths.length = 0;
+    restored![0]!.filePath = f.path('vue/src/other.ts');
     expect(f.cache.vue.query(query)).toEqual(expected);
     expect(collect).toHaveBeenCalledTimes(1);
     expect(decode).toHaveBeenCalledTimes(1);
@@ -126,10 +124,10 @@ describe('Vue query reuse within an analysis invocation', () => {
         second.dispose();
       } else if (reason === 'live query capture') {
         next.vue.query({
-          kind: 'evidence',
+          kind: 'runtime-resolution',
           request: './new-query',
           identity: f.identity,
-          collect: () => ({ kind: 'missing' }),
+          collect: () => ({ resolutionMode: 'import' as const, target: null }),
         });
       } else {
         next.invalidateSourceConfig(f.identity.configPath);
@@ -145,22 +143,27 @@ describe('Vue query reuse within an analysis invocation', () => {
 
   it('keeps distinct physical identities separate even with the same query request', () => {
     const f = fixture();
-    const query = { kind: 'evidence' as const, request: 'theme.css' };
+    const query = { kind: 'runtime-resolution' as const, request: 'theme.css' };
     f.cache.vue.query({
       ...query,
       identity: f.identity,
-      collect: () => ({ kind: 'missing' }),
+      collect: () => ({ resolutionMode: 'import' as const, target: null }),
     });
     const changed = {
       ...f.identity,
       options: { ...f.identity.options, paths: { '*': ['./other/*'] } },
     };
-    const collect = vi.fn(() => ({
-      kind: 'checker-source' as const,
-      filePath: f.path('vue/src/value.ts'),
-    }));
+    const result: VueQueryResults['runtime-resolution'] = {
+      resolutionMode: 'import',
+      target: {
+        resolvedFileName: f.path('vue/src/value.ts'),
+        resolvedBy: 'typescript',
+        isExternalLibraryImport: false,
+      },
+    };
+    const collect = vi.fn(() => result);
     expect(f.cache.vue.query({ ...query, identity: changed, collect })).toEqual(
-      { kind: 'checker-source', filePath: f.path('vue/src/value.ts') },
+      result,
     );
     expect(collect).toHaveBeenCalledTimes(1);
     expect(f.cache.metrics.vueQueryHits ?? 0).toBe(0);
@@ -178,9 +181,9 @@ describe('Vue query reuse within an analysis invocation', () => {
       const f = fixture();
       f.cache.vue.query({
         identity: f.identity,
-        kind: 'evidence',
+        kind: 'runtime-resolution',
         request: 'theme.css',
-        collect: () => ({ kind: 'missing' }),
+        collect: () => ({ resolutionMode: 'import' as const, target: null }),
       });
       switch (input) {
         case 'options': {

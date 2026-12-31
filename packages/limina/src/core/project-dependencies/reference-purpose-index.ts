@@ -481,7 +481,6 @@ function referenceInput(dependency: ReferenceDependency) {
     referenceRequirement: dependency.referenceRequirement,
     resolvedFilePath: dependency.resolvedFilePath,
     targetKind: dependency.targetKind,
-    typeEvidence: dependency.typeEvidence,
     evidence: adapter?.evidence,
     framework:
       adapter && 'framework' in adapter ? adapter.framework : undefined,

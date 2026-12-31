@@ -1,11 +1,12 @@
 import { getCheckerSemanticFamily } from '../build-graph/checker-semantic-authority';
+import { classifyImportRuntime } from '../import-analysis/runtime-evidence';
+import type { ImportAnalysisContext } from '../import-analysis/types';
 import type { ProjectInfo } from '../import-graph/context';
 import type {
   ProjectDependency,
   ProjectDependencyCollection,
   ProjectDependencyObservation,
 } from '../project-dependencies/contracts';
-import type { TypeEvidenceCore } from '../type-evidence';
 import type { WorkspaceLookupIndex } from '../workspace/lookup';
 import {
   type PhysicalResourceEvidence,
@@ -30,7 +31,7 @@ export interface ResourceProjectFactRequest {
   readonly checkerNames: readonly string[];
   readonly collection: ProjectDependencyCollection;
   readonly project: ProjectInfo;
-  readonly typeEvidence: TypeEvidenceCore;
+  readonly resolveCheckerImportEvidence: ImportAnalysisContext['resolveCheckerImportEvidence'];
 }
 
 export class ResourceFactCollector {
@@ -51,7 +52,7 @@ export class ResourceFactCollector {
     esmPaths: Map<string, string>,
   ): readonly ResourceImportFact[] | undefined {
     let facts: ResourceImportFact[] | undefined;
-    const { project, typeEvidence } = request;
+    const { project, resolveCheckerImportEvidence } = request;
     const { evidence, importRecord, resolutionMode } = dependency;
     const [checkerPreset] = project.checkerPresets;
     const evidenceChecker =
@@ -71,12 +72,11 @@ export class ResourceFactCollector {
             (checkerName === 'tsc' || checkerName === 'tsgo')));
       const runtimeEvidence =
         (canReuse ? evidence.runtime : undefined) ??
-        typeEvidence.classifyImportRuntime({
-          checkerName,
+        classifyImportRuntime(
+          resolveCheckerImportEvidence,
           importRecord,
           project,
-          resolutionMode: 'checker-only',
-        });
+        );
       if (
         runtimeEvidence.classification !== 'resource' ||
         runtimeEvidence.runtime.kind === 'asserted-virtual' ||

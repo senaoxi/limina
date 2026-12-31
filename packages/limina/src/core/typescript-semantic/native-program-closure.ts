@@ -63,9 +63,6 @@ export function createBoundedProgramClosure(
     compiler,
     frontier,
     failures: { contextId: context.id, failures },
-    skipBuiltInLibraries:
-      options.profileRole !== 'type-evidence' ||
-      project.declarationContextValidation !== undefined,
   });
   let requests: NativeProgramRequests;
   let program: NativeObservedProgram;
@@ -231,12 +228,8 @@ function runBoundedProgramPass(input: {
   return { program, host, modules, requests, isRepeat };
 }
 
-function nativeProgramRole({
-  project,
-  profileRole,
-}: NativeProgramObservationOptions) {
+function nativeProgramRole({ project }: NativeProgramObservationOptions) {
   if (project.declarationContextValidation) return 'declaration-candidate';
-  if (profileRole) return profileRole;
   return project.analysisBinding?.checker.endsWith(':output')
     ? 'output-projection'
     : (project.analysisBinding?.phase ?? 'dependency');

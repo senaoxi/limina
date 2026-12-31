@@ -108,11 +108,7 @@ interface ProjectedRequests {
 }
 
 function isDependency(row: NativeFileRequest): boolean {
-  return (
-    Boolean(row.target) &&
-    isNativeProjectDependencyTarget(row.target!) &&
-    !(row.typeEvidence?.kind === 'ambient' && row.referenceRequirement === null)
-  );
+  return Boolean(row.target) && isNativeProjectDependencyTarget(row.target!);
 }
 
 // Keep reachability and occurrence positions. Rebind every selected
@@ -123,7 +119,6 @@ function traversalSignature(rows: readonly NativeFileRequest[]): string {
       row.evidence.requestId,
       row.expansion,
       row.target,
-      row.typeEvidence?.kind,
       row.referenceRequirement === null,
     ]),
   );
@@ -276,7 +271,6 @@ function graphDependency(row: NativeFileRequest): ReferenceDependency {
     importRecord: row.record,
     nativeFact: { nativeEvidence: row.evidence },
     referenceRequirement: row.referenceRequirement,
-    typeEvidence: row.typeEvidence,
     resolvedFilePath: row.target!,
     targetKind: getResolvedTargetKind(row.target!),
   };

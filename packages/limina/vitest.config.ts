@@ -30,7 +30,7 @@ export const DEFAULT_SHARD_WEIGHTS: Readonly<Record<string, number>> = {
   'src/__tests__/knip-cache-dependencies.spec.ts': 10,
   'src/__tests__/knip-root-config.spec.ts': 10,
   'src/__tests__/library-projection.spec.ts': 34,
-  'src/__tests__/native-provider-evidence.spec.ts': 10,
+  'src/__tests__/native-import-admission.spec.ts': 10,
   'src/__tests__/native-reference-repair.spec.ts': 9,
   'src/__tests__/package.spec.ts': 9,
   'src/__tests__/pipeline.spec.ts': 8,

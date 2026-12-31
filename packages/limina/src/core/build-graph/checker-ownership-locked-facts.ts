@@ -93,7 +93,6 @@ function createLockedDependencyFact(
       importRecord: dependency.importRecord,
       physicalTargetPath: dependency.referenceRequirement.targetFileName,
       physicalTargetProvenance: 'checker-source',
-      typeEvidenceKind: getSupportedEvidenceKind(dependency),
       referenceRequirement: dependency.referenceRequirement,
     };
   }
@@ -103,7 +102,6 @@ function createLockedDependencyFact(
     importRecord: dependency.importRecord,
     physicalTargetPath: null,
     physicalTargetProvenance: null,
-    typeEvidenceKind: getSupportedEvidenceKind(dependency),
     referenceRequirement: dependency.referenceRequirement,
   };
 }
@@ -512,16 +510,4 @@ function promotionInputs(
     });
   }
   return candidates;
-}
-
-function getSupportedEvidenceKind(
-  dependency: ReferenceDependency,
-): CheckerDependencyFact['typeEvidenceKind'] {
-  const evidence = dependency.typeEvidence;
-  if (evidence === undefined) return 'unobserved';
-  if (evidence.kind === 'unsupported-checker')
-    throw new Error(
-      'Unsupported evidence cannot become a locked dependency fact.',
-    );
-  return evidence.kind;
 }

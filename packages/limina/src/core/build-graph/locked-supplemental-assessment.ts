@@ -83,7 +83,6 @@ export function assessMissingNativeImports(input: AssessmentInput): string[] {
         physicalTargetProvenance: null,
         referenceRequirement: null,
         nativeEvidence,
-        typeEvidenceKind: 'unobserved',
       };
       byId.set(requestId, fact);
       input.facts.push(fact);

@@ -709,17 +709,27 @@ export default {};`,
   );
 });
 
-it.each(['previous-schema', 'incompatible', 'corrupt', 'forced'] as const)(
+it.each([
+  'previous-schema',
+  'legacy-layout',
+  'incompatible',
+  'corrupt',
+  'forced',
+] as const)(
   'keeps a physical CAS baseline for %s snapshots',
   async (baseline) => {
     const workspace = createFixture();
     const seed = await workspace.seedStore('old-tools');
     if (baseline === 'corrupt') writeFileSync(seed.path, '{broken');
-    else if (baseline === 'previous-schema') {
+    else if (baseline === 'previous-schema' || baseline === 'legacy-layout') {
       const obsolete = JSON.parse(readFileSync(seed.path, 'utf8'));
-      obsolete.header.schema = 15;
-      obsolete.header.implementation = 'config-ownership-v33';
-      obsolete.storage.version = 3;
+      if (baseline === 'previous-schema') {
+        obsolete.header.schema -= 1;
+      } else {
+        obsolete.header.schema = 15;
+        obsolete.header.implementation = 'config-ownership-v33';
+        obsolete.storage.version = 3;
+      }
       writeFileSync(seed.path, JSON.stringify(obsolete));
     }
     const staleIdentity =
@@ -751,6 +761,7 @@ it.each(['previous-schema', 'incompatible', 'corrupt', 'forced'] as const)(
               code: {
                 forced: 'force-skip-restore',
                 'previous-schema': 'incompatible-header',
+                'legacy-layout': 'incompatible-header',
                 incompatible: 'identity-mismatch',
                 corrupt: 'invalid-index-json',
               }[baseline],

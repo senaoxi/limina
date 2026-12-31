@@ -16,7 +16,7 @@ import {
   mergePreparedRuntimeFacts,
   prepareResolvedFrameworkCandidates,
 } from '../framework-semantic/prepared-dependency';
-import { requiresReferenceStructure } from '../framework-semantic/prepared-type-evidence';
+import { requiresReferenceStructure } from '../framework-semantic/prepared-fact';
 import { collectGeneratedRuntimeFacts } from '../framework-semantic/runtime-dependencies';
 import { strictBackprojectVolarDependency } from '../framework-semantic/volar-backprojection';
 import {
@@ -131,9 +131,7 @@ function prepareMappedCandidates(options: {
       'toolchain-compatibility',
     );
   const prepared = prepareResolvedFrameworkCandidates({
-    checkerName: 'vue-tsc',
     framework: 'vue',
-    managedOutputLookup: options.managedOutputLookup,
     getProgram: () => getStructuralProgram(options.context, resolved),
     resolved,
     tsModule: options.context.tsModule,

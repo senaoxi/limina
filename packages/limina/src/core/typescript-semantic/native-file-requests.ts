@@ -9,7 +9,6 @@ export interface NativeFileRequest {
   evidence: NonNullable<NativeDependencyFact['nativeEvidence']>;
   target: string | undefined;
   referenceRequirement: NativeDependencyFact['referenceRequirement'];
-  typeEvidence: NativeDependencyFact['typeEvidence'];
   expansion: boolean;
 }
 
@@ -31,7 +30,6 @@ export function nativeFileRequest(
     referenceRequirement: fact.referenceRequirement && {
       ...fact.referenceRequirement,
     },
-    typeEvidence: structuredClone(fact.typeEvidence),
     expansion: fact.eligibility?.expansion !== false,
   };
 }

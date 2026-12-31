@@ -932,7 +932,6 @@ describe('prepareGeneratedTsconfigGraph', () => {
                   fixture.path('packages/a/src/index.ts'),
             ),
           ).toMatchObject({
-            typeEvidenceKind: 'unobserved',
             referenceRequirement: { kind: 'compiler-membership' },
           });
           expect(result.dependencyEdges).toMatchObject([

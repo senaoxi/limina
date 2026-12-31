@@ -155,7 +155,7 @@ it('selects portable evidence and real framework admission in the Windows focuse
   for (const file of [
     'path.spec.ts',
     'framework-config-inputs.spec.ts',
-    'type-evidence.spec.ts',
+    'import-runtime.spec.ts',
     'execution-admission.spec.ts',
   ])
     expect(commands).toContain(`src/__tests__/${file}`);

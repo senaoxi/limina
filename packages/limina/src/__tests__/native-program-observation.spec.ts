@@ -17,7 +17,6 @@ import { parseAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
 import { analyzeProjectDependencies } from '../core/build-graph/prepare';
 import { SourceConfigDiscovery } from '../core/build-graph/source-config-discovery';
 import { observeNativeDeclarationCandidate } from '../core/declaration-governance/native-candidate';
-import { createBoundedTypeScriptSemanticContext } from '../core/typescript-semantic';
 import { projectNativeDeclarationClosure } from '../core/typescript-semantic/native-closure';
 import { createNativeDependencyContext } from '../core/typescript-semantic/native-context-factory';
 import { NativeDependencyContext } from '../core/typescript-semantic/native-dependency-context';
@@ -1979,8 +1978,8 @@ it('does not transfer a declaration root grant to its physical alias', async () 
 });
 
 describe('built-in lib.*.d.ts and unmanaged node_modules .d.ts skipping in bounded Native Programs', () => {
-  it('skips bundled compiler lib.*.d.ts and unmanaged node_modules @types in ordinary bounded Programs while preserving requests and type-evidence loading', async () => {
-    const { fixture, project, coverage, adapter } = await setup({
+  it('skips bundled compiler lib.*.d.ts and unmanaged node_modules @types in ordinary bounded Programs while preserving requests', async () => {
+    const { fixture, project, adapter } = await setup({
       'tsconfig.json': projectConfig(['src/index.ts', 'src/local.ts'], {
         lib: ['ES2022'],
         types: ['ambient-pkg'],
@@ -2024,21 +2023,9 @@ describe('built-in lib.*.d.ts and unmanaged node_modules .d.ts skipping in bound
     expect(
       hasResolutionTarget(adapter.snapshot, fixture.path('src/local.ts')),
     ).toBe(true);
-
-    const typeEvidence = new NativeObservationAdapter({
-      project,
-      coverage,
-      context: adapter.options.context,
-      profileRole: 'type-evidence',
-    });
-    const typeEvidenceSourceFiles = getNormalizedSourceFiles(typeEvidence);
-    expect(
-      typeEvidenceSourceFiles.filter(isBundledCompilerLibrary).length,
-    ).toBeGreaterThan(0);
-    expect(typeEvidenceSourceFiles).toContain(ambientEntry);
   });
 
-  it('skips transitive unmanaged node_modules .d.ts loading while preserving in-repo unmanaged declarations, external symlinks, and type-evidence loading', async () => {
+  it('skips transitive unmanaged node_modules .d.ts loading while preserving in-repo unmanaged declarations and external symlinks', async () => {
     const fixture = await createManagedFixture({
       'tsconfig.json': projectConfig(['src/index.ts'], {
         noLib: true,
@@ -2127,16 +2114,6 @@ describe('built-in lib.*.d.ts and unmanaged node_modules .d.ts skipping in bound
       traversal: 'complete-within-boundary',
       compilationRelations: 'determined',
     });
-
-    const typeEvidence = new NativeObservationAdapter({
-      project,
-      coverage,
-      context,
-      profileRole: 'type-evidence',
-    });
-    const typeEvidenceFiles = getNormalizedSourceFiles(typeEvidence);
-    expect(typeEvidenceFiles).toContain(thirdPartyIndex);
-    expect(typeEvidenceFiles).toContain(thirdPartyInternal);
   });
 
   it('retains @typescript/lib-* replacements and workspace-covered lib.*.d.ts files in bounded Programs', async () => {
@@ -2162,7 +2139,7 @@ describe('built-in lib.*.d.ts and unmanaged node_modules .d.ts skipping in bound
     expect(loadedFiles).toContain(fixture.path('src/lib.custom.d.ts'));
   });
 
-  it('skips bundled compiler lib.*.d.ts in declaration-candidate contexts while preserving TypeEvidence lib loading', async () => {
+  it('skips bundled compiler lib.*.d.ts in declaration-candidate contexts', async () => {
     const fixture = await createManagedFixture({
       'package.json': JSON.stringify({
         name: 'decl-candidate-libs',
@@ -2209,27 +2186,6 @@ describe('built-in lib.*.d.ts and unmanaged node_modules .d.ts skipping in bound
     expect(candidateFiles.filter(isBundledCompilerLibrary)).toEqual([]);
     expect(candidateFiles).toContain(fixture.path('src/types.d.ts'));
     expect(candidateFiles).toContain(fixture.path('src/index.ts'));
-
-    const typeEvidence = createBoundedTypeScriptSemanticContext({
-      configPath,
-      fileNames: parsed.fileNames,
-      options: parsed.options,
-      workspaceSourceBoundary: createWorkspaceSourceBoundary(
-        parsed.fileNames,
-        undefined,
-        coverage,
-      ),
-    });
-    try {
-      const typeEvidenceFiles = typeEvidence.program
-        .getSourceFiles()
-        .map((source) => normalizeAbsolutePath(source.fileName));
-      expect(
-        typeEvidenceFiles.filter(isBundledCompilerLibrary).length,
-      ).toBeGreaterThan(0);
-    } finally {
-      typeEvidence.dispose();
-    }
   });
 
   it('skips redundant Pass 2 when observed redirects grant no unloaded file and still repeats when an uncovered output .d.ts exists', async () => {
