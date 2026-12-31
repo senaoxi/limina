@@ -529,11 +529,29 @@ function installJobFileSystem(getJob) {
 }
 `;
 
+// Keep argv bounded and retain the original plain Node compiler realm. Source
+// comes only from this module over the private parent/child pipe, never a file
+// loader or a caller-provided script.
+export const vueCandidateWorkerBootstrap: string = `
+const job = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+require('node:vm').compileFunction(job.source, ['require', 'input'])(require, job.request);
+`;
+
+export const vueCandidatePoolBootstrap: string = `
+const protocol = require('node:readline').createInterface({ input: process.stdin, crlfDelay: Infinity });
+protocol.once('line', source => {
+  require('node:vm').compileFunction(JSON.parse(source), ['require', 'protocol'])(require, protocol);
+});
+`;
+
+export function vueCandidateWorkerRequest(payload: string): string {
+  return `{"source":${JSON.stringify(vueCandidateWorker)},"request":${payload}}`;
+}
+
 /** Runs in an isolated Node process. Keep the worker self-contained: vue-tsc
  * patches the compiler module loader and must never patch Limina's runtime. */
 export const vueCandidateWorker: string = `
 ${sharedWorkerBody}
-const input = JSON.parse(read(0, 'utf8'));
 const fromVue = createRequire(input.vueTsc);
 const activeJob = createJobState(input, stat(process.cwd()));
 const output = process.stdout.write.bind(process.stdout);
@@ -560,7 +578,6 @@ if (activeJob.observation) output(JSON.stringify(activeJob.observation));
  * resetting per-job filesystem overlays, reads, checks, cwd and telemetry. */
 export const vueCandidatePoolWorker: string = String.raw`
 ${sharedWorkerBody}
-const readline = require('node:readline');
 const vueTscPath = process.argv[1];
 const baseCwd = process.cwd();
 const protocolOut = process.stdout.write.bind(process.stdout);
@@ -783,7 +800,7 @@ function runJob(cwd, input) {
   return { status, stdout: stdoutText, stderr: stderrText };
 }
 
-const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const rl = protocol;
 rl.on('line', line => {
   if (!line) return;
   let message;

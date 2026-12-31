@@ -623,6 +623,8 @@ Checker-qualified evidence 为版本 5，声明验证 receipt 为版本 3。旧�
 
 发布租约时，`rename` 返回 `EEXIST` 或 `ENOTEMPTY` 就足以判定争用。Windows 上的 `EACCES`、`EBUSY` 或 `EPERM` 也可能源于权限不足。若目标目录仍在，即使释放过程已删除其中的记录，也要回到有截止时间的获取流程。若对方在检查前已经移除目录，只用原候选目录再尝试一次原子重命名。只有重命名成功才能取得租约。目标仍不存在时再次发生的权限错误、损坏的持有者记录和无关的 I/O 错误均会向上传递。[发布测试](../../../packages/limina/src/__tests__/cross-process-lease-holder.spec.ts)覆盖实际碰撞后立即释放、空目录、瞬时错误和持续拒绝。[并发 CLI 测试](../../../packages/limina/src/__tests__/cli.spec.ts)检查报告是否成功持久化，并在查询失败时提供标准输出和错误输出。
 
+读取 owner record 遇到 `EACCES`、`EBUSY` 或 `EPERM` 时，只按 5、25 和 100 ms 做有限重试。成功读取后仍需通过既有 schema 和 owner 文件名检查，release 仍须核对当前 owner 的 token。不可读记录不等于 holder 不存在，也不会授予删除权限；实际缺失仍走既有非递归移除路径，保留继任者的非空目录。无效 JSON、歧义记录、无关 I/O 错误和持续访问拒绝仍会失败。租约等待预算保持不变。[Owner 读取守卫](../../../packages/limina/src/__tests__/cross-process-lease-holder.spec.ts)在既有回收竞争之外保留瞬时恢复、持续拒绝、无效字节和继任者保护。
+
 独占 declaration publication 在写入、同步和回读前捕获新空文件的 identity。失败时保留该 identity 供回滚；未完成内容必须仍为预期字节的前缀，且 device/inode/mode/link count 相同。已验证文件保留完整 content-hash 检查。每个 parent directory 在创建下一级前单独加入事务 ledger，后续失败不能丢失此前的清理 ownership。无法读取 identity 或外部替换不会授予删除 authority。[Publication 失败守卫](../../../packages/limina/src/__tests__/output-publication-failures.spec.ts)注入 partial write、sync/readback 失败、目录失败和替换，并检查重试与用户文件保留。
 
 [租约等待](../../../packages/limina/src/utils/mutation/cross-process-lease.ts)使用单调时钟截止时间，writer slot 获取与已有 reader 排空共用同一预算。超时提示显示配置的预算，owner 时间戳继续作为系统时钟元数据。reader 排空超时会释放已发布的 writer slot，不移除存活 reader。截止时间约束重试等待，不中断文件系统调用；重试也可能在下一次超时检查前成功获取租约。这不构成抢占式取消或硬实时保证。[物化恢复测试](../../../packages/limina/src/__tests__/materialization-recovery.spec.ts)覆盖时钟调整和超时清理；holder 与 reclamation 守卫继续覆盖所有权和替换竞争。

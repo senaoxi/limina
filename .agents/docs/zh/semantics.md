@@ -100,6 +100,8 @@ Native parser roots、Native 接纳输入、真实 Program 成员、框架发现
 
 ## 声明入口治理
 
+框架环境收集器在过滤 root 与投影 origin 前规范化注入的文件名。Windows 原生分隔符不能让外部 `node_modules` 声明被误判为本地 type root。[环境入口回归](../../../packages/limina/src/__tests__/type-environment-entries.spec.ts)在 collector／projection 边界覆盖两种路径形式、自有 root 排除及不可用的本地输入；这些词法检查不证明 Windows 原生文件系统或 Checker 执行。
+
 [声明闭包投影](../../../packages/limina/src/core/typescript-semantic/native-closure.ts)只消费已采集的物理有界事实，保留入口、最后 occurrence、支持关系与正常停止原因。它不重新执行包来源准入策略。相对导入、paths、package imports、公共包入口、托管输出和替换标准库均服从相同 Coverage 规则；解析来源只解释结果，不提供豁免。
 
 多成员声明可以继续展开；实现文件必须具有完整唯一性证明，且非 root 实现仍停止。无覆盖不自动产生治理违规。`noResolve` 的真实编译器行为限制加载，不能用解析成功补出编译义务；`skipLibCheck` 不授予输入删除权限。移除最后入口撤销不可达环；独立入口和菱形前驱保留各自来源。[声明回归](../../../packages/limina/src/__tests__/declaration-policy.spec.ts)覆盖包分支、配置入口、循环、别名改绑与独立 Oracle。
@@ -297,6 +299,8 @@ Managed-output lookup 可解释明确管理的输出，但不能将声明消费�
 当 Vue 声明候选仅映射引用输入时，子进程只读取配置文件，父进程仍核对当前成员绑定。回放时父子进程看到相同的暂存文件及其祖先目录。落到物理文件系统的查找必须在交接时再次匹配。
 
 [公共声明治理合同](../../../packages/limina/src/domain/analysis/declaration-governance.ts)分离 Checker 权威、Coverage、消费、责任与按用途限定的加载。Native 和 Vue 使用同一套上下文选择、政策投影及候选验证器。声明根输入观察和实现文件中的私有声明消费仅约束自身候选上下文。责任传播沿已有声明请求 Inventory 继续，包括未归属声明中间节点，不从引用闭包中的所有项目复制声明消费。每个消费方对同一受管声明使用统一的权威上下文，只有完整 roots 引入该声明时也适用。生成候选的实际映射必须匹配该上下文。其他环境中的原始观察保留来源信息。只有当前有效入口可达的请求贡献边，包括消费方独立进入同一支持声明的请求。完整 Coverage 证明某份声明没有受管成员时，该声明保留实际消费方环境。遍历沿已加载声明的请求继续，并区分请求实际引入的输入。必要的实现必须已是消费方根文件，或通过既有可达引用保留合格的声明输出映射。如果多个配置覆盖同一个非根实现，候选还需要该文件已通过独立证据建立的引用输入。必要的 JSON 必须已是生成配置的根文件。锁定的源码观察可以贡献独立证明的引用。暂存消费方按已有图和根文件列表核对选定声明的闭包，不增加根文件、源码事实或图边。文件名或解析命中均不能证明责任完成。Adapter 保留各自的 Program 与 Resolver 实现。Svelte/Astro 保持既有默认加载行为，不能兑换 Native/Vue 的委派凭据。
+
+Vue 候选 Worker 以短固定 Node Bootstrap 启动，通过私有 stdin 管道传递受信任的 Worker 源码。单任务在同一 JSON 信封中携带源码和请求；进程池先消费一行源码控制消息，再处理既有 NDJSON 任务。候选请求不能提供源码。这保留原生 Node 编译器环境和自包含 Bundle，不会在编译器观察之前向子进程加载 Limina 或 TypeScript Loader。把持续增长的 Worker 源码放入 argv 会超过 Windows CreateProcessW 的 32,767 个 UTF-16 字符上限。[候选回归](../../../packages/limina/src/__tests__/vue-candidate-inputs.spec.ts)在检查真实 Program 观察的同时约束启动预算；发布包消费、独立进程缓存、架构和执行准入测试分别负责交付、分层及输入资格。编译器 Hook 仍与父进程隔离，覆盖层、取消和遥测合同保持不变。
 
 Vue 分析 Adapter 在屏蔽 Program 加载前观察 Volar 原始解析结果，登记实际 module/type/path/lib 请求并保留生成脚本归因。[请求清单](../../../packages/limina/src/core/vue-semantic/request-inventory.ts)按源文件和字面量对象索引最后一次重定向。[根文件集合](../../../packages/limina/src/core/framework-semantic/compiler-requests.ts)只供同一 Program 和编译器路径策略使用。候选验证在隔离、只读进程中运行已安装 `vue-tsc` 的 Program 创建路径，以覆盖层提供暂存配置，不执行 emit。配置元数据读取不受源码 Frontier 限制。这保留 Volar 的扩展名与输出命名；不能用 Language Service Map 代替 CLI 的 `.vue.d.ts` 映射。候选观察不得增加图边。 对没有逐文件选项访问器的旧版 TypeScript，仅当 Program 的 noResolve 明确抑制 type directive、且没有需要缺失回调的模块请求时，才能通过实际 Reference Map 取得其上下文；这不授权为未观察到的模块解析补造默认环境。公共投影消费已登记事实，不再扫描声明或重新解析模块标识符。
 

@@ -2501,20 +2501,18 @@ it('revalidates unchanged sources across refresh and reset without redundant dig
 it('anchors batched absent probes, chained symlinks, and dangling links accurately across observeLookups passes', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'limina-lookup-cache-'));
   onTestFinished(() => rmSync(root, { force: true, recursive: true }));
-  const canonicalRoot = toPortablePath(realpathSync(root));
-  const realDirectory = path.join(canonicalRoot, 'real-dir');
-  const targetDirectory = path.join(canonicalRoot, 'target-dir');
+  // Canonicalize the temporary base without resolving the probe's link hops.
+  const file = createFixturePathResolver(realpathSync.native(root));
+  const realDirectory = file('real-dir');
+  const targetDirectory = file('target-dir');
   mkdirSync(realDirectory, { recursive: true });
   mkdirSync(targetDirectory, { recursive: true });
-  const linkOne = path.join(canonicalRoot, 'link-one');
-  const linkTwo = path.join(realDirectory, 'link-two');
-  const danglingLink = path.join(targetDirectory, 'dangling-link');
+  const linkOne = file('link-one');
+  const linkTwo = file('real-dir', 'link-two');
+  const danglingLink = file('target-dir', 'dangling-link');
   symlinkSync(realDirectory, linkOne, 'junction');
   symlinkSync(targetDirectory, linkTwo, 'junction');
-  symlinkSync(
-    path.join(canonicalRoot, 'nonexistent-destination'),
-    danglingLink,
-  );
+  symlinkSync(file('nonexistent-destination'), danglingLink);
 
   const watches = new DirectoryWatches({
     change: vi.fn(),
@@ -2524,11 +2522,11 @@ it('anchors batched absent probes, chained symlinks, and dangling links accurate
   const inputs = new WatchInputs(watches);
   const key = (value: string) => value;
   const absentSiblings = Array.from({ length: 12 }, (_, index) =>
-    path.join(realDirectory, `missing-${index}.d.ts`),
+    file('real-dir', `missing-${index}.d.ts`),
   );
-  const chainedProbe = path.join(linkOne, 'link-two', 'dangling-link', 'x.ts');
-  const deepAbsentProbe = path.join(
-    linkOne,
+  const chainedProbe = file('link-one', 'link-two', 'dangling-link', 'x.ts');
+  const deepAbsentProbe = file(
+    'link-one',
     'missing-tree',
     'nested',
     'index.d.ts',
@@ -2546,7 +2544,7 @@ it('anchors batched absent probes, chained symlinks, and dangling links accurate
     new Set([absentSiblings[11]!]),
   );
   // Deep absent probe through symlink anchors both the symlink and missing root.
-  expect(inputs.targets(path.join(realDirectory, 'missing-tree'))).toEqual(
+  expect(inputs.targets(file('real-dir', 'missing-tree'))).toEqual(
     new Set([deepAbsentProbe]),
   );
   expect(inputs.targets(linkOne)?.has(deepAbsentProbe)).toBe(true);
@@ -2555,14 +2553,12 @@ it('anchors batched absent probes, chained symlinks, and dangling links accurate
   expect(inputs.targets(linkTwo)?.has(chainedProbe)).toBe(true);
   expect(inputs.targets(danglingLink)?.has(chainedProbe)).toBe(true);
   expect(
-    inputs
-      .targets(path.join(canonicalRoot, 'nonexistent-destination'))
-      ?.has(chainedProbe),
+    inputs.targets(file('nonexistent-destination'))?.has(chainedProbe),
   ).toBe(true);
 
   // A file created after the first pass is observed freshly on a subsequent call.
-  const laterTarget = path.join(canonicalRoot, 'later-target.ts');
-  const laterLink = path.join(realDirectory, 'later-link.ts');
+  const laterTarget = file('later-target.ts');
+  const laterLink = file('real-dir', 'later-link.ts');
   writeFileSync(laterTarget, 'export const ok = 1;');
   symlinkSync(laterTarget, laterLink);
   inputs.observeLookups([new Set([laterLink])], key);

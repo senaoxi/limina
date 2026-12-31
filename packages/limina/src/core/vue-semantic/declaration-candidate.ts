@@ -64,7 +64,10 @@ import {
   retainVuePluginResolutions,
 } from './candidate-plugin-modules';
 import { runPooledVueCandidateJob } from './candidate-pool';
-import { vueCandidateWorker } from './candidate-worker';
+import {
+  vueCandidateWorkerBootstrap,
+  vueCandidateWorkerRequest,
+} from './candidate-worker';
 
 const text = z.string();
 const readSchema = z.tuple([text, text]);
@@ -407,7 +410,7 @@ function spawnVueCandidateProcessAsync(options: {
     });
   }
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, ['-e', vueCandidateWorker], {
+    const child = spawn(process.execPath, ['-e', vueCandidateWorkerBootstrap], {
       cwd: options.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -467,7 +470,7 @@ function spawnVueCandidateProcessAsync(options: {
     child.on('close', (code) => {
       finish(code);
     });
-    child.stdin.end(options.payload, 'utf8');
+    child.stdin.end(vueCandidateWorkerRequest(options.payload), 'utf8');
   });
 }
 
@@ -808,10 +811,10 @@ function observeVueCompiler(
       () => {
         const spawned = spawnSync(
           process.execPath,
-          ['-e', vueCandidateWorker],
+          ['-e', vueCandidateWorkerBootstrap],
           {
             cwd: prepared.cwd,
-            input: prepared.payload,
+            input: vueCandidateWorkerRequest(prepared.payload),
             encoding: 'utf8',
             maxBuffer: VUE_CANDIDATE_MAX_BUFFER,
           },

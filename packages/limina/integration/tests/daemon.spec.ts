@@ -16,7 +16,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
-import { expect, it, vi } from 'vitest';
+import { beforeEach, expect, it, vi } from 'vitest';
 import { createFixturePathResolver } from '../../src/__tests__/helpers/path';
 import { endpoint, newToken, readOwner } from '../../src/daemon/endpoint';
 import { type Message, messages, send } from '../../src/daemon/protocol';
@@ -32,6 +32,12 @@ import {
   terminalEntry,
 } from '../helpers/daemon-workspace';
 import { liminaBinPath, runLimina } from '../helpers/run-limina';
+
+// The default reporter emits results only when this file completes. Retain the
+// last entered case if a real CLI or cleanup wait stalls before that point.
+beforeEach(({ task }) => {
+  process.stderr.write(`Daemon integration starting: ${task.name}\n`);
+});
 
 it.each([
   ['false', '', 'LIMINA_DAEMON=false'],
@@ -660,7 +666,7 @@ it.each([false, true])(
         const end = rows.find(
           (row) => row.batch === start?.batch && row.event.kind === 'batch-end',
         );
-        expect(end?.event).toMatchObject({
+        expect(end?.event, JSON.stringify(stream)).toMatchObject({
           status: 'committed',
           summary: { incremental: 1 },
         });

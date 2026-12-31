@@ -1,5 +1,5 @@
 {
-  "scope": "Analysis retry, command replay and final publication (I09–I11). The foreground writes the physical index and may ask the daemon to retain the matching analysis. Client verdict writes share the physical revision guard and end at rename.",
+  "scope": "Analysis retry, command replay and final publication (I09\u2013I11). The foreground writes the physical index and may ask the daemon to retain the matching analysis. Client verdict writes share the physical revision guard and end at rename.",
   "sourceMapping": {
     "packages/limina/src/daemon/publication-blocks.ts": "publicationReader",
     "packages/limina/src/__tests__/daemon-prewarm.spec.ts": "pages large publications",
@@ -68,7 +68,7 @@
     "PublishPolicy": "Only eligible full writers publish. A controller opened with a block filter is read-only even if its caller requested writes.",
     "NoStalePublication": "Commit under qualified input and baseline.",
     "CurrentWriterPublication": "The publication still belongs to the active writer at index replacement.",
-    "CurrentAcknowledgement": "A receipt cannot install an intervening physical revision as the writer’s own."
+    "CurrentAcknowledgement": "A receipt cannot install an intervening physical revision as the writer\u2019s own."
   },
   "liveness": "None: no caller or external-process completion guarantee.",
   "fairness": "None; terminal stuttering represents quiescence only.",
@@ -116,15 +116,15 @@
   },
   "bounds": {
     "maxStates": 100000,
-    "dimensions": "One command, one retry, 1–2 input changes, one competing revision and one writer retirement at the final validation boundary. One optional post-commit acknowledgement.",
+    "dimensions": "One command, one retry, 1\u20132 input changes, one competing revision and one writer retirement at the final validation boundary. One optional post-commit acknowledgement.",
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
   "counterexamples": "Physical index bytes can change without changing their semantic content. A writer retired during the final await must not publish even when the input and index both match. A competitor between CommitIndex and ConfirmRevision defeats an unchecked receipt. Losing a receipt cannot trigger another command. Ignoring the final CAS permits a replacement during awaited validation to be overwritten.",
   "empiricalVerification": "Run analysis-cache-lifecycle.spec.ts for bounded retry, physical baseline and final validation. The final-ownership case retires the writer during the second observation and compares the previous index bytes after rejection. Use evidence/governance/replay.mjs for stale, cancelled and overtaken verdict writes and a dropped analysis-cache reply after the service accepts the published index. Check the one-shot receipt, exact disk bytes and absence of a second request. Re-encode the index at the same generation and require refusal to retain it.",
   "driftReview": {
-    "baseline": "f3564846930c92677001bb625c9e154ceca9cbdb",
-    "committedSourceHash": "a66826713e628df685d580f5121b6379223bdc1e1bb03ba04382790e887198f8",
-    "sourceHash": "6b3985200961cf76fe24c6e0df6e0514f5411e973a13eb4af84122b506aae534",
+    "baseline": "5b1f4a73d60338133137ecfed31111b7e67d9554",
+    "committedSourceHash": "3fc6a07bb2acfbb784e1d0c1ec69be8428bc5a536bfbf9e6361a76b1de730607",
+    "sourceHash": "41d3f3738289944afc204eff3c95c841c5357a0ca8a77a00f03863ddbb0f2907",
     "modelHash": "a00f2faefb4fa6b27e9e7436f9780a092b977cb673cbe2ca24e525ed6f760c7d"
   }
 }

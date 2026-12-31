@@ -109,7 +109,7 @@ import {
   analysisBlockPath,
   readStoredAnalysisSnapshot,
 } from './helpers/analysis-snapshot';
-import { createFixturePathResolver } from './helpers/path';
+import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
 const roots: string[] = [];
 afterEach(() => {
@@ -2798,8 +2798,10 @@ it('rejects symlinked cache scopes, owner directories, and target block files du
     // Modified targetBlock failed its stamp check and was queued for rewrite;
     // unmodified blocks reused their verified stamps without openSync.
     expect(restaged.blocks.has(targetBlock.digest)).toBe(true);
-    const openedPaths = openSpy.mock.calls.map(([value]) => String(value));
-    expect(openedPaths).toContain(targetPath);
+    const openedPaths = openSpy.mock.calls.map(([value]) =>
+      toPortablePath(String(value)),
+    );
+    expect(openedPaths).toContain(toPortablePath(targetPath));
     const unchangedBlock = staged.index.storage.blocks.find(
       (block) => block.scope === scopeB,
     )!;
@@ -2807,13 +2809,13 @@ it('rejects symlinked cache scopes, owner directories, and target block files du
       path.join(cleanDirectory, 'index.liminainfo'),
       unchangedBlock,
     );
-    expect(openedPaths).not.toContain(unchangedPath);
+    expect(openedPaths).not.toContain(toPortablePath(unchangedPath));
   } finally {
     openSpy.mockRestore();
     syncBuiltinESMExports();
   }
   const rewritten = await cleanBlocks.write(publication, undefined, stampByKey);
-  expect(rewritten.writtenPaths).toContain(targetPath);
+  expect(rewritten.writtenPaths).toContain(toPortablePath(targetPath));
   expect(rewritten.writtenPaths).toHaveLength(1);
   expect(() =>
     linkedFileBlocks.stage(

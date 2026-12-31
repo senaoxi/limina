@@ -8,6 +8,8 @@
 
 ## 依赖与安全
 
+安全 catalog 在既有 override 范围内选择 `ws` 8.23.4 与 `js-yaml` 4.3.3。这两个 MIT 补丁版本替换 Vercel sandbox 依赖路径中受影响的 `ws` 8.23.1，以及 commitlint／cosmiconfig 与部署工具中的 `js-yaml` 4.3.2。它们不增加安装钩子或运行时依赖，并保持仓库的 Node 下限。参见 [ws 发布说明](https://github.com/websockets/ws/releases/tag/8.23.4)与 [js-yaml 公告](https://github.com/advisories/GHSA-2xrw-5p2q-h55j)。未新增 audit、trust、release-age、peer 或脚本例外；其他返回的 low／moderate 告警和继承的排除项仍是独立限制。父依赖能直接选择安全版本后，重新审查这些覆盖。
+
 [Astro 测试基线与兼容性下限策略](./technology-stack.md#astro-测试基线与兼容性下限)负责基线升级与冻结的最低版本 fixture。Checker 分组匹配依赖名，使 npm 别名继续遵循预期的自动化策略。
 
 [Renovate](../../../.github/renovate.json)提出需审查的 catalog／lockfile 更新，不 automerge。排除 peer／engine 契约和独立 fixtures。Checker 家族、package-manager 变化及 major 更新需 dashboard approval；VitePress 的覆盖版本限定在 Vite 6，以满足 Vue 插件的 peer 范围。不引入第二套更新 bot 或旧 postinstall 自举。

@@ -288,6 +288,8 @@ export function resolveVueSemanticToolchain(
 ): VueSemanticToolchain {
   let versions: VueSemanticVersionTuple | undefined;
   try {
+    // Observers key this spelling before checking its physical path.
+    const scopeDirectory = normalizeAbsolutePath(checkerExecutionRootDirectory);
     const vueTsc = resolveVueTscManifest(checkerExecutionRootDirectory);
     const cached = vueToolchainCache.get(vueTsc);
     if (cached !== undefined && areVueStampsCurrent(cached.stamps)) {
@@ -300,7 +302,7 @@ export function resolveVueSemanticToolchain(
           paths.typeScript,
           paths.volarTypeScript,
         ],
-        scopeDir: checkerExecutionRootDirectory,
+        scopeDir: scopeDirectory,
       });
       return { ...cached.toolchain };
     }
@@ -316,7 +318,7 @@ export function resolveVueSemanticToolchain(
         resolved.paths.typeScript,
         resolved.paths.volarTypeScript,
       ],
-      scopeDir: checkerExecutionRootDirectory,
+      scopeDir: scopeDirectory,
     });
     versions = readVersionTuple(resolved.paths);
     const toolchain: VueSemanticToolchain = {

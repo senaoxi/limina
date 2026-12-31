@@ -80,6 +80,39 @@ it('counts actual Programs from both Vue worker paths without a profile', async 
     }),
     'entry.d.ts': 'export declare const value: number;',
   });
+  const assertWindowsCommandLineBudget = (
+    command: string,
+    arguments_: readonly string[],
+  ) => {
+    // Even before Windows quoting, CreateProcessW permits only 32,767 UTF-16
+    // code units including the terminating null. Exercise real worker results
+    // while enforcing that external launch constraint on every platform.
+    expect(
+      [command, ...arguments_].join(' ').length + 1,
+      'Vue candidate launch exceeds the Windows CreateProcessW command-line limit',
+    ).toBeLessThanOrEqual(32_767);
+  };
+  const spawnSync = childProcess.spawnSync;
+  const spawn = childProcess.spawn;
+  const syncGuard = vi
+    .spyOn(childProcess, 'spawnSync')
+    .mockImplementation((...arguments_) => {
+      assertWindowsCommandLineBudget(
+        arguments_[0],
+        Array.isArray(arguments_[1]) ? arguments_[1] : [],
+      );
+      return spawnSync(...arguments_);
+    });
+  const asyncGuard = vi
+    .spyOn(childProcess, 'spawn')
+    .mockImplementation((...arguments_) => {
+      assertWindowsCommandLineBudget(
+        arguments_[0],
+        Array.isArray(arguments_[1]) ? arguments_[1] : [],
+      );
+      return spawn(...arguments_);
+    });
+  syncBuiltinESMExports();
   try {
     await linkCandidateToolchain(f);
     const config = f.path('tsconfig.json');
@@ -123,6 +156,10 @@ it('counts actual Programs from both Vue worker paths without a profile', async 
       });
     }
   } finally {
+    disposePooledVueCandidateWorkers();
+    syncGuard.mockRestore();
+    asyncGuard.mockRestore();
+    syncBuiltinESMExports();
     await f.cleanup();
   }
 });

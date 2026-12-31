@@ -31,6 +31,8 @@ interface HolderRecord {
   owner: CrossProcessLeaseOwner;
 }
 
+const OWNER_READ_RETRY_DELAYS_MS = [5, 25, 100] as const;
+
 function ownerFileName(owner: CrossProcessLeaseOwner): string {
   return `owner-${encodeURIComponent(owner.token)}.json`;
 }
@@ -60,6 +62,19 @@ function throwOwnerReadError(error: unknown, holderPath: string): never {
   );
 }
 
+async function readOwnerText(file: string): Promise<string> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await readFile(file, 'utf8');
+    } catch (error) {
+      const delayMs = OWNER_READ_RETRY_DELAYS_MS[attempt];
+      if (delayMs === undefined || !isRetryableHolderAccessError(error))
+        throw error;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
 async function readOwner(holderPath: string): Promise<HolderRecord | null> {
   try {
     const names = await readdir(holderPath);
@@ -76,7 +91,7 @@ async function readOwnerRecord(
   if (names.length !== 1) throw new Error('ambiguous owner record');
   const fileName = names[0]!;
   const value: unknown = JSON.parse(
-    await readFile(path.join(holderPath, fileName), 'utf8'),
+    await readOwnerText(path.join(holderPath, fileName)),
   );
   if (!isOwner(value)) throw new Error('invalid owner shape');
   assertOwnerFileName(fileName, value);
@@ -131,13 +146,13 @@ export async function isRemoveDeadHolder(holderPath: string): Promise<boolean> {
         isRemoveHolderRecord(holderPath, record.fileName);
 }
 
-const retryableHolderPublicationCodes = new Set(['EACCES', 'EBUSY', 'EPERM']);
+const retryableHolderAccessCodes = new Set(['EACCES', 'EBUSY', 'EPERM']);
 
-function isRetryableHolderPublicationError(error: unknown): boolean {
+function isRetryableHolderAccessError(error: unknown): boolean {
   return (
     error instanceof Error &&
     'code' in error &&
-    retryableHolderPublicationCodes.has(String(error.code))
+    retryableHolderAccessCodes.has(String(error.code))
   );
 }
 
@@ -169,7 +184,7 @@ async function isPublishCandidate(
       return true;
     } catch (error) {
       if (isDefiniteHolderCollision(error)) return false;
-      if (!isRetryableHolderPublicationError(error)) throw error;
+      if (!isRetryableHolderAccessError(error)) throw error;
       if (await isHolderSlotPresent(holderPath)) return false;
       // A Windows contender can release before inspection. Probe once with
       // the same intact candidate so a persistent permission error escapes.

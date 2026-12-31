@@ -4,7 +4,10 @@ import { type ChildProcessWithoutNullStreams, spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
 import { z } from 'zod';
-import { vueCandidatePoolWorker } from './candidate-worker';
+import {
+  vueCandidatePoolBootstrap,
+  vueCandidatePoolWorker,
+} from './candidate-worker';
 
 export interface PooledVueWorkerResult {
   readonly stdout: string;
@@ -36,6 +39,7 @@ interface PooledWorker {
   readonly child: ChildProcessWithoutNullStreams;
   readonly decoder: StringDecoder;
   busy: boolean;
+  bootstrapped: boolean;
   closed: boolean;
   jobsCompleted: number;
   idleTimer: NodeJS.Timeout | undefined;
@@ -49,7 +53,7 @@ interface PooledWorker {
 const MAX_POOLED_WORKERS = 2;
 const IDLE_TIMEOUT_MS = 15_000;
 const MAX_JOBS_PER_WORKER = 64;
-const PROCESS_POOL_KEY = Symbol.for('limina.vue-candidate-worker-pool.v1');
+const PROCESS_POOL_KEY = Symbol.for('limina.vue-candidate-worker-pool.v2');
 
 const responseFrameSchema = z.object({
   id: z.number().int().positive(),
@@ -280,7 +284,7 @@ function handleWorkerLine(
 function spawnPooledWorker(state: PoolState, vueTscPath: string): PooledWorker {
   const child = spawn(
     process.execPath,
-    ['-e', vueCandidatePoolWorker, vueTscPath],
+    ['-e', vueCandidatePoolBootstrap, vueTscPath],
     {
       // Use a neutral directory so an idle worker never pins a workspace or temp directory.
       cwd: tmpdir(),
@@ -292,6 +296,7 @@ function spawnPooledWorker(state: PoolState, vueTscPath: string): PooledWorker {
     child,
     decoder: new StringDecoder('utf8'),
     busy: false,
+    bootstrapped: false,
     closed: false,
     jobsCompleted: 0,
     idleTimer: undefined,
@@ -399,6 +404,13 @@ function dispatchToWorker(
   }
   const frame = `{"id":${id},"cwd":${JSON.stringify(job.cwd)},"request":${job.requestPayload}}\n`;
   try {
+    if (!worker.bootstrapped) {
+      worker.bootstrapped = true;
+      worker.child.stdin.write(
+        `${JSON.stringify(vueCandidatePoolWorker)}\n`,
+        'utf8',
+      );
+    }
     worker.child.stdin.write(frame, 'utf8');
   } catch (error) {
     terminateWorker(

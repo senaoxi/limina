@@ -42,6 +42,7 @@ import { nativeHostContract } from '../core/typescript-semantic/compiler-path-ke
 import { nativeFingerprint } from '../core/typescript-semantic/native-file-identity';
 import { NATIVE_EVIDENCE_VERSION } from '../domain/analysis/native-evidence';
 import { isPublishedNativeData } from '../domain/analysis/native-evidence-freeze';
+import { toPortablePath } from './helpers/path';
 
 function stored(
   snapshot: AnalysisSnapshot,
@@ -571,13 +572,11 @@ it('shares a large immutable page across identical publications and reopens afte
 });
 
 it('builds invalidation reverse indexes lazily on edits or context invalidation instead of during warm opens', () => {
-  const filePath = fileURLToPath(import.meta.url);
+  const filePath = toPortablePath(fileURLToPath(import.meta.url));
   const snapshot = emptySnapshot('identity', 'config-version');
-  const inputId = JSON.stringify(['physical', 'content', filePath]);
-  const version = new NativeAnalysisCache('identity').inputs.observe(
-    filePath,
-    'content',
-  ).expectedVersion;
+  const { inputId, expectedVersion: version } = new NativeAnalysisCache(
+    'identity',
+  ).inputs.observe(filePath, 'content');
   snapshot.inputs[inputId] = { path: filePath, kind: 'content', version };
   snapshot.projects['ctx-a'] = {
     roots: [filePath],

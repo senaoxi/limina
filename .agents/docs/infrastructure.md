@@ -8,6 +8,8 @@ Commit pointers in this record follow the sanitized history. Recorded CI and aud
 
 ## Dependencies and security
 
+The security catalog selects `ws` 8.23.4 and `js-yaml` 4.3.3 through the existing override scopes. These MIT patch releases replace the affected `ws` 8.23.1 in the Vercel sandbox dependency path and `js-yaml` 4.3.2 in commitlint/cosmiconfig and deployment tooling. They add no installation hooks or runtime dependencies and preserve the workspace Node floor. See the [ws release](https://github.com/websockets/ws/releases/tag/8.23.4) and [js-yaml advisory](https://github.com/advisories/GHSA-2xrw-5p2q-h55j). No audit, trust, release-age, peer or script exception is added; other returned low/moderate findings and inherited exclusions remain separate limitations. Recheck the overrides when their parents select safe releases directly.
+
 The [Astro test baseline and compatibility floor policy](./technology-stack.md#astro-test-baseline-and-compatibility-floor) owns baseline upgrades and the frozen minimum fixture. Checker grouping matches dependency names so npm aliases retain their intended automation policy.
 
 [Renovate](../../.github/renovate.json) proposes reviewed catalog/lockfile updates without automerge. Peer/engine contracts and independent fixtures are excluded. Checker families, package-manager changes and majors require dashboard approval; the VitePress override stays on Vite 6 to match the Vue plugin peer range. No second update bot or old postinstall bootstrap is introduced.

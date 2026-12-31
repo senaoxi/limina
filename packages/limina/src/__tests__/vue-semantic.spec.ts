@@ -1224,8 +1224,12 @@ describe('Vue semantic architecture', () => {
       observedScopes.push(observation.scopeDir);
     });
     try {
-      const first = resolveVueSemanticToolchain(fixture.rootDir);
-      const second = resolveVueSemanticToolchain(fixture.rootDir);
+      const first = resolveVueSemanticToolchain(
+        `${fixture.rootDir}${path.sep}.`,
+      );
+      const second = resolveVueSemanticToolchain(
+        `${fixture.rootDir}${path.sep}`,
+      );
       expect(second).not.toBe(first);
       expect(second.tsModule).toBe(first.tsModule);
       expect(second.paths).toEqual(first.paths);
