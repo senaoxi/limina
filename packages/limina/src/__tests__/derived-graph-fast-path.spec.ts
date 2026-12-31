@@ -1,3 +1,4 @@
+import { missingCallerEnvironment } from '#utils/request-signal';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import {
@@ -26,7 +27,10 @@ import { CoreFactSession } from '../core/facts/session';
 import { DaemonComputeService } from '../daemon/compute-service';
 import type { DaemonProfileMetricEntry } from '../daemon/compute-snapshot';
 import { endpoint } from '../daemon/endpoint';
-import type { DerivedReferenceGraphData } from '../daemon/protocol';
+import type {
+  DerivedReferenceGraphData,
+  PrepareRequest,
+} from '../daemon/protocol';
 import { WorkspaceSession } from '../daemon/session';
 import { SnapshotFacts } from '../daemon/snapshot-facts';
 import {
@@ -329,7 +333,7 @@ describe('derived-graph fast path and P0 prewarm', () => {
     expect(runtime).not.toHaveBeenCalled();
   });
 
-  it('reuses the runtime graph check for an unaffected project with an unresolved external import', async () => {
+  async function createRuntimeGraphFixture() {
     process.env.LIMINA_DAEMON_PREWARM = 'true';
     process.env.LIMINA_DAEMON_PREWARM_DEBOUNCE_MS = '0';
     const fixture = await createFastPathFixture();
@@ -348,19 +352,20 @@ describe('derived-graph fast path and P0 prewarm', () => {
 
     const trace = new IncrementalTrace(randomUUID(), root);
     fixture.session.changes.trace = trace;
-    await service.bindWorkspace(
-      {
-        config: fixture.configBuffer,
-        configHash: fixture.configHash,
-        rootDir: root,
-        analysis: {
-          force: false,
-          profile: false,
-          subscriptionCapabilities: ['graph:check'],
+    const bind = (
+      subscriptionCapabilities: PrepareRequest['subscriptionCapabilities'] = [
+        'graph:check',
+      ],
+    ) =>
+      service.bindWorkspace(
+        {
+          config: fixture.configBuffer,
+          configHash: fixture.configHash,
+          rootDir: root,
+          analysis: { force: false, profile: false, subscriptionCapabilities },
         },
-      },
-      signal,
-    );
+        signal,
+      );
     const graph = async (id: string, requiresProjectCheck: boolean) => {
       await waitForIdle(service);
       const { events, omitted } = trace.drain();
@@ -378,11 +383,49 @@ describe('derived-graph fast path and P0 prewarm', () => {
         if (event.kind === 'runtime-collection' && !event.hit)
           collected.push(event.config);
       }
-      return { projects, collected };
+      const batches = events.flatMap(({ event }) =>
+        event.kind === 'batch-start' ? [event] : [],
+      );
+      return { projects, collected, batches };
     };
 
     const project = (name: string) =>
       toPortableRelativePath(root, file('packages', name, 'tsconfig.json'));
+    return { bind, external, file, graph, project, recordChange, source };
+  }
+
+  it('reuses only covered runtime checks across empty complete batches with the same subscriptions', async () => {
+    const { bind, external, file, graph, project, source } =
+      await createRuntimeGraphFixture();
+    writeFileSync(file('packages', 'a', 'src', 'index.ts'), external);
+    writeFileSync(
+      source,
+      `${external}export const marker = require.resolve('./helper.js');\n`,
+    );
+    const both = new Set([project('a'), project('b')]);
+    await bind();
+    expect(new Set((await graph('cold', false)).collected)).toEqual(both);
+
+    // A different caller forces a fresh batch without changing any file.
+    await missingCallerEnvironment.run(new AbortController(), () => bind());
+    const empty = await graph('rebound', false);
+    expect(empty.batches).toMatchObject([
+      { files: [], directories: [], overflow: false },
+    ]);
+    expect(empty.projects.get(project('a'))).toBe('reused');
+    expect(empty.projects.get(project('b'))).toBe('reused');
+    expect(empty.collected).toEqual([project('b')]);
+
+    await bind(['graph:check', 'proof:check']);
+    const expanded = await graph('expanded', false);
+    expect(expanded.projects.get(project('a'))).toBe('reused');
+    expect(new Set(expanded.collected)).toEqual(both);
+  });
+
+  it('reuses the runtime graph check for an unaffected project with an unresolved external import', async () => {
+    const { bind, external, file, graph, project, recordChange, source } =
+      await createRuntimeGraphFixture();
+    await bind();
     expect((await graph('cold', false)).collected).toContain(project('b'));
     const local = file('packages', 'a', 'src', 'local.ts');
     writeFileSync(
@@ -398,9 +441,18 @@ describe('derived-graph fast path and P0 prewarm', () => {
     writeFileSync(source, `${external}export * from '@fastpath/a/missing';\n`);
     recordChange(source);
     await graph('missing', true);
+    await missingCallerEnvironment.run(new AbortController(), () => bind());
+    const broken = await graph('still-missing', true);
+    expect(broken.projects.get(project('b'))).toBe('reused');
+    expect(broken.collected).toContain(project('b'));
+
     writeFileSync(source, external);
     recordChange(source);
     await graph('repaired', false);
+    await bind();
+    const repaired = await graph('still-repaired', false);
+    expect(repaired.projects.get(project('b'))).toBe('reused');
+    expect(repaired.collected).not.toContain(project('b'));
 
     writeFileSync(
       source,

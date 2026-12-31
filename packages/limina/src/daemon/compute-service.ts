@@ -1703,12 +1703,12 @@ export class DaemonComputeService {
         prior.storeRevision !== entry.storeRevision
       )
         continue;
-      // An expansion with no further edits can follow a Source batch.
-      // Only the last committed batch can hold a proof. Each intervening
-      // implementation edit has already retired the affected projects.
+      // A rebind can start a complete batch without edits. Only the last
+      // committed batch holds proofs, and Graph rechecks each row and scope.
       if (
-        (prior.snapshot.graph.purpose === 'source' &&
-          entry.snapshot.graph.purpose === 'complete' &&
+        (entry.snapshot.graph.purpose === 'complete' &&
+          (prior.snapshot.graph.purpose === 'source' ||
+            prior.snapshot.graph.purpose === 'complete') &&
           entry.changeVersion === through &&
           !changes.overflow &&
           changes.contentOnly &&
