@@ -208,6 +208,12 @@ export function ownUpload(
   };
 }
 
+// The Jobs and Artifacts APIs return JSON. A missing field is not proof
+// that the run can still download the artifact.
+function isUnexpired(expired: unknown): boolean {
+  return typeof expired === 'boolean' && !expired;
+}
+
 // The upload can finish before the run's artifact list exposes its ID to
 // download-artifact. Retry absence only, never substitute another producer.
 export async function waitForOwnUpload(
@@ -226,7 +232,7 @@ export async function waitForOwnUpload(
         matches.length === 1 &&
           entry.id === id &&
           entry.name === name &&
-          !entry.expired,
+          isUnexpired(entry.expired),
         'Unexpected native upload in the run artifact list',
       );
       return;
@@ -289,24 +295,30 @@ export async function selectArtifact(
   );
   const origin = executionOrigin(matches[0]!, attempts);
   const prefix = artifactName(kind, origin.attempt, tuple) + '-';
-  const artifacts = (await api.artifacts(run.id)).filter(
-    (artifact) =>
-      !artifact.expired &&
-      artifact.name.startsWith(prefix) &&
-      /^[a-f0-9]{64}$/.test(artifact.name.slice(prefix.length)),
-  );
+  const artifacts: { id: number; manifestDigest: string }[] = [];
+  const listings = await api.artifacts(run.id);
+  for (const { id, name, expired } of listings) {
+    if (!isUnexpired(expired) || !name.startsWith(prefix)) continue;
+    const manifestDigest = /^[a-f0-9]{64}$/.exec(
+      name.slice(prefix.length),
+    )?.[0];
+    if (manifestDigest) artifacts.push({ id, manifestDigest });
+  }
   invariant(artifacts.length === 1, 'Missing or ambiguous native artifact');
   const artifact = artifacts[0]!;
+  // API IDs must already be numeric. Do not coerce a string or boolean
+  // into a download target when crossing the API boundary.
+  invariant(typeof artifact.id === 'number', 'Invalid artifact ID');
   const source: ArtifactSource = {
-    id: artifact.id,
-    manifestDigest: artifact.name.slice(prefix.length),
+    id: positiveInteger(artifact.id, 'artifact ID'),
+    manifestDigest: artifact.manifestDigest,
     kind,
     producerAttempt: origin.attempt,
     producerJob: nativeJob,
     tuple,
   };
   writeJson('.reports/ci/artifact-source.json', source);
-  outputs({ artifact_id: String(artifact.id) });
+  outputs({ artifact_id: String(source.id) });
 }
 export function restoreArtifact(
   plan: Plan,

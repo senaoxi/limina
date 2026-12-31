@@ -689,15 +689,50 @@ it('allows a fresh rerun-all plan beyond the history budget without guessing ret
       visited.push(attempt);
       return [producer];
     });
-    context.mock.method(api, 'artifacts', async () => [
-      {
-        id: 99,
-        name: 'ci-native-a31-darwin-22.22.3-all-' + 'c'.repeat(64),
-        expired: false,
-      },
-    ]);
+    const upload = {
+      id: 99,
+      name: 'ci-native-a31-darwin-22.22.3-all-' + 'c'.repeat(64),
+      expired: false,
+    };
+    let entry: unknown = upload;
+    context.mock.method(api, 'artifacts', async () => [entry]);
     await selectArtifact(api, value, 'native', 'darwin-22.22.3');
     assert.deepEqual(visited, [31]);
+    const source = '.reports/ci/artifact-source.json';
+    const original = readFileSync(source, 'utf8');
+    assert.equal(JSON.parse(original).id, 99);
+    await context.test(
+      'rejects malformed API records before publishing the artifact ID',
+      async () => {
+        for (const id of [
+          0,
+          -1,
+          0.5,
+          Number.MAX_SAFE_INTEGER + 1,
+          '99',
+          true,
+          [99],
+          undefined,
+        ]) {
+          entry = { ...upload, id };
+          await assert.rejects(
+            selectArtifact(api, value, 'native', 'darwin-22.22.3'),
+            /Invalid artifact ID/,
+          );
+        }
+        entry = { ...upload, expired: undefined };
+        await assert.rejects(
+          selectArtifact(api, value, 'native', 'darwin-22.22.3'),
+          /Missing or ambiguous native artifact/,
+        );
+        assert.equal(readFileSync(source, 'utf8'), original);
+        assert.equal(
+          readFileSync(process.env.GITHUB_OUTPUT!, 'utf8'),
+          'artifact_id=99\n',
+        );
+      },
+    );
+    entry = upload;
     // Same timestamps outside the admitted source window cannot be guessed as a31.
     await assert.rejects(
       selectArtifact(
