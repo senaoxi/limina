@@ -2203,6 +2203,48 @@ it('revalidates a selected scope and keeps plan failures local to their bindings
   ]);
 });
 
+it('shares overlapping publication reads and retains only the latest page', async () => {
+  const first = Promise.withResolvers<void>();
+  const requests: string[][] = [];
+  const pages = [
+    ['a', 'b'],
+    ['c', 'd'],
+  ];
+  const load = publicationReader('snapshot', pages, async ({ digests }) => {
+    requests.push([...digests]);
+    if (digests[0] === 'a') await first.promise;
+    return digests.map((key) => Buffer.from(key));
+  });
+  const a = load('a', 1);
+  const c = load('c', 1);
+  const b = load('b', 1);
+  await expect(c).resolves.toEqual(Buffer.from('c'));
+  first.resolve();
+  await expect(a).resolves.toEqual(Buffer.from('a'));
+  await expect(b).resolves.toEqual(Buffer.from('b'));
+  await expect(load('d', 1)).resolves.toEqual(Buffer.from('d'));
+  expect(requests).toEqual(pages);
+  await expect(load('a', 1)).resolves.toEqual(Buffer.from('a'));
+  expect(requests).toEqual([...pages, pages[0]]);
+});
+
+it('rejects every waiter on a failed publication page and allows a retry', async () => {
+  const failure = new Error('Page unavailable');
+  const read = vi
+    .fn()
+    .mockRejectedValueOnce(failure)
+    .mockResolvedValueOnce([Buffer.from('a')])
+    .mockResolvedValue([Buffer.from('a'), Buffer.from('b')]);
+  const load = publicationReader('snapshot', [['a', 'b']], read);
+  expect(await Promise.allSettled([load('a', 1), load('b', 1)])).toEqual([
+    { status: 'rejected', reason: failure },
+    { status: 'rejected', reason: failure },
+  ]);
+  await expect(load('a', 1)).rejects.toThrow('Incomplete daemon publication');
+  await expect(load('b', 1)).resolves.toEqual(Buffer.from('b'));
+  expect(read).toHaveBeenCalledTimes(3);
+});
+
 it('pages large publications under the current lease and rejects truncated or corrupt bytes', async () => {
   process.env.LIMINA_DAEMON_PREWARM = 'false';
   const { configBuffer, file, root, service, session } =

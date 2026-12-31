@@ -94,7 +94,6 @@ export async function serveMcp(flags: GlobalFlags): Promise<void> {
   const binding = {
     root,
     configPath: realpathSync(configPath),
-    flags: globals,
   };
   const version = createRequire(import.meta.url)('limina/package.json').version;
   const connection = new AbortController();

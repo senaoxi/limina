@@ -1058,7 +1058,7 @@ export class AnalysisCacheBlocks {
               `Invalid prepared analysis block ${reference.digest}.`,
             );
           }
-          writtenBytes += await this.#writeBlockWithBudget({
+          const written = await this.#writeBlockWithBudget({
             reference,
             bytes,
             scopesDirectory,
@@ -1068,6 +1068,7 @@ export class AnalysisCacheBlocks {
             inFlightOwnerDirectories,
             writtenPaths,
           });
+          writtenBytes += written;
         },
       );
       return { writtenBytes, writtenPaths };
@@ -1178,7 +1179,7 @@ export class AnalysisCacheBlocks {
               return;
             }
           }
-          writtenBytes += await this.#writeBlockWithBudget({
+          const written = await this.#writeBlockWithBudget({
             reference,
             bytes,
             scopesDirectory,
@@ -1188,6 +1189,7 @@ export class AnalysisCacheBlocks {
             inFlightOwnerDirectories,
             writtenPaths,
           });
+          writtenBytes += written;
         },
       );
       const index: AnalysisSnapshotIndex = {

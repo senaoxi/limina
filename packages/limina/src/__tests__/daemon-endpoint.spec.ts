@@ -199,6 +199,27 @@ it('separates config closure idle invalidation from process-level runtime checks
   expect(monitor.checkIdle()).toBeUndefined();
 });
 
+it('rejects a same-version peer from before batched Knip reads and indexed snapshots', () => {
+  const { root } = fixture();
+  const environment = process.env;
+  try {
+    process.env = {};
+    const monitor = new DaemonRuntimeMonitor(root);
+    const hello = clientRuntimeHello();
+    expect(monitor.checkClientHello(hello)).toBeUndefined();
+    expect(
+      monitor.checkClientHello({
+        ...hello,
+        // Captured from c2e17276 with an empty environment.
+        envDigest:
+          '40b7b1ffc7405513ed423bb03ef2f75f5d4d40ead83ede91fc4018e51ec9bc4d',
+      }),
+    ).toBe('env');
+  } finally {
+    process.env = environment;
+  }
+});
+
 it('classifies handshake runtime mismatches, root limina entry changes, and validates persisted exit triggers', () => {
   const location = fixture();
   const monitor = new DaemonRuntimeMonitor(location.root);

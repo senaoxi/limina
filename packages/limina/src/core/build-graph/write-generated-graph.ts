@@ -5,6 +5,7 @@ import type {
 import { currentProfile } from '../../application/analysis/observability';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import { observeWork } from '../analysis-profile';
+import { runArtifactOperations } from './artifact-concurrency';
 import { writeGeneratedContent, writeGeneratedJson } from './artifact-writer';
 import { declarationPackageFiles } from './declaration-package-format';
 import {
@@ -240,21 +241,19 @@ export async function writeGeneratedGraphConfigs(options: {
       }),
     ),
   );
-  const libraryProjectionWrites: Promise<void>[] = [];
+  const libraryFiles: [string, string][] = [];
   for (const projects of options.state.projectsByChecker.values())
     for (const project of projects) {
       const receipts = project.libraryProjections ?? [];
       for (const receipt of receipts)
-        for (const [filePath, content] of libraryProjectionFiles(receipt))
-          libraryProjectionWrites.push(
-            writeGeneratedContent({
-              context: options.state.writeContext,
-              filePath,
-              content,
-            }),
-          );
+        for (const file of libraryProjectionFiles(receipt))
+          libraryFiles.push(file);
     }
-  if (libraryProjectionWrites.length > 0) {
-    await Promise.all(libraryProjectionWrites);
-  }
+  await runArtifactOperations(libraryFiles, ([filePath, content]) =>
+    writeGeneratedContent({
+      context: options.state.writeContext,
+      filePath,
+      content,
+    }),
+  );
 }

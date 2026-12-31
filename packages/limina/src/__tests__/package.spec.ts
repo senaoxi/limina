@@ -1441,19 +1441,26 @@ describe('auditPublishedPackageBoundaries', () => {
         ].join('\n'),
         'node/chunks/alias-resolve.mjs': [
           "import { createRequire as makeReq } from 'node:module';",
-          'const local = makeReq(import.meta.url);',
+          'const local = makeReq(import.meta.url,);',
           "local /* c */ . /* c */ resolve('../../../escaped-alias-resolve.cjs');",
         ].join('\n'),
         'node/chunks/escaped-ident.mjs':
           "requir\\u0065('../../../escaped-ident.cjs');\n",
+        'node/chunks/escaped-name.mjs': [
+          'import { "create\\x52equire" as make } from "node:module";',
+          'const load = make(import.meta.url);',
+          "load('../../../escaped-name.cjs');",
+        ].join('\n'),
         'node/chunks/escaped-spec.mjs':
           "require('\\u002e\\u002e/\\u002e\\u002e/\\u002e\\u002e/escaped-spec.cjs');\n",
+        'node/chunks/leading-bom.cjs': "\u{FEFF}require('../../../bom.cjs');",
         'node/chunks/regex-and-template.mjs': [
           "const regexWithQuote = /'/;",
           "const templateWithQuote = `${1}'`;",
           'void [regexWithQuote, templateWithQuote];',
           "require('../../../after-regex-and-template.cjs');",
         ].join('\n'),
+        'node/chunks/thin-space.cjs': "require\u{2009}('../../../space.cjs');",
       },
       async (package_) => {
         const issues = await auditPublishedPackageBoundaries({
@@ -1463,8 +1470,35 @@ describe('auditPublishedPackageBoundaries', () => {
           '../../../escaped-alias.cjs',
           '../../../escaped-alias-resolve.cjs',
           '../../../escaped-ident.cjs',
+          '../../../escaped-name.cjs',
           '../../../escaped-spec.cjs',
+          '../../../bom.cjs',
           '../../../after-regex-and-template.cjs',
+          '../../../space.cjs',
+        ]);
+      },
+    );
+  });
+
+  it('checks escaped strings, calls and shadowed aliases in deep bundles', async () => {
+    const deep = `${'1+'.repeat(10_000)}1;`;
+    await withOutputPackage(
+      {
+        'node/text.cjs': `${deep} "marker\\n";`,
+        'node/direct.cjs': `${deep} require\u{2009}('../../direct.cjs');`,
+        'node/alias.mjs': [
+          'import { "create\\x52equire" as make } from "node:module";',
+          'const load = make(import.meta.url);',
+          deep,
+          "load.resolve('../../alias.cjs');",
+          "function local(load) { load('../../shadow.cjs'); }",
+        ].join('\n'),
+      },
+      async ({ outDir }) => {
+        const issues = await auditPublishedPackageBoundaries({ outDir });
+        expect(issues.map(({ specifier }) => specifier)).toEqual([
+          '../../alias.cjs',
+          '../../direct.cjs',
         ]);
       },
     );

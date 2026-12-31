@@ -143,6 +143,8 @@
 - **Evidence / Strength / Confidence**：[preflight tests](../../../packages/limina/src/__tests__/preflight.spec.ts)、[context tests](../../../packages/limina/src/__tests__/typescript-semantic-context.spec.ts)、[Svelte 类型检查回归](../../../packages/limina/src/__tests__/typecheck.spec.ts)。**Partially executable / Confirmed**。
 - **Boundaries**：外部复用 caches 必须尊重 lifecycle；key 没有普遍 file-content digest；manager ensure-after-dispose 没有统一 guard；Vue active slot 的共享模式另见生命周期页。
 
+**请求隔离**。[备用线程](../../../packages/limina/src/mcp/worker-pool.ts)只有在首次配置求值前才能跨请求保留。[stdio 回归测试](../../../packages/limina/integration/tests/mcp.spec.ts)保持配置入口不变，改写导入目标，检查已撤销的 Proof 豁免立即失效。
+
 **跨请求有效性**。只有已脱离请求的证据可以跨请求保留。下次使用前要重新核对配置、订阅、项目边界和物理输入。每份[事实清单](../../../packages/limina/src/daemon/fact-manifest.ts)只属于一个连接、活跃快照和治理域。项目签名可以缩小采集和传输范围。客户端核对磁盘裁决并决定是否启动工具。只有全部依赖版本与已发布的成功记录一致，且统计摘要足以还原结果时，Daemon 才能跳过该治理点对指定目标的检查。[发布校验](./lifecycle.md#工作区-daemon)阻止旧写入方覆盖较新的裁决。
 
 **批次原子提交**。[Daemon 解析](./lifecycle.md#工作区-daemon)仅在整批项目结果和订阅均通过复核后推进已提交的事件版本。准备期间有新编辑时整批放弃候选结果，失败时保留全部未提交变更。命令执行后沿用原有的中止与发布规则。内存提交不授予磁盘发布权限，也不能证明 Checker 检查通过。

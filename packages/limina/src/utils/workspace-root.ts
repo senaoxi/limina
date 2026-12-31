@@ -3,20 +3,19 @@ import path from 'pathe';
 import { parseDocument } from 'yaml';
 import type { PackageManifest } from '../core/workspace/package-types';
 import {
+  assertManifestObject,
   findNearestPackageManifest,
   type GovernanceRootBase,
   type GovernanceSources,
   hasManifestEntry,
   isManifestObject,
   readGovernanceText,
-  readWorkspaceRootManifest,
   resolveGovernanceManifest,
 } from './governance-manifest';
 export {
   findNearestPackageManifest,
   hasManifestEntry,
   readGovernanceManifest,
-  readWorkspaceRootManifest,
   resolveGovernanceManifest,
   type GovernanceRootBase,
 } from './governance-manifest';
@@ -105,31 +104,15 @@ Descriptor detection deliberately does not resolve the nested manager.
 */
 export function findWorkspaceRootDescriptor(
   rootDirectory: string,
-  manifest?: Readonly<PackageManifest>,
+  manifest: Readonly<PackageManifest>,
 ): WorkspaceRootDescriptor | null {
   const yamlPath = path.join(rootDirectory, 'pnpm-workspace.yaml');
-  return hasManifestEntry(yamlPath)
-    ? { kind: 'pnpm-workspace', path: yamlPath }
-    : findManifestDescriptor(rootDirectory, manifest);
-}
-
-function findManifestDescriptor(
-  rootDirectory: string,
-  manifest?: Readonly<PackageManifest>,
-): WorkspaceRootDescriptor | null {
+  if (hasManifestEntry(yamlPath))
+    return { kind: 'pnpm-workspace', path: yamlPath };
   const manifestPath = path.join(rootDirectory, 'package.json');
-  const contents = manifest ?? readLocalManifest(manifestPath);
-  return isWorkspaceManifest(contents)
+  assertManifestObject(manifest, manifestPath);
+  return hasWorkspaceDeclaration(manifest)
     ? { kind: 'package-json-workspaces', path: manifestPath }
-    : null;
-}
-
-function isWorkspaceManifest(manifest: PackageManifest | null): boolean {
-  return manifest !== null && hasWorkspaceDeclaration(manifest);
-}
-function readLocalManifest(manifestPath: string): PackageManifest | null {
-  return hasManifestEntry(manifestPath)
-    ? readWorkspaceRootManifest(manifestPath)
     : null;
 }
 

@@ -564,6 +564,25 @@ describe('import analysis', () => {
     ]);
   });
 
+  it.each([
+    ['hex escape', 'create\\x52equire', 'load'],
+    ['identity escape', 'create\\Require', 'load'],
+    ['line continuation', 'create\\\nRequire', 'require'],
+  ])('recognizes a quoted createRequire import using %s', (_, name, alias) => {
+    const records = collectTypeScriptSourceTextImports({
+      filePath: '/fixture/escaped.mts',
+      sourceText: [
+        `import { "${name}" as make } from 'node:module';`,
+        `const ${alias} = make(import.meta.url);`,
+        `${alias}('./loaded'); ${alias}.resolve('./resolved');`,
+      ].join('\n'),
+    });
+    expect(summarizeTuples(filterCommonJsRecords(records))).toEqual([
+      ['commonjs', './loaded'],
+      ['require-resolve', './resolved'],
+    ]);
+  });
+
   it('preserves lexical createRequire aliases through static-block var scopes', () => {
     const sourceText = [
       'import { createRequire } from "node:module";',

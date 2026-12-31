@@ -108,6 +108,7 @@ function admitPathAndLibraryReferences(
         reference.fileName,
         file.fileName,
       ),
+      file.fileName,
     );
   }
   for (const reference of file.libReferenceDirectives)

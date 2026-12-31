@@ -23,7 +23,7 @@ export type TypeScriptSemanticAdmissionMode =
   | 'coverage-bounded';
 
 export interface TypeScriptSemanticProject {
-  loadingCeiling?: (file: string) => boolean;
+  loadingCeiling?: (file: string, localImporter?: string) => boolean;
   coverageConfigPath?: string;
   sourceConfigPath?: string;
   /**

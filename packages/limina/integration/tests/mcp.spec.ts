@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
+  copyFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -146,6 +147,69 @@ function startMcpServer(cwd: string, extraEnvironment: NodeJS.ProcessEnv = {}) {
 }
 
 describe('limina mcp worker pool contracts', () => {
+  it('rechecks Proof when the package redirects a config import', async () => {
+    const { root, file } = createMcpWorkspace({
+      'limina.config.mjs':
+        "import allowlist from '#policy'; export default { proof: { allowlist } };",
+      'allow.mjs':
+        "export default [{ file: 'uncovered.ts', reason: 'exception' }];",
+      'deny.mjs': 'export default [];',
+      'uncovered.ts': 'export const tool = true;',
+    });
+    const manifest = JSON.parse(readFileSync(file('package.json'), 'utf8'));
+    const redirect = (target: string) =>
+      writeFileSync(
+        file('package.json'),
+        JSON.stringify({ ...manifest, imports: { '#policy': target } }),
+      );
+    redirect('./allow.mjs');
+    const mcp = startMcpServer(root);
+    await mcp.initialize();
+    const proof = { name: 'limina_proof_check', arguments: {} };
+    await expect(mcp.call('tools/call', proof)).resolves.toMatchObject({
+      result: { structuredContent: { status: 'passed' } },
+    });
+
+    redirect('./deny.mjs');
+    await expect(mcp.call('tools/call', proof)).resolves.toMatchObject({
+      result: {
+        isError: false,
+        structuredContent: {
+          status: 'failed',
+          issueCount: 1,
+          issues: [
+            {
+              code: 'LIMINA_PROOF_UNCOVERED_SOURCE_FILE',
+              filePath: 'uncovered.ts',
+            },
+          ],
+        },
+      },
+    });
+    expect(await mcp.close()).toBe(0);
+  });
+
+  it('keeps the workspace resolver loaded by Graph out of the next config load', async () => {
+    const { root, file } = createMcpWorkspace({
+      'limina.config.mjs': 'export default {};',
+    });
+    mkdirSync(file('node_modules', 'oxc-resolver'));
+    copyFileSync(
+      createRequire(import.meta.url).resolve('oxc-resolver/package.json'),
+      file('node_modules', 'oxc-resolver', 'package.json'),
+    );
+    const mcp = startMcpServer(root);
+    await mcp.initialize();
+    for (const name of ['limina_graph_check', 'limina_proof_check']) {
+      await expect(
+        mcp.call('tools/call', { name, arguments: {} }),
+      ).resolves.toMatchObject({
+        result: { structuredContent: { status: 'passed' } },
+      });
+    }
+    expect(await mcp.close()).toBe(0);
+  });
+
   it('reflects hot config edits across nested helpers, dynamic factories, CJS helpers, and env/global isolation', async () => {
     const { root, file } = createMcpWorkspace({
       'config-helper.ts':
@@ -197,7 +261,7 @@ describe('limina mcp worker pool contracts', () => {
     expect(fourth.result.structuredContent.status).toBe('passed');
     expect(readFileSync(file('calls.log'), 'utf8')).toBe('proof\ngraph\n');
 
-    // Mutating globalThis or process.env forces worker retirement so the next call stays isolated.
+    // Changes to globals and the environment must stay local to each call.
     writeFileSync(
       file('limina.config.ts'),
       "if (globalThis.__mcpLeaked || process.env.__MCP_LEAKED) throw new Error('leaked state across calls');\nglobalThis.__mcpLeaked = true;\nprocess.env.__MCP_LEAKED = '1';\nexport default { proof: { allowlist: [{ file: 'limina.config.ts', reason: 'config' }, { file: 'config-helper.ts', reason: 'helper' }] } };\n",
@@ -213,7 +277,7 @@ describe('limina mcp worker pool contracts', () => {
     expect(fifth.result.structuredContent.status).toBe('passed');
     expect(sixth.result.structuredContent.status).toBe('passed');
 
-    // Importing a CommonJS helper retires the worker so subsequent edits never hit PreloadedCommonJs.
+    // CommonJS helper edits must not hit PreloadedCommonJs.
     writeFileSync(
       file('cjs-helper.cjs'),
       'module.exports = [{ file: "limina.config.ts", reason: "config" }, { file: "config-helper.ts", reason: "helper" }];\n',
@@ -250,7 +314,7 @@ describe('limina mcp worker pool contracts', () => {
     expect(await mcp.close()).toBe(0);
   });
 
-  it('retires workers for symlinked config entries so edits to the symlink target are reflected immediately', async () => {
+  it('reflects edits to the target of a symlinked config entry', async () => {
     const { root, file } = createMcpWorkspace({
       'real-config.ts':
         "export default { proof: { allowlist: [{ file: 'real-config.ts', reason: 'config' }, { file: 'limina.config.ts', reason: 'link' }] } };\n",

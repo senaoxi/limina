@@ -5,6 +5,7 @@ import {
   type RequireBinding,
   type RequireScopeGraph,
   resolveRequireBinding,
+  walkRequireNodes,
 } from './require-binding-scope';
 
 function isPlainSingleArgumentCall(
@@ -88,34 +89,23 @@ function hasRegisteredRequireAliases(
   tsModule: typeof ts,
 ): boolean {
   const { SyntaxKind, NodeFlags } = tsModule;
-  const lastToken = SyntaxKind.LastToken;
   const variableListKind = SyntaxKind.VariableDeclarationList;
   let hasAlias = false;
-  const visit = (node: ts.Node): void => {
-    const kind = node.kind;
-    if (kind <= lastToken) return;
-    if (kind === variableListKind) {
-      const list = node as ts.VariableDeclarationList;
-      if ((list.flags & NodeFlags.Const) !== 0) {
-        for (const declaration of list.declarations) {
-          if (
-            tsModule.isIdentifier(declaration.name) &&
-            declaration.initializer !== undefined &&
-            isDirectCreateRequireCall(
-              graph,
-              declaration.initializer,
-              tsModule,
-            ) &&
-            didMarkRequireAlias(graph, declaration)
-          ) {
-            hasAlias = true;
-          }
-        }
+  walkRequireNodes(sourceFile, tsModule, undefined, (node) => {
+    if (node.kind !== variableListKind) return;
+    const list = node as ts.VariableDeclarationList;
+    if ((list.flags & NodeFlags.Const) === 0) return;
+    for (const declaration of list.declarations) {
+      if (
+        tsModule.isIdentifier(declaration.name) &&
+        declaration.initializer !== undefined &&
+        isDirectCreateRequireCall(graph, declaration.initializer, tsModule) &&
+        didMarkRequireAlias(graph, declaration)
+      ) {
+        hasAlias = true;
       }
     }
-    tsModule.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  });
   return hasAlias;
 }
 
@@ -196,15 +186,11 @@ function collectReassignedBindings(
   tsModule: typeof ts,
 ): Set<RequireBinding> {
   const reassigned = new Set<RequireBinding>();
-  const lastToken = tsModule.SyntaxKind.LastToken;
-  const visit = (node: ts.Node): void => {
-    if (node.kind <= lastToken) return;
+  walkRequireNodes(sourceFile, tsModule, undefined, (node) => {
     const target = getAssignmentTarget(node, tsModule);
     if (target !== null)
       recordReassignedBinding({ graph, node: target, reassigned, tsModule });
-    tsModule.forEachChild(node, visit);
-  };
-  visit(sourceFile);
+  });
   return reassigned;
 }
 

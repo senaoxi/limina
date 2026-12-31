@@ -47,15 +47,18 @@ function collectScannerDisambiguationStarts(file: ts.SourceFile): {
 } {
   const regexStarts = new Set<number>();
   const templateTailStarts = new Set<number>();
-  const visit = (node: ts.Node): void => {
+  const pending: ts.Node[] = [file];
+  const enqueue = (node: ts.Node): void => {
+    pending.push(node);
+  };
+  for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
     if (ts.isRegularExpressionLiteral(node)) {
       regexStarts.add(node.getStart(file));
     } else if (ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
       templateTailStarts.add(node.getStart(file));
     }
-    ts.forEachChild(node, visit);
-  };
-  visit(file);
+    ts.forEachChild(node, enqueue);
+  }
   return { regexStarts, templateTailStarts };
 }
 

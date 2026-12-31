@@ -594,6 +594,35 @@ describe('rootDir knip.json layered inheritance', () => {
     ]);
   });
 
+  it('invalidates cached Knip verdicts for line terminators in JavaScript entry names', async () => {
+    const entry =
+      process.platform === 'win32'
+        ? 'scripts/a\u{2029}b.js'
+        : 'scripts/a\nb.js';
+    const fixture = await createFixture({
+      'limina.config.mjs': 'export default { source: { knip: true } };',
+      'knip.json': json({ entry: ['src/index.ts', 'scripts/*.js'] }),
+      'tsconfig.json': baseTsconfig,
+      'src/index.ts': 'export const index = 1;',
+      'src/lib.ts': 'export const lib = 1;',
+      [entry]: 'import "../src/lib.ts";',
+    });
+    const config = await fixture.load();
+    expect(await isRunSourceCheck(config)).toBe(true);
+
+    await fixture.write(entry, 'export {};');
+    const issues: SourceCheckIssue[] = [];
+    expect(await isRunSourceCheck(config, { sourceIssues: issues })).toBe(
+      false,
+    );
+    expect(issues).toMatchObject([
+      {
+        code: 'LIMINA_SOURCE_UNUSED_MODULE',
+        filePath: fixture.path('src/lib.ts'),
+      },
+    ]);
+  });
+
   it('keeps excluded workspaces isolated even when ignoreWorkspaces is explicitly empty', async () => {
     const fixture = await createFixture({
       'pnpm-workspace.yaml': 'packages:\n  - packages/*\n  - examples/*\n',

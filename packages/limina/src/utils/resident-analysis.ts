@@ -165,6 +165,8 @@ export class ResidentAnalysis {
     for (const [owner, set] of this.#workingSets) {
       if (
         owner === currentOwner ||
+        // A Source delta still depends on the last full batch for untouched projects.
+        (currentOwner === 'source:delta' && owner === 'prewarm') ||
         this.#active.has(owner) ||
         set.generation >= this.#generation ||
         this.#commitSeq - set.commitSeq < MAX_DORMANT_COMMIT_LAG

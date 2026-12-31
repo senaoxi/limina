@@ -1,3 +1,4 @@
+import { createAnalysisProviders } from '#core';
 import {
   collectImporters,
   collectRawWorkspacePackages,
@@ -520,6 +521,39 @@ describe('workspace roots across consumers', () => {
       expect(context.sourceConfigPaths).not.toContain(
         f.path('packages/a/nested/tsconfig.json'),
       );
+    },
+  );
+  it.each([
+    ['pnpm', '[]'],
+    ['npm', 'false'],
+  ] as const)(
+    'rejects non-object child manifests only after %s package activation',
+    async (manager, manifest) => {
+      const f = await fixture({
+        ...declaration(manager),
+        'packages/a/package.json': manifest,
+      });
+      await expect(
+        createAnalysisProviders(f.config).workspace.getPackages(),
+      ).rejects.toThrow(
+        `Invalid package.json object at ${f.path('packages/a/package.json')}.`,
+      );
+      await expect(
+        createAnalysisProviders({
+          ...f.config,
+          regions: {
+            scope: {
+              exclude: [
+                {
+                  kind: 'workspace-package',
+                  include: ['packages/a'],
+                  reason: 'Checked separately',
+                },
+              ],
+            },
+          },
+        }).workspace.getPackages(),
+      ).resolves.toMatchObject([{ directory: f.path() }]);
     },
   );
   it('rejects package.json workspace same-root overlap with the actual descriptor', async () => {

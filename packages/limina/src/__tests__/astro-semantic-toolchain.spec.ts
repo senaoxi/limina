@@ -45,7 +45,10 @@ import {
 } from '../core/astro-semantic/preparation';
 import { prewarmAstroRuntimeQueries } from '../core/astro-semantic/prewarm';
 import { createAnalysisProviders } from '../core/index';
-import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
+import {
+  createWorkspaceSourceBoundary,
+  createWorkspaceSourceBoundaryFromProjects,
+} from '../core/typescript-semantic/workspace-source-boundary';
 import { LiminaDependencyError } from '../dependency-contract';
 import { LiminaPreflightManager } from '../preflight/manager';
 import type { SourceCheckIssue } from '../source-check/report';
@@ -1452,6 +1455,89 @@ describe('Astro semantic toolchain', () => {
     ).toHaveLength(1);
     expect(isUnchangedCache(editedCache)).toBe(false);
   });
+
+  it.each([false, true])(
+    'loads local declaration requests under node_modules and stops at package imports with libReplacement=%s',
+    async (libraryReplacement) => {
+      const fixture = await createInstalledToolchainFixture();
+      const component = fixture.path('src/Page.astro');
+      const configPath = fixture.path('tsconfig.json');
+      const alias = fixture.path('node_modules/mapped/index.d.ts');
+      const relative = fixture.path('node_modules/mapped/relative.d.ts');
+      const referenced = fixture.path('node_modules/mapped/referenced.d.ts');
+      const external = fixture.path('node_modules/external/index.d.ts');
+      await writeFixtureFiles(fixture.path, {
+        'src/Page.astro': [
+          '---',
+          'import "mapped";',
+          'import { value } from "local";',
+          '---',
+          '<p>{value}</p>',
+        ].join('\n'),
+        'node_modules/mapped/index.d.ts': [
+          '/// <reference path="./referenced.d.ts" />',
+          'export { value } from "./relative.js";',
+        ].join('\n'),
+        'node_modules/mapped/relative.d.ts':
+          'export { value } from "external";',
+        'node_modules/mapped/referenced.d.ts': 'export {};',
+        'node_modules/external/index.d.ts':
+          'export declare const value: number;',
+      });
+      const roots = {
+        configPath,
+        fileNames: [component],
+        packageRootDir: fixture.rootDir,
+      };
+      const context = createContextManager().acquire(
+        createAstroSemanticProject({
+          analysisGeneration: 0,
+          configPath,
+          packageRootDir: fixture.rootDir,
+          projectFingerprint: 'local-declarations',
+          readSnapshot: () => ({
+            checkerExtensions: ['.astro'],
+            compilerOptions: {
+              libReplacement: libraryReplacement,
+              moduleResolution: ts.ModuleResolutionKind.Bundler,
+              noLib: true,
+              paths: { local: [alias] },
+              types: [],
+            },
+            configClosure: [],
+            fileNames: roots.fileNames,
+            projectReferences: undefined,
+          }),
+        }),
+      );
+      const preparation = prepareAstroSemanticDependencies({
+        context,
+        filePath: component,
+        supportInputBoundary: createWorkspaceSourceBoundaryFromProjects([
+          roots,
+        ]),
+      });
+      if (preparation.kind === 'unsupported')
+        throw new Error(preparation.reason);
+      expect(preparation.declarationClosure?.incomplete).toEqual([]);
+      expect(preparation.declarationClosure?.links).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            target: alias,
+            stop: 'external-public-declaration',
+          }),
+          ...[alias, relative, referenced].map((target) =>
+            expect.objectContaining({ target, expansion: true }),
+          ),
+          expect.objectContaining({
+            target: external,
+            stop: 'external-public-declaration',
+          }),
+        ]),
+      );
+      expect(context.program.getSourceFile(external)).toBeUndefined();
+    },
+  );
 
   it('bounds external node_modules declarations while preserving Astro ambient modules, workspace symlink re-entry, and shared default-lib ASTs', async () => {
     const fixture = await createInstalledToolchainFixture();

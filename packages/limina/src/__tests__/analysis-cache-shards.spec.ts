@@ -672,10 +672,14 @@ it('publishes reachable rows across paged scopes using the v6 blocks', async () 
   const publication = blocks.write(candidate);
   const original = source.project.fileNames;
   source.project.fileNames = [workspace.file('after-capture.ts')];
-  const { index: published } = await publication;
+  const { index: published, writtenBytes, writtenPaths } = await publication;
   source.project.fileNames = original;
   expect(published.storage.blocks).toEqual(
     expectedBlocks.map((block) => block.reference),
+  );
+  expect(writtenPaths).toHaveLength(expectedBlocks.length);
+  expect(writtenBytes).toBe(
+    writtenPaths.reduce((sum, file) => sum + statSync(file).size, 0),
   );
   for (const { reference, bytes: blockBytes } of expectedBlocks)
     expect(blocks.read(reference, 'read-block')).toEqual(blockBytes);
@@ -2703,6 +2707,9 @@ it('rejects symlinked cache scopes, owner directories, and target block files du
     staged.blocks,
   );
   expect(firstWrite.writtenPaths).toHaveLength(3);
+  expect(firstWrite.writtenBytes).toBe(
+    firstWrite.writtenPaths.reduce((sum, file) => sum + statSync(file).size, 0),
+  );
   const replayWrite = await cleanBlocks.writePreparedBlocks(
     staged.index,
     staged.blocks,

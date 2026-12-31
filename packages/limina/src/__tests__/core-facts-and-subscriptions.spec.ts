@@ -645,8 +645,10 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
             }
             return {
               edges: graph.dependencyEdges,
-              configs: [...graph.generatedFiles].filter(([file]) =>
-                /tsconfig.*\.json$/.test(file),
+              configs: new Map(
+                [...graph.generatedFiles].filter(([file]) =>
+                  /tsconfig.*\.json$/.test(file),
+                ),
               ),
               outputs: graph.outputProjections,
               runtime: runtime.dependencies.map((dependency) => [
@@ -664,7 +666,7 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
       );
     const baseline = await run();
     expect(baseline.runtime).toHaveLength(2);
-    expect(baseline.configs.length).toBeGreaterThan(0);
+    expect(baseline.configs.size).toBeGreaterThan(0);
     expect(baseline.edges.length).toBeGreaterThan(0);
     expect(baseline.outputs).toHaveLength(2);
     const cold = new NativeAnalysisCache('source-archive', undefined, 'cfg');

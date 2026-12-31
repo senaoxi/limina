@@ -150,6 +150,8 @@ Native 数据流为：编译器实际请求 → 原始解析 → Coverage fronti
 
 JSON 根仍是编译器成员，也可以成为导入目标。TypeScript 的 JSON SourceFile 不产生向外的导入 occurrence，即使开头的注释含三斜线路径指令。当编译器 inventory 已绑定该 JSON 根，且没有来自它的请求时，Native 图可以直接投影。
 
+Source 和发布包检查共用[同一套 CommonJS 收集器](../../../packages/limina/src/core/import-analysis/require-bindings.ts)。只有在所有可能写法都无法指向加载器时，文本扫描才可以排除候选。带引号的导入名可用转义或续行表示 `createRequire`。解析器给出解码后的名称，词法作用域决定哪些调用使用该绑定。
+
 [Runtime source collector](../../../packages/limina/src/core/project-dependencies/runtime-source.ts)保留 source/package 治理及导出图需要的词法 require、createRequire、require.resolve 以及 `.ts` JSDoc `import()`，并通过跨类型范围归一化索引复用已锁定的 Native 编译器观测（覆盖 `import type`、JS `require`、三斜线指令及 `noResolve` 的真实解析目标，同时不混淆被遮蔽的 JS `require` 或 `module-augmentation`）。Core 保留每处请求的显式解析模式。编译器清单中缺少的词法请求由管辖配置的 Bounded Program 模块解析 host 处理，包括 ESM 文件中的 CommonJS 调用。框架 checker 通过有界 host 解析生成代码中的请求，再映射回实际的组件位置。[按订阅执行的 Core 资源生产器](../../../packages/limina/src/core/facts/resource.ts)在语义预设唯一且匹配时复用该次导入的运行时分类。交给 tsgo 执行的项目可以带有 tsc 预设，两者使用同一份宿主 Compiler API 观测，保留每处导入的解析模式。没有可用事实或语义家族不同时，才按请求的 Checker 分类。[Source 回归](../../../packages/limina/integration/tests/daemon-policy.spec.ts)同时检查两条解析路径的调用次数，并删除和恢复物理样式文件。它在 Source 准备阶段记录物理文件或缺失事实。Source Check 读取这些结果并报告缺失资源。文件可由本地文件系统检查、Oxc 包解析或 Node 包条件选定。仅用于运行时的请求保有独立的缓存身份和输出资格，`referenceRequirement` 为 null。Graph Check 的 Native 目标使用[已证明义务](../../../packages/limina/src/core/typescript-semantic/native-fact-qualification.ts)，不由 FileOwnerLookup 命中重新推出。
 
 对于 Astro 或 Svelte 管辖的普通 TypeScript 文件，Graph 导出和 Source Check 使用框架 Program 对每处模块导入的解析结果。同一文件中两次出现的包标识符可以选择不同目标。ESM 导入和显式指定 `resolution-mode: "require"` 的类型导入分别按各自选中的包检查依赖声明。[Source 回归测试](../../../packages/limina/src/__tests__/source.spec.ts)覆盖 NodeNext 和 Bundler。
@@ -185,6 +187,8 @@ TS 5.4/5.5 的 Vue adapter 保留面向 Program 的 module/type 回调选项，�
 Astro/Svelte 模块发现使用现有 bounded Program 与共享 Compiler 请求收据。Host 回调在屏蔽外部实现前记录原始解析；preparation 不因此授权加载这些实现。生成请求通过独立于映射的 Native 输入义务判断，包括 noResolve 和声明负例。Svelte 已映射组件的调度保留适配器源码消费合同：组件声明代理不等于 Native 实现输入。独立的 noResolve 和 augmentation absence 仍然生效；无映射组件目标缺少合格框架消费证明时保持 unsupported。Resolver 收据保留声明闭包准入需要的 resolutionOrigin。既有 direct-source support 贡献继续使用闭包限定的框架策略，不附加 Native emit 义务。请求观察不受支持或缺失时保持不可用。Astro/Svelte 组件分析仍采用 cold fallback；请求与来源分组变化会使 Vue 持久身份失效。
 
 统一的是依赖事实与编译义务，解析器、虚拟文件映射和 Program 生命周期仍由各适配器管理。Vue→Vue 继续依据能力选择 declaration-provider；Astro/Svelte 的组件关系可由治理层选择 framework-schedule。Limina 观察真实 Project Reference Redirect 结构，不重新推断其生产者，不把推断引用回灌 discovery，也不持久化 Program、AST 或 Symbol。
+
+[Astro 加载范围](../../../packages/limina/src/core/astro-semantic/loading-scope.ts)从项目输入出发，沿编译器的本地解析和显式路径引用展开声明闭包，即使目标在 `node_modules` 内也继续加载。注入的环境声明和标准库不授予该权限。同一文件即使已由本地路径引入，独立的包名请求仍在外部声明处停止。
 
 [Astro 依赖 preparation](../../../packages/limina/src/core/astro-semantic/preparation.ts)以 Compiler Program 判定 service script 的成员关系。Volar 为项目根文件注册附加脚本。组件经间接加载且其主脚本已进入 Program 时，preparation 略过 Volar 未注册的附加脚本。主脚本缺失或已注册的附加脚本未进入 Program 时，preparation 仍返回 unsupported。
 

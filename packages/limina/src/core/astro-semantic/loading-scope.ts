@@ -8,6 +8,7 @@ import path from 'pathe';
 import type ts from 'typescript';
 import { isUnpatchedTypeScriptReadFile } from '../../checker/astro-semantic-runtime';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
+import type { TypeScriptSemanticProject } from '../typescript-semantic/contracts';
 
 const ASTRO_ROOT_AMBIENT_FILES = new Set([
   'env.d.ts',
@@ -125,7 +126,9 @@ function isAstroAmbientEntry(
 }
 
 export interface AstroLoadingScope {
-  readonly loadingCeiling: (file: string) => boolean;
+  readonly loadingCeiling: NonNullable<
+    TypeScriptSemanticProject['loadingCeiling']
+  >;
   readonly isShareableImmutableDeclaration: (normalizedFile: string) => boolean;
 }
 
@@ -182,49 +185,52 @@ export function createAstroLoadingScope(options: {
     return resolved;
   };
 
-  const decisionCache = new Map<string, boolean>();
-  const isAllowedDeclaration = (normalized: string): boolean => {
+  type DeclarationScope = 'project' | 'environment' | 'excluded';
+  const decisionCache = new Map<string, DeclarationScope>();
+  const declarationScope = (normalized: string): DeclarationScope => {
     const prior = decisionCache.get(normalized);
     if (prior !== undefined) return prior;
-    const isAllowed = isDeclarationAllowed(normalized);
-    decisionCache.set(normalized, isAllowed);
-    return isAllowed;
+    const scope = classifyDeclaration(normalized);
+    decisionCache.set(normalized, scope);
+    return scope;
   };
 
-  const isDeclarationAllowed = (normalized: string): boolean => {
-    if (roots.has(normalized)) return true;
+  const classifyDeclaration = (normalized: string): DeclarationScope => {
+    if (roots.has(normalized)) return 'project';
     if (
       defaultLibraryDirectory !== undefined &&
       isPathInsideDirectory(normalized, defaultLibraryDirectory)
     )
-      return true;
+      return 'environment';
     const canonical = getCanonical(normalized);
     if (
       defaultLibraryRealDirectory !== undefined &&
       isPathInsideDirectory(canonical, defaultLibraryRealDirectory)
     )
-      return true;
+      return 'environment';
     if (isPathInsideDirectory(canonical, astroInstallRealDirectory)) {
-      return (
-        !isAstroExternal ||
-        isAstroAmbientEntry(canonical, astroInstallRealDirectory)
-      );
+      if (!isAstroExternal) return 'project';
+      return isAstroAmbientEntry(canonical, astroInstallRealDirectory)
+        ? 'environment'
+        : 'excluded';
     }
     if (
       languageServerTypesRealDirectory !== undefined &&
       isPathInsideDirectory(canonical, languageServerTypesRealDirectory)
     )
-      return true;
+      return 'environment';
     if (
       governanceRootRealDirectory !== undefined &&
       isPathInsideDirectory(canonical, governanceRootRealDirectory)
     ) {
       const relative = path.relative(governanceRootRealDirectory, canonical);
-      return !relative.split('/').includes('node_modules');
+      return relative.split('/').includes('node_modules')
+        ? 'excluded'
+        : 'project';
     }
-    // Preserve workspace files and symlinks re-entering activated workspace packages (I03/I04);
-    // stop unmanaged external node_modules declarations before SourceFile creation.
-    return countNodeModulesSegments(canonical) <= baseNodeModulesDepth;
+    return countNodeModulesSegments(canonical) <= baseNodeModulesDepth
+      ? 'project'
+      : 'excluded';
   };
 
   const isShareableImmutableDeclaration = (normalized: string): boolean => {
@@ -257,11 +263,20 @@ export function createAstroLoadingScope(options: {
   };
 
   return {
-    loadingCeiling: (file) => {
+    loadingCeiling: (file, localImporter) => {
       const normalized = normalizeAbsolutePath(file);
-      return isDeclarationFile(normalized)
-        ? isAllowedDeclaration(normalized)
-        : isAllowedNonDeclaration(normalized);
+      if (!isDeclarationFile(normalized))
+        return isAllowedNonDeclaration(normalized);
+      // Injected Astro declarations also use local paths into astro/dist.
+      // Only project inputs can admit another declaration beyond the package boundary.
+      if (
+        localImporter !== undefined &&
+        !compilerOptions.noResolve &&
+        (!isDeclarationFile(localImporter) ||
+          declarationScope(normalizeAbsolutePath(localImporter)) === 'project')
+      )
+        decisionCache.set(normalized, 'project');
+      return declarationScope(normalized) !== 'excluded';
     },
     isShareableImmutableDeclaration,
   };

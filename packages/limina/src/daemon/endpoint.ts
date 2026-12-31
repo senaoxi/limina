@@ -177,13 +177,13 @@ export function runtimeEnvironmentDigest(): string {
   const isWin32 = process.platform === 'win32';
   const read = createEnvironmentLookup(process.env, isWin32);
   return digest([
-    // Keep a single owner at the same endpoint across upgrades. Reject a
-    // peer that cannot decode scoped execution or the expanded work trace
-    // before it can acquire a command, even after an in-place install.
+    // Keep one owner across in-place upgrades. Change the handshake when
+    // either peer needs a new request or snapshot format before admission.
     'indexed-preparation-v1',
     'execution-selection-v1',
     'output-build-v1',
     'vue-worker-work-v1',
+    'knip-batch-indexed-snapshot-v1',
     runtimeEnvironmentVariables.map((key) => read(key)),
     isWin32 ? read('SystemRoot') : undefined,
   ]);

@@ -87,14 +87,21 @@ export function isManifestObject(
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-export function readWorkspaceRootManifest(
+export function assertManifestObject(
+  value: unknown,
+  filePath: string,
+): asserts value is Record<string, unknown> {
+  if (!isManifestObject(value)) {
+    throw new Error(`Invalid package.json object at ${filePath}.`);
+  }
+}
+
+function readWorkspaceRootManifest(
   filePath: string,
   sources?: GovernanceSources,
 ): PackageManifest {
   const value: unknown = readRootManifestValue(filePath, sources);
-  if (!isManifestObject(value)) {
-    throw new Error(`Invalid package.json object at ${filePath}.`);
-  }
+  assertManifestObject(value, filePath);
   return value as PackageManifest;
 }
 

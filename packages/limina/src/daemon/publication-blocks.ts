@@ -71,7 +71,32 @@ export function publicationReader(
 ): (digest: string, size: number) => Promise<Buffer> {
   const groups = new Map<string, readonly string[]>();
   for (const batch of batches) for (const key of batch) groups.set(key, batch);
-  const page = new Map<string, Uint8Array>();
+  type Page = Map<string, Uint8Array>;
+  const pending = new Map<readonly string[], Promise<Page>>();
+  let latestPage: Page = new Map();
+
+  async function readPage(digests: readonly string[]): Promise<Page> {
+    const page: Page = new Map();
+    latestPage = page;
+    const chunks = await read({ snapshotId, digests, offset: 0 });
+    if (chunks.length !== digests.length)
+      throw new Error('Incomplete daemon publication.');
+    for (const [index, key] of digests.entries()) page.set(key, chunks[index]!);
+    return page;
+  }
+
+  async function loadPage(digests: readonly string[]): Promise<Page> {
+    const existing = pending.get(digests);
+    if (existing) return existing;
+    const request = readPage(digests);
+    pending.set(digests, request);
+    try {
+      return await request;
+    } finally {
+      pending.delete(digests);
+    }
+  }
+
   return async (digest, size) => {
     const digests = groups.get(digest);
     if (!digests) throw new Error('Missing staged publication block.');
@@ -85,15 +110,8 @@ export function publicationReader(
       }
       return data;
     }
-    if (!page.has(digest)) {
-      page.clear();
-      const chunks = await read({ snapshotId, digests, offset: 0 });
-      if (chunks.length !== digests.length)
-        throw new Error('Incomplete daemon publication.');
-      for (const [index, key] of digests.entries())
-        page.set(key, chunks[index]!);
-    }
-    const bytes = page.get(digest)!;
+    const bytes =
+      latestPage.get(digest) ?? (await loadPage(digests)).get(digest)!;
     return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   };
 }

@@ -189,6 +189,7 @@ function scanExplicitReferences(
   for (const reference of info.referencedFiles) {
     admission.addExplicitReference(
       tsModule.resolveTripleslashReference(reference.fileName, file),
+      file,
     );
   }
 }

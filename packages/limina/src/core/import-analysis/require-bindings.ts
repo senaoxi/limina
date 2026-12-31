@@ -9,6 +9,7 @@ import { prepareRequireBindings } from './require-binding-aliases';
 import {
   type PreparedRequireBindings,
   resolveRequireBinding,
+  walkRequireNodes,
 } from './require-binding-scope';
 
 export interface RequireImportCollectionOptions {
@@ -161,6 +162,13 @@ function createRequireImportRecord(
   });
 }
 
+function getRequireScanMode(sourceText: string): 'all' | 'none' | 'require' {
+  if (sourceText.includes('createRequire') || sourceText.includes('\\')) {
+    return 'all';
+  }
+  return sourceText.includes('require') ? 'require' : 'none';
+}
+
 function noopRequireCallCollector(): void {
   // No require or createRequire candidates exist in this source text.
 }
@@ -171,15 +179,10 @@ export function createRequireCallCollector(
   records: CollectedImportRecord[],
 ): (node: ts.CallExpression) => void {
   const { sourceFile, sourceText, tsModule = ts } = collection;
-  const hasMatchingText = sourceFile.text === sourceText;
-  const hasCreateRequireOrEscape =
-    !hasMatchingText ||
-    sourceText.includes('createRequire') ||
-    sourceText.includes(String.raw`\u`);
-  if (!hasCreateRequireOrEscape && !sourceText.includes('require')) {
-    return noopRequireCallCollector;
-  }
-  const isRequireOnly = !hasCreateRequireOrEscape;
+  const mode =
+    sourceFile.text === sourceText ? getRequireScanMode(sourceText) : 'all';
+  if (mode === 'none') return noopRequireCallCollector;
+  const isRequireOnly = mode === 'require';
   let prepared: PreparedRequireBindings | undefined;
   const bindings = () =>
     (prepared ??= prepareRequireBindings(
@@ -205,13 +208,7 @@ export function collectRequireImports(
   options: RequireImportCollectionOptions,
 ): CollectedImportRecord[] {
   const tsModule = options.tsModule ?? ts;
-  if (
-    !options.sourceText.includes('require') &&
-    !options.sourceText.includes('createRequire') &&
-    !options.sourceText.includes(String.raw`\u`)
-  ) {
-    return [];
-  }
+  if (getRequireScanMode(options.sourceText) === 'none') return [];
   const sourceFile = tsModule.createSourceFile(
     options.filePath,
     options.sourceText,
@@ -237,13 +234,9 @@ export function collectRequireImportsFromSourceFile(
     records,
   );
   if (collectCall === noopRequireCallCollector) return records;
-  const lastToken = tsModule.SyntaxKind.LastToken;
   const callKind = tsModule.SyntaxKind.CallExpression;
-  const visit = (node: ts.Node): void => {
-    if (node.kind <= lastToken) return;
+  walkRequireNodes(options.sourceFile, tsModule, undefined, (node) => {
     if (node.kind === callKind) collectCall(node as ts.CallExpression);
-    tsModule.forEachChild(node, visit);
-  };
-  visit(options.sourceFile);
+  });
   return records;
 }

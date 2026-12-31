@@ -54,7 +54,7 @@ const SKIPPED_KNIP_SCAN_ENTRIES = new Set([
   'node_modules',
 ]);
 const KNIP_EVIDENCE_FILE_PATTERN =
-  /^(?:package\.json|tsconfig\.json|tsconfig\..*\.json|.*\.(?:ts|tsx|cts|mts|js|jsx|cjs|mjs|vue|svelte|astro))$/iu;
+  /^(?:package\.json|tsconfig\.json|tsconfig\..*\.json|.*\.(?:ts|tsx|cts|mts|js|jsx|cjs|mjs|vue|svelte|astro))$/isu;
 
 type ObservedContentRow =
   | readonly [string, null]

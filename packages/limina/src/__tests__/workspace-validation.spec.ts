@@ -1,6 +1,7 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { WorkspacePackage } from '#core/workspace/actions';
 import { compareCodeUnits } from '#utils/collections';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -840,6 +841,28 @@ describe('validated workspace context', () => {
         rootDir: fixture.path('packages/app/fixture'),
       }),
     ]);
+  });
+
+  it('respects native Unicode case folding when projecting sibling output roots', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/Straße/tsconfig.json': '{}',
+      'packages/app/src/tsconfig.json': '{}',
+    });
+    fixture.config.package = {
+      entries: ['a', 'b', 'strasse'].map((name) => ({
+        checks: [],
+        name: `@fixture/${name}`,
+        outDir: `packages/app/${name}`,
+      })),
+    };
+    const context = await validateFixture(fixture);
+    const source = fixture.path('packages/app/src/tsconfig.json');
+    expect(context.sourceConfigPaths).toEqual(
+      existsSync(fixture.path('packages/app/strasse'))
+        ? [source]
+        : [fixture.path('packages/app/Straße/tsconfig.json'), source],
+    );
   });
 
   it('never reads tsconfig output declarations inside unconditional package output', async () => {

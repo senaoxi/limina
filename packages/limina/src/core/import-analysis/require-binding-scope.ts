@@ -126,6 +126,32 @@ function selectNodeScope(
   }
 }
 
+export function walkRequireNodes<Context>(
+  sourceFile: ts.SourceFile,
+  tsModule: typeof ts,
+  initial: Context,
+  visit: (node: ts.Node, context: Context) => Context,
+): void {
+  const { LastToken, Identifier } = tsModule.SyntaxKind;
+  const pending: { node: ts.Node; context: Context }[] = [
+    { node: sourceFile, context: initial },
+  ];
+  const children: ts.Node[] = [];
+  const collectChild = (child: ts.Node): void => {
+    if (child.kind > LastToken || child.kind === Identifier)
+      children.push(child);
+  };
+  while (pending.length > 0) {
+    const { node, context } = pending.pop()!;
+    const active = visit(node, context);
+    if (node.kind <= LastToken) continue;
+    tsModule.forEachChild(node, collectChild);
+    while (children.length > 0) {
+      pending.push({ node: children.pop()!, context: active });
+    }
+  }
+}
+
 function buildScopeGraph(
   sourceFile: ts.SourceFile,
   tsModule: typeof ts,
@@ -135,9 +161,8 @@ function buildScopeGraph(
   const nodeScopes = new Map<ts.Node, LexicalScope>();
   const { SyntaxKind } = tsModule;
   const identifierKind = SyntaxKind.Identifier;
-  const lastToken = SyntaxKind.LastToken;
   let hasCreateRequireImport = false;
-  const visit = (node: ts.Node, incoming: LexicalScope): void => {
+  walkRequireNodes(sourceFile, tsModule, root, (node, incoming) => {
     const kind = node.kind;
     if (kind === identifierKind) {
       if (
@@ -146,9 +171,8 @@ function buildScopeGraph(
       ) {
         nodeScopes.set(node, incoming);
       }
-      return;
+      return incoming;
     }
-    if (kind <= lastToken) return;
     if (
       hasRegisteredCreateRequireDeclaration(
         node,
@@ -159,16 +183,8 @@ function buildScopeGraph(
     ) {
       hasCreateRequireImport = true;
     }
-    const active = selectNodeScope(
-      node,
-      incoming,
-      sourceFile,
-      tsModule,
-      targetName,
-    );
-    tsModule.forEachChild(node, (child) => visit(child, active));
-  };
-  visit(sourceFile, root);
+    return selectNodeScope(node, incoming, sourceFile, tsModule, targetName);
+  });
   return { hasCreateRequireImport, nodeScopes, root };
 }
 

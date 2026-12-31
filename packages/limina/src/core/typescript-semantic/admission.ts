@@ -5,6 +5,7 @@ import type ts from 'typescript';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import type { TypeScriptSemanticProject } from './contracts';
 import { getProjectReferenceSemanticFiles } from './project-references';
+import { getResolutionOrigin } from './resolution-origin';
 
 type InclusionReason =
   | 'explicit-reference-path'
@@ -39,7 +40,7 @@ function resolveLibraryFileName(options: {
 }
 
 export class TypeScriptInclusionLedger {
-  readonly #loadingCeiling: ((file: string) => boolean) | undefined;
+  readonly #loadingCeiling: TypeScriptSemanticProject['loadingCeiling'];
   readonly #defaultLibDirectory: string;
   readonly #libReplacement: boolean;
 
@@ -100,9 +101,13 @@ export class TypeScriptInclusionLedger {
     }
   }
 
-  #addTransitiveFile(fileName: string, reason: InclusionReason): void {
+  #addTransitiveFile(
+    fileName: string,
+    reason: InclusionReason,
+    localImporter?: string,
+  ): void {
     if (this.#mode === 'root-facts') return;
-    this.add(fileName, reason);
+    this.add(fileName, reason, localImporter);
   }
 
   #allowSupportTarget(
@@ -111,7 +116,13 @@ export class TypeScriptInclusionLedger {
   ): boolean {
     const target = resolution.resolvedFileName;
     if (isDeclarationFile(target) || this.#isSupportImporter(containingFile)) {
-      this.add(target, 'type-support');
+      this.add(
+        target,
+        'type-support',
+        getResolutionOrigin(resolution)?.route === 'local'
+          ? containingFile
+          : undefined,
+      );
       return this.has(target);
     }
     return false;
@@ -202,16 +213,23 @@ export class TypeScriptInclusionLedger {
     return pending;
   }
 
-  add(fileName: string, reason: InclusionReason): void {
-    if (this.#loadingCeiling?.(normalizeAbsolutePath(fileName)) === false)
+  add(fileName: string, reason: InclusionReason, localImporter?: string): void {
+    if (
+      this.#loadingCeiling?.(normalizeAbsolutePath(fileName), localImporter) ===
+      false
+    )
       return;
     for (const identity of this.#getPathIdentities(fileName)) {
       this.#addReason(fileName, identity, reason);
     }
   }
 
-  addExplicitReference(fileName: string): void {
-    this.#addTransitiveFile(fileName, 'explicit-reference-path');
+  addExplicitReference(fileName: string, containingFile: string): void {
+    this.#addTransitiveFile(
+      fileName,
+      'explicit-reference-path',
+      containingFile,
+    );
   }
 
   addDefaultLib(fileName: string): void {

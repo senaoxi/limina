@@ -10,7 +10,7 @@ import type { NativeContextInventory } from '../typescript-semantic/native-conte
 import type { TypeEnvironmentRecord } from './type-environment';
 import type { VueContextRecord } from './vue-contracts';
 
-export const ANALYSIS_ADAPTER = 'analysis-facts-v4';
+export const ANALYSIS_ADAPTER = 'analysis-facts-v5';
 export const ANALYSIS_SCHEMA = 23;
 
 export interface InputDependency {

@@ -41,6 +41,14 @@ describe('source map directives in parser comment ranges', () => {
     expect(hasSourceMappingUrlDirective(source, 'output.cjs')).toBe(false);
   });
 
+  it('distinguishes directives from literal text after a deep expression', () => {
+    const source = `${'1+'.repeat(10_000)}1; "${line}";`;
+    expect(hasSourceMappingUrlDirective(source, 'output.js')).toBe(false);
+    expect(
+      hasSourceMappingUrlDirective(`${source}\n${line}`, 'output.js'),
+    ).toBe(true);
+  });
+
   it.each(['const = ;', 'const x = `unterminated${1}', '/* unterminated'])(
     'fails explicitly when parsing is unreliable: %s',
     (source) => {

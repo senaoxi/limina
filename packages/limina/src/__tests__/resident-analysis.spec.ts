@@ -458,6 +458,45 @@ it.each(['event', 'failure', 'overlap'] as const)(
   },
 );
 
+it('keeps the current project set across Source deltas until the next full batch', () => {
+  const cache = new ResidentAnalysis();
+  try {
+    cache.run(() => {
+      cache.retain('project-b', 'unchanged', 500, [], 'projection');
+      cache.retain('input-a', 'old', 100, ['a.ts']);
+    }, 'prewarm');
+    for (let index = 0; index < 4; index++) {
+      cache.invalidate('a.ts', true);
+      cache.run(() => {
+        cache.retain('delta-a', index, 100, ['a.ts']);
+      }, 'source:delta');
+    }
+    expect(cache.get('input-a')).toBeUndefined();
+    expect(cache.get('project-b')).toBe('unchanged');
+    cache.run(() => {}, 'prewarm');
+    expect(cache.get('project-b')).toBeUndefined();
+  } finally {
+    cache.clear();
+  }
+});
+
+it('can evict the current project set under byte pressure during a Source delta', () => {
+  const cache = new ResidentAnalysis(undefined, { maxBytes: 1024 });
+  try {
+    cache.run(() => {
+      cache.retain('project-b', 'unchanged', 500, [], 'projection');
+    }, 'prewarm');
+    expect(cache.get('project-b')).toBe('unchanged');
+    cache.run(() => {
+      cache.retain('delta-a', 'new', 500, []);
+    }, 'source:delta');
+    expect(cache.get('project-b')).toBeUndefined();
+    expect(cache.get('delta-a')).toBe('new');
+  } finally {
+    cache.clear();
+  }
+});
+
 it('expires dormant lagging-generation working sets across multi-owner edit cycles without leaking history', () => {
   const cache = new ResidentAnalysis(() => {});
   const dormantOwners = [

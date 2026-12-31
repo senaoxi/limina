@@ -46,13 +46,10 @@ export function seed(work: string, scenario: Scenario, modules: string) {
     lockfileVersion: 3,
     packages: { '': manifest },
   });
-  const sources = isConcurrent
-    ? ', "source": {"include": ["a/src/**/*.ts", "b/src/**/*.ts"]}'
-    : '';
   const concurrency = isConcurrent ? ', "concurrency": {"tasks": 4}' : '';
   writeFileSync(
     path.join(work, 'limina.config.mjs'),
-    `export default {"regions": {"checkers": {"${checker}": {"include": ["tsconfig.json"]}}${sources}}, "pipelines": {"probe": ["graph:prepare", "graph:check"]}${concurrency}};\n`,
+    `export default {"regions": {"checkers": {"${checker}": {"include": ["tsconfig.json"]}}}, "pipelines": {"probe": ["graph:prepare", "graph:check"]}${concurrency}};\n`,
   );
   if (isConcurrent) {
     const bin = path.join(work, 'node_modules/.bin');

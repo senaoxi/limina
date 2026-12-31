@@ -12,6 +12,7 @@ import {
 import { ensureArtifactParentDirectories } from '../../domain/artifacts/namespace-operation-safety';
 import type { ArtifactChange, ArtifactPlan } from '../../domain/artifacts/plan';
 import { reserveEvidenceBytes } from '../../utils/evidence-budget';
+import { runArtifactOperations } from './artifact-concurrency';
 import { readArtifactBytes } from './artifact-file-bytes';
 import {
   captureRevisionStampsAndSizes,
@@ -245,16 +246,13 @@ export async function deleteNonTargetOwnedPaths(options: {
       pendingDeletes.map((change) => change.path),
       { createMissing: false },
     );
-    await runWithConcurrency(
-      pendingDeletes,
-      maxConcurrentArtifactWrites,
-      (change) =>
-        applyDeleteChange(
-          options.namespace,
-          change,
-          options.materialization,
-          verifiedAncestors,
-        ),
+    await runArtifactOperations(pendingDeletes, (change) =>
+      applyDeleteChange(
+        options.namespace,
+        change,
+        options.materialization,
+        verifiedAncestors,
+      ),
     );
     return;
   }
@@ -294,38 +292,6 @@ function asWriteChange(
   return change.status === 'unchanged'
     ? { artifact: change.artifact, status: 'update' }
     : change;
-}
-
-const maxConcurrentArtifactWrites = 16;
-
-async function runWithConcurrency<T>(
-  items: readonly T[],
-  limit: number,
-  worker: (item: T) => Promise<void>,
-): Promise<void> {
-  if (items.length === 0) return;
-  let index = 0;
-  let hasFailed = false;
-  let firstError: unknown;
-  const runWorker = async () => {
-    while (!hasFailed) {
-      const current = index++;
-      if (current >= items.length) return;
-      try {
-        await worker(items[current]!);
-      } catch (error) {
-        if (!hasFailed) {
-          hasFailed = true;
-          firstError = error;
-        }
-        return;
-      }
-    }
-  };
-  await Promise.allSettled(
-    Array.from({ length: Math.min(limit, items.length) }, runWorker),
-  );
-  if (hasFailed) throw firstError;
 }
 
 export async function writeTargetArtifacts(options: {
@@ -377,16 +343,13 @@ export async function writeTargetArtifacts(options: {
     sequentialChanges.push(...changes);
   }
   if (plainChanges.length > 0) {
-    await runWithConcurrency(
-      plainChanges,
-      maxConcurrentArtifactWrites,
-      (change) =>
-        applyWriteChange(
-          options.namespace,
-          asWriteChange(change),
-          options.materialization,
-          batchOptions,
-        ),
+    await runArtifactOperations(plainChanges, (change) =>
+      applyWriteChange(
+        options.namespace,
+        asWriteChange(change),
+        options.materialization,
+        batchOptions,
+      ),
     );
   }
   for (const change of sequentialChanges) {

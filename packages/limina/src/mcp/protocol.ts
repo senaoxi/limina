@@ -1,19 +1,15 @@
 import type { CommandResult, GovernanceCommand } from '../cli/invocation';
 
+export interface McpWorkerBinding {
+  root: string;
+  configPath: string;
+}
+
 export type McpWorkerRequest =
-  | {
-      kind: 'run';
-      id: number;
-      command: GovernanceCommand;
-      root: string;
-      configPath: string;
-    }
-  | {
-      kind: 'cancel';
-      id: number;
-    };
+  | ({ kind: 'run'; command: GovernanceCommand } & McpWorkerBinding)
+  | { kind: 'cancel' };
 
 export type McpWorkerResponse =
   | { kind: 'ready' }
-  | { kind: 'result'; id: number; result: CommandResult; reusable: boolean }
-  | { kind: 'error'; id: number; message: string };
+  | { kind: 'result'; result: CommandResult }
+  | { kind: 'error'; message: string };

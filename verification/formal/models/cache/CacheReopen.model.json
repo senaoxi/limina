@@ -125,7 +125,7 @@
     "packages/limina/src/__tests__/daemon-governance-workflow.spec.ts": "updates resident Proof coverage",
     "packages/limina/src/core/analysis-cache/native-evidence-schema.ts": "const stopReason",
     "packages/limina/src/core/analysis-cache/inputs.ts": "observeToolBytes",
-    "packages/limina/src/core/analysis-cache/contracts.ts": "analysis-facts-v4",
+    "packages/limina/src/core/analysis-cache/contracts.ts": "analysis-facts-v5",
     "packages/limina/src/core/analysis-cache/analysis-record-origin.ts": "markRestoredAnalysisRow",
     "packages/limina/src/core/analysis-cache/snapshot-schema.ts": "sealResidentRecords",
     "packages/limina/src/__tests__/analysis-cache-paged-reader.spec.ts": "matches the physical decoder",

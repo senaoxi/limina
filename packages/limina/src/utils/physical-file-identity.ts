@@ -584,6 +584,11 @@ function recordProjectedParentEntries(
   if (cache.parentLowerNames !== undefined) {
     const lowerNames = new Set<string>();
     for (const dirent of dirents) {
+      // A native Unicode fold can match an ASCII spelling, e.g. Straße/strasse.
+      if (!isAsciiName(dirent.name)) {
+        cache.parentLowerNames.set(parent, null);
+        return entries;
+      }
       lowerNames.add(dirent.name.toLowerCase());
     }
     cache.parentLowerNames.set(parent, lowerNames);
@@ -733,10 +738,8 @@ export function canonicalProjectedPathSync(
         cursor = parent;
         continue;
       }
-      // On POSIX, once a parent directory is already canonicalized and queried
-      // across multiple siblings, reuse one readdirSync dirent listing for
-      // exact-case non-symlink children; symlinks, missing entries, and
-      // case-mismatched spellings fall through to lstat + realpathSync.native.
+      // Reuse a POSIX listing for exact non-link entries and unambiguous
+      // ASCII misses. Links and ambiguous spellings require native lookups.
       if (
         parent !== cursor &&
         cache.parentEntries !== undefined &&

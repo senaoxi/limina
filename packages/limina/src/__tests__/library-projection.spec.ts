@@ -7,13 +7,15 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { createRequire } from 'node:module';
+import fs from 'node:fs/promises';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import ts from 'typescript';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import {
   AnalysisObserver,
   runWithProfile,
@@ -416,6 +418,72 @@ it('reuses the library bindings published after a library replacement', async ()
   expect(compiled.getSourceFile(second)).toBeDefined();
   expect(compiled.getSourceFile(first)).toBeUndefined();
 });
+
+it.each(['success', 'failure'])(
+  'bounds concurrent library manifest reads and drains them on %s',
+  async (outcome) => {
+    const input = fixture({ lib: ['ES5'] });
+    for (const library of ['es2015', 'es2020'])
+      replacement(input, 'packages/a', 'local', library);
+    const manager = new LiminaPreflightManager({ config: input.config });
+    const failure = new Error('library manifest read failed');
+    const root = input.file('.limina/tsconfig');
+    let started = 0;
+    let active = 0;
+    let peak = 0;
+    const read = fs.readFile;
+    const spy = vi
+      .spyOn(fs, 'readFile')
+      .mockImplementation(async (...parameters) => {
+        const [file, encoding] = parameters;
+        if (
+          encoding !== 'utf8' ||
+          typeof file !== 'string' ||
+          !file.startsWith(root) ||
+          !file.includes('/node_modules/@typescript/')
+        )
+          return read(...parameters);
+        const index = started++;
+        active++;
+        peak = Math.max(peak, active);
+        try {
+          if (outcome === 'failure' && index === 0) {
+            await Promise.resolve();
+            throw failure;
+          }
+          await setImmediate();
+          if (outcome === 'failure' && index === 1)
+            throw new Error('later library manifest failure');
+          return await read(...parameters);
+        } finally {
+          active--;
+        }
+      });
+    syncBuiltinESMExports();
+    try {
+      const preparation = manager.ensureGeneratedGraph();
+      if (outcome === 'failure') {
+        await expect(preparation).rejects.toHaveProperty('cause', failure);
+        expect(active).toBe(0);
+        expect(started).toBe(peak);
+      } else {
+        const graph = await preparation;
+        const manifests = graph.generatedFiles
+          .keys()
+          .filter((file) => file.includes('/node_modules/@typescript/'))
+          .toArray();
+        expect(manifests.length).toBeGreaterThan(16);
+        expect(manifests).toHaveLength(started);
+      }
+      expect(peak).toBeGreaterThan(1);
+      expect(peak).toBeLessThanOrEqual(16);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+      manager.dispose();
+    }
+  },
+);
 
 it('refuses a modified library forwarding manifest before launching the Checker', async () => {
   const input = fixture();
