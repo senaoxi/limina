@@ -122,9 +122,9 @@
   "counterexamples": "Physical index bytes can change without changing their semantic content. A writer retired during the final await must not publish even when the input and index both match. A competitor between CommitIndex and ConfirmRevision defeats an unchecked receipt. Losing a receipt cannot trigger another command. Ignoring the final CAS permits a replacement during awaited validation to be overwritten.",
   "empiricalVerification": "Run analysis-cache-lifecycle.spec.ts for bounded retry, physical baseline and final validation. The final-ownership case retires the writer during the second observation and compares the previous index bytes after rejection. Use evidence/governance/replay.mjs for stale, cancelled and overtaken verdict writes and a dropped analysis-cache reply after the service accepts the published index. Check the one-shot receipt, exact disk bytes and absence of a second request. Re-encode the index at the same generation and require refusal to retain it.",
   "driftReview": {
-    "baseline": "5b1f4a73d60338133137ecfed31111b7e67d9554",
-    "committedSourceHash": "3fc6a07bb2acfbb784e1d0c1ec69be8428bc5a536bfbf9e6361a76b1de730607",
-    "sourceHash": "41d3f3738289944afc204eff3c95c841c5357a0ca8a77a00f03863ddbb0f2907",
+    "baseline": "9e18fbbfc6eb0f3697938abd4ef89ea67d70b249",
+    "committedSourceHash": "df49b895f706f47086d15c3f305d8a27dfb8a83ea4e6872cf8e683f675f92614",
+    "sourceHash": "22c7c2dcb313425e082d00a5ea8a38c54f74e4bbb9ecd11762a4ddd04c14e471",
     "modelHash": "a00f2faefb4fa6b27e9e7436f9780a092b977cb673cbe2ca24e525ed6f760c7d"
   }
 }

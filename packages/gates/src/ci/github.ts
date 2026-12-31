@@ -14,6 +14,13 @@ const MAX_CONCURRENT_READS = 8;
 Read-only, deadline-bounded access. Never send credentials to artifact redirects.
 */
 export class GitHub {
+  // The active workflow owns the API namespace. A downloaded plan can
+  // confirm that identity, never choose the request destination.
+  static forPlan(plan: { repository: string }, budget?: number): GitHub {
+    const api = new GitHub(undefined, budget);
+    invariant(api.repository === plan.repository, 'Plan repository mismatch');
+    return api;
+  }
   private records = new Set<number>();
   private cache = new Map<string, unknown>();
   private activeReads = 0;

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -139,6 +139,36 @@ describe('checker writer registration', () => {
         args: [],
       });
       expect(result.status).not.toBe(0);
+    },
+  );
+
+  it('rejects a null byte in an executable name before registration', async () => {
+    const register = vi.fn();
+    const spec = writer(process.cwd(), register);
+    const result = spawnAndMeasure({
+      ...spec,
+      command: 'invalid\0command',
+      args: [],
+    });
+    await expect(result).rejects.toThrow(TypeError);
+    expect(register).not.toHaveBeenCalled();
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'forwards a multiline executable name literally through the registration gate',
+    async () => {
+      await withTemporaryDirectory('limina-writer-', async (cwd) => {
+        const command = path.join(cwd, "node ' $ \\ \nrun\n+");
+        symlinkSync(process.execPath, command);
+        const register = vi.fn();
+        const result = await spawnAndMeasure({
+          ...writer(cwd, register),
+          command,
+        });
+        expect(result.status).toBe(0);
+        const pid = Number(readFileSync(path.join(cwd, 'output'), 'utf8'));
+        expect(register).toHaveBeenCalledWith(pid);
+      });
     },
   );
 

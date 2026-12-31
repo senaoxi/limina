@@ -660,6 +660,7 @@ it('tracks a same-size member swap and manifest restoration in standalone Proof'
   const contents = readFileSync(manifest);
   await execute(root, ['proof', 'check']);
   const before = await status();
+  expect(before).toMatchObject({ running: true, pid: expect.any(Number) });
   const check = async (files: string[]) => {
     const result = await runLimina({
       cwd: root,
@@ -688,7 +689,11 @@ it('tracks a same-size member swap and manifest restoration in standalone Proof'
   await check(['uncovered.ts']);
   rmSync(uncovered);
   await execute(root, ['proof', 'check']);
-  expect((await status()).pid).toBe(before.pid);
+  const after = await status();
+  expect(after, JSON.stringify({ lastExit: after.lastExit })).toMatchObject({
+    running: true,
+    pid: before.pid,
+  });
 });
 
 it.each([

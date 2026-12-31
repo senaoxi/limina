@@ -725,7 +725,7 @@ POSIX Checker 执行由主进程先拥有 detached supervisor 进程组，再发
 
 有所属组期间，默认 native SIGINT/SIGTERM 处理先终止这些组，再重新发送原信号以保留 signal termination。其他信号监听器仍拥有自己的取消或继续策略，包括动态 prepend 的 once listener；synthetic `process.emit` 的次序不属于 native 中断合同。即使组长已经退出，所有权仍保留到清理结束。主进程遭 SIGKILL、其他未处理的终止信号，以及主动脱离所属组的后代，不在此保证内。Windows 使用直接回退；本地 POSIX 测试不证明 taskkill 行为。[Host 回归](../../../packages/limina/src/__tests__/checker-host.spec.ts)和[进程组回归](../../../packages/limina/src/__tests__/process-tree.spec.ts)覆盖不重放、stdin 继承、主线程阻塞计时、host 丢失、普通退出及响应／忽略信号的后代。
 
-CLI 被强杀后无法执行清理。[监督进程](../../../packages/limina/src/typecheck/process-host-core.ts)的进程组必须在派发命令前登记。[直接执行](../../../packages/limina/src/typecheck/writer-gate.ts)（包括 Watch 和派发前的回退）要等登记完成后单独放行。放行前通道断开，编译器就不会启动。接管方先检查 CLI，再用信号 0 探测已登记的进程组。进程组被暂停或仍有成员存活时继续保留预约。恢复过程不会根据磁盘上的 PID 终止进程。[物化器](../../../packages/limina/src/core/build-graph/materializer.ts)取得生成产物写租约后，也会拒绝替换存活编译器的主配置或辅助配置，避免旧进程延迟读取配置后改写其他输出目录。
+CLI 被强杀后无法执行清理。[监督进程](../../../packages/limina/src/typecheck/process-host-core.ts)的进程组必须在派发命令前登记。[直接执行](../../../packages/limina/src/typecheck/writer-gate.ts)（包括 Watch 和派发前的回退）要等登记完成后单独放行。在 POSIX 上，父进程登记完成后才通过放行管道发送可执行文件名。Shell 运行固定脚本，向可执行文件原样传递参数。放行前通道断开，编译器就不会启动。接管方先检查 CLI，再用信号 0 探测已登记的进程组。进程组被暂停或仍有成员存活时继续保留预约。恢复过程不会根据磁盘上的 PID 终止进程。[物化器](../../../packages/limina/src/core/build-graph/materializer.ts)取得生成产物写租约后，也会拒绝替换存活编译器的主配置或辅助配置，避免旧进程延迟读取配置后改写其他输出目录。
 
 这套协议覆盖同一台机器上共享私有运行目录并遵循协议的受管构建。Windows 跟踪 Node 编译器或外部命令启动器的 PID。Windows 启动器退出后仍存活的后代、脱离 POSIX 进程组的后代和独立运行的工具需要另行协调。[派发测试](../../../packages/limina/src/__tests__/checker-writer-gate.spec.ts)覆盖执行前拒绝、取消、参数转发和 Watch 就绪通知。
 

@@ -7,6 +7,7 @@ import {
   restoreArtifact,
   selectArtifact,
   waitForNativeBuild,
+  waitForOwnUpload,
 } from './artifacts.ts';
 import { admitPlan, files, fixedNode, fullPlan, selected } from './contract.ts';
 import { assertHead, contractHash } from './git.ts';
@@ -115,13 +116,18 @@ async function main(): Promise<void> {
       break;
     }
     case 'artifact-select-upload': {
+      const name = requiredEnvironment('CI_UPLOADED_NAME');
       const source = ownUpload(
         plan,
         job,
         tuple,
         attempt,
         requiredEnvironment('CI_UPLOADED_ID'),
-        requiredEnvironment('CI_UPLOADED_NAME'),
+        name,
+      );
+      // Use a fresh client for each read to avoid replaying a cached list.
+      await waitForOwnUpload(source.id, name, () =>
+        GitHub.forPlan(plan).artifacts(plan.runId),
       );
       writeJson('.reports/ci/artifact-source.json', source);
       outputs({ artifact_id: String(source.id) });
@@ -133,14 +139,9 @@ async function main(): Promise<void> {
       // Each GitHub client memoizes its Jobs API responses.
       if (job === 'validation' && tuple === 'darwin-' + fixedNode)
         await waitForNativeBuild(tuple, () =>
-          new GitHub(plan.repository).jobs(plan.runId, attempt),
+          GitHub.forPlan(plan).jobs(plan.runId, attempt),
         );
-      await selectArtifact(
-        new GitHub(plan.repository),
-        plan,
-        arguments_[0],
-        tuple,
-      );
+      await selectArtifact(GitHub.forPlan(plan), plan, arguments_[0], tuple);
 
       break;
     }

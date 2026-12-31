@@ -1,13 +1,17 @@
 import { execFileSync } from 'node:child_process';
 import {
   chmodSync,
-  copyFileSync,
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   rmSync,
+  writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -30,7 +34,7 @@ import {
   readJson,
   writeJson,
 } from './io.ts';
-import type { ApiJob, ArtifactManifest, Plan } from './types.ts';
+import type { ApiArtifact, ApiJob, ArtifactManifest, Plan } from './types.ts';
 
 function pnpmVersion(): string {
   // pnpm.cmd needs a shell on Windows; the command has no external arguments or input.
@@ -42,27 +46,45 @@ function pnpmVersion(): string {
     { encoding: 'utf8', timeout: 30_000 },
   ).trim();
 }
+// Hash and copy the bytes of the opened regular file. Check the directory
+// entry against that handle even on platforms without O_NOFOLLOW.
+export function readArtifactFile(file: string) {
+  const flags =
+    constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
+  const fd = openSync(file, flags);
+  try {
+    const stat = fstatSync(fd);
+    const entry = lstatSync(file);
+    invariant(
+      stat.isFile() &&
+        entry.isFile() &&
+        stat.dev === entry.dev &&
+        stat.ino === entry.ino,
+      'Artifact entry changed or is not a regular file',
+    );
+    return { bytes: readFileSync(fd), mode: stat.mode & 0o777 };
+  } finally {
+    closeSync(fd);
+  }
+}
 function inventory(
   directory: string,
   prefix = '',
 ): { path: string; hash: string; mode: number }[] {
   const result: { path: string; hash: string; mode: number }[] = [];
-  const names = readdirSync(path.join(directory, prefix)).sort((left, right) =>
-    left < right ? -1 : Number(left > right),
+  const entries = readdirSync(path.join(directory, prefix), {
+    withFileTypes: true,
+  }).sort((left, right) =>
+    left.name < right.name ? -1 : Number(left.name > right.name),
   );
-  for (const name of names) {
-    const relative = prefix ? prefix + '/' + name : name;
-    const absolute = path.join(directory, relative);
-    const stat = lstatSync(absolute);
-    invariant(!stat.isSymbolicLink(), 'Artifact symlinks are not admitted');
-    if (stat.isDirectory()) result.push(...inventory(directory, relative));
+  for (const entry of entries) {
+    const relative = prefix ? prefix + '/' + entry.name : entry.name;
+    invariant(!entry.isSymbolicLink(), 'Artifact symlinks are not admitted');
+    if (entry.isDirectory()) result.push(...inventory(directory, relative));
     else {
-      invariant(stat.isFile(), 'Unsupported artifact entry');
-      result.push({
-        path: relative,
-        hash: digest(readFileSync(absolute)),
-        mode: stat.mode & 0o777,
-      });
+      invariant(entry.isFile(), 'Unsupported artifact entry');
+      const { bytes, mode } = readArtifactFile(path.join(directory, relative));
+      result.push({ path: relative, hash: digest(bytes), mode });
     }
   }
   return result;
@@ -89,7 +111,9 @@ function copy(
   for (const entry of entries) {
     const target = path.join(destination, entry.path);
     mkdirSync(path.dirname(target), { recursive: true });
-    copyFileSync(path.join(source, entry.path), target);
+    const { bytes } = readArtifactFile(path.join(source, entry.path));
+    invariant(digest(bytes) === entry.hash, 'Artifact changed before copying');
+    writeFileSync(target, bytes);
     if (process.platform !== 'win32') chmodSync(target, entry.mode);
   }
 }
@@ -183,6 +207,35 @@ export function ownUpload(
     tuple,
   };
 }
+
+// The upload can finish before the run's artifact list exposes its ID to
+// download-artifact. Retry absence only, never substitute another producer.
+export async function waitForOwnUpload(
+  id: number,
+  name: string,
+  readArtifacts: () => Promise<ApiArtifact[]>,
+  pause: (ms: number) => Promise<void> = delay,
+): Promise<void> {
+  for (let poll = 0; ; poll++) {
+    const matches = (await readArtifacts()).filter(
+      (entry) => entry.id === id || entry.name === name,
+    );
+    if (matches.length > 0) {
+      const entry = matches[0]!;
+      invariant(
+        matches.length === 1 &&
+          entry.id === id &&
+          entry.name === name &&
+          !entry.expired,
+        'Unexpected native upload in the run artifact list',
+      );
+      return;
+    }
+    invariant(poll < 5, 'Native upload is still unavailable after six reads');
+    await pause(500 * 2 ** poll);
+  }
+}
+
 // A validation runner can finish setup before the producer. Wait only for
 // the exact job. Artifact selection below performs a fresh provenance check.
 export async function waitForNativeBuild(

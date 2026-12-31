@@ -3,10 +3,19 @@ import { Writable } from 'node:stream';
 import type { DirectCheckerSpawnSpec } from './host-protocol';
 
 const execAfterGrant = `
-  IFS= read -r limina_grant <&3 && [ "$limina_grant" = run ] || exit 1
+  IFS= read -r limina_command <&3 || exit 1
+  while :; do
+    IFS= read -r limina_grant <&3 || exit 1
+    case "$limina_grant" in
+      run) break ;;
+      +*) limina_command="$limina_command
+\${limina_grant#+}" ;;
+      *) exit 1 ;;
+    esac
+  done
   exec 3<&-
-  case "$1" in ''|-*) exit 126;; esac
-  exec "$@"
+  case "$limina_command" in ''|-*) exit 126;; esac
+  exec "$limina_command" "$@"
 `;
 
 const waitForGrant = `--import=data:text/javascript,${encodeURIComponent(`
@@ -43,19 +52,18 @@ export function spawnWriterGate(
   const { args, command, cwd, env, shell, stdio } = spec;
   const isDetached = process.platform !== 'win32';
   if (isDetached && !shell) {
-    const child = spawn(
-      '/bin/sh',
-      ['-c', execAfterGrant, 'limina', command, ...args],
-      {
-        cwd,
-        env,
-        detached: isDetached,
-        shell: false,
-        stdio: isWatching
-          ? [stdio, stdio, stdio, 'pipe', 'ipc']
-          : [stdio, stdio, stdio, 'pipe'],
-      },
-    );
+    // The executable no longer goes through spawn's argv validation.
+    if (command.includes('\0'))
+      throw new TypeError('The executable name must not contain null bytes.');
+    const child = spawn('/bin/sh', ['-c', execAfterGrant, 'limina', ...args], {
+      cwd,
+      env,
+      detached: isDetached,
+      shell: false,
+      stdio: isWatching
+        ? [stdio, stdio, stdio, 'pipe', 'ipc']
+        : [stdio, stdio, stdio, 'pipe'],
+    });
     return {
       child,
       grant(fail) {
@@ -63,7 +71,9 @@ export function spawnWriterGate(
         if (!(pipe instanceof Writable))
           throw new Error('Checker writer gate pipe is unavailable.');
         pipe.on('error', fail);
-        pipe.end('run\n');
+        // Send the executable as data only after registration. Prefix any
+        // continuation lines so a newline in a path cannot end the grant.
+        pipe.end(`${command.replaceAll('\n', '\n+')}\nrun\n`);
       },
     };
   }

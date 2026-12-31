@@ -6,6 +6,7 @@ import {
   readFileSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import os from 'node:os';
@@ -14,7 +15,13 @@ import { it } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
-import { ownUpload, selectArtifact, waitForNativeBuild } from './artifacts.ts';
+import {
+  ownUpload,
+  readArtifactFile,
+  selectArtifact,
+  waitForNativeBuild,
+  waitForOwnUpload,
+} from './artifacts.ts';
 import { classification, classificationBudget } from './classification.ts';
 import {
   admitPlan,
@@ -373,6 +380,78 @@ it('binds a native smoke upload to the planned producer, attempt, tuple and dige
       ),
     /Unexpected native smoke upload/,
   );
+});
+it('reads the inventory mode and bytes from a regular file and rejects links', () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'ci-inventory-'));
+  try {
+    const file = path.join(directory, 'entry');
+    writeFileSync(file, 'native', { mode: 0o755 });
+    const entry = readArtifactFile(file);
+    assert.equal(entry.bytes.toString(), 'native');
+    if (process.platform !== 'win32') {
+      assert.equal(entry.mode & 0o700, 0o700);
+      const link = path.join(directory, 'link');
+      symlinkSync(file, link);
+      assert.throws(() => readArtifactFile(link), /ELOOP|regular file/);
+    }
+    assert.throws(() => readArtifactFile(directory));
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+it('waits for the exact upload to appear in the run artifact list before smoke', async () => {
+  const upload = {
+    id: 87,
+    name: 'native-digest',
+    expired: false,
+    created_at: '',
+  };
+  const unrelated = { ...upload, id: 90, name: 'other' };
+  const reads = [[unrelated], [], [unrelated, upload]];
+  const delays: number[] = [];
+  const pause = (ms: number) => {
+    delays.push(ms);
+    return Promise.resolve();
+  };
+  await waitForOwnUpload(
+    upload.id,
+    upload.name,
+    () => Promise.resolve(reads.shift()!),
+    pause,
+  );
+  assert.deepEqual(delays, [500, 1000]);
+  assert.equal(reads.length, 0);
+  await waitForOwnUpload(
+    upload.id,
+    upload.name,
+    () => Promise.resolve([upload]),
+    pause,
+  );
+  assert.equal(delays.length, 2);
+
+  for (const invalid of [
+    [{ ...upload, id: 88 }],
+    [{ ...upload, name: 'wrong' }],
+    [{ ...upload, expired: true }],
+    [upload, upload],
+  ]) {
+    await assert.rejects(
+      waitForOwnUpload(
+        upload.id,
+        upload.name,
+        () => Promise.resolve(invalid),
+        pause,
+      ),
+      /Unexpected native upload/,
+    );
+  }
+  assert.equal(delays.length, 2);
+  delays.length = 0;
+  await assert.rejects(
+    waitForOwnUpload(upload.id, upload.name, () => Promise.resolve([]), pause),
+    /Native upload is still unavailable/,
+  );
+  assert.deepEqual(delays, [500, 1000, 2000, 4000, 8000]);
 });
 it('waits for the exact Intel producer before attempting artifact selection', async () => {
   const tuple = 'darwin-22.22.3';
@@ -1268,7 +1347,17 @@ it('requires the gate-selected successful push attempt and its complete publicat
         return view.receipts[id - firstReceiptId];
       },
     );
+    await assert.rejects(
+      currentAudit({ ...value, repository: 'different/ci' }),
+      /Plan repository mismatch/,
+    );
+    const workflowId = view.run.workflow_id;
+    view.run.workflow_id = 0;
+    await assert.rejects(currentAudit(value), /Invalid Workflow ID/);
+    view.run.workflow_id = workflowId;
     receipt = await currentAudit(value);
+    assert.equal(receipt.workflowId, workflowId);
+    assert.equal(receipt.viewAttempt, 1);
     assert.ok(peak > 1 && peak <= 4, 'Expected bounded parallel receipt reads');
     assert.deepEqual(receipt.jobs, view.receipts);
     await validatePublication(view.run, targetSha);

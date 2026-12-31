@@ -2015,12 +2015,27 @@ it('prunes literal outputs and nested installs before native events enter the se
   >('../daemon/watcher-backend');
   const actual = await loadWatcherBackend();
   const delivered = new Set<string>();
-  native.subscribe = (directory, names, isAnchor, notify) =>
-    actual.subscribe(directory, names, isAnchor, (error, events) => {
-      if (!error)
-        for (const event of events) delivered.add(toPortablePath(event.path));
-      notify(error, events);
-    });
+  // A native stream can report fixture creation before observeRegions
+  // commits. Deliver that batch after setup, before measuring the edits.
+  const pending: (() => void)[] = [];
+  let isInstalling = true;
+  native.subscribe = (directory, names, isAnchor, notify, links) =>
+    actual.subscribe(
+      directory,
+      names,
+      isAnchor,
+      (error, events) => {
+        if (!error) {
+          for (const event of events) delivered.add(toPortablePath(event.path));
+          if (isInstalling) {
+            pending.push(() => notify(null, events));
+            return;
+          }
+        }
+        notify(error, events);
+      },
+      links,
+    );
   native.anchor = native.subscribe;
   const { session, file, root } = await fixture((at) => {
     mkdirSync(at('unrelated'));
@@ -2050,6 +2065,8 @@ it('prunes literal outputs and nested installs before native events enter the se
   session.observePaths([policy]);
   await session.flushWatches();
   expect(session.status().watch).toMatchObject({ anchorSubscriptions: 1 });
+  isInstalling = false;
+  for (const deliver of pending) deliver();
   // FSEvents can still deliver a fixture creation after subscribe resolves.
   // Establish a delivery boundary on this stream before testing the gate.
   const ready = file('project', 'ready.txt');

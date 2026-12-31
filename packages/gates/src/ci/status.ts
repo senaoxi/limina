@@ -15,6 +15,7 @@ import {
   hashObject,
   invariant,
   message,
+  positiveInteger,
   readJson,
   requiredEnvironment,
   writeJson,
@@ -24,10 +25,7 @@ import type { ApiJob, ApiRun, JobReceipt, Plan, Receipt } from './types.ts';
 export async function revalidateUnaffected(plan: Plan): Promise<void> {
   if (domains.every((domain) => plan.domains[domain].mode !== 'unaffected'))
     return;
-  const resolved = await new History(
-    new GitHub(plan.repository),
-    plan,
-  ).resolve();
+  const resolved = await new History(GitHub.forPlan(plan), plan).resolve();
   for (const domain of domains) {
     const entry = plan.domains[domain];
     if (entry.mode !== 'unaffected') continue;
@@ -78,29 +76,35 @@ export async function currentAudit(plan: Plan): Promise<Receipt> {
     contractHash(plan.targetSha, plan.rollingNode) === plan.contractHash,
     'Current contract mismatch',
   );
-  const api = new GitHub(plan.repository, 180_000);
+  const api = GitHub.forPlan(plan, 180_000);
+  const viewAttempt = positiveInteger(
+    requiredEnvironment('GITHUB_RUN_ATTEMPT'),
+    'Run attempt',
+  );
   const run = await api.run(plan.runId);
   invariant(
     run.repository.id === plan.repositoryId &&
       run.repository.full_name === plan.repository &&
       run.path === '.github/workflows/ci.yml' &&
       run.event === plan.event &&
-      run.run_attempt === Number(requiredEnvironment('GITHUB_RUN_ATTEMPT')),
+      run.run_attempt === viewAttempt,
     'Current Run does not match plan',
   );
+  const workflowId = positiveInteger(run.workflow_id, 'Workflow ID');
   invariant(
-    plan.workflowId === run.workflow_id ||
-      (plan.workflowId === 0 && plan.mode === 'full'),
+    run.workflow_id === workflowId &&
+      (plan.workflowId === workflowId ||
+        (plan.workflowId === 0 && plan.mode === 'full')),
     'Workflow ID mismatch',
   );
   const attempts = new Map<number, ApiJob[]>();
   for (
-    let attempt = Math.max(plan.originAttempt, run.run_attempt - 29);
-    attempt <= run.run_attempt;
+    let attempt = Math.max(plan.originAttempt, viewAttempt - 29);
+    attempt <= viewAttempt;
     attempt++
   )
     attempts.set(attempt, await api.jobs(run.id, attempt));
-  const jobs = attempts.get(run.run_attempt)!;
+  const jobs = attempts.get(viewAttempt)!;
   const planners = jobs.filter((job) => job.name === 'Plan');
   invariant(
     planners.length === 1 && planners[0]!.conclusion === 'success',
@@ -146,8 +150,8 @@ export async function currentAudit(plan: Plan): Promise<Receipt> {
       if (result.value !== undefined) receipts.push(result.value);
     }
   }
-  const receipt = audit(plan, { jobs, attempts, receipts }, run.run_attempt);
-  receipt.workflowId = run.workflow_id;
+  const receipt = audit(plan, { jobs, attempts, receipts }, viewAttempt);
+  receipt.workflowId = workflowId;
   try {
     await revalidateUnaffected(plan);
   } catch (error) {
