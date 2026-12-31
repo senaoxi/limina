@@ -1355,18 +1355,21 @@ export class LiminaPreflightManager {
     this.#disposed = true;
     this.#releaseDaemonPrepared();
     for (const release of this.#retiredSnapshots.splice(0)) release();
-    this.#evidence.dispose();
-    if (!('cache' in this.#tasks)) return;
-    if (workflowMode() !== 'legacy') {
-      this.#disposeProviders();
-      return;
+    try {
+      if (!('cache' in this.#tasks)) return;
+      if (workflowMode() !== 'legacy') {
+        this.#disposeProviders();
+        return;
+      }
+      for (const providerSet of this.#deferredDisposals) {
+        providerSet.dispose?.();
+      }
+      this.#deferredDisposals.clear();
+      this.#retainedProviders.clear();
+      this.providers.dispose?.();
+    } finally {
+      this.#evidence.dispose();
     }
-    for (const providerSet of this.#deferredDisposals) {
-      providerSet.dispose?.();
-    }
-    this.#deferredDisposals.clear();
-    this.#retainedProviders.clear();
-    this.providers.dispose?.();
   }
   ensureGeneratedGraph(
     willObserveJoin?: true,

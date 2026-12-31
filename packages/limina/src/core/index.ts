@@ -243,13 +243,16 @@ export class AnalysisProviderSet {
   dispose(): void {
     retireCollectionGeneration(this.projectDependencies);
     clearProducerLockedHandoffs(this.projectDependencies);
-    closeProjectEvidence(this.projectDependencies);
-    this.facts.dispose();
-    this.packageArtifacts.dispose();
-    this.typeEvidence.dispose();
-    this.astroSemanticContexts.dispose();
-    this.svelteSemanticContexts.dispose();
-    this.vueSemanticContexts.dispose();
+    try {
+      this.facts.dispose();
+      this.packageArtifacts.dispose();
+      this.typeEvidence.dispose();
+      this.astroSemanticContexts.dispose();
+      this.svelteSemanticContexts.dispose();
+      this.vueSemanticContexts.dispose();
+    } finally {
+      closeProjectEvidence(this.projectDependencies);
+    }
   }
 }
 

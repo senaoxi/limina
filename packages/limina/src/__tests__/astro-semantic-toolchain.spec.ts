@@ -25,19 +25,26 @@ import {
 import { isRunSourceCheck } from '../commands/source';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
+import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
 import {
   observeFrameworkTools,
   readFrameworkTools,
 } from '../core/analysis-cache/framework-tools';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
+import { openStoredAnalysisSnapshot } from '../core/analysis-cache/snapshot-paged-reader';
 import { isUnchangedCache } from '../core/analysis-cache/snapshot-records';
 import { parseAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
+import {
+  ANALYSIS_STORAGE,
+  encodeAnalysisBlocks,
+} from '../core/analysis-cache/snapshot-shards';
 import { AstroSemanticContextManager } from '../core/astro-semantic/context';
 import {
   prepareAstroSemanticDependencies,
   prepareAstroSemanticDependenciesWithManager,
 } from '../core/astro-semantic/preparation';
 import { prewarmAstroRuntimeQueries } from '../core/astro-semantic/prewarm';
+import { createAnalysisProviders } from '../core/index';
 import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
 import { LiminaDependencyError } from '../dependency-contract';
 import { LiminaPreflightManager } from '../preflight/manager';
@@ -1572,6 +1579,129 @@ describe('Astro semantic toolchain', () => {
       );
     } finally {
       unsubscribe();
+    }
+  });
+
+  it('flushes dirty Astro context records before closing paged analysis evidence during provider disposal', async () => {
+    const fixture = await createInstalledToolchainFixture();
+    const configPath = fixture.path('tsconfig.json');
+    const component = fixture.path('src/Page.astro');
+    const render = fixture.path('src/render.ts');
+    await writeFixtureFiles(fixture.path, {
+      'src/Page.astro': [
+        '---',
+        'import { value } from "./render";',
+        '---',
+        '<p>{value}</p>',
+      ].join('\n'),
+      'src/render.ts': 'export const value = 1;\n',
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          lib: ['lib.es5.d.ts'],
+          moduleResolution: 'bundler',
+          types: [],
+        },
+        include: ['src'],
+      }),
+    });
+    const boundary = createWorkspaceSourceBoundary([]);
+    const project = createAstroSemanticProject({
+      analysisGeneration: 0,
+      configPath,
+      packageRootDir: fixture.rootDir,
+      projectFingerprint: 'astro-dispose-order',
+      readSnapshot: () => ({
+        checkerExtensions: ['.astro'],
+        compilerOptions: {
+          lib: ['lib.es5.d.ts'],
+          moduleResolution: ts.ModuleResolutionKind.Bundler,
+          types: [],
+        },
+        configClosure: [],
+        fileNames: [component, render],
+        projectReferences: undefined,
+      }),
+    });
+
+    const coldCache = new NativeAnalysisCache(
+      'astro-dispose-order',
+      undefined,
+      'v1',
+    );
+    const coldManager = new AstroSemanticContextManager({
+      analysisCache: coldCache,
+    });
+    expect(
+      prepareAstroSemanticDependenciesWithManager({
+        filePath: component,
+        manager: coldManager,
+        project,
+        supportInputBoundary: boundary,
+      }).kind,
+    ).toBe('supported');
+    coldManager.dispose();
+
+    const snapshot = coldCache.snapshot();
+    const blocks = [...encodeAnalysisBlocks(snapshot)];
+    const disk = new Map(
+      blocks.map(({ reference, bytes }) => [reference.digest, bytes]),
+    );
+    const index = {
+      header: snapshot.header,
+      configModules: snapshot.configModules,
+      storage: {
+        version: ANALYSIS_STORAGE,
+        blocks: blocks.map(({ reference }) => reference),
+      },
+    };
+
+    vi.stubEnv('LIMINA_WORKFLOW', 'active');
+    const scope = new EvidenceScope();
+    let isScopeDisposed = false;
+    try {
+      const opened = scope.run(() =>
+        openStoredAnalysisSnapshot(
+          index,
+          (reference) => disk.get(reference.digest)!,
+          'astro-dispose-order',
+          'v1',
+        ),
+      );
+      expect(opened).toBeDefined();
+
+      await writeFile(render, 'export const value = 2;\n');
+      const warmCache = new NativeAnalysisCache(
+        'astro-dispose-order',
+        opened,
+        'v1',
+      );
+      const config = {
+        configPath: fixture.path('limina.config.ts'),
+        rootDir: fixture.rootDir,
+      } as ResolvedLiminaConfig;
+      const providers = scope.run(() =>
+        createAnalysisProviders(config, undefined, undefined, {
+          analysisCache: warmCache,
+        }),
+      );
+      expect(
+        prepareAstroSemanticDependenciesWithManager({
+          filePath: component,
+          manager: providers.astroSemanticContexts,
+          project,
+          supportInputBoundary: boundary,
+        }).kind,
+      ).toBe('supported');
+
+      // Release the outer EvidenceScope first (matching LiminaPreflightManager.dispose),
+      // so AnalysisProviderSet holds the last EvidenceScope owner.
+      scope.dispose();
+      isScopeDisposed = true;
+      expect(() => providers.dispose()).not.toThrow();
+      expect(warmCache.snapshot().astroContexts[configPath]).toBeDefined();
+    } finally {
+      if (!isScopeDisposed) scope.dispose();
+      vi.unstubAllEnvs();
     }
   });
 });
