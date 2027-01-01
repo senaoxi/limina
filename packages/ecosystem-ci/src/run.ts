@@ -93,7 +93,7 @@ function run() {
   if (values.help) {
     process.stdout
       .write(`Usage: pnpm run ecosystem-ci --project <${Object.keys(projects).join('|')}> [--fixture LOCAL_GIT_REPO] [--output NEW_DIRECTORY] [--track]
-Use --prepare NEW_DIRECTORY alone with --project to install the pinned release fixture for bench:paired.\n`);
+Use --prepare NEW_DIRECTORY alone with --project to install the fixture's pinned Limina package for bench:paired.\n`);
     return;
   }
   const name = parseProject(values.project);
@@ -156,7 +156,7 @@ Use --prepare NEW_DIRECTORY alone with --project to install the pinned release f
       exercise(name, root, path.join(output, 'candidate'), archive);
     } catch (error) {
       process.stderr.write(
-        'Candidate failed. Replaying the published release on the same downstream commit.\n',
+        'Candidate failed. Retrying with the pinned Limina package on the same downstream commit.\n',
       );
       const release = path.join(work, 'release');
       try {

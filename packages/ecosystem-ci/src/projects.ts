@@ -108,7 +108,7 @@ const build = casesFor({
 export const projects = {
   pnpm: {
     checkout: 'pnpm',
-    ref: '34475704df1ec139ad8e1fb0f954c08746da6c70',
+    ref: '1bdbc03faa45defe907b24d80421c8656af98807',
     suites: {
       all: [...pnpmChecks, ...build],
       build,
@@ -118,12 +118,12 @@ export const projects = {
   },
   astro: {
     checkout: 'astro',
-    ref: '9d0a4ed3550f5b61796176367f36eb33aaf2b09b',
+    ref: '6b8117f57c5455f01d53770d59119e3147998044',
     suites: { all: astroChecks, check: astroChecks },
   },
   xyflow: {
     checkout: 'xyflow',
-    ref: 'eccfbdc0e660b330391d577a4ca1ebc7a1b6c69f',
+    ref: '3b0939ec87123f5599a46ad8ff1e2bef045e1675',
     suites: {
       all: [...graphCases, ...xyflowChecks],
       check: xyflowChecks,
@@ -132,7 +132,7 @@ export const projects = {
   },
   typescript: {
     checkout: 'TypeScript',
-    ref: '135a0883d6f1bae1fc1ef8a7660d3d113f5c27f6',
+    ref: '1812b86fccd4d37af7777abfabea1106b4cdaf76',
     suites: {
       all: [...graphCases, ...tsc, ...tsgo],
       graph: graphCases,
