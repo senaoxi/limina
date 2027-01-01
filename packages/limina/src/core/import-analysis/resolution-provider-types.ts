@@ -14,7 +14,6 @@ export type ResolutionProvider = Pick<
   | 'resolveCheckerImportEvidence'
   | 'resolveCheckerRuntimeImportEvidence'
   | 'resolveInternalImport'
-  | 'resolveImportEvidence'
   | 'resolveModulePair'
   | 'resolveOxcImport'
   | 'resolveTypeScriptImport'

@@ -20,8 +20,6 @@ export type AnalysisMetricName =
   | 'astro-context-dispose'
   | 'astro-context-materialize'
   | 'astro-context-reuse'
-  | 'astro-semantic-cache-hit'
-  | 'astro-semantic-cache-miss'
   | 'astro-semantic-failure'
   | 'astro-semantic-host-resolution'
   | 'canonical-path-cache-hit'

@@ -155,7 +155,6 @@ function resolveMaterializedAstroPair(options: {
   const eligibility = classifyAstroSemanticEligibility({
     checkerExtensions: options.request.context.extensions,
     importRecord: options.importRecord,
-    oxcResolvedFilePath: null,
     project,
     specifier: options.importRecord.specifier,
   });

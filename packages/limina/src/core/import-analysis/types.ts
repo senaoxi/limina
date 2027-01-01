@@ -170,9 +170,6 @@ export interface ImportAnalysisContext {
   resolveInternalImport: (
     ...arguments_: ImportResolutionArguments
   ) => string | null;
-  resolveImportEvidence: (
-    ...arguments_: ImportRecordResolutionArguments
-  ) => CanonicalImportResolutionEvidence;
   resolveOxcImport: (...arguments_: ImportResolutionArguments) => string | null;
   resolveModulePair: (
     ...arguments_: ImportResolutionArguments
@@ -199,8 +196,6 @@ export interface ImportAnalysisMetricsRecorder {
       | 'astro-context-dispose'
       | 'astro-context-materialize'
       | 'astro-context-reuse'
-      | 'astro-semantic-cache-hit'
-      | 'astro-semantic-cache-miss'
       | 'astro-semantic-failure'
       | 'astro-semantic-host-resolution'
       | 'import-resolution-cache-hit'
@@ -262,7 +257,6 @@ export interface NormalizedModuleResolutionRequest {
 export interface ImportAnalysisCaches {
   importsCache: Map<string, ImportRecord[]>;
   importsPromiseCache: Map<string, Promise<ImportRecord[]>>;
-  canonicalResolutionIndex: Map<string, CanonicalImportResolutionEvidence>;
   checkerResolutionIndex: Map<number, Record<string, ModuleResolutionPair>>;
   moduleResolutionIndex: Map<string, LazyModuleResolutionRecord>;
   moduleResolverIdentityCache: Map<string, number>;

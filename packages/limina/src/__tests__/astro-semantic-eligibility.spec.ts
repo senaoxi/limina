@@ -44,15 +44,11 @@ describe('Astro pre-semantic eligibility', () => {
     });
     const classify = (
       specifier: string,
-      overrides: {
-        importRecord?: ImportRecord;
-        oxcResolvedFilePath?: string | null;
-      } = {},
+      importRecord = createRecord({ specifier }),
     ) =>
       classifyAstroSemanticEligibility({
         checkerExtensions: ['.astro', '.vue'],
-        importRecord: overrides.importRecord ?? createRecord({ specifier }),
-        oxcResolvedFilePath: overrides.oxcResolvedFilePath ?? null,
+        importRecord,
         project,
         specifier,
       });
@@ -61,28 +57,23 @@ describe('Astro pre-semantic eligibility', () => {
       classifyAstroSemanticEligibility({
         checkerExtensions: ['.astro'],
         importRecord: createRecord({ specifier: './target.ts' }),
-        oxcResolvedFilePath: null,
         project: undefined,
         specifier: './target.ts',
       }).kind,
     ).toBe('not-applicable');
     expect(
-      classify('./target.ts', {
-        importRecord: createRecord({
+      classify(
+        './target.ts',
+        createRecord({
           domain: 'typescript',
           filePath: '/workspace/src/index.ts',
           specifier: './target.ts',
         }),
-      }).kind,
+      ).kind,
     ).toBe('not-applicable');
     expect(classify('astro:content').kind).toBe('skip');
     expect(classify('./theme.css').kind).toBe('skip');
     expect(classify('./data.json').kind).toBe('eligible');
-    expect(
-      classify('./asset', {
-        oxcResolvedFilePath: '/workspace/src/asset.png',
-      }).kind,
-    ).toBe('skip');
     expect(classify('./component').kind).toBe('eligible');
     expect(classify('./component.vue').kind).toBe('eligible');
     expect(snapshotReads).toBe(0);
@@ -109,7 +100,6 @@ describe('Astro pre-semantic eligibility', () => {
         classifyAstroSemanticEligibility({
           checkerExtensions: ['.astro', '.vue'],
           importRecord: createRecord({ specifier }),
-          oxcResolvedFilePath: null,
           project,
           specifier,
         }),

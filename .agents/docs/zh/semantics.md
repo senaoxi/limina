@@ -180,7 +180,7 @@ TS 5.4/5.5 的 Vue adapter 保留面向 Program 的 module/type 回调选项，�
 
 经过审计的 augmentation-only absence 只排除当前绑定请求的 `declaration-consumption` 贡献。请求、解析、Coverage 和 absence proof 均保留；独立 import、types 和 root 消费继续生效。最终选中声明必须实际加载的检查仍是必经门槛。
 
-[checker-resolution-provider](../../../packages/limina/src/core/import-analysis/checker-resolution-provider.ts) 的 locked routes 将 Oxc 设为 null。checker miss 保留 miss；runtime/resource 分类不能补一个 semantic target。此限制适用于该调用链，不能扩张成“Oxc 在 Limina 的所有分析中都不产生 evidence”。Astro pre-semantic eligibility 只跳过已知 virtual specifier、纯粹的显式非源码扩展名和 Oxc 识别出的 resource 目标；query 或 fragment 语法不是 skip authority，完整 specifier 会到达 Astro adapter，其结果照单接受。
+[锁定 Checker 的解析路径](../../../packages/limina/src/core/import-analysis/checker-resolution-provider.ts)将 Oxc 目标保留为 null。即使运行时分类识别出资源，Checker 未解析的请求仍然没有语义目标。其他调用方可以独立请求 Oxc 证据。对于归属 Astro 项目和源码域的导入，资格判断会跳过已知虚拟模块，以及不含查询串或片段且显式指定非源码扩展名的请求。[Astro 解析测试](../../../packages/limina/src/__tests__/astro-semantic-resolution.spec.ts)覆盖了 Oxc 将无扩展名请求解析到资源的情形，也检查 Astro 适配器收到的查询串和片段是否完整。
 
 [PreparedDependencyFact](../../../packages/limina/src/core/framework-semantic/contracts.ts) 保留 occurrence、mapping、原始解析及结构 redirect 证据。Native 使用独立编译义务证明，框架保留自身适配器判定，完整 observed miss 不同于观察不可用。Pending 观察产生 dependency-semantics failure，不能发布完整图。
 
