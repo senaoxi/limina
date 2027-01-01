@@ -90,9 +90,9 @@
   "counterexamples": "Removing the post-validation identity check allows a detached result, as in the historical controller before 4791e9a1. The current controller rejects this schedule. After IdentityCheck, a missed notification can leave the active epoch unchanged while an observed file has different bytes.",
   "empiricalVerification": "Run evidence/epoch/replay.mjs for serialized completion and replacement before the first identity check or during asynchronous input validation. Publication, caller-side consumption after the return, and the separate producer-handoff continuation API are outside this property. Use evidence/governance/replay.mjs for equal-size content replacement without a journal event. Use workspace-validation.spec.ts to check that a selected reader cannot validate another target or a full publication, even when all three share a replay. Run execution-input-replay.spec.ts to distinguish a shared compiler observation from a separate read of identical content. Run native-physical-input-sharing.spec.ts to require a current implementation stamp and observation even when the compiler fingerprint is resident. In execution-input-replay.spec.ts, require a single physical stat for negative file and directory probes of the same path in one pass. Creating the directory must invalidate the next pass. Use execution-input-replay.spec.ts to compare checkpoint hits with fresh replay for earlier-reader edits, native alias bindings and dangling links. Use daemon-governance-workflow.spec.ts to check exact managed exceptions, a failed peer and a journal advance during a shared read. Unchanged strict peers on one snapshot can share a file observation while issuing separate scopes.",
   "driftReview": {
-    "baseline": "a4717f696e57ff1a4c817d4a48622482c6d01817",
-    "committedSourceHash": "327abc2572870ca7e90287aad0f72dac227668ec303ed1bce4687d290b4c5283",
-    "sourceHash": "9fb4727fa89be25f744e64d1c02d30dd69dbe1402a5979aa560deb64858ef220",
+    "baseline": "2edec378ca15a048217b46e2bf44f3ec67ba0e4b",
+    "committedSourceHash": "9fb4727fa89be25f744e64d1c02d30dd69dbe1402a5979aa560deb64858ef220",
+    "sourceHash": "2c2ad79b0ac4cb7e948cff30e6b6bbd69764f9f8ca022ad103d0a30c7657d6d9",
     "modelHash": "6697127a5f09bca63118ef334178480e36273002b17e6e1eb76dce19c1f5e2cb"
   }
 }

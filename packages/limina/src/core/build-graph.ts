@@ -31,7 +31,7 @@ import type {
 import { prepareGovernedRuntime } from './facts/governance';
 import type { CoreOwnershipProvider } from './facts/ownership';
 import type { CoreFactSession } from './facts/session';
-import type { ImportCore } from './imports';
+import type { ImportAnalysisContext } from './import-analysis/runner';
 import type { ProjectDependencyCaches } from './project-dependencies/contracts';
 import { createProjectDependencyCaches } from './project-dependencies/runner';
 import { mapPromise } from './promise';
@@ -41,7 +41,7 @@ import type { WorkspaceCore } from './workspace';
 export class BuildGraphCore {
   readonly #config: ResolvedLiminaInputs;
 
-  readonly #imports: ImportCore;
+  readonly #imports: ImportAnalysisContext;
 
   readonly #projectConfigs: CheckerProjectConfigCache;
 
@@ -66,7 +66,7 @@ export class BuildGraphCore {
     artifactNamespace: LiminaArtifactNamespace;
     config: ResolvedLiminaInputs;
     facts: CoreFactSession;
-    imports: ImportCore;
+    imports: ImportAnalysisContext;
     ownership: CoreOwnershipProvider;
     projectDependencies: ProjectDependencyCaches;
     projectConfigs: CheckerProjectConfigCache;
@@ -136,7 +136,7 @@ export class BuildGraphCore {
             : undefined,
           producerBuildReceipt: this.#producerReceipt,
           artifactNamespace: this.#artifactNamespace,
-          importAnalysisContext: this.#imports.context,
+          importAnalysisContext: this.#imports,
           projectDependencyCaches: dependencies,
           projectConfigCache: this.#projectConfigs,
           workspaceContext,
@@ -173,7 +173,7 @@ export class BuildGraphCore {
           prepareGovernedRuntime({
             facts: this.#facts,
             ownership,
-            importAnalysis: this.#imports.context,
+            importAnalysis: this.#imports,
             unit,
           });
         if (workflowMode() === 'active') {
@@ -231,7 +231,7 @@ export class BuildGraphCore {
               : this.#ownership.getProfileWork(profile),
           precomputedCheckerSelection,
           artifactNamespace: this.#artifactNamespace,
-          importAnalysisContext: this.#imports.context,
+          importAnalysisContext: this.#imports,
           projectConfigCache: this.#projectConfigs,
           projectDependencyCaches: this.#projectDependencies,
           workspaceContext,
@@ -249,7 +249,7 @@ export class BuildGraphCore {
     try {
       return await prepareProducerBuildPlan(this.#config, {
         artifactNamespace: this.#artifactNamespace,
-        importAnalysisContext: this.#imports.context,
+        importAnalysisContext: this.#imports,
         projectConfigCache: this.#projectConfigs,
         projectDependencyCaches: dependencies,
         workspaceContext,

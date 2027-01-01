@@ -28,7 +28,7 @@ type CollectedRecord = ReturnType<
 
 const emptyTsconfig = tsconfig();
 const frameworkContextError =
-  'Framework source requires project/checker context; use getResolvedImports(file, project).';
+  'Framework source requires project/checker context.';
 
 function tsconfig(compilerOptions: Record<string, unknown> = {}): string {
   return JSON.stringify({ compilerOptions });

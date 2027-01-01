@@ -1903,6 +1903,6 @@ export class LiminaPreflightManager {
     return queries.loadPackageEntrySelectionPlan(this, options);
   }
   get importAnalysis(): ImportAnalysisContext {
-    return this.providers.imports.context;
+    return this.providers.imports;
   }
 }

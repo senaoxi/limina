@@ -24,7 +24,7 @@ interface SourceProvider {
 const FRAMEWORK_EXTENSIONS = new Set(['.astro', '.svelte', '.vue']);
 
 export const FRAMEWORK_CONTEXT_REQUIRED_MESSAGE =
-  'Framework source requires project/checker context; use getResolvedImports(file, project).';
+  'Framework source requires project/checker context.';
 
 function assertStandaloneSource(options: {
   filePath: string;

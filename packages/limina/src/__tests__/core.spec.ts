@@ -18,11 +18,7 @@ import {
 } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createTestMetricsRecorder } from './helpers/metrics';
-import {
-  createFixturePathResolver,
-  toPortablePath,
-  toPortablePaths,
-} from './helpers/path';
+import { createFixturePathResolver } from './helpers/path';
 
 const requireFromTest = createRequire(import.meta.url);
 
@@ -270,74 +266,69 @@ describe('AnalysisProviderSet', () => {
 
   it('scopes import records to a provider generation', async () => {
     const fixture = await createCoreFixture();
-    const filePath = path.join(fixture.rootDir, 'packages/a/src/index.ts');
+    const file = createFixturePathResolver(fixture.rootDir);
+    const filePath = file('packages/a/src/index.ts');
+    const specifiers = ({ imports }: AnalysisProviderSet) =>
+      imports
+        .collectImportsFromFile(filePath, fixture.rootDir)
+        .map((record) => record.specifier);
 
     try {
-      expect(
-        fixture.core.imports
-          .getImports(filePath)
-          .map((record) => record.specifier),
-      ).toEqual(['./dep']);
+      expect(specifiers(fixture.core)).toEqual(['./dep']);
 
       await writeText(filePath, "import './other';\nexport const value = 2;\n");
       await writeText(
-        path.join(fixture.rootDir, 'packages/a/src/other.ts'),
+        file('packages/a/src/other.ts'),
         'export const other = 1;\n',
       );
 
-      expect(
-        fixture.core.imports
-          .getImports(filePath)
-          .map((record) => record.specifier),
-      ).toEqual(['./dep']);
+      expect(specifiers(fixture.core)).toEqual(['./dep']);
 
       const nextGeneration = createAnalysisProviders(fixture.config);
-
-      expect(
-        nextGeneration.imports
-          .getImports(filePath)
-          .map((record) => record.specifier),
-      ).toEqual(['./other']);
+      try {
+        expect(specifiers(nextGeneration)).toEqual(['./other']);
+      } finally {
+        nextGeneration.dispose();
+      }
     } finally {
+      fixture.core.dispose();
       await fixture.cleanup();
     }
   });
 
-  it('resolves imports and project model through core services', async () => {
+  it('resolves a source import within its owning library project', async () => {
     const fixture = await createCoreFixture();
-    const projectPath = path.join(
-      fixture.rootDir,
-      'packages/a/tsconfig.lib.json',
-    );
-    const filePath = path.join(fixture.rootDir, 'packages/a/src/index.ts');
+    const file = createFixturePathResolver(fixture.rootDir);
+    const projectPath = file('packages/a/tsconfig.lib.json');
+    const filePath = file('packages/a/src/index.ts');
+    const preflight = new LiminaPreflightManager({
+      config: fixture.config,
+      providers: fixture.core,
+    });
 
     try {
       const project = await fixture.core.tsconfig.getProject(projectPath);
+      expect(project.configPath).toBe(projectPath);
+      expect(project.fileNames).toContain(filePath);
+      expect(project.ownedFileNames).toContain(filePath);
+      expect(project.resolverConfigPath).toBe(projectPath);
 
-      expect(toPortablePath(project.configPath)).toBe(
-        toPortablePath(projectPath),
-      );
-      expect(toPortablePaths(project.fileNames)).toContain(
-        toPortablePath(filePath),
-      );
-      expect(toPortablePaths(project.ownedFileNames)).toContain(
-        toPortablePath(filePath),
-      );
-      expect(toPortablePath(project.resolverConfigPath)).toBe(
-        toPortablePath(projectPath),
-      );
-      expect(
-        toPortablePath(
-          fixture.core.imports.resolveImport({
-            containingFile: filePath,
-            project,
-            specifier: './dep',
-          }) ?? '',
-        ),
-      ).toBe(
-        toPortablePath(path.join(fixture.rootDir, 'packages/a/src/dep.ts')),
-      );
+      const route = await preflight.ensureSourceGraphProjectExtensions();
+      const { entries, projectFacts } =
+        await preflight.ensureSourceGovernanceFacts(route);
+      expect(entries).toHaveLength(1);
+      const [entry] = entries;
+      expect(entry!.sourceConfigPath).toBe(projectPath);
+      const runtime = projectFacts.get(entry!.project.configPath)!.runtime;
+      expect(runtime.failures).toEqual([]);
+      expect(runtime.dependencies).toMatchObject([
+        {
+          importRecord: { filePath, specifier: './dep' },
+          resolvedFilePath: file('packages/a/src/dep.ts'),
+        },
+      ]);
     } finally {
+      preflight.dispose();
       await fixture.cleanup();
     }
   });

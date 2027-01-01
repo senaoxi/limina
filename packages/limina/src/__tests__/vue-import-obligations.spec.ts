@@ -324,9 +324,7 @@ describe('Vue import mapping and compiler obligations', () => {
     try {
       expect(() =>
         importAnalysis.collectImportsFromFile(filePath, fixture.rootDir),
-      ).toThrow(
-        'Framework source requires project/checker context; use getResolvedImports(file, project).',
-      );
+      ).toThrow('Framework source requires project/checker context.');
     } finally {
       await fixture.cleanup();
     }

@@ -371,12 +371,12 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
       const firstRuntime = collectRuntimeProjectDependencies({
         caches,
         context,
-        importAnalysis: providers.imports.context,
+        importAnalysis: providers.imports,
       });
       const secondRuntime = collectRuntimeProjectDependencies({
         caches,
         context,
-        importAnalysis: providers.imports.context,
+        importAnalysis: providers.imports,
       });
 
       expect(firstRuntime.dependencies).toHaveLength(2);
@@ -391,7 +391,7 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
       const cold = collectProjectDependencies({
         caches: isolatedCaches,
         context,
-        importAnalysis: providers.imports.context,
+        importAnalysis: providers.imports,
       });
       expect(cold.dependencies.length).toBeGreaterThanOrEqual(1);
       expect(isolatedCaches.nativeContextsByConfig?.size).toBe(1);
@@ -1217,7 +1217,7 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         expect(() =>
           gatedProviders.facts.prepareRuntimeProjectDependencies({
             context: baseContext,
-            importAnalysis: gatedProviders.imports.context,
+            importAnalysis: gatedProviders.imports,
           }),
         ).toThrow(CoreSubscriptionViolationError);
       },
@@ -1363,7 +1363,7 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
                 .createSubscribedView(sourcePlan)
                 .getWorkspaceSourceBoundary(),
             }),
-            importAnalysis: providers.imports.context,
+            importAnalysis: providers.imports,
           };
           if (shouldPrepareLiveNative)
             providers.facts.prepareSemanticProjectDependencies({

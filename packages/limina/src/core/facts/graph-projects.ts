@@ -105,13 +105,13 @@ export async function visitGraphProjectDependencies(
     const declarationRequest = {
       compilationObligationScope: 'generated-declaration-project-v1' as const,
       context: declarationContext,
-      importAnalysis: providers.imports.context,
+      importAnalysis: providers.imports,
       managedOutputLookup: options.managedOutputLookup,
     };
     const reusableSource = leafProjection.prepareSourceReuse({
       declarationContext,
       facts: providers.facts,
-      importAnalysis: providers.imports.context,
+      importAnalysis: providers.imports,
       managedOutputLookup: options.managedOutputLookup,
       ownership,
       project,

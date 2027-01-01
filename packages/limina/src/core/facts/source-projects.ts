@@ -130,7 +130,7 @@ export async function collectSourceProjectFacts(
         project: governingProject,
         checkerNames: entry.checkerNames,
         resolveCheckerImportEvidence:
-          providers.imports.context.resolveCheckerImportEvidence,
+          providers.imports.resolveCheckerImportEvidence,
       });
       consume(entry, { runtime, resources });
     } finally {

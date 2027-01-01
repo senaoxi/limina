@@ -154,9 +154,7 @@ it('reuses matching runtime facts and queries the Checker only for uncovered occ
     sourceIssues: [],
   });
   const collector = new ResourceFactCollector(state.workspaceLookup);
-  const resolve = vi.fn(
-    state.core.imports.context.resolveCheckerImportEvidence,
-  );
+  const resolve = vi.fn(state.core.imports.resolveCheckerImportEvidence);
   try {
     const { entries, projectFacts } =
       await state.preflight.ensureSourceGovernanceFacts(state.graphRoute);

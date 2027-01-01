@@ -25,8 +25,11 @@ import { CoreOwnershipProvider } from './facts/ownership';
 import { PackageArtifactProvider } from './facts/package-artifacts';
 import { CoreFactSession } from './facts/session';
 import type { SubscriptionPlan } from './facts/subscription';
-import type { ImportAnalysisMetricsRecorder } from './import-analysis/runner';
-import { ImportCore } from './imports';
+import {
+  createImportAnalysisContext,
+  type ImportAnalysisContext,
+  type ImportAnalysisMetricsRecorder,
+} from './import-analysis/runner';
 import {
   createProjectDependencyCaches,
   type ProjectDependencyCaches,
@@ -77,8 +80,6 @@ export type {
   RuleSubscription,
   SubscriptionPlan,
 } from './facts/subscription';
-export { ImportCore } from './imports';
-export type { ResolvedImportRecord, ResolveImportOptions } from './imports';
 export { TsconfigCore } from './tsconfig';
 export type { SourceGraphProjects } from './tsconfig';
 export { WorkspaceCore, type WorkspaceValidatedHandoff } from './workspace';
@@ -104,7 +105,7 @@ export class AnalysisProviderSet {
   readonly buildGraph: BuildGraphCore;
   readonly config: ResolvedLiminaInputs;
   readonly facts: CoreFactSession;
-  readonly imports: ImportCore;
+  readonly imports: ImportAnalysisContext;
   readonly ownership: CoreOwnershipProvider;
   readonly packageArtifacts: PackageArtifactProvider;
   readonly projectConfigs: CheckerProjectConfigCache;
@@ -166,12 +167,12 @@ export class AnalysisProviderSet {
       metrics: options.metrics,
     });
     this.svelteSemanticContexts = new SvelteSemanticContextManager();
-    this.imports = new ImportCore(options.config, {
+    this.imports = createImportAnalysisContext({
       astroSemanticContexts: this.astroSemanticContexts,
       metrics: options.metrics,
+      projectRootDir: options.config.rootDir,
       svelteSemanticContexts: this.svelteSemanticContexts,
       vueSemanticContexts: this.vueSemanticContexts,
-      workspaceSourceBoundaryProvider: this.facts.getWorkspaceSourceBoundary,
     });
     this.ownership = new CoreOwnershipProvider({
       outputBuildTarget: options.dependencies.outputBuildTarget,
@@ -207,7 +208,6 @@ export class AnalysisProviderSet {
   releaseDependencyMemos(): void {
     this.facts.dispose();
     releaseProjectDependencyMemos(this.projectDependencies);
-    this.imports.releaseDependencyMemos();
   }
 
   dispose(): void {

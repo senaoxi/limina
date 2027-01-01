@@ -19,7 +19,7 @@ import type {
   CoreAnalysisPhaseObserver,
   ObservedCheckerSelection,
 } from '../build-graph/types';
-import type { ImportCore } from '../imports';
+import type { ImportAnalysisContext } from '../import-analysis/runner';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
 import { createWorkspaceSourceBoundaryFromProjects } from '../typescript-semantic';
 import type { WorkspaceCore } from '../workspace';
@@ -33,7 +33,7 @@ import type { CoreFactSession } from './session';
 export class CoreOwnershipProvider {
   readonly #config: ResolvedLiminaInputs;
   readonly #facts: CoreFactSession;
-  readonly #imports: ImportCore;
+  readonly #imports: ImportAnalysisContext;
   readonly #projectConfigs: CheckerProjectConfigCache;
   readonly #projectDependencies: ProjectDependencyCaches;
   readonly #workspace: WorkspaceCore;
@@ -51,7 +51,7 @@ export class CoreOwnershipProvider {
     outputBuildTarget?: string;
     config: ResolvedLiminaInputs;
     facts: CoreFactSession;
-    imports: ImportCore;
+    imports: ImportAnalysisContext;
     projectConfigs: CheckerProjectConfigCache;
     projectDependencies: ProjectDependencyCaches;
     workspace: WorkspaceCore;
@@ -90,7 +90,7 @@ export class CoreOwnershipProvider {
               buildOutputDiagnostics: this.outputBuild?.diagnostics,
               activatedRegions: workspacePathIndex,
               config: this.#config,
-              importAnalysisContext: this.#imports.context,
+              importAnalysisContext: this.#imports,
               onPhase: options?.onPhase,
               projectConfigCache: this.#projectConfigs,
               projectDependencyCaches: this.#projectDependencies,
