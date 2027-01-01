@@ -12,7 +12,7 @@
 
 2026-12-24 审查的 npm 版本没有弃用标记，独立执行 `npm audit` 未报告安全公告。主包和预编译包采用 MIT 许可。依赖树包含 `detect-libc`（Apache-2.0），其余 `is-glob`、`is-extglob`、`node-addon-api` 和 `picomatch` 采用 MIT。引入依赖时（`0288e671`）在 macOS arm64 的 Node 26 下执行 `pnpm run build`，再在生成的包内执行 `npm pack`，与 `450277c6` 相比，压缩包从 1,292,638 增至 1,294,832 字节（增加 2,194，0.17%），解包内容从 5,821,908 增至 5,830,421 字节（增加 8,513，0.15%）。用 `npm install --omit=peer --ignore-scripts` 安装后，CLI 及运行依赖从 7,907,780 增至 8,819,944 字节（增加 912,164，11.54%），其中依赖增加 903,651 字节。升级时由 Daemon 维护者复查原生路径匹配、目录移动和关闭行为。macOS 与 Linux arm64 的事件测试不覆盖 Windows。
 
-其他私有 workspace 包括 `docs`、`smoke`、`packages/build-tools`、`packages/gates`、`packages/evals`、[`packages/ecosystem-ci`](../../../packages/ecosystem-ci/package.json) 和[框架示例](../../../examples/README.md)。私有 `@limina/gates` 负责仓库的许可证、提交、隐私、发布与 ESLint 检查；根脚本与配置转调其明确入口，见[仓库门禁](./gates.md)。门禁包先于构建工具通过 TypeScript 自举，不调用 Limina。随后 Rolldown 构建产品，再执行治理与消费者检查。工具链与依赖版本由 [technology-stack](./technology-stack.md) 记录。
+其他私有 workspace 包括 `docs`、`smoke`、`packages/build-tools`、`packages/gates`、`packages/evals`、[`packages/ecosystem-ci`](../../../packages/ecosystem-ci/package.json) 和[框架示例](../../../examples/README.md)。私有 `@limina/gates` 负责仓库的许可证、提交、隐私、发布与 ESLint 检查；根脚本与配置转调其明确入口。由[源码 CLI 构建两个私有工具包](./gates.md#归属与自举)，随后 Rolldown 打包产品。工具链与依赖版本由 [technology-stack](./technology-stack.md) 记录。
 
 私有包 `@limina/ecosystem-ci` 负责下游夹具的固定版本、场景、安装和 pnpm 产物检查。Limina 将其声明为 workspace 开发依赖，供基准和集成测试使用。夹具仓库保留独立的 workspace 清单和锁文件，不纳入主 workspace。见 [Ecosystem CI](./infrastructure.md#ecosystem-ci)。
 
