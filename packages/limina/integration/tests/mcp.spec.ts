@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import {
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -11,12 +12,21 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
+import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { removeTemporaryDirectory } from '../../src/__tests__/helpers/fixture-files';
 import { createFixturePathResolver } from '../../src/__tests__/helpers/path';
+import { endpoint, newToken, readOwner } from '../../src/daemon/endpoint';
+import { messages } from '../../src/daemon/protocol';
+import {
+  environment,
+  fixture,
+  interactiveEnvironment,
+  terminalEntry,
+} from '../helpers/daemon-workspace';
 import { liminaBinPath } from '../helpers/run-limina';
 
 const typescriptDirectory = path.dirname(
@@ -69,8 +79,12 @@ function createMcpWorkspace(files: Record<string, string>) {
   return { root, file };
 }
 
-function startMcpServer(cwd: string, extraEnvironment: NodeJS.ProcessEnv = {}) {
-  const child = spawn(process.execPath, [liminaBinPath, 'mcp'], {
+function startMcpServer(
+  cwd: string,
+  extraEnvironment: NodeJS.ProcessEnv = {},
+  entry = { executable: process.execPath, args: [liminaBinPath] },
+) {
+  const child = spawn(entry.executable, [...entry.args, 'mcp'], {
     cwd,
     env: {
       ...process.env,
@@ -147,6 +161,130 @@ function startMcpServer(cwd: string, extraEnvironment: NodeJS.ProcessEnv = {}) {
 }
 
 describe('limina mcp worker pool contracts', () => {
+  it.each([
+    { change: "process.env.LIMINA_DAEMON = 'false'", running: true },
+    { change: "process.env.NODE_OPTIONS = '--inspect=0'", running: false },
+    {
+      change: "process.env.NODE_OPTIONS = '--require=node:path'",
+      running: false,
+      denied: true,
+    },
+  ])(
+    'retains the caller route and rechecks runtime safety after $change',
+    async ({ change, running, denied }) => {
+      const { root, file, status } = fixture();
+      writeFileSync(file('limina.config.mjs'), `${change}; export default {};`);
+      const mcp = startMcpServer(root, environment);
+      await mcp.initialize();
+      expect(readOwner(endpoint(root))).toBeUndefined();
+      const result = await mcp.call('tools/call', {
+        name: 'limina_graph_check',
+        arguments: {},
+      });
+      expect(result, mcp.getStderr()).toMatchObject({
+        result: denied
+          ? {
+              isError: true,
+              structuredContent: {
+                status: 'error',
+                message: expect.stringContaining(
+                  'custom Node startup preloads or loaders',
+                ),
+              },
+            }
+          : { isError: false, structuredContent: { status: 'passed' } },
+      });
+      expect(await mcp.close()).toBe(0);
+      expect(await status()).toMatchObject(
+        running ? { running, requests: 1 } : { running },
+      );
+    },
+  );
+
+  it.each(['cancel', 'disconnect'])(
+    'leaves no check attempt when MCP clients %s during hello',
+    async (event) => {
+      const { root, file } = fixture();
+      const location = endpoint(root);
+      const token = newToken();
+      const server = createServer();
+      let peer: Socket | undefined;
+      try {
+        server.listen(location.address(token));
+        await once(server, 'listening');
+        writeFileSync(
+          location.file,
+          JSON.stringify({ pid: process.pid, token }),
+          {
+            mode: 0o600,
+            flag: 'wx',
+          },
+        );
+        const mcp = startMcpServer(root, environment);
+        await mcp.initialize();
+        const connected = once(server, 'connection');
+        const request = {
+          jsonrpc: '2.0',
+          id: 999,
+          method: 'tools/call',
+          params: { name: 'limina_check', arguments: {} },
+        };
+        mcp.child.stdin.write(`${JSON.stringify(request)}\n`);
+        [peer] = (await connected) as [Socket];
+        const input = messages(peer);
+        expect((await input.next()).value).toMatchObject({
+          kind: 'hello',
+          operation: 'compute',
+        });
+        if (event === 'cancel')
+          mcp.notify('notifications/cancelled', { requestId: request.id });
+        else mcp.child.stdin.end();
+        expect((await input.next()).done).toBe(true);
+        if (event === 'cancel') {
+          expect(await mcp.call('tools/list', {})).toHaveProperty('result');
+          expect(await mcp.close()).toBe(0);
+        } else expect((await mcp.exited)[0]).toBe(0);
+        expect(readOwner(location)).toMatchObject({ pid: process.pid, token });
+        expect(readFileSync(file('calls'), 'utf8')).toBe('check\n');
+        for (const name of ['latest-attempt.json', 'last-run.json'])
+          expect(existsSync(file('.limina', 'check', name))).toBe(false);
+      } finally {
+        peer?.destroy();
+        if (readOwner(location)?.token === token)
+          rmSync(location.file, { force: true });
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    },
+  );
+
+  it('writes only protocol frames on a terminal and leaves read-only calls daemon-free', async () => {
+    const { root, file } = createMcpWorkspace({
+      'limina.config.mjs': 'export default {};',
+    });
+    const mcp = startMcpServer(
+      root,
+      interactiveEnvironment,
+      terminalEntry(file('terminal.mjs')),
+    );
+    await mcp.initialize();
+    expect(await mcp.call('tools/list', {})).toMatchObject({
+      result: {
+        tools: expect.arrayContaining([
+          expect.objectContaining({ name: 'limina_check' }),
+        ]),
+      },
+    });
+    expect(
+      await mcp.call('tools/call', { name: 'limina_issues', arguments: {} }),
+    ).toMatchObject({
+      result: {
+        structuredContent: { status: 'legacy', issueCount: 0, issues: [] },
+      },
+    });
+    expect(readOwner(endpoint(root))).toBeUndefined();
+    expect(await mcp.close()).toBe(0);
+  });
+
   it('rechecks Proof when the package redirects a config import', async () => {
     const { root, file } = createMcpWorkspace({
       'limina.config.mjs':

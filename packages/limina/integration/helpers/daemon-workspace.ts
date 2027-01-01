@@ -23,12 +23,21 @@ export const environment = {
   NODE_OPTIONS: '',
 };
 
+export const interactiveEnvironment = {
+  ...environment,
+  CI: '0',
+  CODEX_CI: '0',
+  LIMINA_DAEMON: undefined,
+  TERM: 'xterm-256color',
+};
+
 export function terminalEntry(terminal: string) {
   writeFileSync(
     terminal,
     `import { pathToFileURL } from 'node:url';
      Object.defineProperty(process.stdout, 'isTTY', { value: true });
      Object.defineProperty(process.stdout, 'columns', { value: 80 });
+     Object.defineProperty(process.stdout, 'rows', { value: 24 });
      process.argv.splice(1, 1);
      await import(pathToFileURL(process.argv[1]).href);`,
   );

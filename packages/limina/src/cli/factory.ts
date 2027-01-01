@@ -1,5 +1,5 @@
 import { cac } from 'cac';
-import { isDaemonEnabled } from './daemon-policy';
+import { daemonPolicy } from './daemon-policy';
 import {
   runBuildAction,
   runGraphAction,
@@ -58,24 +58,32 @@ export function createLiminaCli(): ReturnType<typeof cac> {
     .option('--output <path>', 'Write graph export JSON to this file')
     .option('--verbose', 'Show full graph check issue details')
     .action(async (action: string, flags: GraphFlags) => {
-      if (isGraphAction(action) && isDaemonEnabled())
-        return (await import('../daemon/commands')).runDaemonCommand({
-          name: 'graph',
-          action,
-          flags,
-        });
+      const { route } = daemonPolicy();
+      if (route && isGraphAction(action))
+        return (await import('../daemon/commands')).runDaemonCommand(
+          {
+            name: 'graph',
+            action,
+            flags,
+          },
+          route,
+        );
       return runGraphAction(action, flags);
     });
   cli
     .command('proof <action>', 'Check root typecheck coverage proof')
     .option('--verbose', 'Show full proof check issue details')
     .action(async (action: string, flags: ProofFlags) => {
-      if (action === 'check' && isDaemonEnabled())
-        return (await import('../daemon/commands')).runDaemonCommand({
-          name: 'proof',
-          action,
-          flags,
-        });
+      const { route } = daemonPolicy();
+      if (action === 'check' && route)
+        return (await import('../daemon/commands')).runDaemonCommand(
+          {
+            name: 'proof',
+            action,
+            flags,
+          },
+          route,
+        );
       return runProofAction(action, flags);
     });
   cli
@@ -86,12 +94,16 @@ export function createLiminaCli(): ReturnType<typeof cac> {
     .option('--file <path>', 'Filter source issue details by exact file path')
     .option('--scope <glob>', 'Filter source issue details by path scope')
     .action(async (action: string, flags: SourceFlags) => {
-      if (action === 'check' && isDaemonEnabled())
-        return (await import('../daemon/commands')).runDaemonCommand({
-          name: 'source',
-          action,
-          flags,
-        });
+      const { route } = daemonPolicy();
+      if (action === 'check' && route)
+        return (await import('../daemon/commands')).runDaemonCommand(
+          {
+            name: 'source',
+            action,
+            flags,
+          },
+          route,
+        );
       return runSourceAction(action, flags);
     });
   cli
@@ -110,13 +122,17 @@ export function createLiminaCli(): ReturnType<typeof cac> {
         '../typecheck/build/config-path'
       );
       const configPath = resolveOutputBuildTarget(process.cwd(), target);
-      if (isDaemonEnabled())
-        return (await import('../daemon/commands')).runDaemonCommand({
-          name: 'build',
-          action: 'build',
-          configPath,
-          flags,
-        });
+      const { route } = daemonPolicy();
+      if (route)
+        return (await import('../daemon/commands')).runDaemonCommand(
+          {
+            name: 'build',
+            action: 'build',
+            configPath,
+            flags,
+          },
+          route,
+        );
       return runBuildAction(configPath, flags);
     });
   cli
@@ -134,18 +150,22 @@ export function createLiminaCli(): ReturnType<typeof cac> {
         configPath: string | undefined,
         flags: CheckerFlags,
       ) => {
+        const { route } = daemonPolicy();
         if (
+          route &&
           (action === 'build' || action === 'check') &&
-          !(flags.watch === true || flags.w === true) &&
-          isDaemonEnabled()
+          !(flags.watch || flags.w)
         ) {
           (await import('./parse')).rejectUnknownCheckerOptions(flags);
-          return (await import('../daemon/commands')).runDaemonCommand({
-            name: 'checker',
-            action,
-            configPath,
-            flags,
-          });
+          return (await import('../daemon/commands')).runDaemonCommand(
+            {
+              name: 'checker',
+              action,
+              configPath,
+              flags,
+            },
+            route,
+          );
         }
         return (
           await loadCliModule(() => import('./register/checker'))

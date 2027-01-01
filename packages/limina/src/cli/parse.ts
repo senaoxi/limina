@@ -6,6 +6,7 @@ import type {
 } from '#config/runner';
 import type { DependencyGraphView } from '../dependency-graph/runner';
 import type { SourceIssueReportOptions } from '../source-check/report';
+import type { GovernanceCommand } from './invocation';
 import type {
   BuildFlags,
   CheckerFlags,
@@ -57,6 +58,44 @@ export function rejectUnknownBuildOptions(flags: BuildFlags): void {
 
 export function getCheckerWatchFlag(flags: CheckerFlags): boolean | undefined {
   return flags.watch === undefined ? flags.w : flags.watch;
+}
+
+type CheckerAction = 'build' | 'check' | 'typecheck';
+
+export function validateCheckerFlags(
+  action: CheckerAction,
+  configPath: string | undefined,
+  flags: CheckerFlags,
+): void {
+  if (action === 'build') {
+    if (configPath !== undefined) return;
+    if (flags.preset !== undefined)
+      throw new Error('checker build --preset requires a config argument.');
+    if (getCheckerWatchFlag(flags))
+      throw new Error('checker build --watch requires a config argument.');
+    return;
+  }
+  if (action === 'check') {
+    if (configPath !== undefined)
+      throw new Error('checker check does not accept a config argument.');
+    if (flags.preset !== undefined)
+      throw new Error('checker check does not accept --preset.');
+    if (getCheckerWatchFlag(flags)) {
+      throw new Error(
+        'checker check does not accept --watch; use `limina checker build <config> --watch` to watch a single config.',
+      );
+    }
+    return;
+  }
+  if (configPath !== undefined)
+    throw new Error('checker typecheck does not accept a config argument.');
+  if (flags.preset !== undefined)
+    throw new Error('checker typecheck does not accept --preset.');
+  if (getCheckerWatchFlag(flags)) {
+    throw new Error(
+      'checker typecheck does not accept --watch; rerun it after source config, parser package, generated type, or framework source changes.',
+    );
+  }
 }
 
 const CONFIG_LOADERS = new Set<string>(['native', 'tsx']);
@@ -149,4 +188,21 @@ export function parseDependencyGraphView(
   value: string | undefined,
 ): DependencyGraphView | undefined {
   return parseOptionalEnum(value, GRAPH_VIEWS, 'Invalid graph export --view');
+}
+
+// Some action-specific validation happens inside a reporting scope. Let the
+// foreground action produce its usual error and invocation record without
+// starting a service or acquiring a command slot for an invalid request.
+export function hasValidDaemonArguments(command: GovernanceCommand): boolean {
+  try {
+    if (command.name === 'graph' && command.action === 'export')
+      parseDependencyGraphView(command.flags.view);
+    if (command.name === 'checker') {
+      validateCheckerFlags(command.action, command.configPath, command.flags);
+      if (command.action === 'build') parseBuildPreset(command.flags.preset);
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }

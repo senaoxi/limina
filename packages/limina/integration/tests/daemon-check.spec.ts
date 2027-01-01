@@ -27,9 +27,93 @@ import {
   execute,
   fixture,
   governanceRun,
+  interactiveEnvironment,
+  terminalEntry,
   verdictWorkspace,
 } from '../helpers/daemon-workspace';
-import { runLimina } from '../helpers/run-limina';
+import { liminaBinPath, runLimina } from '../helpers/run-limina';
+
+it.each(['workspace-bound', 'committed', 'finish-approved', 'command-ended'])(
+  'does not replay the Checker or publish twice after losing the %s reply',
+  async (phase) => {
+    const { root, file, status } = fixture();
+    const lostReply = fileURLToPath(
+      new URL('../helpers/daemon-lost-reply.mjs', import.meta.url),
+    );
+    const result = await runLimina({
+      cwd: root,
+      args: ['check'],
+      entry: {
+        executable: process.execPath,
+        args: [lostReply, 'client', phase, liminaBinPath],
+      },
+      env: environment,
+      fixtureName: 'daemon-lost-reply',
+    });
+    const isAborted = phase === 'finish-approved';
+    expect(result.code, result.stderr + result.stdout).toBe(isAborted ? 1 : 0);
+    if (isAborted) expect(result.stderr).toContain('Daemon disconnected');
+    expect(await status()).toMatchObject({ running: true, requests: 1 });
+    const events = readFileSync(file('events.log'), 'utf8')
+      .trimEnd()
+      .split('\n');
+    expect(events).toHaveLength(3);
+    expect(events).toEqual(
+      expect.arrayContaining(['admitted', 'checker', phase]),
+    );
+    expect(readFileSync(file('calls'), 'utf8')).toBe('check\n');
+    const latest = JSON.parse(
+      readFileSync(file('.limina', 'check', 'latest-attempt.json'), 'utf8'),
+    );
+    expect(latest.sequence).toBe(1);
+    const attempt = file(
+      '.limina',
+      'check',
+      'attempts',
+      latest.attemptId,
+      'status.json',
+    );
+    expect(JSON.parse(readFileSync(attempt, 'utf8'))).toMatchObject({
+      sequence: 1,
+      status: isAborted ? 'aborted' : 'completed',
+      inventoryPublished: !isAborted,
+    });
+    expect(existsSync(file('.limina', 'check', 'last-run.json'))).toBe(
+      !isAborted,
+    );
+  },
+);
+
+it('keeps missing and unavailable inventory machine-readable on interactive stdout without a daemon', async () => {
+  const { root, file, status } = fixture();
+  const entry = terminalEntry(file('terminal.mjs'));
+  const read = async (code: number, ...arguments_: string[]) => {
+    const result = await runLimina({
+      cwd: root,
+      entry,
+      env: interactiveEnvironment,
+      args: ['check', '--issues', ...arguments_],
+      fixtureName: 'inventory-output',
+    });
+    expect(result.code, result.stderr).toBe(code);
+    return result.stdout;
+  };
+  expect(JSON.parse(await read(0, '--format', 'json'))).toMatchObject({
+    status: 'missing',
+    issues: [],
+  });
+  expect(await read(0, '--format=ndjson')).toBe('\n');
+  mkdirSync(file('.limina', 'check'), { recursive: true });
+  writeFileSync(file('.limina', 'check', 'latest-attempt.json'), '{');
+  expect(JSON.parse(await read(1, '--format=json'))).toMatchObject({
+    status: 'latest-attempt-corrupt',
+  });
+  expect(JSON.parse(await read(1, '--format', 'ndjson'))).toMatchObject({
+    type: 'inventory-status',
+    status: 'latest-attempt-corrupt',
+  });
+  expect(await status()).toMatchObject({ running: false });
+});
 
 it('reports failed batches once and retries every uncommitted change after a config-only repair', async () => {
   const { root, file, status } = fixture();

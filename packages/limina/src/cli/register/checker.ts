@@ -5,47 +5,10 @@ import {
   getCheckerWatchFlag,
   parseBuildPreset,
   rejectUnknownCheckerOptions,
+  validateCheckerFlags,
 } from '../parse';
 import { runStandaloneCommand } from '../standalone';
 import type { CheckerFlags } from '../types';
-
-type CheckerAction = 'build' | 'check' | 'typecheck';
-
-function validateCheckerFlags(
-  action: CheckerAction,
-  configPath: string | undefined,
-  flags: CheckerFlags,
-): void {
-  if (action === 'build') {
-    if (configPath !== undefined) return;
-    if (flags.preset !== undefined)
-      throw new Error('checker build --preset requires a config argument.');
-    if (getCheckerWatchFlag(flags))
-      throw new Error('checker build --watch requires a config argument.');
-    return;
-  }
-  if (action === 'check') {
-    if (configPath !== undefined)
-      throw new Error('checker check does not accept a config argument.');
-    if (flags.preset !== undefined)
-      throw new Error('checker check does not accept --preset.');
-    if (getCheckerWatchFlag(flags)) {
-      throw new Error(
-        'checker check does not accept --watch; use `limina checker build <config> --watch` to watch a single config.',
-      );
-    }
-    return;
-  }
-  if (configPath !== undefined)
-    throw new Error('checker typecheck does not accept a config argument.');
-  if (flags.preset !== undefined)
-    throw new Error('checker typecheck does not accept --preset.');
-  if (getCheckerWatchFlag(flags)) {
-    throw new Error(
-      'checker typecheck does not accept --watch; rerun it after source config, parser package, generated type, or framework source changes.',
-    );
-  }
-}
 
 export function runCliCheckerAction(
   action: string,

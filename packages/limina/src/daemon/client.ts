@@ -1,192 +1,28 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
-import { spawn } from 'node:child_process';
-import { createConnection } from 'node:net';
 import path from 'pathe';
-import { daemonDisabledReason } from '../cli/daemon-policy';
+import {
+  daemonPolicy,
+  type DaemonRoute,
+  hasDaemonRuntimeRestrictions,
+} from '../cli/daemon-policy';
 import type {
   CommandResult,
   GovernanceCommand,
   PreinitializedCliFlow,
 } from '../cli/invocation';
+import { hasValidDaemonArguments } from '../cli/parse';
 import type { DaemonSessionContext } from '../preflight/daemon-bridge';
+import { connect, ready } from './connection';
 import {
-  callerIdentity,
-  clientRuntimeHello,
-  daemonEntry,
   type Endpoint,
   endpoint,
   EndpointFailure,
   endpointFailure,
   handshakeTimeoutMs,
-  hasExited,
-  protocol,
-  readOwner,
 } from './endpoint';
 import { lastExit } from './exit';
-import {
-  type BindWorkspaceRequest,
-  type Control,
-  messages,
-  send,
-} from './protocol';
-
-function start(
-  location: Endpoint,
-  expected: string | undefined,
-  deadline: number,
-): Promise<void> {
-  const entry = daemonEntry();
-  if (!entry) throw new EndpointFailure('startup', 'unavailable');
-  const arguments_ =
-    entry.args.length === 1 ? [...process.execArgv, ...entry.args] : entry.args;
-  const child = spawn(
-    entry.command,
-    [...arguments_, location.root, expected ?? '', String(deadline)],
-    {
-      detached: true,
-      windowsHide: true,
-      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-    },
-  );
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(
-      () => finish(new EndpointFailure('startup', 'timeout')),
-      deadline - Date.now(),
-    );
-    function finish(error?: Error) {
-      clearTimeout(timer);
-      child.removeAllListeners('message');
-      child.removeAllListeners('exit');
-      if (child.connected) child.disconnect();
-      child.unref();
-      if (error) reject(endpointFailure('startup', error));
-      else resolve();
-    }
-    child.once('message', (result) =>
-      finish(
-        result === 'ready' || result === 'contended'
-          ? undefined
-          : new EndpointFailure('startup', 'unavailable'),
-      ),
-    );
-    child.once('error', finish);
-    child.once('exit', () =>
-      finish(new EndpointFailure('startup', 'unavailable')),
-    );
-  });
-}
-
-async function connect(
-  location: Endpoint,
-  operation: Control,
-  deadline: number,
-  canShareCwd = false,
-  hasGovernanceProfile = false,
-) {
-  let owner = readOwner(location);
-  let isSpawned = false;
-  let spawnDurationMs: number | undefined;
-  if (!owner || hasExited(owner.pid)) {
-    if (operation !== 'compute') {
-      if (owner) throw new EndpointFailure('probe-owner', 'process-exited');
-      return null;
-    }
-    const spawnStartedAt = performance.now();
-    await start(location, owner?.revision, deadline);
-    spawnDurationMs = Math.max(0, performance.now() - spawnStartedAt);
-    isSpawned = true;
-    owner = readOwner(location);
-    if (!owner || hasExited(owner.pid))
-      throw new EndpointFailure('startup', 'process-exited');
-  }
-  const handshakeStartedAt = performance.now();
-  const remaining = deadline - Date.now();
-  if (remaining <= 0) throw new EndpointFailure('connect', 'timeout');
-  const socket = createConnection(location.address(owner.token));
-  let stage: 'connect' | 'handshake' = 'connect';
-  socket.once('connect', () => {
-    stage = 'handshake';
-  });
-  const timer = setTimeout(
-    () => socket.destroy(new EndpointFailure(stage, 'timeout')),
-    remaining,
-  );
-  try {
-    const input = messages(socket);
-    send(socket, {
-      runtime:
-        operation === 'compute' || operation === 'restart'
-          ? clientRuntimeHello()
-          : undefined,
-      caller:
-        operation === 'compute' || operation === 'restart'
-          ? callerIdentity(location.root)
-          : undefined,
-      canShareCwd,
-      ...(operation === 'compute' &&
-        hasGovernanceProfile && { governanceProfile: true }),
-      kind: 'hello',
-      operation,
-      protocol,
-      root: location.root,
-    });
-    const response = (await input.next()).value;
-    if (!response) throw new EndpointFailure('handshake', 'disconnected');
-    switch (response.kind) {
-      case 'busy':
-      case 'caller-environment':
-      case 'reload-required': {
-        throw new EndpointFailure('handshake', response.kind);
-      }
-    }
-    if (
-      operation === 'compute'
-        ? response.kind !== 'ready' && response.kind !== 'incompatible'
-        : response.kind !==
-          (operation === 'stop'
-            ? 'stopped'
-            : operation === 'restart'
-              ? 'restart-binding'
-              : 'status')
-    )
-      throw new EndpointFailure('handshake', 'incompatible');
-    return {
-      connectDurationMs: Math.max(0, performance.now() - handshakeStartedAt),
-      input,
-      response,
-      socket,
-      spawnDurationMs,
-      spawned: isSpawned,
-    };
-  } catch (error) {
-    socket.destroy();
-    throw endpointFailure(stage, error);
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
-async function ready(
-  location: Endpoint,
-  canShareCwd = false,
-  hasGovernanceProfile = false,
-) {
-  const deadline = Date.now() + handshakeTimeoutMs;
-  for (let index = 0; index < 2; index++) {
-    const connection = await connect(
-      location,
-      'compute',
-      deadline,
-      canShareCwd,
-      hasGovernanceProfile,
-    );
-    if (!connection) break;
-    if (connection.response.kind === 'ready') return connection;
-    connection.socket.destroy();
-    if (connection.response.kind !== 'incompatible') break;
-  }
-  throw new EndpointFailure('handshake', 'incompatible');
-}
+import type { BindWorkspaceRequest } from './protocol';
+import { StartupFailure } from './startup';
 
 async function restart(
   location: Endpoint,
@@ -218,7 +54,7 @@ export async function manage(
   isJson: boolean,
 ): Promise<void> {
   const guidance = [
-    daemonDisabledReason(),
+    daemonPolicy().disabledReason,
     'Run an eligible command such as limina check to start the daemon automatically.',
   ]
     .filter(Boolean)
@@ -229,20 +65,12 @@ export async function manage(
   let response;
   try {
     location = endpoint(root, false);
-    const connection = await connect(
-      location,
-      action,
-      Date.now() + handshakeTimeoutMs,
-    );
+    const connection = await connect(location, action);
     connection?.socket.destroy();
     response = connection?.response;
     if (response?.kind === 'restart-binding') {
       await restart(location, response.request);
-      const current = await connect(
-        location,
-        'status',
-        Date.now() + handshakeTimeoutMs,
-      );
+      const current = await connect(location, 'status');
       current?.socket.destroy();
       response = current?.response;
     }
@@ -280,10 +108,13 @@ export async function dispatch(options: {
   config: ResolvedLiminaConfig;
   configUs: number;
   preinitializedFlow?: PreinitializedCliFlow;
+  route: DaemonRoute;
   structured: boolean;
   signal: AbortSignal;
 }): Promise<CommandResult> {
-  const { command, config, preinitializedFlow, signal, structured } = options;
+  const { command, config, preinitializedFlow, route, signal, structured } =
+    options;
+  signal.throwIfAborted();
   const [
     {
       currentClientGovernanceCollector,
@@ -297,20 +128,28 @@ export async function dispatch(options: {
   ]);
   const profile = currentProfile();
   const governanceCollector = currentClientGovernanceCollector();
-  const local = async (failure: EndpointFailure) => {
-    governanceCollector?.recordDaemonFallback(failure.stage, failure.code);
-    currentIncrementalTrace()?.emit({
-      kind: 'daemon-fallback',
-      stage: failure.stage,
-      code: failure.code,
-    });
-    profile?.metric(
-      `daemon.fallback.${failure.stage}.${failure.code}`,
-      ['invocation'],
-      'calls',
-      1,
-    );
+  const local = async (failure?: EndpointFailure) => {
+    signal.throwIfAborted();
+    if (failure) {
+      governanceCollector?.recordDaemonFallback(
+        failure.stage,
+        failure.code,
+        failure instanceof StartupFailure ? failure.phase : undefined,
+      );
+      currentIncrementalTrace()?.emit({
+        kind: 'daemon-fallback',
+        stage: failure.stage,
+        code: failure.code,
+      });
+      profile?.metric(
+        `daemon.fallback.${failure.stage}.${failure.code}`,
+        ['invocation'],
+        'calls',
+        1,
+      );
+    }
     const { executeGovernance } = await import('../cli/governance');
+    signal.throwIfAborted();
     return executeGovernance(
       command,
       config,
@@ -320,11 +159,19 @@ export async function dispatch(options: {
       preinitializedFlow,
     );
   };
+  if (!hasValidDaemonArguments(command)) return local();
   const startAt = performance.now();
   const observation = new ConfigObservation(config);
   const transfer = prepareDaemonConfigTransfer(config, observation);
   const data = transfer?.payload;
-  if (!transfer || !data || data.length > 32 * 1024 * 1024)
+  // Recheck runtime safety after executable configuration, without reading
+  // CI or the user's preference again to select a different route.
+  if (
+    !transfer ||
+    !data ||
+    data.length > 32 * 1024 * 1024 ||
+    hasDaemonRuntimeRestrictions()
+  )
     return local(new EndpointFailure('prepare', 'caller-environment'));
   let connection;
   try {
@@ -335,11 +182,19 @@ export async function dispatch(options: {
       command.action === 'export' &&
       path.isAbsolute(command.flags.config ?? '') &&
       path.isAbsolute(config.configPath);
-    connection = await ready(
-      endpoint(config.rootDir),
+    signal.throwIfAborted();
+    // Only the additional automatic route charges directory preparation to
+    // the budget. Existing routes start their usual clock after endpoint().
+    const deadline =
+      route.source === 'codex' ? Date.now() + route.timeoutMs : undefined;
+    const location = endpoint(config.rootDir);
+    connection = await ready(location, {
       canShareCwd,
-      governanceCollector !== undefined,
-    );
+      deadline: deadline ?? Date.now() + handshakeTimeoutMs,
+      enforceDeadline: deadline !== undefined,
+      hasGovernanceProfile: governanceCollector !== undefined,
+      signal,
+    });
   } catch (error) {
     return local(endpointFailure('connect', error));
   }

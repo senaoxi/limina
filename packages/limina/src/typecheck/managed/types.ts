@@ -43,6 +43,7 @@ export interface ManagedLeafClassification {
 
 export interface ManagedBuildStateProof {
   readonly outputPaths: readonly string[];
+  readonly requiresVuePluginRefresh?: true;
   readonly tsBuildInfoPath?: string;
   readonly writerScope: ManagedCheckerWriterScope;
 }

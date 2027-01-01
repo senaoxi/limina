@@ -33,6 +33,7 @@ import { prepareReply } from './ipc-profile';
 import { type Message, messages, type PrepareRequest, send } from './protocol';
 import { DaemonRuntimeMonitor } from './runtime-monitor';
 import { WorkspaceSession } from './session';
+import { failedStartup, notifyStarter } from './startup';
 
 function readPositiveMs(raw: string | undefined, fallback: number): number {
   const value = Number(raw);
@@ -41,7 +42,17 @@ function readPositiveMs(raw: string | undefined, fallback: number): number {
 
 const defaultIdleMs = 3 * 60 * 60 * 1000;
 const defaultIdleCheckMs = 60_000;
-const location = endpoint(process.argv[2]!);
+
+async function prepareEndpoint() {
+  try {
+    return endpoint(process.argv[2]!);
+  } catch (error) {
+    await notifyStarter(failedStartup('directory', error));
+    throw new Error('Daemon endpoint preparation failed.', { cause: error });
+  }
+}
+
+const location = await prepareEndpoint();
 const token = newToken();
 const monitor = new DaemonRuntimeMonitor(location.root, {
   observeToolchains: true,
@@ -73,7 +84,12 @@ computeService = new DaemonComputeService({
 
 const state = {
   active: false,
+  admitted: false,
   clients: 0,
+  idle: undefined as NodeJS.Timeout | undefined,
+  startupGrace: undefined as NodeJS.Timeout | undefined,
+  startupExpired: false,
+  startupSockets: 0,
   draining: undefined as ExitReason | undefined,
   drainingTrigger: undefined as IncompatibleTrigger | undefined,
   lastRunMs: 0,
@@ -85,6 +101,14 @@ const state = {
 };
 
 const server = createServer(async (socket) => {
+  // Include sockets before hello, including partial frames and control requests.
+  if (!state.admitted) {
+    state.startupSockets++;
+    socket.once('close', () => {
+      state.startupSockets--;
+      reconsiderStartupExpiry();
+    });
+  }
   socket.on('error', () => socket.destroy());
   try {
     await serve(socket);
@@ -100,13 +124,51 @@ const server = createServer(async (socket) => {
   }
 });
 
-const idle = setTimeout(() => {
-  if (state.clients) idle.refresh();
-  else shutdown('idle');
-}, idleMs).unref();
+function reconsiderStartupExpiry(): void {
+  if (
+    state.startupExpired &&
+    state.release &&
+    !state.admitted &&
+    !state.startupSockets &&
+    !state.clients &&
+    !state.active &&
+    !state.queued &&
+    !state.draining &&
+    !state.stopping
+  )
+    shutdown('idle');
+}
+
+function startGracePeriod(): void {
+  state.startupGrace = setTimeout(
+    () => {
+      state.startupExpired = true;
+      reconsiderStartupExpiry();
+    },
+    Math.min(idleMs, 2 * handshakeTimeoutMs),
+  ).unref();
+}
+
+function markAdmitted(): void {
+  if (state.admitted) return;
+  // Admission is irreversible even if the reply, binding or command is lost.
+  state.admitted = true;
+  clearTimeout(state.startupGrace);
+  state.idle = setTimeout(() => {
+    if (state.clients) state.idle?.refresh();
+    else shutdown('idle');
+  }, idleMs).unref();
+}
 
 const idleCheck = setInterval(() => {
-  if (state.clients || state.active || state.stopping || state.draining) return;
+  if (
+    !state.release ||
+    state.clients ||
+    state.active ||
+    state.stopping ||
+    state.draining
+  )
+    return;
   const trigger = monitor.checkIdle();
   if (trigger !== undefined) shutdown('incompatible', trigger);
 }, idleCheckMs).unref();
@@ -121,7 +183,8 @@ async function shutdown(
   }
   if (state.clients || state.stopping) return;
   state.stopping = true;
-  clearTimeout(idle);
+  clearTimeout(state.startupGrace);
+  clearTimeout(state.idle);
   clearInterval(idleCheck);
   monitor.close();
   server.close(() => session.close());
@@ -195,7 +258,7 @@ async function runSerializedCommand(
       state.lastRunMs = performance.now() - began;
       state.active = false;
       signal.removeEventListener('abort', onAbort);
-      idle.refresh();
+      state.idle?.refresh();
     }
   } finally {
     next.resolve();
@@ -563,6 +626,7 @@ async function serve(socket: Socket) {
               if (socket.writable)
                 send(socket, { kind: 'workspace-changed', files });
             }, true);
+            markAdmitted();
             admissionReply.reply({ id: admission.id, kind: 'admitted' });
             for await (const message of input) {
               const { profile, reply } = prepareReply(socket, message);
@@ -654,11 +718,18 @@ async function serve(socket: Socket) {
     state.clients--;
     computeService.setActiveClients(state.clients);
     if (state.draining) await shutdown(state.draining, state.drainingTrigger);
+    else reconsiderStartupExpiry();
   }
 }
 
-server.once('error', () => shutdown('error'));
-server.listen(address, async () => {
+async function publishOwner(): Promise<void> {
+  server.off('error', onListenError);
+  let listenerFailure: ReturnType<typeof failedStartup> | undefined;
+  server.once('error', (error) => {
+    // A failed listener must not strand a lease being acquired asynchronously.
+    if (state.release) shutdown('error');
+    else listenerFailure = failedStartup('listen-async', error);
+  });
   try {
     state.release = await claimEndpoint(
       location,
@@ -668,12 +739,35 @@ server.listen(address, async () => {
         ? Number(process.argv[4])
         : Date.now() + handshakeTimeoutMs,
     );
-    if (!state.release) await shutdown('error');
-    if (process.send) process.send(state.release ? 'ready' : 'contended');
-  } catch {
+  } catch (error) {
     await shutdown('error');
-    if (process.send) process.send('unavailable');
-  } finally {
-    if (process.connected) process.disconnect();
+    await notifyStarter(failedStartup('publish-owner', error));
+    return;
   }
-});
+  if (!state.release) {
+    await shutdown('error');
+    await notifyStarter('contended');
+    return;
+  }
+  if (listenerFailure) {
+    await shutdown('error');
+    await notifyStarter(listenerFailure);
+    return;
+  }
+  startGracePeriod();
+  await notifyStarter('ready');
+}
+
+async function onListenError(error: Error): Promise<void> {
+  await shutdown('error');
+  await notifyStarter(failedStartup('listen-async', error));
+}
+
+server.once('error', onListenError);
+try {
+  server.listen(address, publishOwner);
+} catch (error) {
+  server.off('error', onListenError);
+  await shutdown('error');
+  await notifyStarter(failedStartup('listen-sync', error));
+}

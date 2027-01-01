@@ -1,4 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import type { DaemonRoute } from '../cli/daemon-policy';
 import { loadConfiguredCheck } from '../cli/governance-actions';
 import type {
   GovernanceCommand,
@@ -82,6 +83,7 @@ async function createPreinitializedCheckFlow(
 
 export async function runDaemonCommand(
   command: GovernanceCommand,
+  route: DaemonRoute,
 ): Promise<void> {
   const began = performance.now();
   const configCommand =
@@ -121,6 +123,7 @@ export async function runDaemonCommand(
       config,
       configUs,
       preinitializedFlow,
+      route,
       signal: controller.signal,
       structured: false,
     });

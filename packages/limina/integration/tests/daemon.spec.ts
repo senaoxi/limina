@@ -18,7 +18,12 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createFixturePathResolver } from '../../src/__tests__/helpers/path';
-import { endpoint, newToken, readOwner } from '../../src/daemon/endpoint';
+import {
+  endpoint,
+  hasExited,
+  newToken,
+  readOwner,
+} from '../../src/daemon/endpoint';
 import { type Message, messages, send } from '../../src/daemon/protocol';
 import {
   profileMetric,
@@ -29,6 +34,7 @@ import {
   execute,
   fixture,
   governanceRun,
+  interactiveEnvironment,
   terminalEntry,
 } from '../helpers/daemon-workspace';
 import { liminaBinPath, runLimina } from '../helpers/run-limina';
@@ -114,6 +120,66 @@ it('checks proof coverage again after a new unowned source appears in the same s
   const after = await status();
   expect(after.pid).toBe(before.pid);
   expect(after.requests).toBe(before.requests + 2);
+});
+
+it.each([
+  ['graph', 'export', '--view', 'invalid'],
+  ['checker', 'check', '--preset', 'tsc'],
+  ['checker', 'check', 'tsconfig.json'],
+  ['checker', 'build', '--preset', 'tsc'],
+  ['checker', 'build', 'tsconfig.json', '--preset', 'invalid'],
+])(
+  'reports invalid %s %s arguments before daemon admission',
+  async (...arguments_) => {
+    const { root, run, status } = fixture();
+    const reject = async () => {
+      const result = await runLimina({
+        args: arguments_,
+        cwd: root,
+        env: environment,
+        fixtureName: 'daemon-arguments',
+      });
+      expect(result.code).toBe(1);
+      expect(result.stderr).toMatch(
+        /Invalid .*--(view|preset)|does not accept|requires a config/u,
+      );
+    };
+    await reject();
+    expect((await status()).running).toBe(false);
+    await run('graph', 'check');
+    const first = await status();
+    await reject();
+    expect(await status()).toMatchObject({ pid: first.pid, requests: 1 });
+  },
+);
+
+it('reserves terminal stdout for graph and management JSON without forcing startup', async () => {
+  const { root, file } = fixture();
+  const entry = terminalEntry(file('terminal.mjs'));
+  const run = async (...arguments_: string[]) => {
+    const result = await runLimina({
+      cwd: root,
+      entry,
+      env: interactiveEnvironment,
+      args: arguments_,
+      fixtureName: 'machine-output',
+    });
+    expect(result.code, result.stderr).toBe(0);
+    return result.stdout;
+  };
+  const status = async () =>
+    JSON.parse(await run('daemon', 'status', '--json'));
+  expect(await status()).toMatchObject({ running: false });
+  const graph = JSON.parse(await run('--mode', 'export', 'graph', 'export'));
+  expect(graph).toHaveProperty('view');
+  const first = await status();
+  expect(first).toMatchObject({ running: true, requests: 1 });
+  expect(
+    await run('graph', 'export', '--mode=export', '--output', 'graph.json'),
+  ).toBe('');
+  const exported = readFileSync(file('graph.json'), 'utf8');
+  expect(JSON.parse(exported)).toEqual(graph);
+  expect(await status()).toMatchObject({ pid: first.pid, requests: 2 });
 });
 
 it('renders Flow for the requesting terminal even when a pipe shares the daemon', async () => {
@@ -609,7 +675,13 @@ it.each([false, true])(
     const manifestBefore = readFileSync(manifestPath, 'utf8');
     const mtimeBefore = statSync(manifestPath).mtimeMs;
 
-    writeFileSync(file('src', 'index.ts'), 'export const value: number = 99;');
+    // Truncation and writing can arrive as separate watcher updates. This
+    // case requires the very first batch for a single edit to commit.
+    const source = file('src', 'index.ts');
+    const edit = 'export const value: number = 99;';
+    expect(statSync(source).size).toBe(Buffer.byteLength(edit));
+    writeFileSync(source, edit, { flag: 'r+' });
+    expect(readFileSync(source, 'utf8')).toBe(edit);
 
     let current = await getStatus();
     for (let attempt = 0; attempt < 50; attempt += 1) {
@@ -915,20 +987,133 @@ it('retires a deleted Proof gap without rejecting its now unused exception', asy
   await run('proof', 'check');
 });
 
+function linkFramework(
+  file: ReturnType<typeof createFixturePathResolver>,
+  name: string,
+  installed = name,
+) {
+  const manifest = createRequire(import.meta.url).resolve(
+    `${installed}/package.json`,
+  );
+  symlinkSync(path.dirname(manifest), file('node_modules', name), 'junction');
+}
+
+it.each(['standalone', 'daemon'])(
+  'refreshes Vue plugin imports and declarations when only the caller thread changes (%s)',
+  async (mode) => {
+    const { root, file, status, run } = fixture();
+    linkFramework(file, 'vue');
+    linkFramework(file, 'vue-tsc');
+    const manifest = JSON.parse(readFileSync(file('package.json'), 'utf8'));
+    writeFileSync(
+      file('package.json'),
+      JSON.stringify({
+        ...manifest,
+        dependencies: { vue: '^3.0.0' },
+      }),
+    );
+    const component =
+      '<script setup lang="ts">\nimport "./index.js";\n</script>\n<template>Hello</template>\n';
+    writeFileSync(file('src', 'App.vue'), component);
+    writeFileSync(
+      file('plugin.cjs'),
+      `
+    const { parse } = require('vue/compiler-sfc');
+    module.exports = () => ({
+      version: 2.2,
+      order: -100,
+      parseSFC2(filename, language, content) {
+        if (language !== 'vue') return;
+        const input = process.env.CODEX_THREAD_ID === 'changed'
+          ? content.replace('./index.js', 'typescript')
+          : content;
+        return parse(input, { filename });
+      }
+    });`,
+    );
+    writeFileSync(
+      file('tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: {
+          types: [],
+          module: 'ESNext',
+          moduleResolution: 'Bundler',
+          lib: ['ES2022', 'DOM'],
+        },
+        include: ['src/**/*'],
+        vueCompilerOptions: { plugins: [file('plugin.cjs')] },
+      }),
+    );
+    writeFileSync(
+      file('limina.config.mjs'),
+      "export default { regions: { checkers: { 'vue-tsc': { include: ['tsconfig.json'] } } } };",
+    );
+    const check = async (thread: string) => {
+      const result = await runLimina({
+        cwd: root,
+        args: ['check'],
+        fixtureName: 'vue-caller',
+        env: {
+          ...environment,
+          CODEX_THREAD_ID: thread,
+          LIMINA_DAEMON: mode === 'daemon' ? 'true' : 'false',
+        },
+      });
+      const isChanged = thread === 'changed';
+      expect(result.code, result.stderr + result.stdout).toBe(
+        isChanged ? 1 : 0,
+      );
+      expect(
+        JSON.parse(await run('check', '--issues', '--format', 'json')),
+      ).toMatchObject({
+        status: 'completed',
+        run: { result: isChanged ? 'failed' : 'passed' },
+        issues: isChanged
+          ? [
+              {
+                code: 'LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED',
+                filePath: 'src/App.vue',
+              },
+            ]
+          : [],
+      });
+      expect(readFileSync(file('src', 'App.vue'), 'utf8')).toBe(component);
+      const declaration = readFileSync(
+        file(
+          '.limina',
+          'dts',
+          'checkers',
+          'vue-tsc',
+          'tsconfig.json',
+          'App.vue.d.ts',
+        ),
+        'utf8',
+      );
+      expect(declaration.split(/\r?\n/u, 1)[0]).toBe(
+        isChanged ? 'import "typescript";' : 'import "./index.js";',
+      );
+      return status();
+    };
+    const first = await check('clean');
+    if (mode === 'standalone') {
+      expect(first.running).toBe(false);
+      expect((await check('changed')).running).toBe(false);
+      expect((await check('clean')).running).toBe(false);
+      return;
+    }
+    expect(first).toMatchObject({ running: true, requests: 1 });
+    expect(await check('changed')).toMatchObject({
+      pid: first.pid,
+      requests: 2,
+    });
+    expect(await check('clean')).toMatchObject({ pid: first.pid, requests: 3 });
+  },
+);
+
 it.each(['tsc', 'svelte-check', 'vue-tsc'])(
   'reuses the service across tool calls without reusing the caller environment for %s',
   async (checker) => {
     const { root, file, status } = fixture();
-    const link = (name: string, installed = name) => {
-      const manifest = createRequire(import.meta.url).resolve(
-        `${installed}/package.json`,
-      );
-      symlinkSync(
-        path.dirname(manifest),
-        file('node_modules', name),
-        'junction',
-      );
-    };
     const log =
       "require('node:fs').appendFileSync('framework', process.env.CODEX_TOOL_CALL_ID + '\\n');";
     const compilerOptions = {
@@ -938,14 +1123,14 @@ it.each(['tsc', 'svelte-check', 'vue-tsc'])(
       lib: ['ES2022', 'DOM'],
     };
     if (checker === 'svelte-check') {
-      link('svelte', 'svelte-v4-min');
-      link('svelte-check', 'svelte-check-v4-min');
-      link('svelte2tsx');
+      linkFramework(file, 'svelte', 'svelte-v4-min');
+      linkFramework(file, 'svelte-check', 'svelte-check-v4-min');
+      linkFramework(file, 'svelte2tsx');
       writeFileSync(file('svelte.config.cjs'), `${log} module.exports = {};`);
       writeFileSync(file('src', 'App.svelte'), '<p>Hello</p>');
     } else if (checker === 'vue-tsc') {
-      link('vue');
-      link('vue-tsc');
+      linkFramework(file, 'vue');
+      linkFramework(file, 'vue-tsc');
       writeFileSync(file('src', 'App.vue'), '<template>Hello</template>');
       writeFileSync(
         file('plugin.cjs'),
@@ -1107,6 +1292,28 @@ it('reuses the daemon across unrelated session env vars and config-only edits, w
 
 it('stops an idle daemon without restarting on config drift and on idle timeout', async () => {
   const { root, file, status } = fixture();
+  const location = endpoint(root);
+  const waitForRelease = async (phase: 'config' | 'idle') => {
+    let owner = readOwner(location);
+    process.stderr.write(
+      `Daemon ${phase} release: ${owner ? `waiting for PID ${owner.pid}` : 'already released'}\n`,
+    );
+    while (owner) {
+      // An exited server cannot release its record. Re-read after the PID
+      // probe to distinguish a stale record from a concurrent clean exit.
+      if (
+        hasExited(owner.pid) &&
+        readOwner(location)?.revision === owner.revision
+      ) {
+        throw new Error(
+          `Daemon ${phase}: PID ${owner.pid} exited without releasing ownership.`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      owner = readOwner(location);
+    }
+    process.stderr.write(`Daemon ${phase} released, checking exit record\n`);
+  };
   writeFileSync(
     file('limina.config.mjs'),
     "import { flag } from './config-flag.mjs'; export default { source: { knip: flag } };\n",
@@ -1124,14 +1331,12 @@ it('stops an idle daemon without restarting on config drift and on idle timeout'
     },
   });
   expect(firstRun.code, firstRun.stderr + firstRun.stdout).toBe(0);
+  process.stderr.write('Daemon config check finished, reading status\n');
   const first = await status();
   expect(first).toMatchObject({ running: true, requests: 1 });
 
   writeFileSync(file('config-flag.mjs'), 'export const flag = true;\n');
-  const location = endpoint(root);
-  while (readOwner(location) !== undefined) {
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
+  await waitForRelease('config');
   const stopped = await status();
   expect(stopped).toMatchObject({
     running: false,
@@ -1143,6 +1348,7 @@ it('stops an idle daemon without restarting on config drift and on idle timeout'
   });
 
   // Confirm idle timeout exits with reason "idle" and omits trigger.
+  process.stderr.write('Daemon config drift verified, starting idle check\n');
   const secondRun = await runLimina({
     cwd: root,
     fixtureName: 'daemon-idle-timeout',
@@ -1154,13 +1360,12 @@ it('stops an idle daemon without restarting on config drift and on idle timeout'
     },
   });
   expect(secondRun.code, secondRun.stderr + secondRun.stdout).toBe(0);
-  while (readOwner(location) !== undefined) {
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
+  await waitForRelease('idle');
   const idleStopped = await status();
   expect(idleStopped.running).toBe(false);
   expect(idleStopped.lastExit).toMatchObject({ reason: 'idle' });
   expect(idleStopped.lastExit).not.toHaveProperty('trigger');
+  process.stderr.write('Daemon idle exit verified, finishing fixture\n');
 });
 
 it('starts on the first local command and respects CI and explicit opt-out', async () => {

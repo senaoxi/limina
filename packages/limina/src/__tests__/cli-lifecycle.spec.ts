@@ -32,28 +32,95 @@ function createFakeCli(options: {
 describe('CLI lifecycle screen clearing', () => {
   useTestTerminal();
 
-  it.each(['graph export'])(
-    'clears once before the %s command action',
+  it.each([
+    'graph export',
+    '--mode check graph --view all export --output=graph.json',
+    'graph --mode=check export --config export',
+    'graph export -- --help',
+    'check --issues --format json',
+    '--config=export check --format=ndjson --issues',
+    'daemon status --json',
+    'daemon --json stop',
+    'daemon restart --json=true',
+    'mcp',
+  ])('leaves stdout to the action for %s', async (command) => {
+    const cli = cliFactory.createLiminaCli();
+    vi.spyOn(cliFactory, 'createLiminaCli').mockReturnValue(cli);
+    const action = vi
+      .spyOn(cli, 'runMatchedCommand')
+      .mockImplementation(() => {});
+    const { stdoutWrite, cursorTo, clearScreenDown } = spyOnTerminal();
+
+    await executeCli(['node', 'limina', ...command.split(' ')]);
+
+    expect(action).toHaveBeenCalledOnce();
+    expect(stdoutWrite).not.toHaveBeenCalled();
+    expect(cursorTo).not.toHaveBeenCalled();
+    expect(clearScreenDown).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    'graph check --mode export',
+    '--config export graph check',
+    'graph --view export check',
+    'graph check -- export',
+    'check --issues --format human',
+    'daemon status --json=false',
+  ])('clears once before the %s command action', async (command) => {
+    const cli = cliFactory.createLiminaCli();
+    vi.spyOn(cliFactory, 'createLiminaCli').mockReturnValue(cli);
+    const action = vi
+      .spyOn(cli, 'runMatchedCommand')
+      .mockImplementation(() => {});
+    const { stdoutWrite, cursorTo, clearScreenDown } = spyOnTerminal();
+
+    await executeCli(['node', 'limina', ...command.split(' ')]);
+
+    expect(action).toHaveBeenCalledOnce();
+    expect(stdoutWrite).toHaveBeenCalledWith('\n'.repeat(22));
+    expect(cursorTo).toHaveBeenCalledOnce();
+    expect(clearScreenDown).toHaveBeenCalledOnce();
+    expect(clearScreenDown.mock.invocationCallOrder[0]).toBeLessThan(
+      action.mock.invocationCallOrder[0],
+    );
+  });
+
+  it.each(['--help', 'graph export --help', 'mcp -h'])(
+    'clears once before printing human help for %s',
     async (command) => {
-      const action = vi.fn().mockImplementation(async () => {});
-      const cli = createFakeCli({ command, run: action });
-      const createCli = vi
-        .spyOn(cliFactory, 'createLiminaCli')
-        .mockReturnValue(cli);
       const { stdoutWrite, cursorTo, clearScreenDown } = spyOnTerminal();
-
+      const help = vi.spyOn(console, 'info').mockImplementation(() => {});
       await executeCli(['node', 'limina', ...command.split(' ')]);
-
-      expect(createCli).toHaveBeenCalledOnce();
-      expect(action).toHaveBeenCalledOnce();
       expect(stdoutWrite).toHaveBeenCalledWith('\n'.repeat(22));
       expect(cursorTo).toHaveBeenCalledOnce();
       expect(clearScreenDown).toHaveBeenCalledOnce();
-      expect(cursorTo.mock.invocationCallOrder[0]).toBeLessThan(
-        action.mock.invocationCallOrder[0],
+      expect(help).toHaveBeenCalled();
+      expect(clearScreenDown.mock.invocationCallOrder[0]).toBeLessThan(
+        help.mock.invocationCallOrder[0],
       );
     },
   );
+
+  it('leaves stdout empty on invalid structured requests', async () => {
+    const { stdoutWrite, cursorTo, clearScreenDown } = spyOnTerminal();
+    await expect(
+      executeCli(['node', 'limina', 'graph', 'export', '--unknown']),
+    ).rejects.toThrow(/Unknown option/u);
+    await expect(
+      executeCli([
+        'node',
+        'limina',
+        'check',
+        '--issues',
+        '--format=json',
+        '--limit',
+        '2',
+      ]),
+    ).rejects.toThrow(/only available/u);
+    expect(stdoutWrite).not.toHaveBeenCalled();
+    expect(cursorTo).not.toHaveBeenCalled();
+    expect(clearScreenDown).not.toHaveBeenCalled();
+  });
 
   it('clears before issue filter help without creating a CLI action', async () => {
     const { stdoutWrite, cursorTo, clearScreenDown } = spyOnTerminal();
@@ -63,6 +130,7 @@ describe('CLI lifecycle screen clearing', () => {
       'limina',
       'check',
       '--issues',
+      '--format=json',
       '--rule',
       '--help',
     ]);

@@ -7,14 +7,18 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { expect, it, onTestFinished } from 'vitest';
-import { readAnalysisProfile } from '../helpers/analysis-profile';
+import {
+  profileMetric,
+  readAnalysisProfile,
+} from '../helpers/analysis-profile';
 import {
   environment,
   fixture,
   verdictWorkspace,
 } from '../helpers/daemon-workspace';
-import { runLimina } from '../helpers/run-limina';
+import { liminaBinPath, runLimina } from '../helpers/run-limina';
 
 async function runCli(
   cwd: string,
@@ -471,3 +475,87 @@ it('keeps compiler diagnostics on the command error and out of the daemon profil
     expect(report).not.toContain('TS6046');
   }
 });
+
+const startupFault = fileURLToPath(
+  new URL('../helpers/daemon-startup-fault.mjs', import.meta.url),
+);
+
+it.each([
+  'directory',
+  'listen-sync',
+  'listen-async',
+  'publish-owner',
+  'connect',
+])(
+  'keeps a permission failure at %s private to this invocation',
+  async (phase) => {
+    const { file, root, status, run } = fixture();
+    const isConnect = phase === 'connect';
+    if (isConnect) await run('graph', 'check');
+    const before = await status();
+    expect(before.running).toBe(isConnect);
+    const stage = isConnect ? 'connect' : 'startup';
+    for (const code of ['EACCES', 'EPERM']) {
+      const isVerbose = code === 'EPERM';
+      const directory = file('.limina', 'profiles', code);
+      const {
+        code: exitCode,
+        stderr,
+        stdout,
+      } = await runLimina({
+        cwd: root,
+        env: environment,
+        entry: {
+          executable: process.execPath,
+          args: [startupFault, 'parent', phase, code, liminaBinPath],
+        },
+        args: [
+          'graph',
+          'check',
+          '--trace-incremental',
+          '--profile-output',
+          directory,
+          ...(isVerbose ? ['--verbose'] : []),
+        ],
+        fixtureName: 'daemon-startup-permission',
+      });
+      expect(exitCode, stderr + stdout).toBe(0);
+      const detail = isVerbose && !isConnect ? ` [${phase}]` : '';
+      expect(stderr).toContain(
+        `Daemon fallback (${stage}: permission-denied${detail}; ran locally)`,
+      );
+      expect(stderr + stdout).not.toContain('private fault detail');
+      const profile = await readAnalysisProfile(directory);
+      expect(profile.schemaVersion).toBe(2);
+      expect(
+        profileMetric(profile, `daemon.fallback.${stage}.permission-denied`),
+      ).toBe(1);
+      expect(
+        profile.incremental?.local.events
+          .filter(({ event }) => event.kind === 'daemon-fallback')
+          .map(({ event }) => event),
+      ).toEqual([
+        { kind: 'daemon-fallback', stage, code: 'permission-denied' },
+      ]);
+      const after = await status();
+      expect(after.running).toBe(before.running);
+      expect(after.pid).toBe(before.pid);
+      expect(after.requests).toBe(before.requests);
+      expect(JSON.stringify(after)).not.toContain('permission-denied');
+    }
+    expect(readFileSync(file('calls'), 'utf8')).toBe(
+      'graph\n'.repeat(isConnect ? 3 : 2),
+    );
+    if (isConnect) return;
+    const replies = readFileSync(file('startup.log'), 'utf8')
+      .trimEnd()
+      .split('\n');
+    expect(replies.map((line) => JSON.parse(line))).toEqual(
+      Array.from({ length: 2 }, () => ({
+        kind: 'startup-failed',
+        phase,
+        code: 'permission-denied',
+      })),
+    );
+  },
+);

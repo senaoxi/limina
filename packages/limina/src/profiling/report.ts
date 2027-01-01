@@ -417,10 +417,13 @@ export async function emitAnalysisProfile(options: {
     daemonGovernance?.daemonProfileStatus === 'fallback' &&
     daemonGovernance.fallback !== undefined
   ) {
+    const { stage, code, startupPhase } = daemonGovernance.fallback;
+    const detail =
+      stderr === 'verbose' && startupPhase ? ` [${startupPhase}]` : '';
     rows.splice(1, 0, {
       status: 'warn',
       depth: 1,
-      message: `Daemon fallback (${daemonGovernance.fallback.stage}: ${daemonGovernance.fallback.code}; ran locally)`,
+      message: `Daemon fallback (${stage}: ${code}${detail}; ran locally)`,
     });
   }
   if (destination === undefined)

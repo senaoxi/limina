@@ -63,7 +63,9 @@ pnpm exec limina daemon restart
 pnpm exec limina daemon stop
 ```
 
-当 `LIMINA_DAEMON` 未设置或设为 `auto` 时，如果 `CI` 或 `CODEX_CI` 为 `true` 或 `1`，命令会独立执行。设置 `LIMINA_DAEMON=true` 可在 CI 中启用服务。设置 `LIMINA_DAEMON=false` 后，即使服务已运行，命令也会独立执行。
+当 `LIMINA_DAEMON` 未设置或设为 `auto` 时，如果 `CI` 或 `CODEX_CI` 为 `1` 或 `true`（不区分大小写），命令会独立执行。设置 `LIMINA_DAEMON=true` 可在 CI 中启用服务。设置 `LIMINA_DAEMON=false` 后，即使服务已运行，命令也会独立执行。使用 MCP 时，请在启动 `limina mcp` 时设置开关。启动 MCP、列出工具或调用 `limina_issues` 读取记录都不会启动 Daemon。
+
+即使显式启用，自动启动仍要求兼容的 Node.js 运行环境。启用 Plug’n’Play、预加载模块、自定义加载器或调试参数时，服务不会自动启动。配置错误仍会报告给调用方。
 
 符合条件的客户端首次提供可复用的配置后，Daemon 立即开始解析。此后，文件变更满 100 毫秒没有新事件，或本批首个变更已过去 500 毫秒，就合并处理，以先到者为准。500 毫秒只限制收集事件的等待时间，实际解析可能更久。普通源文件的身份和用途未变时，保存相同内容不会触发新批次。
 
@@ -79,17 +81,21 @@ Daemon 监听 `regions.scope` 激活包内的源码目录，包括空目录。�
 
 每次调用都按当前终端选择显示方式。在交互式终端中，`limina check`、`limina graph check`、`limina source check` 和 `limina proof check` 都会实时显示任务树。重定向标准输出、在 CI 中运行或设置 `TERM=dumb` 时，进度会以纯文本显示。两种输出方式可以共用同一个 Daemon。
 
+在交互式终端中，可直接解析 `graph export`、`check --issues --format json`、`check --issues --format ndjson` 和 `daemon status --json` 的标准输出。这些命令会跳过清屏。图导出指定 `--output` 时只写入文件。请分开收集标准错误流中的诊断和性能报告。MCP 只在标准输出中写入协议消息。
+
 `daemon restart` 将空闲服务的有效配置交给新进程。请先等正在运行的命令结束。配置或运行环境变化后，可执行 `limina check` 等常规命令重新加载。服务未运行时，`status`、`stop` 和 `restart` 都会保持停止状态并提示如何启动。客户端禁用自动启动时，提示会说明原因。下一条符合条件的本地命令可以自动启动新进程。
 
 状态查询不会延长空闲时间。管理命令失败时，`--json` 将失败阶段、原因码、是否回退和操作建议写入标准错误流，并以非零状态退出。若失败阶段为 `probe-owner` 且原因为 `process-exited`，可让下一条符合条件的命令恢复服务。归属记录无法读取、损坏，或地址不可达但进程可能仍在运行时，Limina 保留原记录。请先检查报告的原因再重试。
 
-服务默认空闲三小时后退出。Limina 不为进程 RSS 和常驻分析缓存设置固定的字节上限。后续分析不再使用的条目会逐步释放。工作区越大，可能占用的内存越多。RSS 偏高不会中断预热、触发退出或推迟下次启动。需要提前释放进程时，可执行 `limina daemon stop`。
+新服务发布归属记录后，如果一直没有放行过命令，会在 20 秒后退出。若配置的空闲期限更短，则采用该期限。到期时还有连接，会等连接关闭后再判断。状态查询不会重置期限。
+
+首次放行命令后，服务默认空闲三小时后退出。Limina 不为进程 RSS 和常驻分析缓存设置固定的字节上限。后续分析不再使用的条目会逐步释放。工作区越大，可能占用的内存越多。RSS 偏高不会中断预热、触发退出或推迟下次启动。需要提前释放进程时，可执行 `limina daemon stop`。
 
 从命令开始执行到批准发布结果之前，如果 Daemon 观察到已启用的源码区域或已跟踪的域外输入发生相关变更，命令会提示变更路径并以非零状态退出。保存修改后，请重新运行命令。完整检查中止后，`limina check --issues --format json` 会返回 `aborted`，不会显示上一次的结果。批准发布后才观察到的变更留给下一条命令处理。
 
 命令正常发布结果后，即使部分检查失败，后续命令也可以逐项复用已通过的 Graph、Source 和 Proof 检查。复用要求启用缓存，且该项检查的全部输入仍然匹配。例如，只有一个项目的导入违反规则时，下次运行会重新检查它的导入，其他项目可以复用已有结果。启用 Knip 后，输入可追踪且未变化的包可以复用已有成功结果。中止的命令不会新增成功记录。如果配置在排队期间发生变化，请重新运行命令以加载新配置。
 
-对比连续命令前后的 `daemon status --json` 输出，查看 `pid` 和 `requests` 即可判断是否复用了同一进程。同一工作区的服务每次只放行一条命令。`active` 覆盖前台 Checker 执行和发布阶段，`queued` 统计等待中的命令。`rss` 表示进程常驻内存字节数，`cache.bytes` 估算保留的分析数据量，`cache.evictions` 统计因后续分析不再使用而移除的条目数。
+对比连续命令前后的 `daemon status --json` 输出中的 `pid` 和 `requests`，可以了解请求由哪个进程处理。仅凭请求计数无法确认命令已获准或工作已复用，请一并查看命令结果和性能报告。同一工作区的服务每次只放行一条命令。`active` 覆盖前台 Checker 执行和发布阶段，`queued` 统计等待中的命令。`rss` 表示进程常驻内存字节数，`cache.bytes` 估算保留的分析数据量，`cache.evictions` 统计因后续分析不再使用而移除的条目数。
 
 `watch.degraded` 表示 Daemon 已发现监听缺口。`watch.missingRoots` 统计等待恢复的已激活包目录数。如果 `watch.limited` 为 `true`，说明必要的监听注册失败。请恢复目录访问权限或释放系统监听资源，再运行 `pnpm exec limina check --force`。
 
@@ -99,7 +105,7 @@ Daemon 监听 `regions.scope` 激活包内的源码目录，包括空目录。�
 
 文件变动后，Daemon 先检查所属项目和直接消费者。对于 Graph 和 Source，只有订阅的依赖事实或解析目标发生变化，才会继续向后续消费者传播。事实保持稳定时，传播停止。无法可靠判断变更归属时，Limina 会检查本次订阅的完整范围。
 
-服务支持默认的 `check`、`graph prepare`、`graph check`、`graph export`、`source check`、`proof check` 和 `build`。完整检查会重新求值配置、运行选定的 Checker，执行完毕后发布本次结果。Daemon 和独立执行都可在校验输入后复用 `.limina/cache/governance-v1/` 中没有问题的治理检查。仅修改函数体时，项目引用和导入检查可能全部复用。修改导入时，会重新检查受影响项目的引用和导入事实变化的文件。即使导入文件没变，解析目标和物理资源的变更通知也能触发复查。例如，删除被导入的样式表可能使下次检查失败。缓存损坏时会重新计算。`check --issues` 直接读取已发布的记录。如果具名流水线只含字符串步骤 `['checker:build']`，且配置能安全传给 Daemon，`limina check <name>` 也可以复用项目图。是否复用取决于步骤内容，与流水线名称无关。其他具名流水线仍独立执行。
+服务支持默认的 `check`、`graph prepare`、`graph check`、`graph export`、`source check`、`proof check`、`build`，以及未启用 watch 的 `checker check` 和 `checker build`。完整检查会重新求值配置、运行选定的 Checker，执行完毕后发布本次结果。Daemon 和独立执行都可在校验输入后复用 `.limina/cache/governance-v1/` 中没有问题的治理检查。仅修改函数体时，项目引用和导入检查可能全部复用。修改导入时，会重新检查受影响项目的引用和导入事实变化的文件。即使导入文件没变，解析目标和物理资源的变更通知也能触发复查。例如，删除被导入的样式表可能使下次检查失败。缓存损坏时会重新计算。`check --issues` 直接读取已发布的记录。如果具名流水线只含字符串步骤 `['checker:build']`，且配置能安全传给 Daemon，`limina check <name>` 也可以复用项目图。是否复用取决于步骤内容，与流水线名称无关。其他具名流水线仍独立执行。
 
 - `check --force` 跳过内存、磁盘分析和治理裁决恢复。`cache: false` 关闭跨请求分析与裁决复用。两者都保留 Checker 自己的 `.tsbuildinfo` 等记录。
 - 服务只接受本机连接。切换终端或调用标识后可以继续共用服务。图导出显式传入绝对 `--config` 路径且工具解析一致时，也可在工作区内切换目录。工具解析不同或可执行框架配置依赖当前环境时，可在前台准备输入。运行时或安装变化可能要求更换进程。
@@ -108,6 +114,8 @@ Daemon 监听 `regions.scope` 激活包内的源码目录，包括空目录。�
 用 `--profile` 查看配置求值（`daemon.config`）、服务连接（`daemon.connect`）和等待命令放行（`daemon.queue`）的耗时。可将 `daemon.memory-restore` 与磁盘读取计数 `snapshot.read-bytes.elapsed-sum` 和 `snapshot.read-block.elapsed-sum` 对比。输入校验单独记在 `preflight.input-validation`。阶段可能重叠，端到端延迟以整个客户端进程的耗时为准。
 
 查看 IPC 耗时时，按 `invocation` 看汇总，按 `daemon-request` 看单次调用。两者相加会重复计数。往返耗时已包含服务端计算和序列化。CLI 统计请求和主回包的字节数，包括失败回包，不计辅助计时帧。主回包记录的服务端耗时见 `daemon.ipc.<kind>.reply.work`，它和稍后采集的 `server.work` 有重叠。发生本地回退时，`daemon.fallback.<stage>.<reason>` 记录阶段和原因。回退后仍然执行选定的检查。
+
+排查启动失败时，可为检查命令加上 `--profile --verbose`，例如 `limina graph check --profile --verbose`。例如，`startup: permission-denied [listen-async]` 表示系统在发起监听后异步返回权限错误。详细报告还会区分目录准备、同步监听异常和归属发布失败。只有本次详细终端报告会显示这些细分阶段。后续 `daemon status` 只反映查询时可观察的状态。
 
 连续执行两次 `pnpm exec limina check --profile`，中间不修改文件。`daemon.prepare.reused` 为 1 表示 Daemon 复用了准备好的项目图。完整图写入单个产物目录后，只要输入和落盘文件仍匹配，下一条命令就可以复用这张图。Svelte 两阶段构建会分别核对生产者和消费者。可通过 `daemon.consumer.prepared` 或 `daemon.consumer.fallback` 区分消费者的分析路径。
 

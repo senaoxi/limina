@@ -83,7 +83,10 @@ function addStaleBuildInfoTargets(
   for (const buildState of proof.buildStateProofs) {
     const buildInfoPath = buildState.tsBuildInfoPath;
     if (buildInfoPath === undefined || !existsSync(buildInfoPath)) continue;
+    // Vue plugins can derive virtual source from the caller's environment.
+    // Disk timestamps alone cannot establish freshness for these leaves.
     if (
+      !buildState.requiresVuePluginRefresh &&
       !refreshProducers.has(buildState.writerScope.producer) &&
       !hasMissingOutput(buildState.outputPaths)
     )

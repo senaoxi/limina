@@ -8,6 +8,7 @@ import {
   resolveExtensionsForChecker,
 } from '../../checker/extensions';
 import { createParsedCheckerProjectConfig } from '../../checker/project-base';
+import { hasVueCandidatePlugins } from '../../core/vue-semantic/declaration-candidate';
 import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-context';
 import type { LiminaArtifactNamespace } from '../../domain/artifacts/namespace';
 import { findBuildInfoBoundaryTarget } from './build-info';
@@ -155,6 +156,7 @@ function createBuildStateProof(options: {
   mutationTargets: MutationBoundaryTarget[];
   outputPaths: string[];
   outputRoot: string;
+  preparation: LeafPreparation;
   tsBuildInfoFile: string | undefined;
 }): ManagedLeafMutationProof['buildStateProof'] {
   const buildInfo =
@@ -166,6 +168,11 @@ function createBuildStateProof(options: {
         ).authority.canonicalMutationRoot;
   return {
     outputPaths: options.outputPaths,
+    ...(hasVueCandidatePlugins(
+      options.preparation.parsed.vueSemanticIdentity,
+    ) && {
+      requiresVuePluginRefresh: true,
+    }),
     tsBuildInfoPath: options.tsBuildInfoFile,
     writerScope: {
       buildInfo,

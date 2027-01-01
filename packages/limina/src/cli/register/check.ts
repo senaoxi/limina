@@ -1,5 +1,5 @@
 import type { cac } from 'cac';
-import { isDaemonEnabled } from '../daemon-policy';
+import { daemonPolicy } from '../daemon-policy';
 import { loadConfiguredCheck } from '../governance-actions';
 import { assertStandaloneIssuesFlag } from '../issue-inventory';
 import { observeCliPhase } from '../profiling';
@@ -69,14 +69,18 @@ async function runCheckAction(
     await (await import('../issue-query')).showIssueInventory(flags);
     return;
   }
-  if (isDaemonEnabled()) {
+  const { route } = daemonPolicy();
+  if (route) {
     await (
       await import('../../daemon/commands')
-    ).runDaemonCommand({
-      name: 'check',
-      flags,
-      pipeline,
-    });
+    ).runDaemonCommand(
+      {
+        name: 'check',
+        flags,
+        pipeline,
+      },
+      route,
+    );
     return;
   }
   const runConfiguredCheck = await observeCliPhase(

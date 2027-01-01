@@ -298,7 +298,11 @@ export interface DaemonGovernanceReportView {
   readonly daemonProfile?: DaemonGovernanceProfile;
   readonly runTelemetry?: RecordedDaemonCheckTelemetry;
   readonly domains: readonly ClientGovernanceDomainProfile[];
-  readonly fallback?: { readonly stage: string; readonly code: string };
+  readonly fallback?: {
+    readonly stage: string;
+    readonly code: string;
+    readonly startupPhase?: string;
+  };
 }
 
 function compareStrings(left: string, right: string): number {
@@ -1297,7 +1301,7 @@ export class ClientGovernanceCollector {
     'not-daemon';
   #daemonProfile?: DaemonGovernanceProfile;
   #runTelemetry?: RecordedDaemonCheckTelemetry;
-  #fallback?: { readonly stage: string; readonly code: string };
+  #fallback?: DaemonGovernanceReportView['fallback'];
 
   #ensureDomain(domain: GovernanceDomainName): MutableDomainEntry {
     let entry = this.#domains.get(domain);
@@ -1399,8 +1403,12 @@ export class ClientGovernanceCollector {
     this.#daemonProfileStatus = 'received';
   }
 
-  recordDaemonFallback(stage: string, code: string): void {
-    this.#fallback = { stage, code };
+  recordDaemonFallback(
+    stage: string,
+    code: string,
+    startupPhase?: string,
+  ): void {
+    this.#fallback = { stage, code, ...(startupPhase && { startupPhase }) };
     this.#daemonProfileStatus = 'fallback';
   }
 
