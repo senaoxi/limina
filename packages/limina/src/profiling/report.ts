@@ -9,10 +9,16 @@ import {
   indentMessage,
 } from '../flow/render-model';
 import { isSupportsInteractiveTerminal } from '../terminal-environment';
+import { isResolveColorEnabled } from '../utils/reporting';
 import { daemonProfileLines, incrementalTraceLines } from './report-daemon';
 import { describeFailedStages, failedStages } from './report-failures';
 import { encodeAnalysisProfile } from './report-schema';
 import { writeAnalysisProfile } from './report-storage';
+import {
+  formatProfileFooter,
+  formatProfileHeader,
+  styleProfileLine,
+} from './report-style';
 
 type Graph = AnalysisProfile['graphs'][number];
 type Decision = AnalysisProfile['decisions'][number];
@@ -28,9 +34,11 @@ function info(message: string, depth = 0): ProfileLine {
 }
 
 function formatLine(
-  { status, message, depth }: ProfileLine,
+  line: ProfileLine,
   isInteractive: boolean,
+  isColor = false,
 ): string {
+  const { status, message, depth } = styleProfileLine(line, isColor);
   return isInteractive
     ? formatInteractiveLine(status, message, depth, 0)
     : indentMessage(`[${status}] ${message}`, depth);
@@ -336,6 +344,12 @@ export async function emitAnalysisProfile(options: {
   const isInteractive =
     stderr !== 'silent' &&
     isSupportsInteractiveTerminal(process.env, process.stderr);
+  const isColor =
+    isInteractive &&
+    isResolveColorEnabled({
+      env: process.env,
+      isTTY: process.stderr.isTTY,
+    });
   let content: string;
   try {
     try {
@@ -415,12 +429,9 @@ export async function emitAnalysisProfile(options: {
       depth: 0,
       message: 'Limina could not write the analysis profile.',
     });
-  const title = `Limina Analysis Profile ${profile.invocation.id}`;
-  const outro =
-    destination === undefined ? 'End of profile' : `Report ${destination}`;
   await writeStderr([
-    isInteractive ? `┌  ${title}` : `[start] ${title}`,
-    ...rows.map((row) => formatLine(row, isInteractive)),
-    isInteractive ? `└  ${outro}` : `[done] ${outro}`,
+    formatProfileHeader(profile.invocation.id, isInteractive, isColor),
+    ...rows.map((row) => formatLine(row, isInteractive, isColor)),
+    formatProfileFooter(destination, isInteractive, isColor),
   ]);
 }

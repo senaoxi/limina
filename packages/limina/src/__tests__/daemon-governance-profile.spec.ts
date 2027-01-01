@@ -23,6 +23,12 @@ import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { emitAnalysisProfile } from '../profiling/report';
 import { daemonProfileLines } from '../profiling/report-daemon';
 import { analysisProfileJsonSchema } from '../profiling/report-schema';
+import {
+  formatProfileFooter,
+  formatProfileHeader,
+  styleProfileLine,
+} from '../profiling/report-style';
+import { ANSI_ESCAPE, ANSI_PATTERN, stripAnsi } from './helpers/terminal';
 
 function createBaseProfile(
   rootDirectory: string,
@@ -652,4 +658,268 @@ it('renders orthogonal prewarm+foreground, unsubscribed sub-slices, reset-withou
     vi.restoreAllMocks();
     await rm(base, { recursive: true, force: true });
   }
+});
+
+it('retains exact per-config file preparation counts and slowest top 5 across >256 calls without starving later configs', () => {
+  const root = path.resolve('/repo');
+  const collector = new DaemonGovernanceCollector(root);
+  const configA = path.join(root, 'packages', 'alpha', 'tsconfig.json');
+  const configB = path.join(root, 'packages', 'beta', 'tsconfig.json');
+  const configC = path.join(root, 'packages', 'gamma', 'tsconfig.json');
+  collector.recordBind({
+    bindMode: 'incremental',
+    batchAnalysisRequested: true,
+    batchConsumed: true,
+    cacheEnabled: true,
+    forced: false,
+    reset: false,
+    snapshotConfigs: [configA, configB, configC],
+    totalProjects: 3,
+    reusedProjects: 3,
+  });
+
+  // Drive >256 preparations on earlier configs before recording a slow outlier on configC.
+  let nowUs = 0;
+  vi.spyOn(collector, 'now').mockImplementation(() => nowUs);
+  const recordPrep = (
+    config: string,
+    file: string,
+    durationUs: number,
+    isCached = false,
+    isRuntime = true,
+  ) => {
+    const start = nowUs;
+    nowUs += durationUs;
+    collector.recordFilePreparation(config, file, isRuntime, isCached, start);
+  };
+
+  for (let index = 0; index < 260; index += 1) {
+    recordPrep(
+      configA,
+      path.join(
+        root,
+        'packages',
+        'alpha',
+        'src',
+        `file-${String(index).padStart(3, '0')}.ts`,
+      ),
+      10 + (index % 7) * 5,
+      index % 4 === 0,
+    );
+  }
+  recordPrep(
+    configB,
+    path.join(root, 'packages', 'beta', 'src', 'medium.ts'),
+    45_000,
+    false,
+    false,
+  );
+  recordPrep(
+    configC,
+    path.join(root, 'packages', 'gamma', 'src', 'slowest.astro'),
+    314_000,
+    false,
+    true,
+  );
+  recordPrep(
+    configC,
+    path.join(root, 'packages', 'gamma', 'src', 'second.ts'),
+    16_000,
+    false,
+    true,
+  );
+  recordPrep(
+    configC,
+    path.join(root, 'packages', 'gamma', 'src', 'third.ts'),
+    4000,
+    false,
+    true,
+  );
+  recordPrep(
+    configC,
+    path.join(root, 'packages', 'gamma', 'src', 'fourth.ts'),
+    1200,
+    false,
+    true,
+  );
+  // Triggers remain isolated from file preparations and are never evicted by them.
+  collector.recordConfigTrigger(
+    configC,
+    'root-changed',
+    path.join(root, 'packages', 'gamma', 'src', 'slowest.astro'),
+  );
+
+  const daemonProfile = collector.snapshot();
+  expect(daemonProfile.sourceConfigs.evidence?.items).toEqual([
+    {
+      kind: 'trigger',
+      config: 'packages/gamma/tsconfig.json',
+      reason: 'root-changed',
+      file: 'packages/gamma/src/slowest.astro',
+    },
+  ]);
+  expect(daemonProfile.sourceConfigs.filePreparations?.total).toBe(3);
+  const summaryA = daemonProfile.sourceConfigs.filePreparations?.items.find(
+    (entry) => entry.config === 'packages/alpha/tsconfig.json',
+  );
+  expect(summaryA).toMatchObject({
+    total: 260,
+    cached: 65,
+    missed: 195,
+  });
+  expect(summaryA?.topSlowest).toHaveLength(5);
+
+  const lines = daemonProfileLines(
+    createBaseProfile(root),
+    {
+      subscriptions: {
+        capabilities: ['source:check'],
+        coreProducts: [],
+        byDomain: {},
+      },
+      daemonProfileStatus: 'received',
+      daemonProfile,
+      domains: [],
+    },
+    true,
+    undefined,
+  ).map((line) => line.message);
+  const rendered = lines.join('\n');
+
+  // Reused configs carry compact inline counts instead of dumping 260 file rows.
+  expect(rendered).toContain(
+    'packages/alpha/tsconfig.json · snapshot reused · 260 prepared (65 hit, 195 miss',
+  );
+  expect(rendered).toContain(
+    'packages/gamma/tsconfig.json · snapshot reused · 4 prepared (4 miss · 335ms)',
+  );
+  expect(rendered).not.toContain('packages/alpha/src/file-000.ts');
+  expect(rendered).toContain(
+    'File dependency preparations: 265 prepared (65 hit, 200 miss',
+  );
+  expect(rendered).toContain('across 3 configs; top 5 slowest');
+  expect(rendered).toContain('+260 more (265 total prepared)');
+
+  // Top 5 are ordered strictly descending by duration, with the later-config 314ms outlier first.
+  const prepRows = lines.filter((line) =>
+    line.includes('dependency preparation ·'),
+  );
+  expect(prepRows).toHaveLength(5);
+  expect(prepRows[0]).toContain(
+    'packages/gamma/src/slowest.astro · runtime dependency preparation · cache miss · 314ms',
+  );
+  expect(prepRows[1]).toContain(
+    'packages/beta/src/medium.ts · reference dependency preparation · cache miss · 45ms',
+  );
+  expect(prepRows[2]).toContain(
+    'packages/gamma/src/second.ts · runtime dependency preparation · cache miss · 16ms',
+  );
+  expect(prepRows[3]).toContain(
+    'packages/gamma/src/third.ts · runtime dependency preparation · cache miss · 4ms',
+  );
+  expect(prepRows[4]).toContain(
+    'packages/gamma/src/fourth.ts · runtime dependency preparation · cache miss · 1ms',
+  );
+  vi.restoreAllMocks();
+});
+
+it('caps affected config file preparations to slowest top 5 with total summary and applies semantic ANSI styling losslessly', () => {
+  const root = path.resolve('/repo');
+  const collector = new DaemonGovernanceCollector(root);
+  const configA = path.join(root, 'packages', 'alpha', 'tsconfig.json');
+  collector.recordProjectBatchPlan(configA, 'incremental', ['root-changed']);
+  collector.recordProjectBatchFinish(new Map([[configA, 'incremental']]));
+
+  let nowUs = 0;
+  vi.spyOn(collector, 'now').mockImplementation(() => nowUs);
+  const durations = [50, 120_000, 30, 1_500_000, 200, 4000, 800, 250_000];
+  for (const [index, durationUs] of durations.entries()) {
+    const start = nowUs;
+    nowUs += durationUs;
+    collector.recordFilePreparation(
+      configA,
+      path.join(root, 'packages', 'alpha', 'src', `f-${index}.ts`),
+      true,
+      false,
+      start,
+    );
+  }
+
+  const daemonProfile = collector.snapshot();
+  const view: DaemonGovernanceReportView = {
+    subscriptions: {
+      capabilities: ['source:check'],
+      coreProducts: ['workspace'],
+      byDomain: { source: ['source-projects-manifest'] },
+    },
+    daemonProfileStatus: 'received',
+    daemonProfile,
+    domains: [],
+  };
+  const profileLines = daemonProfileLines(
+    createBaseProfile(root),
+    view,
+    true,
+    undefined,
+  );
+  const plainMessages = profileLines.map((line) => line.message);
+  const prepRows = plainMessages.filter((line) =>
+    line.includes('dependency preparation ·'),
+  );
+  expect(prepRows).toHaveLength(5);
+  expect(prepRows[0]).toContain(
+    'f-3.ts · runtime dependency preparation · cache miss · 1.50s',
+  );
+  expect(prepRows[1]).toContain(
+    'f-7.ts · runtime dependency preparation · cache miss · 250ms',
+  );
+  expect(prepRows[2]).toContain(
+    'f-1.ts · runtime dependency preparation · cache miss · 120ms',
+  );
+  expect(prepRows[3]).toContain(
+    'f-5.ts · runtime dependency preparation · cache miss · 4ms',
+  );
+  expect(prepRows[4]).toContain(
+    'f-6.ts · runtime dependency preparation · cache miss · 800µs',
+  );
+  expect(plainMessages.join('\n')).toContain(
+    '+3 more · 8 prepared (8 miss · 1.88s)',
+  );
+
+  // Semantic styling preserves exact plain text and highlights stages, misses, and hot durations.
+  for (const line of profileLines) {
+    const uncolored = styleProfileLine(line, false);
+    expect(uncolored.message).not.toMatch(ANSI_PATTERN);
+    const colored = styleProfileLine(line, true);
+    expect(stripAnsi(colored.message)).toBe(line.message);
+  }
+  const stageHeader = styleProfileLine(
+    {
+      status: 'info',
+      depth: 0,
+      message: '2. Source config parsing & semantic work',
+    },
+    true,
+  );
+  expect(stageHeader.message).toContain(`${ANSI_ESCAPE}[1m${ANSI_ESCAPE}[36m`);
+  const hotPrep = styleProfileLine(
+    {
+      status: 'info',
+      depth: 3,
+      message:
+        'packages/alpha/src/f-3.ts · runtime dependency preparation · cache miss · 1.50s',
+    },
+    true,
+  );
+  expect(hotPrep.message).toContain(`${ANSI_ESCAPE}[1m${ANSI_ESCAPE}[31m1.50s`);
+  expect(hotPrep.message).toContain(
+    `${ANSI_ESCAPE}[1m${ANSI_ESCAPE}[33mcache miss`,
+  );
+  expect(stripAnsi(formatProfileHeader('id-1', true, true))).toBe(
+    '┌  Limina Analysis Profile id-1',
+  );
+  expect(stripAnsi(formatProfileFooter('out.json', true, true))).toBe(
+    '└  Report out.json',
+  );
+  vi.restoreAllMocks();
 });

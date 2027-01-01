@@ -282,7 +282,7 @@ pnpm exec limina proof check --profile
 4. **Governance data structures（治理数据结构）** — 访问状态（`reused`、`initial`、`unchanged`、`updated`、`rebuilt` 或 `failed`）、耗时、完整切片键集差异（`added`、`removed`、`modified`）、退役 Memo 计数、目录代次推进及 Knip 包选择情况。
 5. **Client governance breakdown（客户端治理明细）** — 按域与按规则汇总 RPC 往返墙钟、服务端耗时、`est. IPC/overhead`（扣除服务端工作后的估算开销，包含编解码、排队、传输与事件循环等待）、传输字节数、调用次数（完整计入 `report-governance-task` 回执）、缓存命中分类（`daemon hit`、`local verdict hit`、`miss` 或 `partial`）、客户端评估耗时及独立的 `source:knip` 行。各域汇总与 `task.daemon` 对账，顶部 `all-command RPC` 汇总覆盖包含准备、物化与 Checker 校验在内的整条命令。
 
-Daemon 面板中的长列表最多采集 256 项，默认展示前 10 项；添加 `--verbose` 可展开全部已保留项并注明截断遗漏数。关闭 Daemon 或回退到本地执行时，stderr 保留本地项目清单视图，添加 `--verbose` 可查看上下文工作、已记录操作和缓存分类原因。
+Daemon 面板中的长列表最多采集 256 项，默认展示前 10 项（实时配置解析默认展示最慢前 5 项）；添加 `--verbose` 可展开已保留项并注明截断遗漏数。文件级依赖准备保留各配置的准确总数，始终按耗时从大到小仅展示最慢的前 5 项并附总计解析数量；交互式终端启用颜色时会突出高亮阶段标题、缓存未命中与高耗时项。关闭 Daemon 或回退到本地执行时，stderr 保留本地项目清单视图，添加 `--verbose` 可查看上下文工作、已记录操作和缓存分类原因。
 
 执行 `check [pipeline]` 时，可用 `LIMINA_PROFILE=1` 静默写入 schema v2 性能报告，不输出 stderr 面板，也不会向 Daemon 请求收尾摘要。
 

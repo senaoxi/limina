@@ -2,10 +2,14 @@ import {
   type BoundedList,
   type ClientGovernanceDomainProfile,
   type ClientGovernanceRuleProfile,
+  type ConfigEvidence,
+  type ConfigFilePreparationSummary,
   type DaemonGovernanceProfile,
   type DaemonGovernanceReportView,
+  type FilePreparationEntry,
   type GovernanceDataStructureProfile,
   type GovernanceDomainName,
+  MAX_FILE_PREPARATION_TOP_ITEMS,
   MAX_PROFILE_CAPTURED_ITEMS,
   type RpcAggregate,
 } from '../application/analysis/daemon-governance-profile';
@@ -25,6 +29,8 @@ export type ProfileLine = Pick<
 
 const UNKNOWN = '—';
 const DEFAULT_LIST_LIMIT = 10;
+const DEFAULT_LIVE_PARSE_LIMIT = 5;
+const TOP_SLOWEST_FILE_PREPARATIONS = MAX_FILE_PREPARATION_TOP_ITEMS;
 
 const DOMAIN_ORDER: readonly GovernanceDomainName[] = [
   'graph',
@@ -87,8 +93,9 @@ function pushBoundedList<T>(
   depth: number,
   isVerbose: boolean,
   formatItem: (item: T) => string,
+  defaultLimit: number = DEFAULT_LIST_LIMIT,
 ): void {
-  const limit = isVerbose ? list.items.length : DEFAULT_LIST_LIMIT;
+  const limit = isVerbose ? list.items.length : defaultLimit;
   const visible = list.items.slice(0, limit);
   for (const item of visible) rows.push(info(formatItem(item), depth));
   const hiddenCount = list.total - visible.length;
@@ -528,6 +535,150 @@ function renderChangesSection(
   return rows;
 }
 
+function compareFilePreparationSlowest(
+  left: FilePreparationEntry,
+  right: FilePreparationEntry,
+): number {
+  return (
+    right.durationUs - left.durationUs ||
+    (left.file < right.file ? -1 : left.file > right.file ? 1 : 0) ||
+    (left.phase < right.phase ? -1 : left.phase > right.phase ? 1 : 0)
+  );
+}
+
+function formatFilePreparationCounts(
+  total: number,
+  cached: number,
+  missed: number,
+  totalDurationUs: number,
+): string {
+  const breakdown =
+    cached > 0 && missed > 0
+      ? `${cached.toLocaleString('en-US')} hit, ${missed.toLocaleString('en-US')} miss`
+      : cached > 0
+        ? `${cached.toLocaleString('en-US')} hit`
+        : `${missed.toLocaleString('en-US')} miss`;
+  return `${total.toLocaleString('en-US')} prepared (${breakdown} · ${duration(totalDurationUs)})`;
+}
+
+function formatFilePreparationRow(item: FilePreparationEntry): string {
+  return `${item.file} · ${item.phase} dependency preparation · ${item.cached ? 'cache hit' : 'cache miss'} · ${duration(item.durationUs)}`;
+}
+
+function collectFilePreparationsByConfig(
+  sourceConfigs: DaemonGovernanceProfile['sourceConfigs'],
+): Map<string, ConfigFilePreparationSummary> {
+  const byConfig = new Map<string, ConfigFilePreparationSummary>();
+  const recorded = sourceConfigs.filePreparations?.items ?? [];
+  for (const summary of recorded) {
+    byConfig.set(summary.config, summary);
+  }
+  const legacyByConfig = new Map<string, FilePreparationEntry[]>();
+  const evidenceItems = sourceConfigs.evidence?.items ?? [];
+  for (const item of evidenceItems) {
+    if (item.kind !== 'preparation' || byConfig.has(item.config)) continue;
+    const entries = legacyByConfig.get(item.config) ?? [];
+    entries.push({
+      file: item.file,
+      phase: item.phase,
+      cached: item.cached,
+      durationUs: item.durationUs,
+    });
+    legacyByConfig.set(item.config, entries);
+  }
+  for (const [config, entries] of legacyByConfig) {
+    let cached = 0;
+    let missed = 0;
+    let totalDurationUs = 0;
+    for (const entry of entries) {
+      if (entry.cached) cached += 1;
+      else missed += 1;
+      totalDurationUs += entry.durationUs;
+    }
+    const sorted = [...entries].sort(compareFilePreparationSlowest);
+    byConfig.set(config, {
+      config,
+      total: entries.length,
+      cached,
+      missed,
+      totalDurationUs,
+      topSlowest: sorted.slice(0, TOP_SLOWEST_FILE_PREPARATIONS),
+    });
+  }
+  return byConfig;
+}
+
+function pushConfigFilePreparations(
+  rows: ProfileLine[],
+  summary: ConfigFilePreparationSummary,
+  depth: number,
+): void {
+  const top = [...summary.topSlowest]
+    .sort(compareFilePreparationSlowest)
+    .slice(0, TOP_SLOWEST_FILE_PREPARATIONS);
+  for (const item of top) {
+    rows.push(info(formatFilePreparationRow(item), depth));
+  }
+  const remaining = summary.total - top.length;
+  if (remaining > 0) {
+    rows.push(
+      info(
+        `+${remaining.toLocaleString('en-US')} more · ${formatFilePreparationCounts(summary.total, summary.cached, summary.missed, summary.totalDurationUs)}`,
+        depth,
+      ),
+    );
+  } else if (summary.total > 1) {
+    rows.push(
+      info(
+        `Total: ${formatFilePreparationCounts(summary.total, summary.cached, summary.missed, summary.totalDurationUs)}`,
+        depth,
+      ),
+    );
+  }
+}
+
+function pushConsolidatedFilePreparations(
+  rows: ProfileLine[],
+  summaries: readonly ConfigFilePreparationSummary[],
+  omittedConfigs: number,
+): void {
+  if (summaries.length === 0) return;
+  let total = 0;
+  let cached = 0;
+  let missed = 0;
+  let totalDurationUs = 0;
+  const candidates: FilePreparationEntry[] = [];
+  for (const summary of summaries) {
+    total += summary.total;
+    cached += summary.cached;
+    missed += summary.missed;
+    totalDurationUs += summary.totalDurationUs;
+    candidates.push(...summary.topSlowest);
+  }
+  candidates.sort(compareFilePreparationSlowest);
+  const top = candidates.slice(0, TOP_SLOWEST_FILE_PREPARATIONS);
+  const configCount = summaries.length + omittedConfigs;
+  const topNote = total > top.length ? `; top ${top.length} slowest` : '';
+  rows.push(
+    info(
+      `File dependency preparations: ${formatFilePreparationCounts(total, cached, missed, totalDurationUs)} across ${configCount} ${plural(configCount, 'config', 'configs')}${topNote}`,
+      1,
+    ),
+  );
+  for (const item of top) {
+    rows.push(info(formatFilePreparationRow(item), 2));
+  }
+  const remaining = total - top.length;
+  if (remaining > 0) {
+    rows.push(
+      info(
+        `+${remaining.toLocaleString('en-US')} more (${total.toLocaleString('en-US')} total prepared)`,
+        2,
+      ),
+    );
+  }
+}
+
 function renderSourceConfigsSection(
   view: DaemonGovernanceReportView,
   isVerbose: boolean,
@@ -549,22 +700,31 @@ function renderSourceConfigsSection(
   const resolutions = new Map(
     sourceConfigs.resolutions?.items.map((entry) => [entry.config, entry]),
   );
-  const evidence = Map.groupBy(
-    sourceConfigs.evidence?.items ?? [],
+  const triggersByConfig = Map.groupBy(
+    (sourceConfigs.evidence?.items ?? []).filter(
+      (entry): entry is Extract<ConfigEvidence, { kind: 'trigger' }> =>
+        entry.kind === 'trigger',
+    ),
     (entry) => entry.config,
   );
-  const details = (config: string) => {
-    const observations = evidence.get(config) ?? [];
-    for (const item of observations) {
-      rows.push(
-        info(
-          item.kind === 'trigger'
-            ? `Trigger · ${item.reason} · ${item.file}`
-            : `${item.file} · ${item.phase} dependency preparation · ${item.cached ? 'cache hit' : 'cache miss'} · ${duration(item.durationUs)}`,
-          3,
-        ),
-      );
+  const filePreparationsByConfig =
+    collectFilePreparationsByConfig(sourceConfigs);
+  const sharedWorkConfigs = new Set(
+    sourceConfigs.sharedWork.flatMap((shared) => shared.configs.items),
+  );
+  const renderedPreparationConfigs = new Set<string>();
+  const pushTriggers = (config: string) => {
+    const triggers = triggersByConfig.get(config) ?? [];
+    for (const item of triggers) {
+      rows.push(info(`Trigger · ${item.reason} · ${item.file}`, 3));
     }
+  };
+  const details = (config: string) => {
+    pushTriggers(config);
+    const preparation = filePreparationsByConfig.get(config);
+    if (preparation === undefined) return;
+    renderedPreparationConfigs.add(config);
+    pushConfigFilePreparations(rows, preparation, 3);
   };
   const projectionNote =
     projectionHits > 0
@@ -579,20 +739,27 @@ function renderSourceConfigsSection(
         1,
       ),
     );
-    pushBoundedList(rows, liveParses, 2, shouldShowAll, (entry) => {
-      const outcome =
-        entry.failed === 0
-          ? entry.parses > 1
-            ? `parsed (${entry.parses}×)`
-            : 'parsed'
-          : entry.failed === entry.parses
+    pushBoundedList(
+      rows,
+      liveParses,
+      2,
+      isVerbose,
+      (entry) => {
+        const outcome =
+          entry.failed === 0
             ? entry.parses > 1
-              ? `failed (${entry.parses}×)`
-              : 'failed'
-            : `${entry.parses - entry.failed} parsed, ${entry.failed} failed`;
-      const miss = resolutions.get(entry.config)?.miss;
-      return `${entry.config} · ${entry.role} · ${outcome} · ${duration(entry.durationUs)}${miss ? ` · config cache miss (${miss})` : ''}`;
-    });
+              ? `parsed (${entry.parses}×)`
+              : 'parsed'
+            : entry.failed === entry.parses
+              ? entry.parses > 1
+                ? `failed (${entry.parses}×)`
+                : 'failed'
+              : `${entry.parses - entry.failed} parsed, ${entry.failed} failed`;
+        const miss = resolutions.get(entry.config)?.miss;
+        return `${entry.config} · ${entry.role} · ${outcome} · ${duration(entry.durationUs)}${miss ? ` · config cache miss (${miss})` : ''}`;
+      },
+      DEFAULT_LIVE_PARSE_LIMIT,
+    );
   }
 
   if (batchProjects.mode === 'reused-snapshot') {
@@ -666,8 +833,17 @@ function renderSourceConfigsSection(
       : item.hit
         ? 'config cache hit · '
         : '';
-    rows.push(info(`${item.config} · ${cache}${label}`, 2));
-    details(item.config);
+    const preparation =
+      renderedPreparationConfigs.has(item.config) ||
+      sharedWorkConfigs.has(item.config)
+        ? undefined
+        : filePreparationsByConfig.get(item.config);
+    const prepSuffix =
+      preparation === undefined
+        ? ''
+        : ` · ${formatFilePreparationCounts(preparation.total, preparation.cached, preparation.missed, preparation.totalDurationUs)}`;
+    rows.push(info(`${item.config} · ${cache}${label}${prepSuffix}`, 2));
+    pushTriggers(item.config);
   }
   if (sourceConfigs.resolutions?.omitted)
     rows.push(
@@ -696,6 +872,24 @@ function renderSourceConfigsSection(
     }
     if (shared.configs.omitted)
       rows.push(info(`+${shared.configs.omitted} affected configs omitted`, 2));
+  }
+
+  const remainingPreparations = filePreparationsByConfig
+    .values()
+    .filter((summary) => !renderedPreparationConfigs.has(summary.config))
+    .toArray();
+  pushConsolidatedFilePreparations(
+    rows,
+    remainingPreparations,
+    sourceConfigs.filePreparations?.omitted ?? 0,
+  );
+  if (sourceConfigs.filePreparations?.omitted) {
+    rows.push(
+      info(
+        `+${sourceConfigs.filePreparations.omitted} configs omitted from file preparation summary (${MAX_PROFILE_CAPTURED_ITEMS}-config capture limit)`,
+        1,
+      ),
+    );
   }
 
   if (sourceConfigs.proofMembership !== undefined) {

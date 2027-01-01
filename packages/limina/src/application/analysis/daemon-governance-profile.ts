@@ -11,6 +11,7 @@ import { intervalUnionUs } from './observability-summary';
 import type { Interval } from './observability-types';
 
 export const MAX_PROFILE_CAPTURED_ITEMS = 256;
+export const MAX_FILE_PREPARATION_TOP_ITEMS = 5;
 
 export interface BoundedList<T> {
   readonly items: readonly T[];
@@ -115,6 +116,22 @@ export type ConfigEvidence =
       readonly durationUs: number;
     };
 
+export interface FilePreparationEntry {
+  readonly file: string;
+  readonly phase: 'runtime' | 'reference';
+  readonly cached: boolean;
+  readonly durationUs: number;
+}
+
+export interface ConfigFilePreparationSummary {
+  readonly config: string;
+  readonly total: number;
+  readonly cached: number;
+  readonly missed: number;
+  readonly totalDurationUs: number;
+  readonly topSlowest: readonly FilePreparationEntry[];
+}
+
 interface ConfigResolution {
   readonly config: string;
   readonly hit?: 'projection' | 'memory';
@@ -132,6 +149,7 @@ export interface DaemonSourceConfigsProfile {
   };
   readonly resolutions?: BoundedList<ConfigResolution>;
   readonly evidence?: BoundedList<ConfigEvidence>;
+  readonly filePreparations?: BoundedList<ConfigFilePreparationSummary>;
   readonly liveParses: BoundedList<LiveConfigParseSummary>;
   readonly liveParseTotalUs: number;
   readonly projectionHits: number;
@@ -369,6 +387,26 @@ interface MutableBatchProject {
   readonly reasons: Set<string>;
 }
 
+interface MutableFilePreparationSummary {
+  readonly config: string;
+  total: number;
+  cached: number;
+  missed: number;
+  totalDurationUs: number;
+  readonly topSlowest: FilePreparationEntry[];
+}
+
+function compareFilePreparations(
+  left: FilePreparationEntry,
+  right: FilePreparationEntry,
+): number {
+  return (
+    right.durationUs - left.durationUs ||
+    compareStrings(left.file, right.file) ||
+    compareStrings(left.phase, right.phase)
+  );
+}
+
 type Collector = ClientGovernanceCollector | DaemonGovernanceCollector;
 
 export type GovernanceObserver<T extends Collector> = Omit<
@@ -476,6 +514,7 @@ export class DaemonGovernanceCollector {
   readonly #resolutions = new Map<string, ConfigResolution>();
   readonly #configEvidence: ConfigEvidence[] = [];
   #evidenceCount = 0;
+  readonly #filePreparations = new Map<string, MutableFilePreparationSummary>();
   #regions?: Omit<
     NonNullable<DaemonSourceConfigsProfile['regions']>,
     'changes'
@@ -763,16 +802,51 @@ export class DaemonGovernanceCollector {
     isCached: boolean,
     startUs: number,
   ): void {
-    if (++this.#evidenceCount > MAX_PROFILE_CAPTURED_ITEMS) return;
     const durationUs = Math.max(0, this.now() - startUs);
-    this.#configEvidence.push({
-      kind: 'preparation',
-      config: this.path(config),
+    const safeConfig = this.path(config);
+    let summary = this.#filePreparations.get(safeConfig);
+    if (summary === undefined) {
+      summary = {
+        config: safeConfig,
+        total: 0,
+        cached: 0,
+        missed: 0,
+        totalDurationUs: 0,
+        topSlowest: [],
+      };
+      this.#filePreparations.set(safeConfig, summary);
+    }
+    summary.total += 1;
+    if (isCached) summary.cached += 1;
+    else summary.missed += 1;
+    summary.totalDurationUs += durationUs;
+    const { topSlowest } = summary;
+    const tail = topSlowest.at(-1);
+    if (
+      tail !== undefined &&
+      topSlowest.length >= MAX_FILE_PREPARATION_TOP_ITEMS &&
+      durationUs < tail.durationUs
+    ) {
+      return;
+    }
+    const entry: FilePreparationEntry = {
       file: this.path(file),
       phase: isRuntime ? 'runtime' : 'reference',
       cached: isCached,
       durationUs,
-    });
+    };
+    if (
+      tail !== undefined &&
+      topSlowest.length >= MAX_FILE_PREPARATION_TOP_ITEMS &&
+      compareFilePreparations(entry, tail) >= 0
+    ) {
+      return;
+    }
+    topSlowest.push(entry);
+    topSlowest.sort(compareFilePreparations);
+    if (topSlowest.length > MAX_FILE_PREPARATION_TOP_ITEMS) {
+      topSlowest.length = MAX_FILE_PREPARATION_TOP_ITEMS;
+    }
   }
 
   recordProjectSemanticInterval(configPath: string, interval: Interval): void {
@@ -1019,6 +1093,25 @@ export class DaemonGovernanceCollector {
           compareStrings(left.config, right.config),
       );
 
+    const filePreparationSummaries = this.#filePreparations
+      .values()
+      .map(
+        (entry): ConfigFilePreparationSummary => ({
+          config: entry.config,
+          total: entry.total,
+          cached: entry.cached,
+          missed: entry.missed,
+          totalDurationUs: entry.totalDurationUs,
+          topSlowest: [...entry.topSlowest],
+        }),
+      )
+      .toArray()
+      .sort(
+        (left, right) =>
+          right.totalDurationUs - left.totalDurationUs ||
+          compareStrings(left.config, right.config),
+      );
+
     const totalProjects =
       this.#projectMode === 'unbatched'
         ? affectedSummaries.length
@@ -1057,6 +1150,9 @@ export class DaemonGovernanceCollector {
           total: this.#evidenceCount,
           omitted: this.#evidenceCount - this.#configEvidence.length,
         },
+        ...(filePreparationSummaries.length > 0 && {
+          filePreparations: createBoundedList(filePreparationSummaries),
+        }),
         ...(this.#regions && {
           regions: {
             ...this.#regions,
