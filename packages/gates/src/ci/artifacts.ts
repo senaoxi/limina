@@ -117,6 +117,11 @@ function copy(
     if (process.platform !== 'win32') chmodSync(target, entry.mode);
   }
 }
+function uploadName(manifest: ArtifactManifest): string {
+  const { kind, producerAttempt, tuple, digest } = manifest;
+  return artifactName(kind, producerAttempt, tuple) + '-' + digest;
+}
+
 export function createArtifact(
   plan: Plan,
   kind: ArtifactManifest['kind'],
@@ -166,18 +171,41 @@ export function createArtifact(
   };
   manifest.digest = hashObject({ ...manifest, digest: '' });
   writeJson(path.join(files.stage, 'manifest.json'), manifest);
-  outputs({
-    artifact_name: artifactName(kind, attempt, tuple) + '-' + manifest.digest,
-  });
+  outputs({ artifact_name: uploadName(manifest) });
 }
 export interface ArtifactSource {
   id: number;
-  manifestDigest: string;
+  selectionHash: string;
   kind: ArtifactManifest['kind'];
   producerAttempt: number;
   producerJob: string;
   tuple: string;
 }
+
+// Persist the selected ID and a binding to the full upload name. Restore
+// reconstructs that name from the downloaded manifest before copying files.
+function nativeSource(
+  id: number,
+  name: string,
+  attempt: number,
+  tuple: string,
+): ArtifactSource {
+  return {
+    id,
+    selectionHash: hashObject({ id, name }),
+    kind: 'native',
+    producerAttempt: attempt,
+    producerJob: nativeJob,
+    tuple,
+  };
+}
+
+function isExpectedUploadName(name: string, prefix: string): boolean {
+  return (
+    name.startsWith(prefix) && /^[a-f0-9]{64}$/.test(name.slice(prefix.length))
+  );
+}
+
 // A running producer cannot have a completed Jobs API record yet. Bind its
 // upload action's ID to the exact manifest name passed to that action.
 export function ownUpload(
@@ -189,27 +217,22 @@ export function ownUpload(
   name: string,
 ): ArtifactSource {
   const prefix = artifactName('native', attempt, tuple) + '-';
-  const manifestDigest = name.slice(prefix.length);
   invariant(
     job === nativeJob &&
       selected(plan, job, tuple, 'all').includes('smoke') &&
       attempt >= plan.originAttempt &&
-      name.startsWith(prefix) &&
-      /^[a-f0-9]{64}$/.test(manifestDigest),
+      isExpectedUploadName(name, prefix),
     'Unexpected native smoke upload',
   );
-  return {
-    id: positiveInteger(id, 'uploaded artifact ID'),
-    manifestDigest,
-    kind: 'native',
-    producerAttempt: attempt,
-    producerJob: job,
+  return nativeSource(
+    positiveInteger(id, 'uploaded artifact ID'),
+    name,
+    attempt,
     tuple,
-  };
+  );
 }
 
-// The Jobs and Artifacts APIs return JSON. A missing field is not proof
-// that the run can still download the artifact.
+// A missing expiry field cannot establish that the artifact is available.
 function isUnexpired(expired: unknown): boolean {
   return typeof expired === 'boolean' && !expired;
 }
@@ -295,31 +318,40 @@ export async function selectArtifact(
   );
   const origin = executionOrigin(matches[0]!, attempts);
   const prefix = artifactName(kind, origin.attempt, tuple) + '-';
-  const artifacts: { id: number; manifestDigest: string }[] = [];
-  const listings = await api.artifacts(run.id);
-  for (const { id, name, expired } of listings) {
-    if (!isUnexpired(expired) || !name.startsWith(prefix)) continue;
-    const manifestDigest = /^[a-f0-9]{64}$/.exec(
-      name.slice(prefix.length),
-    )?.[0];
-    if (manifestDigest) artifacts.push({ id, manifestDigest });
-  }
+  const artifacts = (await api.artifacts(run.id)).filter(
+    (entry) =>
+      isUnexpired(entry.expired) && isExpectedUploadName(entry.name, prefix),
+  );
   invariant(artifacts.length === 1, 'Missing or ambiguous native artifact');
   const artifact = artifacts[0]!;
   // API IDs must already be numeric. Do not coerce a string or boolean
   // into a download target when crossing the API boundary.
   invariant(typeof artifact.id === 'number', 'Invalid artifact ID');
-  const source: ArtifactSource = {
-    id: positiveInteger(artifact.id, 'artifact ID'),
-    manifestDigest: artifact.manifestDigest,
-    kind,
-    producerAttempt: origin.attempt,
-    producerJob: nativeJob,
+  const source = nativeSource(
+    positiveInteger(artifact.id, 'artifact ID'),
+    artifact.name,
+    origin.attempt,
     tuple,
-  };
+  );
   writeJson('.reports/ci/artifact-source.json', source);
   outputs({ artifact_id: String(source.id) });
 }
+
+export function verifyArtifactSelection(
+  source: ArtifactSource,
+  manifest: ArtifactManifest,
+): void {
+  invariant(
+    manifest.digest === hashObject({ ...manifest, digest: '' }),
+    'Manifest digest mismatch',
+  );
+  invariant(
+    source.selectionHash ===
+      hashObject({ id: source.id, name: uploadName(manifest) }),
+    'Artifact selection mismatch',
+  );
+}
+
 export function restoreArtifact(
   plan: Plan,
   source: ArtifactSource,
@@ -360,11 +392,7 @@ export function restoreArtifact(
       manifest.lockHash === lockHash(),
     'Artifact runtime mismatch',
   );
-  invariant(
-    manifest.digest === source.manifestDigest &&
-      manifest.digest === hashObject({ ...manifest, digest: '' }),
-    'Manifest digest mismatch',
-  );
+  verifyArtifactSelection(source, manifest);
   invariant(
     manifest.files.length > 0 &&
       new Set(manifest.files.map((entry) => entry.path)).size ===

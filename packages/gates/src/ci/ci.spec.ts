@@ -19,6 +19,7 @@ import {
   ownUpload,
   readArtifactFile,
   selectArtifact,
+  verifyArtifactSelection,
   waitForNativeBuild,
   waitForOwnUpload,
 } from './artifacts.ts';
@@ -346,7 +347,7 @@ it('binds a native smoke upload to the planned producer, attempt, tuple and dige
   ) => ownUpload(value, job, key, attempt, id, upload);
   assert.deepEqual(select(), {
     id: 87,
-    manifestDigest: 'c'.repeat(64),
+    selectionHash: hashObject({ id: 87, name }),
     producerAttempt: 2,
     producerJob: 'native-build',
     tuple,
@@ -379,6 +380,32 @@ it('binds a native smoke upload to the planned producer, attempt, tuple and dige
         artifactName('native', 2, intel) + '-' + 'c'.repeat(64),
       ),
     /Unexpected native smoke upload/,
+  );
+});
+it('checks the selected ID and the full upload name against the restored manifest', () => {
+  const view = successfulView();
+  const tuple = 'darwin-24.15.0';
+  const manifest = view.receipts.find(
+    (item) => item.tuple === tuple && item.job === 'native-build',
+  )!.artifacts[0]!;
+  manifest.digest = hashObject({ ...manifest, digest: '' });
+  const name = artifactName('native', 1, tuple) + '-' + manifest.digest;
+  const source = ownUpload(view.plan, 'native-build', tuple, 1, '87', name);
+  verifyArtifactSelection(source, manifest);
+  assert.throws(
+    () => verifyArtifactSelection({ ...source, id: 88 }, manifest),
+    /Artifact selection mismatch/,
+  );
+  const other = { ...manifest, lockHash: 'e'.repeat(64), digest: '' };
+  other.digest = hashObject(other);
+  assert.throws(
+    () => verifyArtifactSelection(source, other),
+    /Artifact selection mismatch/,
+  );
+  assert.throws(
+    () =>
+      verifyArtifactSelection(source, { ...other, digest: manifest.digest }),
+    /Manifest digest mismatch/,
   );
 });
 it('reads the inventory mode and bytes from a regular file and rejects links', () => {
@@ -701,6 +728,10 @@ it('allows a fresh rerun-all plan beyond the history budget without guessing ret
     const source = '.reports/ci/artifact-source.json';
     const original = readFileSync(source, 'utf8');
     assert.equal(JSON.parse(original).id, 99);
+    assert.equal(
+      JSON.parse(original).selectionHash,
+      hashObject({ id: 99, name: upload.name }),
+    );
     await context.test(
       'rejects malformed API records before publishing the artifact ID',
       async () => {
