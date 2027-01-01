@@ -185,7 +185,8 @@ describe('framework promotion in graph preparation', () => {
     );
     const manager = new LiminaPreflightManager({ config: fixture.config });
     try {
-      const { ownershipPlan } = await manager.ensureOwnershipProjection();
+      const { ownershipPlan } =
+        await manager.providers.ownership.getOwnershipProjection();
       expect(
         ownershipPlan.typeConfigs.get(
           fixture.path('packages/app/tsconfig.json'),

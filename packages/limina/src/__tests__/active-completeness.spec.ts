@@ -317,9 +317,9 @@ it('requires locked source receipts before ownership can finish', async () => {
     .spyOn(sourceSeals, 'recordSourceWork')
     .mockImplementation(() => {});
   try {
-    await expect(preflight.ensureOwnershipProjection()).rejects.toThrow(
-      /source completeness/iu,
-    );
+    await expect(
+      preflight.providers.ownership.getOwnershipProjection(),
+    ).rejects.toThrow(/source completeness/iu);
     expect(drop).toHaveBeenCalled();
   } finally {
     drop.mockRestore();

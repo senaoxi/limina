@@ -27,7 +27,6 @@ import { CoreFactSession } from './facts/session';
 import type { SubscriptionPlan } from './facts/subscription';
 import type { ImportAnalysisMetricsRecorder } from './import-analysis/runner';
 import { ImportCore } from './imports';
-import { PackageDomainCore } from './packages';
 import {
   createProjectDependencyCaches,
   type ProjectDependencyCaches,
@@ -80,8 +79,6 @@ export type {
 } from './facts/subscription';
 export { ImportCore } from './imports';
 export type { ResolvedImportRecord, ResolveImportOptions } from './imports';
-export { PackageDomainCore } from './packages';
-export type { PackageDomain } from './packages';
 export { TsconfigCore } from './tsconfig';
 export type { SourceGraphProjects } from './tsconfig';
 export { WorkspaceCore, type WorkspaceValidatedHandoff } from './workspace';
@@ -110,7 +107,6 @@ export class AnalysisProviderSet {
   readonly imports: ImportCore;
   readonly ownership: CoreOwnershipProvider;
   readonly packageArtifacts: PackageArtifactProvider;
-  readonly packages: PackageDomainCore;
   readonly projectConfigs: CheckerProjectConfigCache;
   readonly projectDependencies: ProjectDependencyCaches;
   readonly svelteSemanticContexts: SvelteSemanticContextManager;
@@ -200,10 +196,6 @@ export class AnalysisProviderSet {
       config: options.config,
       generatedGraphProvider: () => this.buildGraph.getGraph(),
       projectConfigCache: this.projectConfigs,
-      workspace: this.workspace,
-    });
-    this.packages = new PackageDomainCore({
-      buildGraph: this.buildGraph,
       workspace: this.workspace,
     });
     attachProjectEvidence(

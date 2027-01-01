@@ -1017,7 +1017,8 @@ describe('0.6.0 Core fact production, subscriptions, and cache contracts', () =>
         );
       },
     });
-    const ownership = await preflight.ensureOwnershipProjection();
+    const ownership =
+      await preflight.providers.ownership.getOwnershipProjection();
     expect(ownership.selections.length).toBeGreaterThanOrEqual(1);
     expect(preflight.providers.facts.hasWorkspaceSourceBoundary()).toBe(true);
   });

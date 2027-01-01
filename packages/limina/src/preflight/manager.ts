@@ -1836,11 +1836,6 @@ export class LiminaPreflightManager {
     this.#cache.coreAnalysis = wrapped;
     return wrapped;
   }
-  ensureOwnershipProjection(): ReturnType<
-    AnalysisProviderSet['ownership']['getOwnershipProjection']
-  > {
-    return this.providers.ownership.getOwnershipProjection();
-  }
   async ensureSourceGraphProjectExtensions(): Promise<CheckerRoutes.CollectSourceGraphProjectExtensionsResult> {
     this.#cache.sourceGraphProjectExtensions ??=
       queries.loadSourceGraphProjectExtensions(
