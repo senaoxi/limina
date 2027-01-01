@@ -2,6 +2,7 @@ import { configFileStamp } from '#utils/config-file-stamp';
 import { ResidentAnalysis } from '#utils/resident-analysis';
 import { createHash } from 'node:crypto';
 import fs, {
+  type BigIntStats,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -47,7 +48,7 @@ import {
 } from './helpers/analysis-snapshot';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { collectSourceConfigCoverage } from './helpers/native-coverage';
-import { createFixturePathResolver } from './helpers/path';
+import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
 const fixtures: string[] = [];
 afterEach(() => {
@@ -966,7 +967,24 @@ it('reuses only qualified resident bytes and still detects a backdated edit', as
     const changed = 'export const a = 2;';
     writeFileSync(a, changed);
     utimesSync(a, time, time);
-    expect(() => stable.inputs.assertStable()).toThrow(AnalysisInputDriftError);
+    try {
+      expect(() => stable.inputs.assertStable()).toThrow(
+        AnalysisInputDriftError,
+      );
+    } catch (error) {
+      // Sample diagnostics only after the original rejection assertion fails.
+      process.stderr.write(
+        `${JSON.stringify({
+          diagnostic: 'resident-byte-validation',
+          platform: process.platform,
+          sourceStamp: stable.inputs.sourceStamp(a) ?? null,
+          afterFailureStamp: configFileStamp(a) ?? null,
+          expectedVersion: version.expectedVersion,
+          changedVersion: createHash('sha256').update(changed).digest('hex'),
+        })}\n`,
+      );
+      throw error;
+    }
     const after = open();
     const current = after.inputs.observe(a, 'content');
     expect(current.expectedVersion).not.toBe(version.expectedVersion);
@@ -979,6 +997,83 @@ it('reuses only qualified resident bytes and still detects a backdated edit', as
     syncBuiltinESMExports();
   }
 });
+
+it.each(['content', 'bytes'] as const)(
+  'revalidates unstamped %s inputs after a backdated edit',
+  (kind) => {
+    const original = 'export const value = 1;';
+    const changed = 'export const value = 2;';
+    const { file } = createFixture({ 'a.ts': original });
+    const source = file('a.ts');
+    const time = Math.floor(Date.now() / 1000) - 60;
+    utimesSync(source, time, time);
+    const coarse = (read: typeof fs.statSync): typeof fs.statSync =>
+      ((...arguments_: Parameters<typeof fs.statSync>) => {
+        const result = read(...arguments_);
+        if (
+          result !== undefined &&
+          arguments_[1]?.bigint &&
+          toPortablePath(String(arguments_[0])) === source
+        ) {
+          // Keep the real file identity and mtime. Only represent a change
+          // time whose precision cannot qualify reuse of physical bytes.
+          const stat = result as BigIntStats;
+          stat.ctimeNs -= stat.ctimeNs % 1_000_000n;
+          stat.ctimeMs = stat.ctimeNs / 1_000_000n;
+          stat.ctime = new Date(Number(stat.ctimeMs));
+        }
+        return result;
+      }) as typeof fs.statSync;
+    const readStat = fs.statSync;
+    const readLstat = fs.lstatSync;
+    const stats = vi.spyOn(fs, 'statSync').mockImplementation(coarse(readStat));
+    const lstats = vi
+      .spyOn(fs, 'lstatSync')
+      .mockImplementation(coarse(readLstat));
+    const reads = vi.spyOn(fs, 'readFileSync');
+    syncBuiltinESMExports();
+    try {
+      expect(configFileStamp(source)).toBeUndefined();
+      const metrics = new NativeAnalysisCache('fixture').metrics;
+      const seed = new AnalysisInputs({}, metrics);
+      seed.observe(source, kind);
+      const open = () =>
+        new AnalysisInputs(
+          seed.records,
+          metrics,
+          undefined,
+          undefined,
+          Date.now(),
+        );
+      const stable = open();
+      const observed = stable.observe(source, kind);
+      expect(stable.sourceStamp(source, kind)).toBeUndefined();
+      const readCount = () =>
+        reads.mock.calls.filter(
+          ([name]) => toPortablePath(String(name)) === source,
+        ).length;
+      const before = readCount();
+      expect(() => stable.assertStable()).not.toThrow();
+      const validationReads = readCount() - before;
+      writeFileSync(source, changed);
+      utimesSync(source, time, time);
+      expect(() => stable.assertStable()).toThrow(AnalysisInputDriftError);
+      const after = open();
+      const current = after.observe(source, kind);
+      expect(current.expectedVersion).not.toBe(observed.expectedVersion);
+      expect(current.expectedVersion).toBe(
+        createHash('sha256').update(changed).digest('hex'),
+      );
+      after.assertStable();
+      expect(validationReads).toBe(1);
+    } finally {
+      reads.mockRestore();
+      lstats.mockRestore();
+      stats.mockRestore();
+      syncBuiltinESMExports();
+    }
+  },
+);
 
 it('replays a native source without opening untouched text and checks edits before publication', async () => {
   const { file, write, project } = createFixture({

@@ -1615,6 +1615,81 @@ it('checks a new listing again at commit and rejects changes during registration
   ]);
 });
 
+it.each(['unchanged', 'added source', 'renamed source'] as const)(
+  'rechecks an arriving listing with unchanged metadata (%s)',
+  async (change) => {
+    const { file, session, prepare } = await fixture();
+    const folder = file('project', 'src', 'future');
+    mkdirSync(folder);
+    if (change !== 'added source')
+      writeFileSync(file('project', 'src', 'future', 'before.ts'), 'export {}');
+    session.observePaths([file('project', 'src', 'future', 'exact.json')]);
+    await session.flushWatches();
+    const exact = stream(folder);
+    const metadata = lstatSync(folder, { bigint: true });
+    // The real, non-linked directory keeps its identity. Only its metadata
+    // observations are pinned; directory entries and watcher state stay real.
+    const pinMetadata = (read: typeof fs.statSync): typeof fs.statSync =>
+      ((...arguments_: Parameters<typeof fs.statSync>) =>
+        arguments_[1]?.bigint &&
+        toPortablePath(String(arguments_[0])) === folder
+          ? metadata
+          : read(...arguments_)) as typeof fs.statSync;
+    const readLstat = fs.lstatSync;
+    const readStat = fs.statSync;
+    const lstats = vi
+      .spyOn(fs, 'lstatSync')
+      .mockImplementation(pinMetadata(readLstat));
+    const stats = vi
+      .spyOn(fs, 'statSync')
+      .mockImplementation(pinMetadata(readStat));
+    syncBuiltinESMExports();
+    let draft: ReturnType<WorkspaceSession['beginBatch']> | undefined;
+    try {
+      const install = await prepare();
+      const batch = session.beginBatch();
+      draft = batch;
+      const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+      try {
+        // Select the non-Linux registration policy without pretending that
+        // the host filesystem implements Windows or macOS semantics.
+        if (process.platform === 'linux')
+          Object.defineProperty(process, 'platform', { value: 'win32' });
+        await install();
+      } finally {
+        Object.defineProperty(process, 'platform', platform);
+      }
+      const version = session.changes.version;
+      if (change === 'added source')
+        writeFileSync(
+          file('project', 'src', 'future', 'after.ts'),
+          'export {}',
+        );
+      else if (change === 'renamed source')
+        renameSync(
+          file('project', 'src', 'future', 'before.ts'),
+          file('project', 'src', 'future', 'after.ts'),
+        );
+      expect(session.changes.version).toBe(version);
+      const commit = () => batch.commit();
+      if (change === 'unchanged') {
+        expect(commit).not.toThrow();
+        expect(session.membershipDirectories()).toContain(folder);
+      } else {
+        expect(commit).toThrow('Analysis input changed');
+        batch.discard();
+        expect(session.membershipDirectories()).not.toContain(folder);
+        expect(stream(folder)).toBe(exact);
+      }
+    } finally {
+      draft?.discard();
+      stats.mockRestore();
+      lstats.mockRestore();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
 it('keeps the previous coverage when final analysis admission rejects the draft', async () => {
   const { file, session, sourceDirectory, prepare } = await fixture();
   const original = stream(sourceDirectory);

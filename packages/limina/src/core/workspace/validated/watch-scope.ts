@@ -175,8 +175,8 @@ export class WorkspaceWatchScope {
     return this.directories.has(path) ? path : this.#aliases.get(path);
   }
 
-  // A Linux directory can acquire a new file in the same timestamp tick as
-  // discovery. Replay only the regular source names of arriving directories.
+  // Directory metadata can stay unchanged while source names change.
+  // Replay only regular source names when extending committed coverage.
   changedArrival(): string | undefined {
     for (const [logical, expected] of this.#arrivals) {
       const directory = this.directory(logical)!;

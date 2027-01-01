@@ -238,6 +238,15 @@ export class AnalysisInputs {
     const observed = isRegularFile(current) ? current.mtimeMs : undefined;
     if (observed !== this.#mtimes.get(input.path))
       throw new AnalysisInputDriftError(input.path);
+    if (input.kind !== 'content' && input.kind !== 'bytes') return;
+    // An unavailable stamp cannot certify bytes, even when mtime matches.
+    const currentInput = readInput({
+      path: input.path,
+      kind: input.kind,
+      metrics: this.metrics,
+    });
+    if (currentInput.version !== input.version)
+      throw new AnalysisInputDriftError(input.path);
   }
 
   #recordSourceStamp(path: string, stamp: string): void {

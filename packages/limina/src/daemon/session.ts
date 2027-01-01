@@ -483,11 +483,7 @@ export class WorkspaceSession {
     if (draft) {
       try {
         await draft.install(
-          new WorkspaceWatchScope(
-            context,
-            index,
-            process.platform === 'linux' ? this.#current.scope : undefined,
-          ),
+          new WorkspaceWatchScope(context, index, this.#current.scope),
           this.#current,
           () => this.#draft === draft,
           this.#root,
