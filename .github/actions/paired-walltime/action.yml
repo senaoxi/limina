@@ -15,10 +15,14 @@ runs:
       shell: bash
       env:
         BASE_SHA: ${{ github.event.inputs.baseline }}
+        SUITE: ${{ inputs.suite }}
       run: |
         set -euo pipefail
-        # limina/v0.6.0
-        BASE_SHA="${BASE_SHA:-b9566b76713a556d48787b3620e9dd927367979d}"
+        if [[ "$SUITE" == vue ]]; then
+          BASE_SHA="${BASE_SHA:-b9566b76713a556d48787b3620e9dd927367979d}"
+        else
+          BASE_SHA="${BASE_SHA:-0545466add540b173ac76465d09b145473716954}"
+        fi
         if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || "$BASE_SHA" == 0000000000000000000000000000000000000000 ]]; then
           echo "Expected a full baseline commit SHA" >&2
           exit 1

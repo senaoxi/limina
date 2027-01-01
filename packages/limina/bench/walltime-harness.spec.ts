@@ -230,7 +230,7 @@ test('observeCheckSnapshot enforces passed tasks, semantic cache presence, and r
   );
 });
 
-test('paired CLI runs default to the Limina 0.6.0 release and accept only full commit overrides', (t) => {
+test('paired CLI runs use a compatible base for each suite and accept only full commit overrides', (t) => {
   const action = parseYaml(
     readFileSync(
       new URL(
@@ -242,20 +242,22 @@ test('paired CLI runs default to the Limina 0.6.0 release and accept only full c
   );
   const [resolve, checkout] = action.runs.steps;
   assert.equal(resolve.env.BASE_SHA, '${{ github.event.inputs.baseline }}');
+  assert.equal(resolve.env.SUITE, '${{ inputs.suite }}');
   assert.equal(checkout.with.ref, `\${{ steps.${resolve.id}.outputs.sha }}`);
   if (process.platform === 'win32') return;
 
   const work = mkdtempSync(path.join(tmpdir(), 'limina-base-'));
   t.after(() => rmSync(work, { recursive: true, force: true }));
   const output = path.join(work, 'output');
-  function select(sha: string) {
+  function select(sha: string, suite = 'pnpm') {
     execFileSync('bash', ['-c', resolve.run], {
       cwd: work,
-      env: { BASE_SHA: sha, GITHUB_OUTPUT: output },
+      env: { BASE_SHA: sha, SUITE: suite, GITHUB_OUTPUT: output },
       stdio: 'pipe',
     });
   }
   select('');
+  select('', 'vue');
   const override = 'a'.repeat(40);
   select(override);
   for (const invalid of [
@@ -271,7 +273,7 @@ test('paired CLI runs default to the Limina 0.6.0 release and accept only full c
   }
   assert.equal(
     readFileSync(output, 'utf8'),
-    `sha=b9566b76713a556d48787b3620e9dd927367979d\nsha=${override}\n`,
+    `sha=0545466add540b173ac76465d09b145473716954\nsha=b9566b76713a556d48787b3620e9dd927367979d\nsha=${override}\n`,
   );
 });
 

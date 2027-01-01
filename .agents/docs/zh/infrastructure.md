@@ -132,9 +132,11 @@ GitHub 从默认分支运行 [issue_comment](https://docs.github.com/en/actions/
 
 执行 `pnpm run build` 后运行 `pnpm run ecosystem-ci --project xyflow`。用 `--fixture LOCAL_GIT_REPO` 从本地仓库获取固定提交，用 `--output OUTPUT` 指定检出目录外尚不存在的结果目录。[执行脚本](../../../packages/ecosystem-ci/src/run.ts)在临时检出的副本中运行。指定 `--track` 时，脚本获取分支最新提交，并记录实际解析到的提交。
 
+各下游仓库在 `benchmark/limina` 分支维护自己的配置。为使用 `regions` 配置，夹具固定到提交 `0545466` 的 [Limina 预览包](https://pkg.pr.new/senaoxi/limina@0545466)。预览包和 npm 发布版的版本号均为 `0.6.0`，用预览包的精确地址和锁文件中的完整性摘要区分二者。
+
 脚本打包 `packages/limina/dist`。[安装程序](../../../packages/ecosystem-ci/src/install.ts)仅替换夹具中 Limina 的依赖声明和锁文件条目，再用夹具锁定的包管理器安装，禁用生命周期脚本。它核对压缩包完整性、安装文件、包入口和可执行文件。图准备直接调用安装后的命令。检查和构建先核对下游包脚本的命令，再执行这些脚本。
 
-仅当候选包安装或套件运行失败时，脚本才重新检出同一下游提交，用夹具锁定的已发布 Limina 版本复查。已发布版通过，只能说明候选包这次运行失败，无法据此判定原因。两者都失败时，兼容性结论未定。两种情况都会使作业失败。`result.json` 记录两个提交 ID、候选包的 SHA-256、Node 版本和结果。Actions 将结果及可用的诊断保留 14 天。
+仅当候选包安装或套件运行失败时，脚本才重新检出同一下游提交，用夹具锁定的 Limina 包复查。基线包通过，只能说明候选包这次运行失败，无法据此判定原因。两者都失败时，兼容性结论未定。两种情况都会使作业失败。`result.json` 记录两个提交 ID、候选包的 SHA-256、Node 版本和结果。Actions 将结果及可用的诊断保留 14 天。
 
 项目清单定义 24 个外部场景，实际完成的场景以每次运行的制品为准。[共用检查](../../../packages/limina/bench/walltime-harness.ts)比较冷、热 `graph prepare` 生成的图是否逐字节相同、缓存修订号是否保持不变。`check` 成功时须至少有一个任务通过。[夹具驱动](../../../packages/limina/bench/fixture-runner.ts)在下一个场景使用文件前恢复编辑。
 
@@ -145,9 +147,9 @@ GitHub 从默认分支运行 [issue_comment](https://docs.github.com/en/actions/
 
 ### 手动比较 CLI 耗时
 
-[CLI 性能工作流](../../../.github/workflows/performance.yml)仅手动触发，可选择 Vue、任一外部项目或全部五个套件。[配对作业](../../../.github/actions/paired-walltime/action.yml)默认以 Limina 0.6.0 发布提交为 BASE，可通过 `baseline` 传入完整提交 SHA。HEAD 为选定的工作流提交。两个版本分别冻结安装并构建。
+[CLI 性能工作流](../../../.github/workflows/performance.yml)仅手动触发，可选择 Vue、任一外部项目或全部五个套件。[配对作业](../../../.github/actions/paired-walltime/action.yml)对外部夹具默认使用提交 `0545466` 作为 BASE，Vue 沿用 Limina 0.6.0 发布提交，可通过 `baseline` 传入完整提交 SHA。HEAD 为选定的工作流提交。两个版本分别冻结安装并构建。
 
-对外部项目，`--prepare` 安装夹具锁定的已发布版本，保留夹具原有的依赖声明。HEAD 的驱动在同一台机器上直接调用两个版本构建出的 CLI。不同机器的 CPU 型号与负载可能不同。评估 CLI 耗时应使用[配对测量](./startup-performance.md#cli-配对测量)。耗时变化只供参考。驱动错误、不可比较的样本和正确性检查失败都会使作业失败。启用 `profile` 会另行运行 `cli-baseline` 作业。Actions 将 `comparison.json`、环境、样本、可用的失败诊断及按需采集的 profile 保留 14 天。
+对外部项目，`--prepare` 安装夹具锁定的基线包，保留夹具原有的依赖声明。HEAD 的驱动在同一台机器上直接调用两个版本构建出的 CLI。不同机器的 CPU 型号与负载可能不同。评估 CLI 耗时应使用[配对测量](./startup-performance.md#cli-配对测量)。耗时变化只供参考。驱动错误、不可比较的样本和正确性检查失败都会使作业失败。启用 `profile` 会另行运行 `cli-baseline` 作业。Actions 将 `comparison.json`、环境、样本、可用的失败诊断及按需采集的 profile 保留 14 天。
 
 ### 包预览发布
 

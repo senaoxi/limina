@@ -53,7 +53,7 @@ function verifyInstallation(
     assert.equal(
       manifest.version,
       release,
-      'Expected the fixture’s pinned Limina release',
+      'Expected the fixture’s pinned Limina version',
     );
     return;
   }
@@ -109,12 +109,10 @@ export function prepareFixture(
       ? /^npm@\d+\.\d+\.\d+(\+sha\d+\.[\da-f]+)?$/u
       : /^pnpm@\d+\.\d+\.\d+(\+sha\d+\.[\da-f]+)?$/u,
   );
-  assert.match(
-    manifest.devDependencies.limina,
-    /^\d+\.\d+\.\d+$/u,
-    'Expected an exact Limina release',
-  );
-  const release = manifest.devDependencies.limina;
+  const pin = manifest.devDependencies.limina;
+  const release =
+    pin === 'https://pkg.pr.new/senaoxi/limina@0545466' ? '0.6.0' : pin;
+  assert.match(release, /^\d+\.\d+\.\d+$/u, 'Expected a pinned Limina version');
   const lockPath = path.join(
     root,
     isNpm ? 'package-lock.json' : 'pnpm-lock.yaml',
