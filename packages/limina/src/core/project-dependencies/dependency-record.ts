@@ -5,9 +5,7 @@ import {
   pendingRequirementReason,
 } from '../dependency-semantics';
 import type { PreparedDependencyFact } from '../framework-semantic/contracts';
-import { cloneTypeEvidence } from '../framework-semantic/prepared-dependency';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
-import type { TypeEvidence } from '../type-evidence/cache';
 import type {
   ProjectDependency,
   ProjectDependencyCollection,
@@ -69,25 +67,6 @@ function hasFrameworkExtension(options: {
   );
 }
 
-function addFactFailure(options: CollectFactOptions, reason: string): void {
-  options.collection.failures.push(
-    createProjectDependencyFailure({
-      evidence: createPreparedDependencyEvidence(options),
-      identity: JSON.stringify({
-        filePath: options.fact.importRecord.filePath,
-        framework: options.fact.framework,
-        kind: options.fact.importRecord.kind,
-        locator: options.fact.importRecord.locator,
-        stage: 'prepared-fact-classification',
-      }),
-      importRecord: options.fact.importRecord,
-      reason,
-      request: options.request,
-      stage: 'module-resolution',
-    }),
-  );
-}
-
 function addMappedDependency(
   options: CollectFactOptions,
   requirement: DeclarationReferenceRequirement | null,
@@ -103,72 +82,19 @@ function addMappedDependency(
     resolutionMode: options.fact.resolutionMode,
     resolvedFilePath,
     targetKind: getTargetKind(resolvedFilePath),
-    typeEvidence: cloneTypeEvidence(options.fact.typeEvidence),
   };
   options.collection.dependencies.push(dependency);
 }
 
-function isAddTypedTargetObservation(options: CollectFactOptions): boolean {
-  const evidence = options.fact.typeEvidence;
-  if (evidence?.kind !== 'checker-source') return false;
+function addTargetlessFact(options: CollectFactOptions): void {
+  const evidence = createPreparedDependencyEvidence(options);
   options.collection.observations.push({
-    evidence: createPreparedDependencyEvidence(options),
+    evidence,
     importRecord: options.fact.importRecord,
     resolutionMode: options.fact.resolutionMode,
-    kind: 'resource',
-    typeEvidence: { ...evidence },
+    kind:
+      evidence.runtime?.classification === 'resource' ? 'resource' : 'missing',
   });
-  return true;
-}
-
-function addTargetlessFact(options: CollectFactOptions): void {
-  const typeEvidence = options.fact.typeEvidence;
-  if (typeEvidence === undefined) {
-    const evidence = createPreparedDependencyEvidence(options);
-    options.collection.observations.push({
-      evidence,
-      importRecord: options.fact.importRecord,
-      resolutionMode: options.fact.resolutionMode,
-      kind:
-        evidence.runtime?.classification === 'resource'
-          ? 'resource'
-          : 'missing',
-    });
-    return;
-  }
-  addObservedTargetlessFact(options, typeEvidence);
-}
-function addObservedTargetlessFact(
-  options: CollectFactOptions,
-  typeEvidence: TypeEvidence,
-): void {
-  if (typeEvidence.kind === 'ambient') {
-    options.collection.observations.push({
-      evidence: createPreparedDependencyEvidence(options),
-      importRecord: options.fact.importRecord,
-      resolutionMode: options.fact.resolutionMode,
-      kind: 'semantic-only',
-      typeEvidence: {
-        ...typeEvidence,
-        declarationFilePaths: [...typeEvidence.declarationFilePaths],
-      },
-    });
-    return;
-  }
-  if (typeEvidence.kind === 'missing') {
-    options.collection.observations.push({
-      evidence: createPreparedDependencyEvidence(options),
-      importRecord: options.fact.importRecord,
-      resolutionMode: options.fact.resolutionMode,
-      kind: 'missing',
-      typeEvidence: { kind: 'missing' },
-    });
-    return;
-  }
-  addFactFailure(
-    options,
-    'Prepared framework dependency could not be classified without semantic target rescue.',
-  );
 }
 
 export function collectPreparedProjectDependencyFact(
@@ -217,9 +143,5 @@ function collectFactTarget(
     addMappedDependency(options, requirement);
     return;
   }
-  if (isResourceObservation(options)) return;
   addTargetlessFact(options);
-}
-function isResourceObservation(options: CollectFactOptions): boolean {
-  return options.fact.target !== null && isAddTypedTargetObservation(options);
 }

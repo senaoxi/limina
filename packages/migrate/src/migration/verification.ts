@@ -3,6 +3,7 @@ import type { InputTopologyResult } from 'limina/internal/core/build-graph/input
 import { formatErrorMessage } from 'limina/internal/logger';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { isolationConflict } from './automatic-isolation';
 import { missingTopologyMembers } from './output-adoption';
 import { resolveMigrationProcessEntry } from './process-entry';
 import {
@@ -22,6 +23,7 @@ export interface MigrationVerificationLocator {
 }
 interface VerificationOptions extends RunMigrationOptions {
   verificationSource?: MigrationConfigSource;
+  excludedConfigs: readonly string[];
   rootBinding?: string;
 }
 export interface MigrationDiskVerification {
@@ -131,23 +133,28 @@ export async function verifyMigrationFromDisk(
   };
   try {
     const locator = verificationLocator(config, options);
-    result.topologies = [
-      ...(await readFromFreshProcess({
-        config,
-        options,
-        command: 'check',
-        locator,
-      })),
-      ...(await readFromFreshProcess({
-        config,
-        options,
-        command: 'graph',
-        locator,
-      })),
-    ];
+    const read = (command: 'check' | 'graph') =>
+      readFromFreshProcess({ config, options, command, locator });
+    const check = read('check');
+    // Executable configurations can share files across the two processes.
+    if (locator.source.kind === 'file') await check;
+    const [checkOutcome, graphOutcome] = await Promise.allSettled([
+      check,
+      read('graph'),
+    ]);
+    if (checkOutcome.status === 'rejected') throw checkOutcome.reason;
+    if (graphOutcome.status === 'rejected') throw graphOutcome.reason;
+    result.topologies = [...checkOutcome.value, ...graphOutcome.value];
     result.diagnostics = result.topologies.flatMap((topology) =>
       topologyDiagnostics(expected, topology),
     );
+    for (const actual of result.topologies) {
+      const conflict = await isolationConflict(
+        options.excludedConfigs,
+        new Set([...actual.entries, ...actual.sources, ...actual.solutions]),
+      );
+      if (conflict) result.diagnostics.push(`${actual.command}: ${conflict}`);
+    }
     result.consumable =
       result.topologies.length === 2 && result.diagnostics.length === 0;
   } catch (error) {

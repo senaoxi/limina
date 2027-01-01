@@ -15,7 +15,7 @@ import {
 import type { CandidateReferenceMap } from '../declaration-governance/native-reference-map';
 import { deriveCompilerCoverage } from '../typescript-semantic/compiler-coverage';
 import { observeNativeFileIdentity } from '../typescript-semantic/native-file-identity';
-import { validateDeclarationPackageFormat } from './declaration-package-format';
+import { createDeclarationPackageValidator } from './declaration-package-format';
 import { validateJsonInputMembership } from './json-input-membership';
 
 export interface ConsumerDeclarationProject {
@@ -36,6 +36,7 @@ interface ConsumerRequestsInput {
   >;
   evidence: readonly DeclarationCompilationEvidence[];
   referenceMap?: CandidateReferenceMap;
+  validateFormat?: ReturnType<typeof createDeclarationPackageValidator>;
   fileKey(file: string): string;
 }
 
@@ -45,6 +46,11 @@ export function validateConsumerDeclarationRequests(
   input: ConsumerRequestsInput,
 ): DeclarationContextReceipt['mappings'] {
   const { candidate, observation, fileKey } = input;
+  const validateFormat =
+    input.validateFormat ?? createDeclarationPackageValidator(candidate.files);
+  const closureByGeneratedConfig = new Map(
+    input.closure.map((project) => [project.generatedConfig, project]),
+  );
   const selected = new Map(
     [...input.selected].map(([file, owner]) => [fileKey(file), owner]),
   );
@@ -142,15 +148,25 @@ export function validateConsumerDeclarationRequests(
       else {
         const targetKey = fileKey(target);
         if (!roots.has(targetKey))
-          validateImplementation(input, target, mappings.get(targetKey));
+          validateImplementation(
+            input,
+            target,
+            mappings.get(targetKey),
+            validateFormat,
+            closureByGeneratedConfig,
+          );
       }
     }
   }
+  const evidenceByKey =
+    ownerRequests.size > 0
+      ? indexEvidenceBySourceAndChecker(input.evidence)
+      : undefined;
   for (const [sourceConfig, { files, requests }] of ownerRequests)
     validateSelectedDeclarationRequests(
       { sourceConfig, checker: candidate.checker, requests },
       files,
-      input.evidence,
+      evidenceByKey!,
       fileKey,
     );
   validateJsonInputMembership(
@@ -221,13 +237,16 @@ function validateImplementation(
   input: ConsumerRequestsInput,
   file: string,
   mapping: DeclarationCandidateObservation['mappings'][number] | undefined,
+  validateFormat: ReturnType<typeof createDeclarationPackageValidator>,
+  closureByGeneratedConfig: ReadonlyMap<string, ConsumerDeclarationProject>,
 ): void {
   const { candidate, fileKey } = input;
   const proof = declarationCoverage(input, file);
   input.referenceMap?.assertOrderingQualified(file);
-  const provider = input.closure.find(
-    (project) => project.generatedConfig === mapping?.referenceConfig,
-  );
+  const provider =
+    mapping?.referenceConfig == null
+      ? undefined
+      : closureByGeneratedConfig.get(mapping.referenceConfig);
   if (
     provider === undefined ||
     !mapping?.qualified ||
@@ -246,14 +265,7 @@ function validateImplementation(
       'Unproved necessary compilation relation from declaration consumer',
     );
   if (provider.parsed.options.emitDeclarationOnly)
-    validateDeclarationPackageFormat({
-      sourceConfig: provider.sourceConfig,
-      sourceFile: file,
-      outputFile: mapping.declarationOutput,
-      files: candidate.files,
-      compiler: provider.executionIdentity?.toolchain.tsModule,
-      vueProfiles: provider.executionIdentity?.profilesByFileName,
-    });
+    validateFormat(provider, file, mapping.declarationOutput);
 }
 
 function unavailable(
@@ -268,6 +280,17 @@ function unavailable(
 
 type RequestOrigin = DeclarationCompilationEvidence['requestOrigins'][number];
 
+function indexEvidenceBySourceAndChecker(
+  evidence: readonly DeclarationCompilationEvidence[],
+): ReadonlyMap<string, DeclarationCompilationEvidence> {
+  const indexed = new Map<string, DeclarationCompilationEvidence>();
+  for (const item of evidence) {
+    const key = `${item.sourceConfig}\0${item.authority.checker}`;
+    if (!indexed.has(key)) indexed.set(key, item);
+  }
+  return indexed;
+}
+
 /**
  * Compare direct requests issued under the selected compilation context.
  */
@@ -278,13 +301,11 @@ function validateSelectedDeclarationRequests(
     requests: readonly DeclarationCandidateRequest[];
   },
   files: ReadonlySet<string>,
-  evidence: readonly DeclarationCompilationEvidence[],
+  evidenceByKey: ReadonlyMap<string, DeclarationCompilationEvidence>,
   fileKey: (file: string) => string,
 ): void {
-  const source = evidence.find(
-    (item) =>
-      item.sourceConfig === selection.sourceConfig &&
-      item.authority.checker === selection.checker,
+  const source = evidenceByKey.get(
+    `${selection.sourceConfig}\0${selection.checker}`,
   );
   if (!source || source.completeness !== 'complete')
     throw new DeclarationObservationUnavailable(

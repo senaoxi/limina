@@ -1,9 +1,6 @@
 import { runBuild } from '../../commands/typecheck';
-import {
-  getCheckerWatchFlag,
-  parseBuildPreset,
-  rejectUnknownBuildOptions,
-} from '../parse';
+import { createCheckerTaskStats } from '../../pipeline/stats';
+import { reportAfterCommand } from '../invocation';
 import { runStandaloneCommand } from '../standalone';
 import type { BuildFlags } from '../types';
 
@@ -11,26 +8,36 @@ export async function runBuildAction(
   configPath: string,
   flags: BuildFlags,
 ): Promise<void> {
-  rejectUnknownBuildOptions(flags);
-  if (flags.raw === true && flags.preset === undefined) {
-    throw new Error('limina build --raw requires --preset.');
-  }
   await runStandaloneCommand({
     domain: 'build',
     task: 'checker:build',
     title: 'Build',
     flags,
-    analysisCache: flags.raw !== true && 'read-only',
+    analysisCache: 'read-only',
+    outputBuildTarget: configPath,
     async run(config, options) {
       const result = await runBuild({
         ...options,
-        checker: parseBuildPreset(flags.preset, 'build'),
+        // Direct terminal writes shift the live tree's cursor. Replay the
+        // original bytes after the renderer closes, before the summary.
+        checkerOutput: options.flow.interactive
+          ? (stream, chunk) =>
+              reportAfterCommand(() => {
+                process[stream].write(chunk);
+              })
+          : 'inherit',
         config,
         configPath,
         cwd: process.cwd(),
-        raw: flags.raw,
-        watch: getCheckerWatchFlag(flags),
       });
+      options.onStats?.(
+        result.failureKind === 'target-selection'
+          ? { items: result.phases ?? [], passed: 0, total: 0 }
+          : createCheckerTaskStats(
+              { ...result, targetResults: result.targetResults ?? [] },
+              { unit: 'entries' },
+            ),
+      );
       return result.passed;
     },
   });

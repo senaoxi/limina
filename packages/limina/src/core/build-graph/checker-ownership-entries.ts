@@ -1,54 +1,14 @@
-import {
-  getActiveCheckers,
-  getAutoCheckerConfig,
-  type ResolvedLiminaInputs,
-} from '#config/runner';
+import type { ResolvedLiminaInputs } from '#config/runner';
 import { compareCodeUnits } from '#utils/collections';
+import { isDeepStrictEqual } from 'node:util';
 import {
-  createCheckerEntrySelectionOptions,
-  resolveCheckerEntrySelection,
+  assertValidEntryPaths,
+  selectWorkspaceEntries,
+  workspaceEntrySelectors,
+  type WorkspaceEntrySelectors,
 } from '../checkers/entry-selection';
+import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 import type { ResolvedCheckerEntrySelection } from './types';
-
-async function collectNamedSelections(options: {
-  config: ResolvedLiminaInputs;
-  sourceConfigPaths: readonly string[];
-}): Promise<ResolvedCheckerEntrySelection[]> {
-  return Promise.all(
-    getActiveCheckers(options.config).map(async (checker) => ({
-      checker,
-      selection: await resolveCheckerEntrySelection(
-        {
-          config: options.config,
-          sourceConfigPaths: options.sourceConfigPaths,
-        },
-        createCheckerEntrySelectionOptions(checker),
-      ),
-    })),
-  );
-}
-
-async function collectAutoEntryPaths(options: {
-  config: ResolvedLiminaInputs;
-  sourceConfigPaths: readonly string[];
-  packageRootForPath?: (configPath: string) => string | undefined;
-}): Promise<string[]> {
-  const auto = getAutoCheckerConfig(options.config.scope?.checkers);
-  const selection = await resolveCheckerEntrySelection(
-    {
-      config: options.config,
-      sourceConfigPaths: options.sourceConfigPaths,
-      packageRootForPath: options.packageRootForPath,
-    },
-    {
-      checkerName: '__auto__',
-      exclude: auto.exclude ?? [],
-      include: ['**/tsconfig.json'],
-      matchRelativeToPackageRoot: true,
-    },
-  );
-  return selection.effectiveEntryPaths;
-}
 
 function collectActiveEntryPaths(options: {
   autoEntryPaths: readonly string[];
@@ -64,21 +24,64 @@ function collectActiveEntryPaths(options: {
   ].sort(compareCodeUnits);
 }
 
+interface OwnershipEntries {
+  namedSelections: ResolvedCheckerEntrySelection[];
+  activeEntryPaths: string[];
+}
+
+const pendingEntries = new WeakMap<
+  WorkspaceRegionPathIndex,
+  {
+    config: ResolvedLiminaInputs;
+    paths: readonly string[];
+    selectors: WorkspaceEntrySelectors;
+    entries: OwnershipEntries;
+  }
+>();
+
 export async function resolveOwnershipEntries(options: {
   config: ResolvedLiminaInputs;
   sourceConfigPaths: readonly string[];
-  packageRootForPath?: (configPath: string) => string | undefined;
-}): Promise<{
-  namedSelections: ResolvedCheckerEntrySelection[];
-  activeEntryPaths: string[];
-}> {
-  const namedSelections = await collectNamedSelections(options);
-  const autoEntryPaths = await collectAutoEntryPaths(options);
-  return {
+  activatedRegions: WorkspaceRegionPathIndex;
+}): Promise<OwnershipEntries> {
+  const { activatedRegions, config, sourceConfigPaths } = options;
+  const previous = pendingEntries.get(activatedRegions);
+  pendingEntries.delete(activatedRegions);
+  const selectors = workspaceEntrySelectors(config);
+  if (
+    previous?.config === config &&
+    previous.paths.length === sourceConfigPaths.length &&
+    previous.paths.every((path, index) => path === sourceConfigPaths[index]) &&
+    isDeepStrictEqual(previous.selectors, selectors)
+  )
+    return previous.entries;
+  const { namedSelections, autoSelection } = selectWorkspaceEntries(
+    {
+      config,
+      sourceConfigPaths,
+      packageRootForPath: (file) =>
+        activatedRegions.findPackageForPath(file)?.directory,
+    },
+    selectors,
+  );
+  for (const { checker, selection } of namedSelections) {
+    assertValidEntryPaths({
+      checkerName: checker.name,
+      entryPaths: selection.includedEntryPaths,
+      rootDir: options.config.rootDir,
+    });
+  }
+  const entries = {
     namedSelections,
     activeEntryPaths: collectActiveEntryPaths({
-      autoEntryPaths,
+      autoEntryPaths: autoSelection.effectiveEntryPaths,
       namedSelections,
     }),
   };
+  pendingEntries.set(activatedRegions, {
+    config,
+    paths: [...sourceConfigPaths],
+    ...structuredClone({ selectors, entries }),
+  });
+  return entries;
 }

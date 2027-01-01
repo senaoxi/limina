@@ -1,6 +1,12 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
+import { analysisHash } from '#utils/analysis-hash';
 import { toRelativePath } from '#utils/path';
 import { summarizeCompilationObligation } from '../../domain/analysis/native-obligation';
+import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
+import {
+  canProject,
+  residentProjection,
+} from '../analysis-cache/resident-projection';
 import { qualifiedNativeEvidenceTarget } from '../typescript-semantic/native-fact-qualification';
 import type { CheckerOwnershipDiscovery } from './checker-ownership-discovery';
 import {
@@ -23,6 +29,7 @@ type PromotionDecision = ReturnType<
 >['decisions'][number];
 
 interface PromotionOptions {
+  analysis?: NativeAnalysisCache;
   config: ResolvedLiminaInputs;
   discovery: CheckerOwnershipDiscovery;
 }
@@ -102,6 +109,38 @@ function formatConflict(
   ].join('\n');
 }
 
+// Successful promotion depends only on qualified reachability. Conflict
+// witnesses contain occurrence keys and must be constructed in this run.
+function promotionDecisions(
+  options: PromotionOptions,
+  owners: Parameters<typeof computeFrameworkPromotion>[0],
+  requests: PromotionRequest[],
+): readonly PromotionDecision[] {
+  const { analysis } = options;
+  if (!canProject(analysis) || requests.length === 0)
+    return computeFrameworkPromotion(owners, requests).decisions;
+  const version = analysisHash([
+    [...owners],
+    requests.map(({ from, to, eligibility }) => [from, to, eligibility]),
+  ]);
+  const candidate = residentProjection<
+    readonly Exclude<PromotionDecision, { state: 'conflict' }>[]
+  >(
+    analysis,
+    'checker-promotion',
+    options.config.configPath ?? options.config.rootDir,
+  );
+  const previous = candidate.read(version);
+  if (previous) {
+    candidate.hit();
+    return previous;
+  }
+  const { decisions } = computeFrameworkPromotion(owners, requests);
+  if (decisions.every((decision) => decision.state !== 'conflict'))
+    candidate.retain(version, decisions);
+  return decisions;
+}
+
 export function promoteFrameworkOwners(options: PromotionOptions): void {
   const { plan } = options.discovery;
   assertLockedDependencyFacts(plan);
@@ -120,7 +159,7 @@ export function promoteFrameworkOwners(options: PromotionOptions): void {
   const owners = new Map(
     plan.typeConfigs.entries().map(([path, state]) => [path, state.localOwner]),
   );
-  const { decisions } = computeFrameworkPromotion(owners, requests);
+  const decisions = promotionDecisions(options, owners, requests);
   const conflicts = decisions
     .filter((decision) => decision.state === 'conflict')
     .map((conflict) => formatConflict(options.config, conflict));

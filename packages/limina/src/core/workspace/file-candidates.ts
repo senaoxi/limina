@@ -3,43 +3,26 @@ import { uniqueCodeUnitSortedStrings } from '#utils/collections';
 import { isPathInsideDirectory, normalizeAbsolutePath } from '#utils/path';
 import { canonicalProjectedPathSync } from '#utils/physical-file-identity';
 import path from 'pathe';
-import rawPicomatch from 'picomatch';
 import { escapePath, glob } from 'tinyglobby';
+import { currentProfile } from '../../application/analysis/observability';
+import {
+  fixedDirectoryPattern,
+  skippedDiscoveryDirectories,
+} from '../discovery-patterns';
 import {
   type ValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
 } from './validated-context';
-
-export interface WorkspaceRegionFilePathIndex {
-  isInsideActivatedRegion(filePath: string): boolean;
-}
+import {
+  areDescriptorStampsCurrent,
+  findSourceInventory,
+} from './validated/source-inventory';
 
 export interface ActivatedPackageCandidateSelection {
+  readonly dot?: boolean;
   readonly ignoreForPackage?: (packageDirectory: string) => readonly string[];
   readonly key: string;
-  readonly matches: (filePath: string) => boolean;
-}
-
-const picomatch = rawPicomatch as unknown as (
-  pattern: string,
-  options?: { dot?: boolean; posixSlashes?: boolean },
-) => (value: string) => boolean;
-
-export function createCandidateGlobMatcher(
-  patterns: readonly string[],
-): (relativePath: string) => boolean {
-  const positives = patterns
-    .filter((pattern) => !pattern.startsWith('!'))
-    .map((pattern) => picomatch(pattern, { dot: true, posixSlashes: true }));
-  const negatives = patterns
-    .filter((pattern) => pattern.startsWith('!'))
-    .map((pattern) =>
-      picomatch(pattern.slice(1), { dot: true, posixSlashes: true }),
-    );
-
-  return (relativePath) =>
-    positives.some((matches) => matches(relativePath)) &&
-    negatives.every((matches) => !matches(relativePath));
+  readonly matches: (filePath: string, packageDirectory: string) => boolean;
 }
 
 function normalizeStructuralRoots(
@@ -94,55 +77,119 @@ function remapCanonicalPackagePath(
   );
 }
 
+function projectInventoryFile(
+  filePath: string,
+  normalizedPackage: string,
+  canonicalPackage: string,
+): string | undefined {
+  if (normalizedPackage.endsWith('/')) {
+    if (!filePath.startsWith(normalizedPackage)) return undefined;
+    if (canonicalPackage === normalizedPackage) return filePath;
+    const suffix = filePath.slice(normalizedPackage.length);
+    return canonicalPackage.endsWith('/')
+      ? `${canonicalPackage}${suffix}`
+      : `${canonicalPackage}/${suffix}`;
+  }
+  if (
+    filePath.length <= normalizedPackage.length ||
+    filePath.codePointAt(normalizedPackage.length) !== 47 ||
+    !filePath.startsWith(normalizedPackage)
+  ) {
+    return undefined;
+  }
+  if (canonicalPackage === normalizedPackage) return filePath;
+  const suffix = filePath.slice(normalizedPackage.length);
+  return canonicalPackage.endsWith('/')
+    ? `${canonicalPackage}${suffix.slice(1)}`
+    : `${canonicalPackage}${suffix}`;
+}
+
 async function collectPackageCandidates(
   normalizedRoots: readonly string[],
   packageDirectory: string,
-  pathIndex: WorkspaceRegionFilePathIndex,
-  selection?: ActivatedPackageCandidateSelection,
+  canonicalPackage: string | undefined,
+  pathIndex: WorkspaceRegionPathIndex,
+  selection: ActivatedPackageCandidateSelection,
+  stamps: ValidatedWorkspaceContext['descriptorStamps'],
 ): Promise<string[]> {
   const normalizedPackage = normalizeAbsolutePath(packageDirectory);
-  const extraIgnores = selection?.ignoreForPackage?.(normalizedPackage) ?? [];
-  const ignore = [
-    '**/.git/**',
-    '**/.limina/**',
-    '**/node_modules/**',
-    ...collectStructuralIgnores(normalizedRoots, normalizedPackage),
-    ...extraIgnores,
-  ];
-  const globOptions = {
-    absolute: true as const,
-    cwd: normalizedPackage,
-    dot: true,
-    followSymbolicLinks: false,
-    ignore,
-    onlyFiles: true,
-  };
-  if (selection === undefined) {
-    const read = () => glob('**/*', globOptions);
-    const value = await read();
-    observeAnalysisRead({
-      path: normalizedPackage,
-      descriptor: {
-        kind: 'glob',
-        patterns: ['**/*'],
-        options: globOptions,
-      },
-      key: `candidates:${normalizedPackage}`,
-      value,
-      read,
-    });
-    return value;
-  }
-  const isSelectedCandidate = (filePath: string): boolean =>
-    pathIndex.isInsideActivatedRegion(filePath) && selection.matches(filePath);
-  const read = async (): Promise<string[]> =>
-    uniqueCodeUnitSortedStrings(
-      (await glob('**/*', globOptions))
-        .map(normalizeAbsolutePath)
-        .filter(isSelectedCandidate),
+  const isSelectedCandidate = (
+    filePath: string,
+    inventoryRoot?: string,
+  ): boolean => {
+    if (!selection.matches(filePath, normalizedPackage)) return false;
+    const canonicalFile =
+      inventoryRoot === undefined
+        ? undefined
+        : projectInventoryFile(filePath, normalizedPackage, inventoryRoot);
+    return pathIndex.isInsideActivatedRegion(
+      filePath,
+      canonicalFile === undefined
+        ? undefined
+        : pathIndex.classifyPhysicalPath(canonicalFile, filePath),
     );
-  const value = await read();
-  const canonicalAlias = canonicalPackageAlias(normalizedPackage);
+  };
+  const select = (files: readonly string[], inventoryRoot?: string) => {
+    const selected: string[] = [];
+    for (const rawFile of files) {
+      const filePath = normalizeAbsolutePath(rawFile);
+      if (isSelectedCandidate(filePath, inventoryRoot)) selected.push(filePath);
+    }
+    return uniqueCodeUnitSortedStrings(selected);
+  };
+  const inventory = findSourceInventory(stamps, normalizedPackage);
+  // The validated inventory already applied structural cuts. Only a fresh
+  // walk needs the potentially large list of nested workspace ignores.
+  const scan = async () => {
+    const extraIgnores = selection.ignoreForPackage?.(normalizedPackage) ?? [];
+    const ignore = [
+      ...skippedDiscoveryDirectories.map(
+        (name) => `**/${fixedDirectoryPattern(name)}/**`,
+      ),
+      ...collectStructuralIgnores(normalizedRoots, normalizedPackage),
+      ...extraIgnores,
+    ];
+    const globOptions = {
+      absolute: true as const,
+      cwd: normalizedPackage,
+      dot: selection.dot ?? true,
+      followSymbolicLinks: false,
+      ignore,
+      onlyFiles: true,
+    };
+    return select(await glob('**/*', globOptions));
+  };
+  // The descriptor walk visits this package once, before Checker inference.
+  // Reuse its unfiltered inventory only while all directory stamps agree.
+  const current =
+    inventory && areDescriptorStampsCurrent(inventory.descriptorStamps)
+      ? inventory
+      : undefined;
+  const value = current
+    ? select(current.sourceCandidates, canonicalPackage)
+    : await scan();
+  currentProfile()?.metric(
+    'governance.proof.candidates',
+    ['invocation'],
+    'items',
+    value.length,
+  );
+  currentProfile()?.metric(
+    'governance.proof.inventory.reused',
+    ['invocation'],
+    'items',
+    Number(current !== undefined),
+  );
+  const read = async () =>
+    current && areDescriptorStampsCurrent(current.descriptorStamps)
+      ? value
+      : scan();
+  const canonicalAlias =
+    canonicalPackage === undefined
+      ? canonicalPackageAlias(normalizedPackage)
+      : canonicalPackage === normalizedPackage
+        ? undefined
+        : canonicalPackage;
   observeAnalysisRead({
     path: normalizedPackage,
     key: JSON.stringify(['candidates', normalizedPackage, selection.key]),
@@ -170,29 +217,33 @@ async function collectPackageCandidates(
 
 export async function collectActivatedPackageFileCandidates(
   context: ValidatedWorkspaceContext,
-  pathIndex: WorkspaceRegionFilePathIndex = new WorkspaceRegionPathIndex(
-    context,
-  ),
-  selection?: ActivatedPackageCandidateSelection,
+  selection: ActivatedPackageCandidateSelection,
+  pathIndex: WorkspaceRegionPathIndex = new WorkspaceRegionPathIndex(context),
 ): Promise<string[]> {
   const normalizedRoots = normalizeStructuralRoots(context);
+  const canonicalByPackage = new Map<string, string>();
+  for (const identity of context.packageIdentities) {
+    canonicalByPackage.set(
+      normalizeAbsolutePath(identity.package.directory),
+      identity.canonicalDirectory,
+    );
+  }
   const candidates = (
     await Promise.all(
       context.packages.map((workspacePackage) =>
         collectPackageCandidates(
           normalizedRoots,
           workspacePackage.directory,
+          canonicalByPackage.get(
+            normalizeAbsolutePath(workspacePackage.directory),
+          ),
           pathIndex,
           selection,
+          context.descriptorStamps,
         ),
       ),
     )
   ).flat();
 
-  return [...new Set(candidates.map(normalizeAbsolutePath))]
-    .filter(
-      (filePath) =>
-        selection !== undefined || pathIndex.isInsideActivatedRegion(filePath),
-    )
-    .sort((left, right) => left.localeCompare(right));
+  return uniqueCodeUnitSortedStrings(candidates);
 }

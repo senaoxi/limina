@@ -1,8 +1,10 @@
+import stringWidth from 'string-width';
 import { describe, expect, it } from 'vitest';
 import {
   type CheckIssueHumanReportOptions,
   formatCheckIssueHumanReport as formatCheckIssueHumanReportWithColor,
 } from '../check-reporting/human';
+import { formatIssueBlock } from '../check-reporting/human/block';
 import {
   formatCheckDetailBlock,
   formatCheckIssueSummaryReport as formatCheckIssueSummaryReportWithColor,
@@ -70,7 +72,7 @@ describe('check reporting', () => {
       borderColor: 'green',
       color: true,
       lines: [
-        'Command: limina check',
+        'Config: limina.config.mjs',
         'Verbose: limina check --issues --verbose',
         'Fix steps: rebuild the package output',
         'By rule: limina check --issues --rule LIMINA_SOURCE_PACKAGE_IMPORT_UNAUTHORIZED',
@@ -81,8 +83,8 @@ describe('check reporting', () => {
     const plainReport = stripAnsi(report);
 
     expect(plainReport).toContain('Limina check summary');
-    expect(plainReport).toContain('Command: limina check');
-    expect(report).toContain('\u{1B}[36mCommand:\u{1B}[0m limina check');
+    expect(plainReport).toContain('Config: limina.config.mjs');
+    expect(report).toContain('\u{1B}[36mConfig:\u{1B}[0m limina.config.mjs');
     expect(report).toContain(
       '\u{1B}[35mVerbose:\u{1B}[0m limina check --issues --verbose',
     );
@@ -194,15 +196,15 @@ describe('check reporting', () => {
       command: 'limina proof check',
       issues: [
         {
-          code: 'LIMINA_PROOF_CHECKER_COVERAGE_INVALID',
+          code: 'LIMINA_PROOF_ANCESTOR_ENTRY_MISSING',
           detailLines: [
-            'Checker entry is not reachable:',
-            '  config: packages/app/tsconfig.json',
-            '  reason: checker.include must reach source configs.',
+            'Source Config has no common ancestor entry:',
+            '  config: packages/app/tsconfig.lib.json',
+            '  reason: an associated entry must contain every direct member.',
           ],
-          reason: 'Checker graph coverage is invalid.',
+          reason: 'No associated tsconfig.json contains all direct members.',
           task: 'proof:check',
-          title: 'Checker coverage issue',
+          title: 'Source Config has no common ancestor entry',
         },
       ],
       title: 'Proof check summary',
@@ -212,9 +214,11 @@ describe('check reporting', () => {
 
     expect(plainReport).toContain('│ Found 1 check issue.');
     expect(plainReport).toContain('│ details:');
-    expect(plainReport).toContain('Checker entry is not reachable:');
     expect(plainReport).toContain(
-      'reason: checker.include must reach source configs.',
+      'Source Config has no common ancestor entry:',
+    );
+    expect(plainReport).toContain(
+      'reason: an associated entry must contain every direct member.',
     );
     expect(plainReport).not.toContain('Show all details');
   });
@@ -405,5 +409,39 @@ describe('check reporting', () => {
     expect(report).toContain('\u{1B}[35mevidence:\u{1B}[0m');
     expect(report).toContain('\u{1B}[36msource owner:\u{1B}[0m');
     expect(report).toContain('\u{1B}[32mfix:\u{1B}[0m');
+  });
+
+  it('aligns box borders across ANSI, CJK, ZWJ emoji, and overflowing wide Unicode lines', () => {
+    const summaryLines = formatCheckSummaryBlockWithColor({
+      borderColor: 'green',
+      color: true,
+      lines: [
+        '文件: packages/中文/src/index.ts',
+        '图标: 👩\u{200D}💻 🚀 ⠋ ◆',
+        `溢出: ${'中文宽字符'.repeat(20)}`,
+      ],
+      title: '检查摘要 🚀',
+    });
+    const plainSummary = summaryLines.map(stripAnsi);
+
+    expect(plainSummary[0]).toMatch(/^╭ 检查摘要 🚀 ─+╮$/u);
+    expect(plainSummary.at(-1)).toMatch(/^╰─+╯$/u);
+    expect(plainSummary.every((line) => stringWidth(line) === 88)).toBe(true);
+    expect(plainSummary.length).toBeGreaterThan(5);
+
+    const issueLines = formatIssueBlock(
+      [
+        '中文标题 👩\u{200D}💻  2 issues',
+        'rule: LIMINA_SOURCE_CHECK_FAILED',
+        'files:',
+        '  - packages/中文/src/file.ts',
+      ],
+      { color: true, severity: 'error' },
+    );
+    const plainIssue = issueLines.map(stripAnsi);
+
+    expect(plainIssue[0]).toMatch(/^┌─+┐$/u);
+    expect(plainIssue.at(-1)).toMatch(/^└─+┘$/u);
+    expect(plainIssue.every((line) => stringWidth(line) === 88)).toBe(true);
   });
 });

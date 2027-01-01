@@ -16,17 +16,23 @@ export type FactStage = 'stage-a' | 'stage-b1' | 'stage-b2';
 
 export type GovernanceCapabilityId = BuiltinTaskName | 'dependency-graph';
 
+export const GRAPH_RULE_IDS = [
+  'graph:routes',
+  'graph:project-references',
+  'graph:reference-completeness',
+] as const;
+
+export type GraphRuleId = (typeof GRAPH_RULE_IDS)[number];
+
 export type GovernanceRuleId =
-  | 'graph:routes'
-  | 'graph:project-references'
-  | 'graph:reference-completeness'
+  | GraphRuleId
   | 'source:routes'
-  | 'source:tsconfig-governance'
+  | 'source:tsconfig-scope'
+  | 'source:import-policy'
   | 'source:project-ownership'
   | 'source:import-authority'
   | 'source:knip'
-  | 'proof:expected-source-files'
-  | 'proof:project-routes'
+  | 'proof:ancestor-entry'
   | 'proof:source-coverage'
   | 'dependency-graph:export'
   | 'package:boundary'
@@ -182,11 +188,16 @@ export const BUILTIN_CAPABILITY_SUBSCRIPTIONS: Readonly<
   },
   'proof:check': {
     capability: 'proof:check',
-    products: ['workspace', 'config', 'membership', 'ownership', 'graph'],
-    requiresSemanticFacts: true,
+    products: ['workspace', 'config', 'membership'],
+    requiresSemanticFacts: false,
   },
   'checker:build': {
     capability: 'checker:build',
+    products: ['workspace', 'ownership', 'graph'],
+    requiresSemanticFacts: true,
+  },
+  'checker:check': {
+    capability: 'checker:check',
     products: ['workspace', 'ownership', 'graph'],
     requiresSemanticFacts: true,
   },
@@ -256,11 +267,17 @@ export const BUILTIN_RULE_SUBSCRIPTIONS: Readonly<
     requiresSemanticFacts: true,
     rule: 'source:routes',
   },
-  'source:tsconfig-governance': {
+  'source:tsconfig-scope': {
+    capability: 'source:check',
+    products: ['workspace', 'config', 'membership', 'ownership'],
+    requiresSemanticFacts: true,
+    rule: 'source:tsconfig-scope',
+  },
+  'source:import-policy': {
     capability: 'source:check',
     products: ['workspace', 'config', 'ownership'],
     requiresSemanticFacts: true,
-    rule: 'source:tsconfig-governance',
+    rule: 'source:import-policy',
   },
   'source:project-ownership': {
     capability: 'source:check',
@@ -290,22 +307,16 @@ export const BUILTIN_RULE_SUBSCRIPTIONS: Readonly<
     requiresSemanticFacts: true,
     rule: 'source:knip',
   },
-  'proof:expected-source-files': {
+  'proof:ancestor-entry': {
     capability: 'proof:check',
-    products: ['workspace'],
+    products: ['workspace', 'config', 'membership'],
     requiresSemanticFacts: false,
-    rule: 'proof:expected-source-files',
-  },
-  'proof:project-routes': {
-    capability: 'proof:check',
-    products: ['workspace', 'config', 'ownership', 'graph'],
-    requiresSemanticFacts: true,
-    rule: 'proof:project-routes',
+    rule: 'proof:ancestor-entry',
   },
   'proof:source-coverage': {
     capability: 'proof:check',
-    products: ['workspace', 'config', 'membership', 'ownership', 'graph'],
-    requiresSemanticFacts: true,
+    products: ['workspace', 'config', 'membership'],
+    requiresSemanticFacts: false,
     rule: 'proof:source-coverage',
   },
   'dependency-graph:export': {

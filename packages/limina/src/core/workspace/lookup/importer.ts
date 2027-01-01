@@ -1,7 +1,9 @@
 import type { ImporterInfo } from '#core/workspace/actions';
 import { normalizeAbsolutePath } from '#utils/path';
-import type { WorkspaceIndexMetricsRecorder } from '../validated-context';
-import type { WorkspaceLookupRegion } from './region';
+import type {
+  WorkspaceIndexMetricsRecorder,
+  WorkspaceRegionPathIndex,
+} from '../validated-context';
 import { getAncestorDirectories, recordLookupMetric } from './shared';
 import type { IndexedImporter } from './types';
 
@@ -46,12 +48,12 @@ export class WorkspaceImporterLookup {
 
   readonly #metrics: WorkspaceIndexMetricsRecorder | undefined;
 
-  readonly #region: WorkspaceLookupRegion;
+  readonly #region: WorkspaceRegionPathIndex;
 
   constructor(options: {
     importers: readonly ImporterInfo[];
     metrics: WorkspaceIndexMetricsRecorder | undefined;
-    region: WorkspaceLookupRegion;
+    region: WorkspaceRegionPathIndex;
   }) {
     this.#metrics = options.metrics;
     this.#region = options.region;
@@ -71,7 +73,7 @@ export class WorkspaceImporterLookup {
   }
 
   #indexImporter(importer: ImporterInfo, originalOrdinal: number): void {
-    if (!this.#region.hasActivatedPackage(importer.directory)) {
+    if (this.#region.findPackageForPath(importer.directory) === null) {
       return;
     }
 
@@ -123,9 +125,9 @@ export class WorkspaceImporterLookup {
       return this.#returnCached(normalizedPath);
     }
 
-    const importer = this.#region.isOutsideGovernedRegion(normalizedPath)
-      ? null
-      : this.#findNearestImporter(normalizedPath);
+    const importer = this.#region.isInsideActivatedRegion(normalizedPath)
+      ? this.#findNearestImporter(normalizedPath)
+      : null;
     this.#cache.set(normalizedPath, importer);
     recordLookupMetric({
       kind: 'importer',

@@ -1,9 +1,15 @@
 export default {
-  scope: {
+  regions: {
     checkers: { tsc: { include: ['tsconfig.json'] } },
-    source: { include: ['packages/**/*.ts'] },
   },
-  graph: { rules: {} },
+  graph: { rules: [] },
   source: { knip: false },
-  proof: { allowlist: [] },
+  proof: {
+    allowlist: [
+      {
+        file: 'limina.config.mts',
+        reason: 'The fixture checks only the app and library projects.',
+      },
+    ],
+  },
 };

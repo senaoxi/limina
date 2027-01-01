@@ -1,4 +1,5 @@
 import type { VueProjectSemanticIdentity } from '#checkers';
+import { isInsideNodeModules } from '#utils/path';
 import { vueCompilerPathPolicy } from '../../checker/vue-semantic-identity';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
 import type {
@@ -18,11 +19,11 @@ import {
   nativeFingerprint,
   observeNativeFileIdentity,
 } from '../typescript-semantic/native-file-identity';
-import { isNodeModulesPath } from '../workspace/lookup/shared';
 import type { DeclarationContextPolicy } from './declaration-context-policy';
 import { isManagedDeclarationRoot } from './source-config-discovery';
 
 export interface DeclarationRequestScope {
+  readonly allSourcesActive: boolean;
   readonly inactiveRequests: ReadonlySet<string>;
   isActiveSource(file: string): boolean;
 }
@@ -105,7 +106,7 @@ export function collectDeclarationContextDecisions(options: {
         requestIds: [],
       });
   for (const observation of observations) {
-    if (isNodeModulesPath(observation.file.lexicalPath)) continue;
+    if (isInsideNodeModules(observation.file.lexicalPath)) continue;
     if (!index || !policy) {
       if (
         observation.kind === 'root-input' ||
@@ -254,6 +255,7 @@ function declarationRequestScope(
   }
   return {
     inactiveRequests,
+    allSourcesActive: blocked.size === 0,
     isActiveSource: (file: string) =>
       blocked.size === 0 || !blocked.has(key(file)),
   };

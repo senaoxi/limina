@@ -2,7 +2,7 @@
 
 Limina 可以帮你发现一类容易忽略的问题。项目里的 TypeScript 文件越来越多，`tsc` 一直通过，但有没有文件从来没被检查过？
 
-在这个练习里，你会先检查一个函数，再增加一个脚本，亲眼看看 `tsc` 和 Limina 分别报告什么。最后，给脚本加上一个类型错误，就能分清什么时候该改 `tsconfig`，什么时候该改代码。
+在这个练习里，你会先检查一个函数，再增加一个脚本，比较内部声明构建和完整检查分别能发现什么。最后，给脚本加上一个类型错误，就能分清什么时候该改 `tsconfig`，什么时候该改代码。
 
 想先判断是否适合自己的项目，可以看[Limina 能帮我做什么](./why.md)。想直接在现有仓库里试用，可以跳过练习，从[接入已有项目](./existing-project.md)开始。
 
@@ -108,11 +108,11 @@ export const tool = true;
 先后运行下面两条命令，留意哪一条会提到刚才的脚本。
 
 ```sh
-pnpm exec tsc --noEmit -p tsconfig.json
+pnpm exec limina checker build tsconfig.json
 pnpm exec limina check
 ```
 
-第一条会正常结束。`tsconfig.json` 只选中了 `src` 里的文件，里面也没有任何代码导入这个脚本，TypeScript 自然不会检查它。
+第一条在 `.limina/` 下生成内部声明，构建成功。`tsconfig.json` 只选中了 `src` 里的文件，里面也没有任何代码导入这个脚本，TypeScript 自然不会检查它。
 
 第二条预期会失败。Limina 会把 `scripts/tool.ts` 也列入应该检查的 TypeScript 文件，再和实际覆盖的文件比对。`proof:check` 报告 `LIMINA_PROOF_UNCOVERED_SOURCE_FILE`，提醒你有文件漏掉了。
 
@@ -132,7 +132,7 @@ pnpm exec limina check --issues --task proof:check --verbose
 
 现在运行 `pnpm exec limina check`。这次 `scripts/tool.ts` 有了负责它的配置，遗漏报告应该消失。每次修改后都要重新检查。`--issues` 只能读取已经保存的结果。
 
-如果脚本需要另一套类型环境，可以为它[单独准备一份配置](./concepts.md)。如果它本来就不属于项目源码，再考虑调整[源码范围](./config/source-boundary.md)。
+如果脚本需要另一套类型环境，可以为它[单独准备一份配置](./concepts.md)。对于有意不检查的样例，请[记录覆盖例外](./config/proof-allowlist.md)。
 
 ## 再试一次，区分文件遗漏和类型错误
 

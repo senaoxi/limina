@@ -1,4 +1,6 @@
+import { createAnalysisProviders } from '#core';
 import {
+  collectImporters,
   collectRawWorkspacePackages,
   collectWorkspacePackages,
 } from '#core/workspace/actions';
@@ -395,6 +397,22 @@ describe('manager declaration and package selection', () => {
       ).toEqual(['', 'packages/b/c']);
     },
   );
+  it('distinguishes an absent manifest from a dangling entry and reads its repaired target', async () => {
+    const f = await fixture({
+      ...declaration('pnpm'),
+      'packages/a/index.ts': 'export {};',
+    });
+    const discover = () => collectRawWorkspacePackages(f.config);
+    await expect(discover()).resolves.toHaveLength(1);
+    const target = f.path('manifest.json');
+    await symlink(target, f.path('packages/a/package.json'), 'file');
+    await expect(discover()).rejects.toMatchObject({ code: 'ENOENT' });
+    await writeFile(target, json({ name: 'linked' }));
+    expect((await discover()).map((member) => member.name)).toEqual([
+      'linked',
+      'root',
+    ]);
+  });
   it('a broken link does not erase valid sibling directory candidates', async () => {
     const f = await fixture({
       ...declaration('pnpm'),
@@ -477,9 +495,9 @@ describe('workspace roots across consumers', () => {
       });
       const config = {
         ...f.config,
-        scope: {
-          ...f.config.scope,
-          regions: { extendNestedPackageScopes: true },
+        regions: {
+          ...f.config.regions,
+          scope: { extendNestedPackageScopes: true },
         },
       };
       const context = await collectValidatedWorkspaceContext({
@@ -505,6 +523,39 @@ describe('workspace roots across consumers', () => {
       );
     },
   );
+  it.each([
+    ['pnpm', '[]'],
+    ['npm', 'false'],
+  ] as const)(
+    'rejects non-object child manifests only after %s package activation',
+    async (manager, manifest) => {
+      const f = await fixture({
+        ...declaration(manager),
+        'packages/a/package.json': manifest,
+      });
+      await expect(
+        createAnalysisProviders(f.config).workspace.getPackages(),
+      ).rejects.toThrow(
+        `Invalid package.json object at ${f.path('packages/a/package.json')}.`,
+      );
+      await expect(
+        createAnalysisProviders({
+          ...f.config,
+          regions: {
+            scope: {
+              exclude: [
+                {
+                  kind: 'workspace-package',
+                  include: ['packages/a'],
+                  reason: 'Checked separately',
+                },
+              ],
+            },
+          },
+        }).workspace.getPackages(),
+      ).resolves.toMatchObject([{ directory: f.path() }]);
+    },
+  );
   it('rejects package.json workspace same-root overlap with the actual descriptor', async () => {
     const f = await fixture({
       ...declaration('pnpm'),
@@ -516,7 +567,7 @@ describe('workspace roots across consumers', () => {
       ]),
     });
   });
-  it('does not offer a workspace-root manifest as a package-scope exclusion candidate', async () => {
+  it('does not offer a workspace-root manifest as a nested-package exclusion candidate', async () => {
     const f = await fixture({
       ...declaration('npm'),
       'packages/a/package.json': '{}',
@@ -525,12 +576,12 @@ describe('workspace roots across consumers', () => {
     await expect(
       collectWorkspacePackages({
         ...f.config,
-        scope: {
-          ...f.config.scope,
-          regions: {
+        regions: {
+          ...f.config.regions,
+          scope: {
             exclude: [
               {
-                kind: 'package-scope',
+                kind: 'nested-package',
                 include: ['packages/a/nested'],
                 reason: 'separate',
               },
@@ -538,6 +589,74 @@ describe('workspace roots across consumers', () => {
           },
         },
       }),
-    ).rejects.toThrow(/does not match an exact governance candidate/u);
+    ).rejects.toThrow(
+      /does not match an exact governance candidate for kind 'nested-package'\. Matched nested workspace root\(s\): packages\/a\/nested\./u,
+    );
+  });
+
+  it('handles deep shared-target symlinks and ancestor cycles without losing sibling packages', async () => {
+    const f = await fixture({
+      ...declaration('pnpm', ['packages/**']),
+      'shared/target/package.json': json({ name: '@fixture/shared' }),
+      'packages/deep/l1/l2/l3/real/package.json': json({
+        name: '@fixture/real',
+      }),
+    });
+    await mkdir(f.path('packages/deep/l1/l2/l3/links'), { recursive: true });
+    await symlink(
+      f.path('shared/target'),
+      f.path('packages/deep/l1/l2/l3/links/link-a'),
+      'junction',
+    );
+    await symlink(
+      f.path('shared/target'),
+      f.path('packages/deep/l1/l2/l3/links/link-b'),
+      'junction',
+    );
+    await symlink(
+      f.path('packages/deep/l1'),
+      f.path('packages/deep/l1/l2/l3/links/cycle-to-l1'),
+      'junction',
+    );
+    await symlink(
+      f.path('missing-target'),
+      f.path('packages/deep/l1/l2/l3/links/dangling'),
+      'junction',
+    );
+
+    const packages = await collectRawWorkspacePackages(f.config);
+    expect(
+      toPortableRelativePaths(
+        f.path(),
+        packages.map((member) => member.directory),
+      ),
+    ).toEqual([
+      'packages/deep/l1/l2/l3/real',
+      'packages/deep/l1/l2/l3/links/link-a',
+      'packages/deep/l1/l2/l3/links/link-b',
+      '',
+    ]);
+  });
+
+  it('reuses discovered non-root package manifests when collecting importers', async () => {
+    const f = await fixture({
+      ...declaration('pnpm'),
+      'packages/a/package.json': json({
+        name: '@fixture/a',
+        dependencies: { '@fixture/b': 'workspace:*' },
+      }),
+      'packages/b/package.json': json({ name: '@fixture/b' }),
+    });
+    const rawPackages = await collectRawWorkspacePackages(f.config);
+    await writeFile(f.path('packages/a/package.json'), '{invalid');
+
+    const importers = collectImporters(f.config, rawPackages);
+    const importerA = importers.find(
+      (entry) => entry.directory === f.path('packages/a'),
+    );
+    expect(importerA?.name).toBe('@fixture/a');
+    expect([...(importerA?.declaredWorkspaceDependencies ?? [])]).toEqual([
+      '@fixture/b',
+    ]);
   });
 });

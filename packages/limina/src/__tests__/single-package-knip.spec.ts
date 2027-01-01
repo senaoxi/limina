@@ -119,7 +119,7 @@ describe('Knip governance root contract', () => {
 
   it('does not reactivate an excluded root', async () => {
     const f = await fixture({
-      'limina.config.mjs': `export default {scope: {regions: { exclude: [{kind: "workspace-package", include: ["."], reason: "Root excluded"}] }},
+      'limina.config.mjs': `export default {regions: {scope: { exclude: [{kind: "workspace-package", include: ["."], reason: "Root excluded"}] }},
 source: { knip: { root: {} } }};`,
     });
     const { config, context } = await validated(f);
@@ -190,7 +190,6 @@ source: { knip: { root: {} } }};`,
     expect(dependencyIssues[0]?.ownerIdentity).toBe(ownerIdentity);
     const pathIndex = new WorkspaceRegionPathIndex(context);
     const workspaceLookup = createWorkspaceLookupIndex({
-      rootDir: config.rootDir,
       pathIndex,
       packages: [...context.packages],
       owners: await collectPackageOwners(config),
@@ -253,32 +252,38 @@ source: { knip: { root: {} } }};`,
     });
   });
 
-  it('keeps root source inference and multiple tsconfig groups when name is added or removed', async () => {
+  it('preserves all root config references in one package solution with or without a name', async () => {
     const root = {
       exports: { '.': './dist/one/index.js' },
       scripts: {
-        one: 'limina build tsconfig.one.json --raw --preset tsc',
-        two: 'limina build tsconfig.two.json --raw --preset tsc',
+        one: 'limina build tsconfig.one.json',
+        two: 'limina build tsconfig.two.json',
       },
     };
     const buildConfig = (name: string) =>
       json({
-        compilerOptions: {
-          declaration: true,
-          emitDeclarationOnly: true,
-          module: 'ESNext',
-          moduleResolution: 'Bundler',
-          rootDir: './src',
-          outDir: `./dist/${name}`,
+        compilerOptions: { module: 'ESNext', moduleResolution: 'Bundler' },
+        liminaOptions: {
+          outputs: { rootDir: `./src/${name}`, outDir: `./dist/${name}` },
         },
-        include: ['src/**/*.ts'],
+        include: [`src/${name}/**/*.ts`],
       });
     const f = await fixture({
       'package.json': json(root),
-      'tsconfig.json': tsconfig,
+      'tsconfig.json': json({
+        files: [],
+        references: [
+          { path: './tsconfig.one.json' },
+          { path: './tsconfig.two.json' },
+          { path: './tsconfig.test.json' },
+        ],
+      }),
       'tsconfig.one.json': buildConfig('one'),
       'tsconfig.two.json': buildConfig('two'),
-      'src/index.ts': 'export const value = 1;',
+      'tsconfig.test.json': json({ files: ['src/test.ts'] }),
+      'src/one/index.ts': 'export const value = 1;',
+      'src/two/index.ts': 'export const value = 2;',
+      'src/test.ts': 'export const test = 3;',
       'limina.config.mjs': 'export default {source: { knip: { root: {} } }};',
     });
     const runs: { invocations: KnipCliInvocation[]; configs: unknown[] }[] = [];
@@ -292,6 +297,17 @@ source: { knip: { root: {} } }};`,
         await isRunSourceCheck(await f.load(), {
           knipRunner: async (invocation) => {
             run.invocations.push(invocation);
+            const solution = JSON.parse(
+              await readFile(f.path(invocation.tsConfigFile!), 'utf8'),
+            );
+            expect(solution.files).toEqual([]);
+            expect(solution.references).toEqual(
+              expect.arrayContaining([
+                { path: f.path('tsconfig.one.json') },
+                { path: f.path('tsconfig.two.json') },
+                { path: f.path('tsconfig.test.json') },
+              ]),
+            );
             run.configs.push(
               JSON.parse(await readFile(invocation.configPath, 'utf8')),
             );
@@ -301,20 +317,10 @@ source: { knip: { root: {} } }};`,
       ).toBe(true);
       expect(run.invocations.map((entry) => entry.workspaceNames)).toEqual([
         ['.'],
-        ['.'],
       ]);
-      expect(
-        run.invocations
-          .map((entry) => entry.tsConfigFile)
-          .sort(
-            (left, right) =>
-              Number(String(left) > String(right)) -
-              Number(String(left) < String(right)),
-          ),
-      ).toEqual(['tsconfig.one.json', 'tsconfig.two.json']);
       runs.push(run);
     }
     expect(runs[0]?.configs).toEqual(runs[1]?.configs);
-    expect(JSON.stringify(runs[0]?.configs)).toContain('src/index.ts');
+    expect(JSON.stringify(runs[0]?.configs)).toContain('src/one/index.ts');
   });
 });

@@ -2,7 +2,7 @@
 
 Limina can help you spot a gap in your TypeScript checks. As your project grows, `tsc` keeps passing. How can you tell if some files were never checked?
 
-Start with a function, add a script and compare what `tsc` and Limina report. Then introduce a type error in the script. You'll see when to change your `tsconfig` and when to fix the code.
+Start with a function, add a script and compare the internal declaration build with a full Limina check. Then introduce a type error in the script. You'll see when to change your `tsconfig` and when to fix the code.
 
 Deciding whether it fits your needs? See [when to use Limina](./why.md). If you already have a project in mind, skip the exercise and [add Limina to your project](./existing-project.md).
 
@@ -110,11 +110,11 @@ export const tool = true;
 Run these commands in order and see which one mentions the new script.
 
 ```sh
-pnpm exec tsc --noEmit -p tsconfig.json
+pnpm exec limina checker build tsconfig.json
 pnpm exec limina check
 ```
 
-The first command succeeds. Your `tsconfig.json` selects only files under `src`, and none of them imports the script. TypeScript has no reason to read it.
+The first command builds internal declarations under `.limina/` and succeeds. Your `tsconfig.json` selects only files under `src`, and none of them imports the script. TypeScript never reads it.
 
 The second command is expected to fail. Limina lists `scripts/tool.ts` among the TypeScript files it expects to be checked and compares that list with actual coverage. The `proof:check` task reports `LIMINA_PROOF_UNCOVERED_SOURCE_FILE` to tell you a file was missed.
 
@@ -134,7 +134,7 @@ This project should check the script. Replace only the `include` field of `tscon
 
 Run `pnpm exec limina check` again. Now a config covers `scripts/tool.ts` and the finding should disappear. Rerun the check after each change. Using `--issues` only reads a saved result.
 
-If the script needs a different type environment, [give it a separate config](./concepts.md). If it doesn't belong to the project's source at all, consider adjusting the [source scope](./config/source-boundary.md).
+If the script needs a different type environment, [give it a separate config](./concepts.md). For an intentionally unchecked fixture, [record a coverage exception](./config/proof-allowlist.md).
 
 ## Tell a missing file from a type error
 

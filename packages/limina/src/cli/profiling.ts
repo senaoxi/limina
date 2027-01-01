@@ -1,40 +1,31 @@
-import { createRequire } from 'node:module';
-import path from 'node:path';
 import { performance } from 'node:perf_hooks';
-import {
-  AnalysisObserver,
-  type AnalysisProfile,
-  currentProfile,
-  observeAsyncWork,
-  runWithProfile,
-} from '../application/analysis/observability';
-import {
-  createLiminaArtifactNamespace,
-  type LiminaArtifactNamespace,
-} from '../domain/artifacts/namespace';
 import { readArgvOptionValue } from './argv';
 import type { createLiminaCli } from './factory';
+import type * as ProfilingRuntime from './profiling-runtime';
 
 type LiminaCli = ReturnType<typeof createLiminaCli>;
-const RSS_SAMPLE_INTERVAL_MS = 50;
 
-class CliAnalysisObserver extends AnalysisObserver {
-  namespace?: LiminaArtifactNamespace;
+export interface CliProfilingStateOptions {
+  command: string;
+  incremental: boolean;
+  directory: string | undefined;
+  profiling: CliProfiling;
+  stderr: 'silent' | 'summary' | 'verbose';
 }
 
 export interface CliProfiling {
   readonly entry: 'source' | 'distribution' | undefined;
   readonly fromEnvironment: boolean;
   readonly startedAt: number;
-  active?: CliProfileState;
+  active?: ProfilingRuntime.CliProfileState;
+  pendingParseFailure?: Omit<CliProfilingStateOptions, 'profiling'>;
 }
 
-interface CliProfileState {
-  cwd: string;
-  observer: CliAnalysisObserver;
-  outputDirectory: string | undefined;
-  stderr: 'silent' | 'summary' | 'verbose';
-  finishRss: () => void;
+const profilingRuntimeState: { loaded?: typeof ProfilingRuntime } = {};
+
+async function loadProfilingRuntime(): Promise<typeof ProfilingRuntime> {
+  profilingRuntimeState.loaded ??= await import('./profiling-runtime');
+  return profilingRuntimeState.loaded;
 }
 
 function hasProfileArgument(argv: readonly string[]): boolean {
@@ -42,8 +33,10 @@ function hasProfileArgument(argv: readonly string[]): boolean {
     const argument = argv[index];
     if (argument === '--') return false;
     if (
+      argument === '--trace-incremental' ||
       argument === '--profile' ||
       argument === '--profile-output' ||
+      argument?.startsWith('--trace-incremental=') ||
       argument?.startsWith('--profile=') ||
       argument?.startsWith('--profile-output=')
     )
@@ -97,8 +90,11 @@ function getCommandLabel(
         ? `limina graph ${action}`
         : 'limina graph';
     }
-    case 'source': {
-      return action === 'check' ? 'limina source check' : 'limina source';
+    case 'source':
+    case 'proof': {
+      return action === 'check'
+        ? `limina ${command} check`
+        : `limina ${command}`;
     }
     default: {
       return undefined;
@@ -118,6 +114,12 @@ export function assertCliProfileArgv(argv: readonly string[]): void {
     if (argument === '--') return;
     // CAC treats other inline boolean values as positional arguments.
     if (
+      argument !== '--trace-incremental=true' &&
+      argument !== '--trace-incremental=false' &&
+      argument?.startsWith('--trace-incremental=')
+    )
+      throw new Error('--trace-incremental does not take a value.');
+    if (
       argument !== '--profile=true' &&
       argument !== '--profile=false' &&
       argument?.startsWith('--profile=')
@@ -127,6 +129,22 @@ export function assertCliProfileArgv(argv: readonly string[]): void {
 }
 
 export function getCliProfileOptionsError(cli: LiminaCli): Error | undefined {
+  const incremental: unknown = cli.options?.traceIncremental;
+  if (incremental !== undefined && typeof incremental !== 'boolean')
+    return new Error('--trace-incremental does not take a value.');
+  if (
+    incremental === true &&
+    ![
+      'limina check',
+      'limina check pipeline',
+      'limina graph check',
+      'limina source check',
+      'limina proof check',
+    ].includes(getProfileCommand(cli) ?? '')
+  )
+    return new Error(
+      '--trace-incremental is available for check, graph check, source check and proof check.',
+    );
   const profile: unknown = cli.options?.profile;
   if (profile !== undefined && typeof profile !== 'boolean')
     return new Error('--profile does not take a value.');
@@ -138,84 +156,9 @@ export function getCliProfileOptionsError(cli: LiminaCli): Error | undefined {
   return (profile === true || cli.options?.profileOutput !== undefined) &&
     getProfileCommand(cli) === undefined
     ? new Error(
-        'Profiling is available for check, graph check, graph prepare, graph export and source check.',
+        'Profiling is available for check, graph check, graph prepare, graph export, source check and proof check.',
       )
     : undefined;
-}
-
-function sampleRss(observer: AnalysisObserver): () => void {
-  let peakRssBytes = 0;
-  let finalRssBytes = 0;
-  let rssSamples = 0;
-  const sample = () => {
-    try {
-      finalRssBytes = process.memoryUsage.rss();
-      peakRssBytes = Math.max(peakRssBytes, finalRssBytes);
-      rssSamples += 1;
-    } catch {
-      // RSS can be unavailable in a constrained runtime.
-    }
-  };
-  sample();
-  const timer = setInterval(sample, RSS_SAMPLE_INTERVAL_MS).unref();
-  return () => {
-    clearInterval(timer);
-    sample();
-    if (rssSamples === 0) return;
-    observer.runtime({
-      finalRssBytes,
-      peakRssBytes,
-      rssSamples,
-      rssSampleIntervalMs: RSS_SAMPLE_INTERVAL_MS,
-    });
-  };
-}
-
-function recordRuntime(
-  observer: AnalysisObserver,
-  entry: CliProfiling['entry'],
-): void {
-  const work = observer.start('profile.runtime-metadata');
-  try {
-    const { version } = createRequire(import.meta.url)(
-      'limina/package.json',
-    ) as {
-      version: string;
-    };
-    observer.runtime({ entry, limina: version });
-    observer.finish(work);
-  } catch {
-    observer.finish(work, 'failed', 'runtime-metadata-unavailable');
-  }
-}
-
-function createCliProfileState(options: {
-  command: string;
-  directory: string | undefined;
-  profiling: CliProfiling;
-  stderr: CliProfileState['stderr'];
-}): CliProfileState | undefined {
-  try {
-    const cwd = process.cwd();
-    const outputDirectory =
-      options.directory === undefined
-        ? undefined
-        : path.resolve(cwd, options.directory);
-    const observer = new CliAnalysisObserver(
-      options.command,
-      options.profiling.startedAt,
-    );
-    recordRuntime(observer, options.profiling.entry);
-    return {
-      cwd,
-      finishRss: sampleRss(observer),
-      observer,
-      outputDirectory,
-      stderr: options.stderr,
-    };
-  } catch {
-    return undefined;
-  }
 }
 
 export function captureProfiledParseFailure(
@@ -226,12 +169,12 @@ export function captureProfiledParseFailure(
   const command = getProfileCommand(cli);
   const directory = readOutputDirectoryFlag(cli);
   if (command === undefined || directory === undefined) return;
-  profiling.active = createCliProfileState({
+  profiling.pendingParseFailure = {
     command,
+    incremental: cli.options.traceIncremental === true,
     directory,
-    profiling,
     stderr: cli.options.verbose === true ? 'verbose' : 'summary',
-  });
+  };
 }
 
 export async function executeProfiledCommand(options: {
@@ -245,14 +188,18 @@ export async function executeProfiledCommand(options: {
   const command = getProfileCommand(cli);
   if (command === undefined) return options.execute();
   const isExplicit =
-    cli.options.profile === true || cli.options.profileOutput !== undefined;
+    cli.options.traceIncremental === true ||
+    cli.options.profile === true ||
+    cli.options.profileOutput !== undefined;
   if (
     !isExplicit &&
     !(profiling.fromEnvironment && cli.matchedCommand?.name === 'check')
   )
     return options.execute();
-  const active = createCliProfileState({
+  const runtime = await loadProfilingRuntime();
+  const active = runtime.createCliProfileState({
     command,
+    incremental: cli.options.traceIncremental === true,
     directory: readOutputDirectoryFlag(cli),
     profiling,
     stderr: isExplicit
@@ -262,19 +209,11 @@ export async function executeProfiledCommand(options: {
       : 'silent',
   });
   if (active === undefined) return options.execute();
-  profiling.active = active;
-  let isEnteredCommand = false;
-  try {
-    return await runWithProfile(active.observer, () => {
-      isEnteredCommand = true;
-      return options.execute();
-    });
-  } catch (error) {
-    if (isEnteredCommand) throw error;
-    profiling.active = undefined;
-    active.finishRss();
-    return options.execute();
-  }
+  return runtime.runWithCliProfileState({
+    active,
+    execute: options.execute,
+    profiling,
+  });
 }
 
 export async function finishCliProfiling(
@@ -282,63 +221,25 @@ export async function finishCliProfiling(
   isPassed: boolean,
   error: unknown,
 ): Promise<void> {
-  const active = profiling.active;
-  if (active === undefined) return;
-  const { observer } = active;
-  let profile: AnalysisProfile;
-  try {
-    try {
-      observer.stop(isPassed, error);
-    } finally {
-      active.finishRss();
-    }
-    profile = observer.snapshot();
-  } catch {
-    // A projection failure must preserve the command outcome.
-    return;
-  }
-  const { namespace } = observer;
-  if (namespace === undefined && observer.root !== undefined) return;
-  try {
-    const { emitAnalysisProfile } = await import('../profiling/report');
-    await emitAnalysisProfile({
-      cwd: active.cwd,
-      namespace,
-      outputDirectory: active.outputDirectory,
-      profile,
-      stderr: active.stderr,
-      failureDetail: (work) => observer.failureDetail(work),
+  let active = profiling.active;
+  if (active === undefined && profiling.pendingParseFailure !== undefined) {
+    const runtime = await loadProfilingRuntime();
+    active = runtime.createCliProfileState({
+      ...profiling.pendingParseFailure,
+      profiling,
     });
-  } catch {
-    // An unavailable observer or its output must preserve the command outcome.
+    profiling.active = active;
   }
-}
-
-export function bindCliProfileRoot(rootDirectory: string): void {
-  const observer = currentProfile();
-  if (observer === undefined) return;
-  try {
-    observer.setRoot(rootDirectory);
-    if (observer instanceof CliAnalysisObserver) {
-      const work = observer.start('profile.namespace-binding');
-      try {
-        observer.namespace = createLiminaArtifactNamespace({
-          generation: 0,
-          rootDir: rootDirectory,
-        });
-        observer.finish(work);
-      } catch {
-        observer.finish(work, 'failed', 'profile-namespace-unavailable');
-      }
-    }
-  } catch {
-    // A profile cannot change configuration admission.
-  }
+  if (active === undefined) return;
+  const runtime = await loadProfilingRuntime();
+  await runtime.finishActiveCliProfiling(active, isPassed, error);
 }
 
 export function observeCliPhase<T>(
   operation: string,
   execute: () => Promise<T>,
 ): Promise<T> {
-  return observeAsyncWork(currentProfile(), operation, execute);
+  return profilingRuntimeState.loaded === undefined
+    ? execute()
+    : profilingRuntimeState.loaded.observeActiveCliPhase(operation, execute);
 }

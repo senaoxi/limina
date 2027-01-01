@@ -5,7 +5,6 @@ import { lockedCheckerEvidence } from '../import-analysis/checker-resolution-pro
 import type { CanonicalImportResolutionEvidence } from '../import-analysis/runner';
 import { classifyImportRuntimeEvidence } from '../import-analysis/runtime-evidence';
 import { getResolvedTargetKind } from '../import-graph/declaration-classifier';
-import type { TypeEvidence } from '../type-evidence/cache';
 import type { NativeDependencyFact } from '../typescript-semantic/dependency-fact';
 import {
   nativeObservationFailureKind,
@@ -17,9 +16,8 @@ import type {
   ProjectDependencyRequest,
 } from './contracts';
 import {
-  isRecordAmbientObservation,
-  isRecordPendingRequirement,
   observeDirectRequirement,
+  recordPendingRequirement,
 } from './direct-observation';
 import { createDirectDependencyEvidence } from './evidence';
 import { createProjectDependencyFailure } from './failure';
@@ -49,7 +47,6 @@ function createDirectDependency(
   options: DirectRecordResolution & {
     resolutionMode: string;
     resolvedFilePath: string;
-    typeEvidence?: TypeEvidence;
     referenceRequirement: DeclarationReferenceRequirement | null;
   },
 ): DirectSourceDependency {
@@ -66,7 +63,6 @@ function createDirectDependency(
     resolutionMode: options.resolutionMode,
     resolvedFilePath,
     targetKind: getResolvedTargetKind(resolvedFilePath),
-    typeEvidence: options.typeEvidence,
   };
 }
 
@@ -315,18 +311,20 @@ export function collectProjectDependencyRecord(
     addDirectObservation(resolved);
     return;
   }
-  const observed = observeDirectRequirement(resolution, projected?.observation);
+  const decision = observeDirectRequirement(resolution, projected?.observation);
   const row = {
     ...resolved,
     resolutionMode: getDirectResolutionMode(resolved),
   };
-  if (
-    isRecordPendingRequirement(row, observed) ||
-    isRecordAmbientObservation(row, observed)
-  )
+  if (decision.state === 'pending') {
+    recordPendingRequirement(row, decision);
     return;
-  recordResolvedDependency(row, observed);
+  }
+  options.collection.dependencies.push(
+    createDirectDependency({ ...row, referenceRequirement: decision.value }),
+  );
 }
+
 function projectVueEvidence(
   options: CollectRecordOptions,
   fact: VueGraphOccurrence,
@@ -352,23 +350,5 @@ function projectVueEvidence(
       containingFile: normalizeAbsolutePath(options.importRecord.filePath),
     },
     options.importRecord,
-  );
-}
-
-function recordResolvedDependency(
-  options: DirectRecordResolution & {
-    resolvedFilePath: string;
-    resolutionMode: string;
-  },
-  observed: ReturnType<typeof observeDirectRequirement>,
-): void {
-  if (observed.decision.state !== 'decided') return;
-  const { typeEvidence, decision } = observed;
-  options.collection.dependencies.push(
-    createDirectDependency({
-      ...options,
-      typeEvidence,
-      referenceRequirement: decision.value,
-    }),
   );
 }

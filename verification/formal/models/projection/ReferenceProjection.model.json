@@ -1,6 +1,10 @@
 {
   "scope": "Validate a generated executable checker entry against independently required output/declaration leaves (I06–I08). Trusted facts only; no module resolution.",
   "sourceMapping": {
+    "packages/limina/src/core/build-graph/producer-reference-inputs.ts": "producerReferenceVersion",
+    "packages/limina/src/core/build-graph/reference-imports.ts": "processDeclarationProviderImport",
+    "packages/limina/src/core/build-graph/producer-references.ts": "projectProducerReferences",
+    "packages/limina/src/__tests__/producer-handoff-reuse.spec.ts": "revalidates resident producer dependencies",
     "packages/limina/src/core/build-graph/reference-validation.ts": "validateStagedReferences",
     "packages/limina/src/core/build-graph/finish-prepared-graph.ts": "finishPreparedGraph",
     "packages/limina/src/core/build-graph/reference-inference.ts": "createReferenceInference",
@@ -30,7 +34,7 @@
     "Validate": "packages/limina/src/core/build-graph/reference-validation.ts::validateReferences",
     "Finish": "packages/limina/src/core/build-graph/reference-validation.ts::state: diagnostics.length"
   },
-  "assumptions": "Each path binds one distinct managed config. Physical paths/compiler options not modeled. A check projection may reference a different checker; inbound check edges from declaration roots are not legal. The input is the staged full graph. A separately obtained ownership result does not grant admission. Config identity collisions and denied versus unavailable diagnostics have implementation tests. Required projections are supplied by ownership and governed sources. The new upstream obligation for governed external-library imports changes these inputs. The model starts after inference and excludes evidence-seal verification and the persisted topology manifest.",
+  "assumptions": "Each path binds one distinct managed config. Physical paths/compiler options not modeled. A check projection may reference a different checker; inbound check edges from declaration roots are not legal. The input is the staged full graph. A separately obtained ownership result does not grant admission. Config identity collisions and denied versus unavailable diagnostics have implementation tests. Required projections are supplied by ownership and governed sources. The new upstream obligation for governed external-library imports changes these inputs. The model starts after inference and excludes evidence-seal verification and the persisted topology manifest. A complete serialized edge set does not establish that a derived Graph check covers empty projects, unresolved imports or diagnostics at individual import sites. CacheReopen tracks the client eligibility boundary.",
   "safety": {
     "Sound": "Malformed shapes cannot pass.",
     "CompleteControls": "Shared DAG and outbound check exceptions must pass."
@@ -69,11 +73,11 @@
     "pruning": "None: no state/action constraints, symmetry or view filtering."
   },
   "counterexamples": "A self-consistent omission is still missing if required by source; scheduling can conceal the loss only in a mutant.",
-  "empiricalVerification": "Run reference-validation.spec.ts and the cache bridge; inspect actual serialized files. Run external-library-checker-qualification.spec.ts for physical governed targets reached through node_modules or an escaping path and their generated references and cycle diagnostics.",
+  "empiricalVerification": "Run reference-validation.spec.ts and the cache bridge; inspect actual serialized files. Run external-library-checker-qualification.spec.ts for physical governed targets reached through node_modules or an escaping path and their generated references and cycle diagnostics. Use producer-handoff-reuse.spec.ts to check that removing an import drops the outgoing edge and matches forced generation.",
   "driftReview": {
-    "baseline": "a1dd98d90fa0b4f3e7b95834f18f9ce3e4c8c2b1",
-    "committedSourceHash": "5209905fa4a75499012ca17a7ec212c05731f3be12760ea5eaa8c39c4cf87bfe",
-    "sourceHash": "7bfecad7fc3f3b6e63e8a62a06956afab4e3053c4cc1806c78665c1feaf195b2",
+    "baseline": "cfd4a6a35082b42bff47f53eea8638c69c7b8727",
+    "committedSourceHash": "0a2da97a0f4545f35f0f66186d28d89ee7c39179b5cb815a75ca84e53bcc5b21",
+    "sourceHash": "7b7f5f20254dde8335bb6753178bcc56e094e266b80b0fa108ec40de2d9e3c90",
     "modelHash": "fb529d0545c965a5ed9c82ae9df4ec8695e076430625fe99fab18e3f5e7c6283"
   }
 }

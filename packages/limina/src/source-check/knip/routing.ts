@@ -1,14 +1,7 @@
-import type { ResolvedLiminaConfig } from '#config/runner';
 import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
-import type { WorkspacePackage } from '#core/workspace/actions';
-import { normalizeAbsolutePath, toRelativePath } from '#utils/path';
+import { compareCodeUnits } from '#utils/collections';
+import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
-import {
-  getPackageOwnerIdentity,
-  type PackageOwnerIdentity,
-} from '../../core/workspace/owner-identity';
-import type { ValidatedWorkspaceContext } from '../../core/workspace/validated-context';
-import type { KnipSourceAnalysisGroup } from '../knip';
 
 export {
   collectSourceKnipWorkspaceConfigs,
@@ -16,147 +9,72 @@ export {
   type SourceKnipWorkspaceConfigRecord,
 } from './workspace-config';
 
+export type KnipGeneratedGraphSlice = Pick<
+  GeneratedTsconfigGraphResult,
+  'generatedFiles' | 'generatedKnipConfigs' | 'generatedKnipDiagnostics'
+>;
+
 interface VirtualKnipConfig {
-  extends?: unknown;
-  references?: readonly { readonly path?: unknown }[];
+  readonly compilerOptions?: unknown;
+  readonly extends?: unknown;
+  readonly references?: readonly { readonly path?: unknown }[];
 }
 
-export function createKnipSourceAnalysisGroups(options: {
-  config: ResolvedLiminaConfig;
-  generatedGraph: GeneratedTsconfigGraphResult;
-  requiredOwnerIdentities: Set<PackageOwnerIdentity>;
-  workspacePackages: WorkspacePackage[];
-  workspaceContext: ValidatedWorkspaceContext;
-}): KnipSourceAnalysisGroup[] {
-  const groups = options.workspacePackages.flatMap((workspacePackage) =>
-    createPackageGroups({ ...options, workspacePackage }),
-  );
-  const defaultNames = groups
-    .filter((group) => group.tsConfigFile === undefined)
-    .flatMap((group) => group.workspaceNames ?? []);
-  const defaults =
-    defaultNames.length === 0 ? [] : [{ workspaceNames: defaultNames }];
-  return [
-    ...defaults,
-    ...groups.filter((group) => group.tsConfigFile !== undefined),
-  ];
+interface ResolvedKnipConfig {
+  readonly compilerOptions: unknown;
+  readonly extended: string | undefined;
+  readonly references: readonly string[];
 }
 
-function createPackageGroups(
-  options: Parameters<typeof createKnipSourceAnalysisGroups>[0] & {
-    workspacePackage: WorkspacePackage;
-  },
-): KnipSourceAnalysisGroup[] {
-  const { workspacePackage } = options;
-  const identity = getPackageOwnerIdentity(
-    options.workspaceContext,
-    workspacePackage.directory,
-  );
-  if (!options.requiredOwnerIdentities.has(identity)) return [];
-  const workspaceNames = [
-    toRelativePath(
-      options.config.governanceRoot.rootDir,
-      workspacePackage.directory,
-    ),
-  ];
-  const generated = options.generatedGraph.generatedKnipConfigs.find(
-    (entry) =>
-      getPackageOwnerIdentity(
-        options.workspaceContext,
-        entry.packageDirectory,
-      ) === identity,
-  );
-  if (generated === undefined) return [{ workspaceNames }];
-  return collectRealKnipConfigReferences(
-    generated.references,
-    options.generatedGraph.generatedFiles,
-  ).map((reference) => ({
-    tsConfigFile: toRelativePath(workspacePackage.directory, reference),
-    workspaceNames,
-  }));
-}
+export type KnipConfigReader = (file: string) => ResolvedKnipConfig | null;
 
-function parseVirtualConfig(content: string): VirtualKnipConfig {
-  return JSON.parse(content) as VirtualKnipConfig;
-}
-
-function resolveConfigReference(configPath: string, reference: string): string {
-  return normalizeAbsolutePath(
-    path.resolve(path.dirname(configPath), reference),
-  );
-}
-
-function appendExtendedConfig(
-  pending: string[],
-  configPath: string,
-  extendedConfig: unknown,
-): void {
-  if (typeof extendedConfig === 'string') {
-    pending.push(resolveConfigReference(configPath, extendedConfig));
-  }
-}
-
-function getConfigReferences(
-  config: VirtualKnipConfig,
-): readonly { readonly path?: unknown }[] {
-  return config.references === undefined ? [] : config.references;
-}
-
-function appendReferencedConfigs(
-  pending: string[],
-  configPath: string,
-  config: VirtualKnipConfig,
-): void {
-  for (const reference of getConfigReferences(config)) {
-    if (typeof reference.path === 'string') {
-      pending.push(resolveConfigReference(configPath, reference.path));
+export function createKnipConfigReader(
+  generatedFiles: ReadonlyMap<string, string>,
+): KnipConfigReader {
+  const parsed = new Map<string, ResolvedKnipConfig>();
+  return (file) => {
+    const cached = parsed.get(file);
+    if (cached) return cached;
+    const content = generatedFiles.get(file);
+    if (content === undefined) return null;
+    const config = JSON.parse(content) as VirtualKnipConfig;
+    const directory = path.dirname(file);
+    const resolve = (value: string) =>
+      normalizeAbsolutePath(path.resolve(directory, value));
+    const extended =
+      typeof config.extends === 'string' ? resolve(config.extends) : undefined;
+    const references: string[] = [];
+    if (config.references !== undefined) {
+      for (const reference of config.references) {
+        if (typeof reference.path === 'string')
+          references.push(resolve(reference.path));
+      }
     }
-  }
+    const result = {
+      compilerOptions: config.compilerOptions,
+      extended,
+      references,
+    };
+    parsed.set(file, result);
+    return result;
+  };
 }
 
-function processConfigPath(options: {
-  configPath: string;
-  pending: string[];
-  realReferences: Set<string>;
-  seen: Set<string>;
-  virtualFiles: ReadonlyMap<string, string>;
-}): void {
-  if (options.seen.has(options.configPath)) {
-    return;
-  }
-
-  options.seen.add(options.configPath);
-  const content = options.virtualFiles.get(options.configPath);
-
-  if (content === undefined) {
-    options.realReferences.add(options.configPath);
-    return;
-  }
-
-  const config = parseVirtualConfig(content);
-  appendExtendedConfig(options.pending, options.configPath, config.extends);
-  appendReferencedConfigs(options.pending, options.configPath, config);
-}
-
-function collectRealKnipConfigReferences(
+export function collectKnipConfigClosure(
   references: readonly string[],
-  virtualFiles: ReadonlyMap<string, string>,
+  readConfig: KnipConfigReader,
 ): string[] {
-  const realReferences = new Set<string>();
   const seen = new Set<string>();
   const pending = references.map(normalizeAbsolutePath);
-
-  for (const configPath of pending) {
-    processConfigPath({
-      configPath,
-      pending,
-      realReferences,
-      seen,
-      virtualFiles,
-    });
+  let cursor = 0;
+  while (cursor < pending.length) {
+    const file = pending[cursor++];
+    if (seen.has(file)) continue;
+    seen.add(file);
+    const config = readConfig(file);
+    if (!config) continue;
+    if (config.extended !== undefined) pending.push(config.extended);
+    for (const reference of config.references) pending.push(reference);
   }
-
-  return [...realReferences].sort(
-    (left, right) => Number(left > right) - Number(left < right),
-  );
+  return [...seen].sort(compareCodeUnits);
 }

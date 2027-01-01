@@ -391,8 +391,8 @@ calibration, sealed-set isolation or permission to start a comparison batch.
   checker substitution. Both require an explicit diagnosis and independently
   reproduce the blocker using the fixed product; doing nothing cannot pass.
 - K01 checks separate TypeScript and Vue ownership with real checker builds,
-  a TypeScript assignment error and a Vue template error. Plain tsc is an
-  independent negative control for template coverage. Its admitted runtime
+  a TypeScript assignment error and a Vue template error. The pinned TypeScript
+  compiler API provides an independent negative control for template coverage. Its admitted runtime
   uses a fresh, image-populated, read-only dependency volume at the project
   path; it does not change K03's intentionally absent peer. Preflight checks
   mounted bytes, denied writes/replacement and native dependency protection.

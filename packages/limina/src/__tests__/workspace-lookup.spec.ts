@@ -150,7 +150,6 @@ describe('WorkspaceLookupIndex', () => {
         owners: [appOwner],
         packages: [appPackage],
         pathIndex: createPathIndex(fixture.rootDir, [appPackage], metrics),
-        rootDir: fixture.rootDir,
       });
       const filePath = path.join(fixture.rootDir, 'packages/app/src/index.ts');
       const outsideFile = path.join(fixture.rootDir, '..', 'outside.ts');
@@ -230,7 +229,6 @@ describe('WorkspaceLookupIndex', () => {
           appPackage,
           nestedPackage,
         ]),
-        rootDir: fixture.rootDir,
       });
       const filePath = path.join(
         fixture.rootDir,
@@ -276,7 +274,6 @@ describe('WorkspaceLookupIndex', () => {
         ],
         packages,
         pathIndex: createPathIndex(fixture.rootDir, packages),
-        rootDir: fixture.rootDir,
       });
       const filePath = path.join(
         fixture.rootDir,
@@ -326,7 +323,6 @@ describe('WorkspaceLookupIndex', () => {
         owners: [],
         packages: [rootPackage, appPackage],
         pathIndex: createPathIndex(fixture.rootDir, [rootPackage, appPackage]),
-        rootDir: fixture.rootDir,
       });
 
       expect(
@@ -367,7 +363,6 @@ describe('WorkspaceLookupIndex', () => {
         owners: [],
         packages: [appPackage],
         pathIndex: createPathIndex(fixture.rootDir, [appPackage]),
-        rootDir: fixture.rootDir,
       });
 
       const featureScope = index.findNearestPackageScopeInfo(
@@ -431,7 +426,6 @@ describe('WorkspaceLookupIndex', () => {
           appPackage,
           libraryPackage,
         ]),
-        rootDir: fixture.rootDir,
       });
 
       expect(

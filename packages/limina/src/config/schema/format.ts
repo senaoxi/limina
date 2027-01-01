@@ -1,9 +1,6 @@
 import { formatUnknownValue } from '#utils/values';
 import type { z } from 'zod';
-import {
-  legacyAutoCheckerConfigReason,
-  unsupportedCheckerNameReason,
-} from './checkers';
+import { unsupportedCheckerNameReason } from './checker-schema-constants';
 
 interface IssueFormatContext {
   field: string;
@@ -40,7 +37,7 @@ export function getValueAtPath(
   let current = value;
   for (const segment of pathSegments) {
     if (isUnavailable(current)) return undefined;
-    current = (current as Record<PropertyKey, unknown>)[segment];
+    current = Object.getOwnPropertyDescriptor(current, segment)?.value;
   }
   return current;
 }
@@ -107,17 +104,16 @@ function createTreeFormatter(options: {
 
 function isNamedCheckerIssue(context: IssueFormatContext): boolean {
   const [root, collection] = context.pathSegments;
-  return root === 'scope' && collection === 'checkers';
+  return root === 'regions' && collection === 'checkers';
 }
 
 function getCheckerField(context: IssueFormatContext): string {
-  return `scope.checkers.${String(context.pathSegments[2])}`;
+  return `regions.checkers.${String(context.pathSegments[2])}`;
 }
 
 function formatCheckerEntry(context: IssueFormatContext): string {
   const checkerField = getCheckerField(context);
   const reason =
-    context.issue.message === legacyAutoCheckerConfigReason ||
     context.issue.message === unsupportedCheckerNameReason
       ? context.issue.message
       : 'checker entries must be objects.';
@@ -137,7 +133,7 @@ function formatNamedCheckerIssue(context: IssueFormatContext): string {
 function formatCheckerCollection(context: IssueFormatContext): string {
   return formatConfigProblem({
     context,
-    reason: 'scope.checkers must be an object keyed by auto or checker name.',
+    reason: 'regions.checkers must be an object keyed by auto or checker name.',
     title: 'Invalid Limina checker config:',
   });
 }
@@ -150,14 +146,8 @@ function isReleaseIgnorePattern(context: IssueFormatContext): boolean {
 
 const issueFormatters: readonly IssueFormatter[] = [
   createExactFormatter({
-    field: 'configDependencies',
-    reason:
-      'configDependencies has been removed. Use cache.dependencies instead.',
-    title: 'Invalid Limina cache config:',
-  }),
-  createExactFormatter({
-    field: 'scope',
-    reason: 'scope must be an object.',
+    field: 'regions',
+    reason: 'regions must be an object.',
     title: 'Invalid Limina config:',
   }),
   createExactFormatter({
@@ -171,28 +161,19 @@ const issueFormatters: readonly IssueFormatter[] = [
   }),
   {
     format: formatCheckerCollection,
-    matches: (context) => isMatchesField(context, 'scope.checkers'),
+    matches: (context) => isMatchesField(context, 'regions.checkers'),
   },
-  createTreeFormatter({
-    field: 'scope.checkers.mode',
-    title: 'Invalid Limina checker config:',
-  }),
-  createTreeFormatter({
-    field: 'scope.checkers.exclude',
-    title: 'Invalid Limina checker config:',
-  }),
-  createTreeFormatter({
-    field: 'scope.checkers.useTsgo',
-    title: 'Invalid Limina checker config:',
-  }),
-  createTreeFormatter({
-    field: 'scope.source',
-    title: 'Invalid Limina source boundary config:',
-  }),
   createTreeFormatter({
     field: 'source.importAuthority',
     title: 'Invalid source import authority config:',
   }),
+  {
+    format: (context) =>
+      formatIssueReason(context, 'Invalid source rules config:'),
+    matches: (context) =>
+      isMatchesFieldTree(context, 'source.rules') ||
+      context.field.startsWith('source.rules['),
+  },
   createTreeFormatter({
     field: 'source',
     title: 'Invalid Limina source config:',

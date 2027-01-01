@@ -1,4 +1,7 @@
-import type { BuiltinTaskName, ResolvedLiminaConfig } from '#config/runner';
+import type {
+  ExecutableBuiltinTaskName,
+  ResolvedLiminaConfig,
+} from '#config/runner';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import {
   createTaskFailureIssue,
@@ -182,6 +185,7 @@ function createCheckerOptions(context: BuiltinRunContext) {
     config: context.config,
     cwd: context.config.rootDir,
     deferSnapshot: true,
+    enforceReferencePolicy: context.options.enforceReferencePolicy,
     flow: context.options.flow,
     flowDepth: 1,
     generatedGraphProvider: context.options.generatedGraphProvider,
@@ -218,7 +222,7 @@ async function runCheckerBuildTask(
   };
 }
 
-const builtinHandlers: Record<BuiltinTaskName, BuiltinTaskHandler> = {
+const builtinHandlers: Record<ExecutableBuiltinTaskName, BuiltinTaskHandler> = {
   'checker:build': runCheckerBuildTask,
   'checker:typecheck': runCheckerTypecheckTask,
   'graph:check': runGraphCheckTask,
@@ -236,7 +240,7 @@ function formatError(error: unknown): string {
 function appendTaskFailureIssue(options: {
   context: BuiltinRunContext;
   error: unknown;
-  taskName: BuiltinTaskName;
+  taskName: ExecutableBuiltinTaskName;
 }): void {
   const message = formatError(options.error);
   options.context.issues.push(
@@ -255,7 +259,7 @@ function appendTaskFailureIssue(options: {
 function appendErrorIssues(options: {
   context: BuiltinRunContext;
   error: unknown;
-  taskName: BuiltinTaskName;
+  taskName: ExecutableBuiltinTaskName;
 }): void {
   if (options.context.issues.length > 0) return;
   if (options.error instanceof LiminaStructuredError) {
@@ -267,7 +271,7 @@ function appendErrorIssues(options: {
 
 export async function runBuiltinTask(
   config: ResolvedLiminaConfig,
-  taskName: BuiltinTaskName,
+  taskName: ExecutableBuiltinTaskName,
   options: RunPipelineOptions = {},
 ): Promise<BuiltinTaskResult> {
   const context = createRunContext(config, options);

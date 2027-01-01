@@ -7,6 +7,8 @@ import {
 import { rm } from 'node:fs/promises';
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
+import { collectCommentImports } from '../core/import-analysis/comment-imports';
+import { createLineStartsGetter } from '../core/import-analysis/records';
 import { collectRequireImportsFromSourceFile } from '../core/import-analysis/require-bindings';
 import {
   collectTypeScriptImports,
@@ -26,7 +28,7 @@ type CollectedRecord = ReturnType<
 
 const emptyTsconfig = tsconfig();
 const frameworkContextError =
-  'Framework source requires project/checker context; use getResolvedImports(file, project).';
+  'Framework source requires project/checker context.';
 
 function tsconfig(compilerOptions: Record<string, unknown> = {}): string {
   return JSON.stringify({ compilerOptions });
@@ -257,6 +259,33 @@ describe('import analysis', () => {
     expect(isImportDeclaration).toHaveBeenCalled();
     expect(forEachChild).toHaveBeenCalled();
     expect(createScanner).toHaveBeenCalled();
+  });
+
+  it('maps directives, comments and syntax to the containing script across mixed line endings', () => {
+    const prefix = '<template>😀</template>\r\n<script>\n';
+    const sourceText =
+      '/// <reference path="./global.d.ts" />\r\n' +
+      '/** @type {import("./doc").T} */\r' +
+      'import type { T } from "./typed";\n' +
+      'require("./runtime");';
+    const records = collectTypeScriptSourceTextImports({
+      filePath: '/virtual/script.ts',
+      lineOffset: 2,
+      sourceOffset: prefix.length,
+      sourceText,
+    });
+    expect(
+      records.map((record) => [
+        record.kind,
+        record.line,
+        tokenSlice(prefix + sourceText, record),
+      ]),
+    ).toEqual([
+      ['triple-slash-path', 3, '"./global.d.ts"'],
+      ['jsdoc-import', 4, '"./doc"'],
+      ['import-type', 5, '"./typed"'],
+      ['commonjs', 6, '"./runtime"'],
+    ]);
   });
 
   it('keeps full UTF-16 string-token locators and duplicate occurrences stable', () => {
@@ -531,6 +560,25 @@ describe('import analysis', () => {
     expect(summarizeTuples(records)).toEqual([
       ['commonjs', './sibling'],
       ['commonjs', './outer'],
+      ['require-resolve', './resolved'],
+    ]);
+  });
+
+  it.each([
+    ['hex escape', 'create\\x52equire', 'load'],
+    ['identity escape', 'create\\Require', 'load'],
+    ['line continuation', 'create\\\nRequire', 'require'],
+  ])('recognizes a quoted createRequire import using %s', (_, name, alias) => {
+    const records = collectTypeScriptSourceTextImports({
+      filePath: '/fixture/escaped.mts',
+      sourceText: [
+        `import { "${name}" as make } from 'node:module';`,
+        `const ${alias} = make(import.meta.url);`,
+        `${alias}('./loaded'); ${alias}.resolve('./resolved');`,
+      ].join('\n'),
+    });
+    expect(summarizeTuples(filterCommonJsRecords(records))).toEqual([
+      ['commonjs', './loaded'],
       ['require-resolve', './resolved'],
     ]);
   });
@@ -1021,7 +1069,7 @@ describe('import analysis', () => {
       ts.forEachChild(node, walk);
     };
     walk(sourceFile);
-    expect(forEachChild.mock.calls.length).toBe(singleWalkNodes);
+    expect(forEachChild.mock.calls.length).toBeLessThanOrEqual(singleWalkNodes);
   });
 
   it.each(['types.d.ts', 'types.d.mts', 'types.d.cts'])(
@@ -1071,6 +1119,142 @@ describe('import analysis', () => {
         start: 56,
         end: 61,
       },
+    ]);
+  });
+
+  it('skips scanner and preProcessFile for sources without comments and reuses SourceFile triple-slash directives', () => {
+    const createScanner = vi.fn(ts.createScanner);
+    const preProcessFile = vi.fn(ts.preProcessFile);
+    const tsModule = {
+      ...ts,
+      createScanner,
+      preProcessFile,
+    } as unknown as typeof ts;
+
+    const plainSource =
+      "import { a } from './a.js';\nexport const x = a + 1;\n";
+    expect(
+      collectCommentImports({
+        filePath: '/virtual/plain.ts',
+        sourceText: plainSource,
+        getLineStarts: createLineStartsGetter(plainSource),
+        tsModule,
+      }),
+    ).toEqual([]);
+    expect(createScanner).not.toHaveBeenCalled();
+    expect(preProcessFile).not.toHaveBeenCalled();
+
+    const directiveText = [
+      '/// <reference path="./ambient.d.ts" />',
+      '/// <reference types="vitest" />',
+      '// @vitest-environment edge-runtime',
+      'import { a } from "./a.js";',
+      '// @jest-environment jsdom',
+      'export const x = a;',
+    ].join('\r\n');
+    const sourceFile = ts.createSourceFile(
+      '/virtual/directives.ts',
+      directiveText,
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TS,
+    );
+    const fromFile = collectTypeScriptSourceFileImports({
+      filePath: sourceFile.fileName,
+      sourceFile,
+      tsModule,
+    });
+    expect(preProcessFile).not.toHaveBeenCalled();
+    // Single-pass comment scan replaces the prior double-scanner pass.
+    expect(createScanner).toHaveBeenCalledTimes(1);
+    expect(
+      fromFile.map((record) => ({
+        kind: record.kind,
+        line: record.line,
+        specifier: record.specifier,
+        ...(record.kind !== 'environment-pragma' && {
+          token: tokenSlice(directiveText, record),
+        }),
+      })),
+    ).toEqual([
+      {
+        kind: 'triple-slash-path',
+        line: 1,
+        specifier: './ambient.d.ts',
+        token: '"./ambient.d.ts"',
+      },
+      {
+        kind: 'triple-slash-types',
+        line: 2,
+        specifier: 'vitest',
+        token: '"vitest"',
+      },
+      {
+        kind: 'environment-pragma',
+        line: 3,
+        specifier: '@edge-runtime/vm',
+      },
+      {
+        kind: 'static',
+        line: 4,
+        specifier: './a.js',
+        token: '"./a.js"',
+      },
+    ]);
+  });
+
+  it('skips scanner for code-only import() with triple-slash comments and preserves Unicode-escaped require aliases', () => {
+    const createScanner = vi.fn(ts.createScanner);
+    const tsModule = { ...ts, createScanner } as unknown as typeof ts;
+    const codeOnlyText = [
+      '/// <reference path="./ambient.d.ts" />',
+      "export const load = () => import('./widget.js');",
+      "const formatted = format('hello');",
+    ].join('\n');
+    const codeOnlyImports = collectTypeScriptSourceTextImports({
+      filePath: '/virtual/code-only.mts',
+      sourceText: codeOnlyText,
+      tsModule,
+    });
+    expect(createScanner).not.toHaveBeenCalled();
+    expect(summarizeKindAndSpecifier(codeOnlyImports)).toEqual([
+      { kind: 'triple-slash-path', specifier: './ambient.d.ts' },
+      { kind: 'dynamic', specifier: './widget.js' },
+    ]);
+
+    // Trailing JSDoc comment after function bodies must still be collected.
+    const trailingComment = [
+      "const value = require('./first.cjs');",
+      'function helper() { return value; }',
+      "/** @import { Late } from './late.js' */",
+    ].join('\n');
+    expect(
+      summarizeKindAndSpecifier(
+        collectTypeScriptSourceTextImports({
+          filePath: '/virtual/trailing.cjs',
+          sourceText: trailingComment,
+        }),
+      ),
+    ).toEqual([
+      { kind: 'commonjs', specifier: './first.cjs' },
+      { kind: 'jsdoc-import', specifier: './late.js' },
+    ]);
+
+    // Unicode-escaped createRequire and require identifiers must fall back to full scope tracking.
+    const escapedText = [
+      "import { create\\u0052equire as loadReq } from 'node:module';",
+      'const alias = loadReq(import.meta.url);',
+      "const a = alias('./from-escaped-create-require');",
+      "const b = \\u0072equire('./from-escaped-require');",
+      'void [a, b];',
+    ].join('\n');
+    const escapedRecords = collectTypeScriptSourceTextImports({
+      filePath: '/virtual/escaped.mts',
+      sourceText: escapedText,
+    });
+    expect(summarizeTuples(filterCommonJsRecords(escapedRecords))).toEqual([
+      ['commonjs', './from-escaped-create-require'],
+      ['commonjs', './from-escaped-require'],
     ]);
   });
 });

@@ -1,6 +1,7 @@
 export type {
   CheckIssueSnapshotSummaryHumanOptions,
   CheckRunSummaryHumanOptions,
+  StandaloneSummaryDomain,
 } from './summary/human-types';
 export { createIssueOverview, selectTopBlockers } from './summary/overview';
 export type {

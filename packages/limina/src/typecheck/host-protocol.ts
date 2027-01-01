@@ -4,9 +4,26 @@ import {
   terminateChildProcessTree,
   waitForChildProcessTreeTermination,
 } from './process-tree';
+import { spawnWriterGate } from './writer-gate';
+
+// Only the foreground process renders checker output. Never transfer its
+// callback with the serialized spawn request.
+export type CheckerOutput = (
+  stream: 'stdout' | 'stderr',
+  chunk: Buffer,
+) => void;
+
+export function forwardCheckerOutput(
+  child: ChildProcess,
+  write: CheckerOutput,
+): void {
+  child.stdout?.on('data', (chunk: Buffer) => write('stdout', chunk));
+  child.stderr?.on('data', (chunk: Buffer) => write('stderr', chunk));
+}
 
 export interface CheckerHostSpawnSpec {
   args: string[];
+  beforeDispatch?: (pid: number) => void;
   command: string;
   cwd: string;
   env: Record<string, string | undefined>;
@@ -21,7 +38,16 @@ export interface CheckerHostSpawnMeasurement {
   status: number;
 }
 
-export type CheckerHostRequest = CheckerHostSpawnSpec & { type: 'spawn' };
+export type CheckerHostRequest = Omit<
+  CheckerHostSpawnSpec,
+  'beforeDispatch'
+> & {
+  type: 'spawn';
+};
+
+export type DirectCheckerSpawnSpec = Omit<CheckerHostSpawnSpec, 'stdio'> & {
+  stdio: CheckerHostSpawnSpec['stdio'] | 'pipe';
+};
 
 export type CheckerHostResponse =
   | { type: 'ready' }
@@ -59,7 +85,7 @@ Observe a borrowed group member without taking ownership of cleanup.
 The main process and the supervisor's lifecycle handlers manage group cleanup.
 */
 export function spawnInheritedChecker(
-  spec: CheckerHostSpawnSpec,
+  spec: CheckerHostRequest,
 ): Promise<Extract<CheckerHostResponse, { type: 'result' }>> {
   const startedAt = performance.now();
   return new Promise((resolve) => {
@@ -132,11 +158,11 @@ function notifyChild(
 Main-owned direct execution, measured through owned process-tree cleanup.
 */
 export function spawnAndMeasure(
-  spec: Omit<CheckerHostSpawnSpec, 'stdio'> & {
-    stdio: CheckerHostSpawnSpec['stdio'] | 'pipe';
-  },
+  request: DirectCheckerSpawnSpec,
   options: {
+    onOutput?: CheckerOutput;
     onChild?: (child: ChildProcess) => void;
+    onWatchReady?: () => void;
     signal?: AbortSignal;
   } = {},
 ): Promise<CheckerHostSpawnMeasurement> {
@@ -161,15 +187,51 @@ export function spawnAndMeasure(
       resolve({ ...measurement, durationMs: performance.now() - startedAt });
     };
 
-    const child = spawn(spec.command, spec.args, {
-      cwd: spec.cwd,
-      env: spec.env,
-      detached: process.platform !== 'win32',
-      shell: spec.shell,
-      stdio: spec.stdio,
-    });
+    const { onWatchReady, onOutput } = options;
+    const spec: DirectCheckerSpawnSpec = onOutput
+      ? { ...request, stdio: 'pipe' }
+      : request;
+    const { beforeDispatch } = spec;
+    const gate =
+      beforeDispatch && spawnWriterGate(spec, onWatchReady !== undefined);
+    const child =
+      gate?.child ??
+      spawn(spec.command, spec.args, {
+        cwd: spec.cwd,
+        env: spec.env,
+        detached: process.platform !== 'win32',
+        shell: spec.shell,
+        stdio: onWatchReady
+          ? [spec.stdio, spec.stdio, spec.stdio, 'ipc']
+          : spec.stdio,
+      });
 
     const releaseOwnership = ownChildProcessTree(child);
+    if (onOutput) {
+      forwardCheckerOutput(child, onOutput);
+      child.stdin?.end();
+    }
+    const fail = (error: Error): void => {
+      cancelledMeasurement ??= { status: 1, durationMs: 0, error };
+      terminateChildProcessTree(child);
+    };
+    if (onWatchReady) {
+      let isReady = false;
+      const failStartup = (): void => {
+        fail(new Error('TypeScript watch startup handshake failed.'));
+      };
+      child.once('message', (message) => {
+        if (message !== 'tsc-watch-ready') {
+          failStartup();
+          return;
+        }
+        isReady = true;
+        onWatchReady();
+      });
+      child.once('disconnect', () => {
+        if (!isReady && !signal?.aborted) failStartup();
+      });
+    }
     if (spec.stdio === 'pipe')
       child.once('exit', () => terminateChildProcessTree(child));
     notifyChild(options.onChild, child);
@@ -208,5 +270,16 @@ export function spawnAndMeasure(
         );
       })();
     });
+
+    if (gate && child.pid !== undefined) {
+      try {
+        if (!signal?.aborted) beforeDispatch?.(child.pid);
+        if (signal?.aborted) child.kill('SIGKILL');
+        else gate.grant(fail);
+      } catch (error) {
+        fail(error instanceof Error ? error : new Error(String(error)));
+        child.kill('SIGKILL');
+      }
+    }
   });
 }

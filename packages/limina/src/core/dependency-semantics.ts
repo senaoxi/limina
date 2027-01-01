@@ -1,6 +1,5 @@
 import type { ResolvedCheckerModuleName } from '#checkers';
 import { isDeclarationFile } from './import-graph/declaration-classifier';
-import type { TypeEvidence } from './type-evidence/cache';
 
 export interface DeclarationReferenceRequirement {
   kind: 'source-semantic' | 'compiler-membership';
@@ -34,17 +33,13 @@ export type RequirementDecision =
     }
   | { state: 'decided'; value: DeclarationReferenceRequirement | null };
 
-/**
-Compiler input proofs and explicit reference structure own graph obligations;
-TypeEvidence cannot supply either premise.
-*/
+// Compiler input proofs and explicit reference structure determine graph obligations.
 export function decideReferenceRequirement(options: {
   target: ResolvedCheckerModuleName | null;
   compilationObligation?: CompilationObligationProof;
   requireCompilationObligation?: boolean;
   redirect?: ProjectReferenceRedirect;
   coverage?: 'complete' | 'unobserved' | 'unsupported' | 'failed';
-  typeEvidence?: TypeEvidence;
   compilerMembership?: CompilerMembership;
 }): RequirementDecision {
   if (!hasCompleteCoverage(options.coverage))

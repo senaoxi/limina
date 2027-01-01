@@ -15,6 +15,7 @@ export {
   collectWorkspaceDependencyDeclarations,
   createWorkspaceDependencyKey,
   isDependencyAuthorized,
+  workspacePackageAncestors,
   type WorkspaceDependencyDeclaration,
 } from './dependency-authority';
 
@@ -104,6 +105,41 @@ function findWildcardPackageImportMatch(
         selectedPattern.key,
         importsField[selectedPattern.key],
       );
+}
+
+export function getDefinitelyTypedPackageName(
+  packageName: string,
+): string | null {
+  if (packageName.startsWith('@types/')) {
+    return null;
+  }
+
+  if (!packageName.startsWith('@')) {
+    return `@types/${packageName}`;
+  }
+
+  const slashIndex = packageName.indexOf('/');
+  if (slashIndex <= 1 || slashIndex === packageName.length - 1) {
+    return null;
+  }
+
+  const scope = packageName.slice(1, slashIndex);
+  const name = packageName.slice(slashIndex + 1);
+  return `@types/${scope}__${name}`;
+}
+
+export function findWorkspaceExportMatch(
+  exports: unknown,
+  subpath: string,
+): PackageImportMatch | null {
+  if (
+    !isPlainRecord(exports) ||
+    !subpath.startsWith('./') ||
+    subpath.length <= 2
+  )
+    return null;
+  const match = findPackageImportMatch(exports, subpath);
+  return match?.key.startsWith('./') ? match : null;
 }
 
 export function findPackageImportMatch(

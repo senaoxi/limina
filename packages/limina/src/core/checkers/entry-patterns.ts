@@ -5,7 +5,7 @@ import { escapePath } from 'tinyglobby';
 const parentDirectoryPattern = /^(?:\/?\.\.)+/u;
 const escapingBackslashes = /\\(?=[()[\]{}!*+?@|])/gu;
 
-export interface ProcessedExcludePatterns {
+export interface ProcessedEntryPatterns {
   negative: string[];
   positive: string[];
 }
@@ -107,20 +107,20 @@ export function expandTinyglobbyPattern(pattern: string): string[] {
     : [pattern, `${pattern}/**`];
 }
 
-function isPositiveExcludePattern(pattern: string): boolean {
+function isPositiveEntryPattern(pattern: string): boolean {
   return pattern[0] !== '!' || pattern[1] === '(';
 }
 
-function isNegativeExcludePattern(pattern: string): boolean {
+function isNegativeEntryPattern(pattern: string): boolean {
   return pattern[1] !== '!' || pattern[2] === '(';
 }
 
-function appendExcludePattern(
-  processed: ProcessedExcludePatterns,
+function appendEntryPattern(
+  processed: ProcessedEntryPatterns,
   rootDirectory: string,
   pattern: string,
 ): void {
-  if (isPositiveExcludePattern(pattern)) {
+  if (isPositiveEntryPattern(pattern)) {
     processed.positive.push(
       ...expandTinyglobbyPattern(
         normalizeTinyglobbyPattern(pattern, rootDirectory),
@@ -129,7 +129,7 @@ function appendExcludePattern(
     return;
   }
 
-  if (!isNegativeExcludePattern(pattern)) return;
+  if (!isNegativeEntryPattern(pattern)) return;
   const positivePattern = normalizeTinyglobbyPattern(
     pattern.slice(1),
     rootDirectory,
@@ -137,11 +137,11 @@ function appendExcludePattern(
   processed.negative.push(...expandTinyglobbyPattern(positivePattern));
 }
 
-export function processExcludePatterns(
+export function processEntryPatterns(
   rootDirectory: string,
   patterns: readonly string[],
-): ProcessedExcludePatterns {
-  const processed: ProcessedExcludePatterns = {
+): ProcessedEntryPatterns {
+  const processed: ProcessedEntryPatterns = {
     negative: [],
     positive: [],
   };
@@ -150,7 +150,7 @@ export function processExcludePatterns(
     const pattern = normalizeWorkspaceGlob(value);
 
     if (pattern.length > 0) {
-      appendExcludePattern(processed, rootDirectory, pattern);
+      appendEntryPattern(processed, rootDirectory, pattern);
     }
   }
 

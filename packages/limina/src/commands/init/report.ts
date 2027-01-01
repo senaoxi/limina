@@ -54,7 +54,7 @@ export function reportInitSuccess(
     InitLogger.info('deps: Limina dependencies were added to devDependencies.');
   }
   InitLogger.info(
-    `config: ${liminaConfigFileName} enters default scope.source; cover it in an appropriate tsconfig or exclude it via scope.source.exclude (['...', '${liminaConfigFileName}']).`,
+    `config: ${liminaConfigFileName} requires Checker coverage. Include it in a tsconfig or document an intentional exception in proof.allowlist.`,
   );
   InitLogger.info(`next: ${getNextCommand(result)}`);
   InitLogger.info(`migration: ${getMigrationGuidance(result)}`);

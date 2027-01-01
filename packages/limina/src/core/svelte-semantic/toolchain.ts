@@ -1,4 +1,7 @@
+import { liveConfigFileStamp } from '#utils/config-file-stamp';
 import { normalizeAbsolutePath } from '#utils/path';
+import { notifyToolchainResolved } from '#utils/toolchain-observation';
+import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import type { svelte2tsx } from 'svelte2tsx';
@@ -95,23 +98,6 @@ function resolveLeafPackageEntry(options: {
   });
 }
 
-function loadLeafCompiler(options: {
-  packageRootDir: string;
-  requireFromLeaf: ReturnType<typeof createRequire>;
-}): { compiler: SvelteCompiler; compilerPath: string } {
-  const compilerPath = resolveLeafPackageEntry({
-    missingError: () => createMissingCompilerError(options.packageRootDir),
-    packageName: 'svelte',
-    packageRootDir: options.packageRootDir,
-    requireFromLeaf: options.requireFromLeaf,
-    specifier: 'svelte/compiler',
-  });
-  return {
-    compiler: options.requireFromLeaf(compilerPath) as SvelteCompiler,
-    compilerPath,
-  };
-}
-
 function getCompilerVersion(options: {
   compiler: SvelteCompiler;
   compilerPath: string;
@@ -139,21 +125,157 @@ function requireTransform(
   );
 }
 
-function loadLeafTransform(options: {
-  packageRootDir: string;
-  requireFromLeaf: ReturnType<typeof createRequire>;
-}): {
-  transform: SvelteTransform;
-  transformPath: string;
-  transformVersion: string;
-} {
+const MAX_CACHED_SVELTE_TOOLCHAINS = 64;
+const MAX_CACHED_SVELTE_LEAVES = 256;
+
+interface CachedSvelteTuple {
+  readonly stamps: readonly (readonly [string, string])[];
+  readonly toolchain: SvelteSemanticToolchain;
+}
+
+interface CachedSvelteLeaf {
+  readonly leafPackageRealDirs: readonly (readonly [string, string])[];
+  readonly tupleKey: string;
+}
+
+const svelteTupleCache = new Map<string, CachedSvelteTuple>();
+const svelteLeafCache = new Map<string, CachedSvelteLeaf>();
+
+function safeRealPath(filePath: string): string | undefined {
+  try {
+    return normalizeAbsolutePath(realpathSync(filePath));
+  } catch {
+    return undefined;
+  }
+}
+
+function collectSvelteStamps(
+  files: readonly string[],
+): (readonly [string, string])[] | undefined {
+  const stamps: (readonly [string, string])[] = [];
+  const uniqueFiles = new Set(files);
+  for (const file of uniqueFiles) {
+    const stamp = liveConfigFileStamp(file);
+    if (stamp === undefined) return undefined;
+    stamps.push([file, stamp]);
+  }
+  return stamps;
+}
+
+function areSvelteStampsCurrent(
+  stamps: readonly (readonly [string, string])[],
+): boolean {
+  for (const [file, expected] of stamps) {
+    const current = liveConfigFileStamp(file);
+    if (current === undefined || current !== expected) return false;
+  }
+  return true;
+}
+
+function areLeafRealDirectoriesCurrent(
+  entries: readonly (readonly [string, string])[],
+): boolean {
+  for (const [linkPath, expectedRealDirectory] of entries) {
+    if (safeRealPath(linkPath) !== expectedRealDirectory) return false;
+  }
+  return true;
+}
+
+export function resolveSvelteSemanticToolchain(
+  packageRootDirectory: string,
+): SvelteSemanticToolchain {
+  const normalizedRoot = normalizeAbsolutePath(packageRootDirectory);
+  const cachedLeaf = svelteLeafCache.get(normalizedRoot);
+  if (
+    cachedLeaf !== undefined &&
+    areLeafRealDirectoriesCurrent(cachedLeaf.leafPackageRealDirs)
+  ) {
+    const cachedTuple = svelteTupleCache.get(cachedLeaf.tupleKey);
+    if (
+      cachedTuple !== undefined &&
+      areSvelteStampsCurrent(cachedTuple.stamps)
+    ) {
+      const { toolchain } = cachedTuple;
+      notifyToolchainResolved({
+        packageNames: ['svelte', 'svelte2tsx', 'svelte-check', 'typescript'],
+        resolvedFiles: [
+          toolchain.compilerPath,
+          toolchain.transformPath,
+          toolchain.typeScriptPath,
+        ],
+        scopeDir: packageRootDirectory,
+      });
+      return { ...toolchain };
+    }
+  }
+  const requireFromLeaf = createRequire(
+    path.join(packageRootDirectory, 'package.json'),
+  );
+  const compilerPath = resolveLeafPackageEntry({
+    missingError: () => createMissingCompilerError(packageRootDirectory),
+    packageName: 'svelte',
+    packageRootDir: packageRootDirectory,
+    requireFromLeaf,
+    specifier: 'svelte/compiler',
+  });
   const transformPath = resolveLeafPackageEntry({
-    missingError: () => createMissingTransformError(options.packageRootDir),
+    missingError: () => createMissingTransformError(packageRootDirectory),
     packageName: svelte2tsxContract.packageName,
-    packageRootDir: options.packageRootDir,
-    requireFromLeaf: options.requireFromLeaf,
+    packageRootDir: packageRootDirectory,
+    requireFromLeaf,
     specifier: svelte2tsxContract.packageName,
   });
+  const typeScriptPath = resolveLeafPackageEntry({
+    missingError: () => createMissingTypeScriptError(packageRootDirectory),
+    packageName: 'typescript',
+    packageRootDir: packageRootDirectory,
+    requireFromLeaf,
+    specifier: 'typescript',
+  });
+  const tupleKey = JSON.stringify([
+    compilerPath,
+    transformPath,
+    typeScriptPath,
+  ]);
+  const leafLinks: (readonly [string, string])[] | null = (() => {
+    const pairs: (readonly [string, string])[] = [];
+    for (const packageName of ['svelte', 'svelte2tsx', 'typescript']) {
+      const linkPath = path.join(
+        packageRootDirectory,
+        'node_modules',
+        packageName,
+      );
+      const realDirectory = safeRealPath(linkPath);
+      if (realDirectory === undefined) return null;
+      pairs.push([linkPath, realDirectory]);
+    }
+    return pairs;
+  })();
+  const cachedTuple = svelteTupleCache.get(tupleKey);
+  if (cachedTuple !== undefined && areSvelteStampsCurrent(cachedTuple.stamps)) {
+    if (leafLinks !== null) {
+      if (svelteLeafCache.size >= MAX_CACHED_SVELTE_LEAVES) {
+        const oldest = svelteLeafCache.keys().next().value;
+        if (oldest !== undefined) svelteLeafCache.delete(oldest);
+      }
+      svelteLeafCache.set(normalizedRoot, {
+        leafPackageRealDirs: leafLinks,
+        tupleKey,
+      });
+    }
+    const { toolchain } = cachedTuple;
+    notifyToolchainResolved({
+      packageNames: ['svelte', 'svelte2tsx', 'svelte-check', 'typescript'],
+      resolvedFiles: [
+        toolchain.compilerPath,
+        toolchain.transformPath,
+        toolchain.typeScriptPath,
+      ],
+      scopeDir: packageRootDirectory,
+    });
+    return { ...toolchain };
+  }
+  const compiler = requireFromLeaf(compilerPath) as SvelteCompiler;
   const transformVersion = readResolvedPackageVersion({
     packageName: svelte2tsxContract.packageName,
     resolvedPath: transformPath,
@@ -166,32 +288,11 @@ function loadLeafTransform(options: {
     })
   ) {
     throw createUnsupportedTransformError({
-      packageRootDir: options.packageRootDir,
+      packageRootDir: packageRootDirectory,
       version: transformVersion,
     });
   }
-  return {
-    transform: requireTransform(options.requireFromLeaf, transformPath),
-    transformPath,
-    transformVersion,
-  };
-}
-
-function loadLeafTypeScript(options: {
-  packageRootDir: string;
-  requireFromLeaf: ReturnType<typeof createRequire>;
-}): {
-  tsModule: typeof ts;
-  typeScriptPath: string;
-  typeScriptVersion: string;
-} {
-  const typeScriptPath = resolveLeafPackageEntry({
-    missingError: () => createMissingTypeScriptError(options.packageRootDir),
-    packageName: 'typescript',
-    packageRootDir: options.packageRootDir,
-    requireFromLeaf: options.requireFromLeaf,
-    specifier: 'typescript',
-  });
+  const transform = requireTransform(requireFromLeaf, transformPath);
   const typeScriptVersion = readResolvedPackageVersion({
     packageName: 'typescript',
     resolvedPath: typeScriptPath,
@@ -204,40 +305,53 @@ function loadLeafTypeScript(options: {
     })
   ) {
     throw createUnsupportedTypeScriptError({
-      packageRootDir: options.packageRootDir,
+      packageRootDir: packageRootDirectory,
       version: typeScriptVersion,
     });
   }
-  return {
-    tsModule: options.requireFromLeaf(typeScriptPath) as typeof ts,
-    typeScriptPath,
-    typeScriptVersion,
-  };
-}
-
-export function resolveSvelteSemanticToolchain(
-  packageRootDirectory: string,
-): SvelteSemanticToolchain {
-  const requireFromLeaf = createRequire(
-    path.join(packageRootDirectory, 'package.json'),
-  );
-  const { compiler, compilerPath } = loadLeafCompiler({
-    packageRootDir: packageRootDirectory,
-    requireFromLeaf,
+  const tsModule = requireFromLeaf(typeScriptPath) as typeof ts;
+  notifyToolchainResolved({
+    packageNames: ['svelte', 'svelte2tsx', 'svelte-check', 'typescript'],
+    resolvedFiles: [compilerPath, transformPath, typeScriptPath],
+    scopeDir: packageRootDirectory,
   });
-  const transform = loadLeafTransform({
-    packageRootDir: packageRootDirectory,
-    requireFromLeaf,
-  });
-  const typeScript = loadLeafTypeScript({
-    packageRootDir: packageRootDirectory,
-    requireFromLeaf,
-  });
-  return {
+  const toolchain: SvelteSemanticToolchain = {
     compiler,
     compilerPath,
     compilerVersion: getCompilerVersion({ compiler, compilerPath }),
-    ...transform,
-    ...typeScript,
+    transform,
+    transformPath,
+    transformVersion,
+    tsModule,
+    typeScriptPath,
+    typeScriptVersion,
   };
+  const manifestPaths =
+    leafLinks?.map(([, realDirectory]) =>
+      path.join(realDirectory, 'package.json'),
+    ) ?? [];
+  const stamps = collectSvelteStamps([
+    compilerPath,
+    transformPath,
+    typeScriptPath,
+    ...manifestPaths,
+  ]);
+  if (stamps !== undefined) {
+    if (svelteTupleCache.size >= MAX_CACHED_SVELTE_TOOLCHAINS) {
+      const oldest = svelteTupleCache.keys().next().value;
+      if (oldest !== undefined) svelteTupleCache.delete(oldest);
+    }
+    svelteTupleCache.set(tupleKey, { stamps, toolchain });
+    if (leafLinks !== null) {
+      if (svelteLeafCache.size >= MAX_CACHED_SVELTE_LEAVES) {
+        const oldest = svelteLeafCache.keys().next().value;
+        if (oldest !== undefined) svelteLeafCache.delete(oldest);
+      }
+      svelteLeafCache.set(normalizedRoot, {
+        leafPackageRealDirs: leafLinks,
+        tupleKey,
+      });
+    }
+  }
+  return { ...toolchain };
 }

@@ -4,6 +4,8 @@ import path from 'node:path';
 import ts from 'typescript';
 import { currentProfile } from '../../application/analysis/observability';
 import { copyVirtualFiles } from '../../domain/artifacts/virtual-files';
+import { recordBatchProgram } from '../analysis-cache/batch-observation';
+import { trackCompilerHostReads } from '../analysis-cache/framework-program-reads';
 import { observeWork, profileContextScope } from '../analysis-profile';
 import {
   type FrameworkCompilerRequest,
@@ -25,8 +27,15 @@ import {
   createSupportDirectiveReader,
   prepareTypeScriptSupportInputs,
 } from '../typescript-semantic/support-inputs';
-import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
+import {
+  type VirtualResolutionInputs,
+  withVirtualResolutionFiles,
+} from '../typescript-semantic/virtual-resolution-host';
 import { createWorkspaceSourceBoundary } from '../typescript-semantic/workspace-source-boundary';
+import {
+  getOrCreateSharedLibrarySourceFile,
+  tryGetStampedSharedLibrarySourceFile,
+} from './library-source-cache';
 import { createSvelteResolutionHost } from './module-resolution';
 import type { SvelteSemanticToolchain } from './toolchain';
 import type { SvelteSemanticProject } from './types';
@@ -55,11 +64,14 @@ export interface SvelteSharedResolution {
 export function createSvelteSharedResolution(
   project: SvelteSemanticProject,
   toolchain: SvelteSemanticToolchain,
+  overlayReads?: VirtualResolutionInputs,
 ): SvelteSharedResolution {
   return {
     host: withVirtualResolutionFiles(
       createSvelteResolutionHost(toolchain.tsModule),
       project.virtualFiles,
+      [],
+      { overlay: overlayReads },
     ),
     cache: toolchain.tsModule.createModuleResolutionCache(
       path.dirname(project.configPath),
@@ -111,6 +123,7 @@ export function createGeneratedSemanticScript(options: {
 }
 
 function createOverlayHost(options: {
+  overlayReads?: VirtualResolutionInputs;
   generatedScripts?: ReadonlyMap<string, GeneratedSemanticScript>;
   project: SvelteSemanticProject;
   toolchain: SvelteSemanticToolchain;
@@ -124,6 +137,8 @@ function createOverlayHost(options: {
   const host = withVirtualResolutionFiles(
     physical,
     options.project.virtualFiles,
+    [],
+    { overlay: options.overlayReads },
   );
   if (options.project.references !== undefined)
     (
@@ -133,6 +148,9 @@ function createOverlayHost(options: {
     ).useSourceOfProjectReferenceRedirect = () => true;
   const readFile = host.readFile.bind(host);
   const fileExists = host.fileExists.bind(host);
+  const defaultLibraryDirectory = normalizeAbsolutePath(
+    path.dirname(tsModule.getDefaultLibFilePath(options.project.options)),
+  );
   const componentHost = createSvelteResolutionHost(tsModule);
   const overlay = { host, usedGeneratedLookup: false };
   const trackGeneratedLookup = (fileName: string) => {
@@ -146,15 +164,44 @@ function createOverlayHost(options: {
     componentHost.fileExists(fileName);
   host.readFile = (fileName) =>
     trackGeneratedLookup(fileName)?.sourceFile.text ?? readFile(fileName);
-  host.getSourceFile = (fileName, languageVersionOrOptions) => {
+  host.getSourceFile = (
+    fileName,
+    languageVersionOrOptions,
+    _onError,
+    shouldCreateNewSourceFile,
+  ) => {
     const name = normalizeAbsolutePath(fileName);
     const generated = generatedScripts?.get(name);
     if (generated !== undefined) return generated.sourceFile;
+    const isVirtual = options.project.virtualFiles?.has(name);
+    if (options.overlayReads === undefined) {
+      const stamped = tryGetStampedSharedLibrarySourceFile({
+        compilerOptions: options.project.options,
+        defaultLibraryDirectory,
+        fileName: name,
+        isVirtual,
+        languageVersionOrOptions,
+        shouldCreateNewSourceFile,
+        shouldSetParentNodes: true,
+        tsModule,
+      });
+      if (stamped !== undefined) return stamped;
+    }
     // TypeScript's default getSourceFile turns read failures into empty source.
     const text = readFile(name);
     return text === undefined
       ? undefined
-      : tsModule.createSourceFile(name, text, languageVersionOrOptions, true);
+      : getOrCreateSharedLibrarySourceFile({
+          compilerOptions: options.project.options,
+          defaultLibraryDirectory,
+          fileName: name,
+          isVirtual,
+          languageVersionOrOptions,
+          shouldCreateNewSourceFile,
+          shouldSetParentNodes: true,
+          text,
+          tsModule,
+        });
   };
   return overlay;
 }
@@ -228,6 +275,8 @@ export function observeSvelteNativeComponentRequests(
 }
 
 export function createBoundedProgram(options: {
+  onUntrackedRead?: () => void;
+  overlayReads?: VirtualResolutionInputs;
   generated?: GeneratedSemanticScript;
   generatedScripts?: readonly GeneratedSemanticScript[];
   project: SvelteSemanticProject;
@@ -265,6 +314,8 @@ export function createBoundedProgram(options: {
     generatedScripts,
   });
   const raw = overlay.host;
+  if (options.onUntrackedRead)
+    trackCompilerHostReads(raw, options.onUntrackedRead);
   const resolutionCache = tsModule.createModuleResolutionCache(
     raw.getCurrentDirectory(),
     (fileName) => raw.getCanonicalFileName(fileName),
@@ -299,10 +350,10 @@ export function createBoundedProgram(options: {
     ...raw,
     getSourceFile: (...arguments_) => {
       const file = arguments_[0];
-      const isAllowed =
-        (file.endsWith('.json') &&
-          options.project.virtualFiles?.has(normalizeAbsolutePath(file))) ||
-        isAdmittedSource(admission, file);
+      const json = file.endsWith('.json') && normalizeAbsolutePath(file);
+      const staged = json && options.project.virtualFiles?.has(json);
+      if (json) options.overlayReads?.files.set(json, staged === true);
+      const isAllowed = staged || isAdmittedSource(admission, file);
       const source = isAllowed ? raw.getSourceFile(...arguments_) : undefined;
       if (source !== undefined) {
         admission.beginProgramInput(file);
@@ -372,6 +423,7 @@ export function createBoundedProgram(options: {
           ? undefined
           : [...options.project.references],
     };
+    recordBatchProgram();
     program =
       observer === undefined
         ? tsModule.createProgram(request)

@@ -1,6 +1,7 @@
 import { countDefinedBy } from '#utils/collections';
 import { plural } from '#utils/reporting';
 import { formatCheckSummaryBlock } from '../../reporting';
+import { LIMINA_CHECK_ISSUE_CODES } from '../codes';
 import { formatIssueBlock } from './block';
 import { formatIssueGroup } from './group-details';
 import {
@@ -15,11 +16,27 @@ import type { CheckIssueHumanReportOptions, IssueGroup } from './types';
 
 const DEFAULT_DETAIL_LIMIT = 5;
 
+function createGroupLocationsMemo(): (group: IssueGroup) => readonly string[] {
+  const cache = new Map<IssueGroup, string[]>();
+  return (group) => {
+    let locations = cache.get(group);
+    if (locations === undefined) {
+      locations = getGroupLocations(group);
+      cache.set(group, locations);
+    }
+    return locations;
+  };
+}
+
 function hasTruncatedGroups(
   groups: readonly IssueGroup[],
   detailLimit: number,
+  getLocations: (group: IssueGroup) => readonly string[],
 ): boolean {
   return groups.some((group) => {
+    if (group.issues.length > 1 && group.issues.length > detailLimit) {
+      return true;
+    }
     const firstIssue = group.issues.length === 1 ? group.issues[0] : undefined;
     const singleIssueDetails =
       firstIssue === undefined
@@ -30,14 +47,13 @@ function hasTruncatedGroups(
             0,
           ) ?? 0);
     return (
+      singleIssueDetails > detailLimit ||
       group.issues.some(
         (issue) =>
           isStructuredGraphPrepareIssue(issue) &&
           (issue.detailLines?.length ?? 0) > 0,
       ) ||
-      getGroupLocations(group).length > detailLimit ||
-      (group.issues.length > 1 && group.issues.length > detailLimit) ||
-      singleIssueDetails > detailLimit
+      getLocations(group).length > detailLimit
     );
   });
 }
@@ -70,17 +86,24 @@ function formatDetailHint(command: string | null): string | null {
 
 function shouldShowDetailHint(options: {
   detailLimit: number;
+  getLocations: (group: IssueGroup) => readonly string[];
   groups: readonly IssueGroup[];
   verbose: boolean;
 }): boolean {
   return (
-    !options.verbose && hasTruncatedGroups(options.groups, options.detailLimit)
+    !options.verbose &&
+    hasTruncatedGroups(
+      options.groups,
+      options.detailLimit,
+      options.getLocations,
+    )
   );
 }
 
 function createDetailHint(options: {
   command: string | undefined;
   detailLimit: number;
+  getLocations: (group: IssueGroup) => readonly string[];
   groups: readonly IssueGroup[];
   verbose: boolean;
 }): string | null {
@@ -96,6 +119,7 @@ function compactOptionalLines(lines: readonly (string | null)[]): string[] {
 function createSummaryLines(options: {
   command: string | undefined;
   detailLimit: number;
+  getLocations: (group: IssueGroup) => readonly string[];
   groups: readonly IssueGroup[];
   issues: CheckIssueHumanReportOptions['issues'];
   verbose: boolean;
@@ -150,6 +174,7 @@ function isGetVerbose(value: boolean | undefined): boolean {
 function formatGroupBlock(options: {
   color: boolean;
   detailLimit: number;
+  getLocations: (group: IssueGroup) => readonly string[];
   group: IssueGroup;
   verbose: boolean;
 }): string[] {
@@ -158,6 +183,7 @@ function formatGroupBlock(options: {
     ...formatIssueBlock(
       formatIssueGroup(options.group, {
         detailLimit: options.detailLimit,
+        getLocations: options.getLocations,
         verbose: options.verbose,
       }),
       { color: options.color, severity: options.group.severity },
@@ -168,12 +194,52 @@ function formatGroupBlock(options: {
 function formatGroupBlocks(options: {
   color: boolean;
   detailLimit: number;
+  getLocations: (group: IssueGroup) => readonly string[];
   groups: readonly IssueGroup[];
   verbose: boolean;
 }): string[] {
   return options.groups.flatMap((group) =>
     formatGroupBlock({ ...options, group }),
   );
+}
+
+// Keep the invocation and grouping keys intact. Graph failures carry the
+// diagnostic both as the reason and in the original tool report.
+function standaloneGroup(group: IssueGroup): IssueGroup {
+  const [issue] = group.issues;
+  if (group.issues.length !== 1 || !issue?.detailLines?.length) return group;
+  if (group.code === LIMINA_CHECK_ISSUE_CODES.graphCheckFailed) {
+    const message = issue.detailLines.join('\n');
+    if (group.reason === `${group.title}: ${message}.`) {
+      return {
+        ...group,
+        reason: message.trimEnd(),
+        issues: [{ ...issue, detailLines: undefined }],
+      };
+    }
+  }
+  if (group.code !== LIMINA_CHECK_ISSUE_CODES.graphPrepareFailed) return group;
+  const detailLines = issue.detailLines.filter(
+    (line) => line.trimStart() !== `reason: ${group.reason}`,
+  );
+  return { ...group, issues: [{ ...issue, detailLines }] };
+}
+
+export function formatCheckIssueDetails(
+  options: Omit<CheckIssueHumanReportOptions, 'title'>,
+): string {
+  const getLocations = createGroupLocationsMemo();
+  const details = {
+    color: options.color,
+    command: options.command,
+    detailLimit: getDetailLimit(options.detailLimit),
+    getLocations,
+    groups: groupIssues(options.issues).map(standaloneGroup),
+    verbose: isGetVerbose(options.verbose),
+  };
+  return [createDetailHint(details), ...formatGroupBlocks(details)]
+    .join('\n')
+    .trim();
 }
 
 function formatNonEmptyReport(
@@ -183,9 +249,11 @@ function formatNonEmptyReport(
   const detailLimit = getDetailLimit(options.detailLimit);
   const isVerbose = isGetVerbose(options.verbose);
   const groups = groupIssues(issues);
+  const getLocations = createGroupLocationsMemo();
   const summaryLines = createSummaryLines({
     command: options.command,
     detailLimit,
+    getLocations,
     groups,
     issues,
     verbose: isVerbose,
@@ -199,6 +267,7 @@ function formatNonEmptyReport(
     ...formatGroupBlocks({
       color: options.color,
       detailLimit,
+      getLocations,
       groups,
       verbose: isVerbose,
     }),

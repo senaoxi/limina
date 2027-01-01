@@ -1,13 +1,15 @@
 export default {
-  scope: {
+  regions: {
     checkers: {
       tsc: {
         include: ['tsconfig.json', '**/tsconfig.json'],
       },
     },
-    source: {
-      include: ['packages/**/*.ts'],
-    },
+  },
+  proof: {
+    allowlist: [
+      { file: 'limina.config.mts', reason: 'Detector harness configuration' },
+    ],
   },
   pipelines: {
     detector: ['proof:check'],

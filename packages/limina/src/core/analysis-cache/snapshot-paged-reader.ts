@@ -3,6 +3,8 @@ import {
   reserveEvidenceBytes,
   residentSnapshotRoom,
 } from '#utils/evidence-budget';
+import { copyOwnedBuffer } from '#utils/values';
+import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import { withNativeFingerprintRecords } from '../typescript-semantic/native-file-identity';
 import { readAnalysisRecord } from './analysis-record-origin';
 import {
@@ -19,18 +21,30 @@ import {
   currentEvidenceSpool,
   retainEvidenceReservation,
 } from './evidence-scope';
+import {
+  bindInvalidationPages,
+  indexInvalidationPage,
+  InvalidationPage,
+} from './invalidation';
+import {
+  type CoverageIndexInternScope,
+  createCoverageIndexInternScope,
+  withCoverageIndexInterning,
+} from './native-proof-schema';
 import { PagedAnalysisRecords } from './paged-analysis-records';
+import { profileSnapshot } from './profile-decisions';
+import { hasValidLocalRecords, readVerifiedRecords } from './resident-block';
 import {
   freezeStoredAnalysisRecords,
   markStoredSnapshot,
   parseAnalysisSnapshotRoot,
-  parseStoredSnapshotRecords,
 } from './snapshot-schema';
 import {
   analysisBlockKey,
   analysisBlockReader,
   type AnalysisBlockReadFilter,
   type AnalysisBlockReference,
+  createSharedCoverageIndexReader,
   emptyRecords,
   snapshotGroups,
   type SnapshotRecordGroups,
@@ -53,9 +67,18 @@ const STORED_DECODED_BYTE_MULTIPLIER = 8;
 
 function lookup(
   read: (group: Group, id: string) => Row | undefined,
+  sharedInputs?: Record<string, AnalysisInput>,
 ): SnapshotRecordGroups {
   const records = emptyRecords();
   for (const group of snapshotGroups) {
+    if (group === 'inputs' && sharedInputs !== undefined) {
+      const directInputs = Object.assign(
+        Object.create(null) as Record<string, AnalysisInput>,
+        sharedInputs,
+      );
+      Object.defineProperty(records, group, { value: directInputs });
+      continue;
+    }
     Object.defineProperty(records, group, {
       value: new Proxy(
         {},
@@ -155,39 +178,26 @@ function hasValidPages(
     }
     startup?.collect(rows, mergedInputs);
 
-    let isValidated = hasValidSnapshotRecords(rows, rows);
-    if (!isValidated) {
-      let hasOutsideLookup = false;
-      const available = lookup((group, id) => {
-        if (group === 'inputs') {
-          if (Object.hasOwn(rows.inputs, id)) return rows.inputs[id];
-          if (Object.hasOwn(mergedInputs, id)) return mergedInputs[id];
-          hasOutsideLookup = true;
-          return ledger.inputs[id];
-        }
-        const row = Object.hasOwn(rows[group], id)
-          ? rows[group][id]
-          : Object.hasOwn(ledger[group], id)
-            ? ledger[group][id]
-            : undefined;
-        if (row === undefined) hasOutsideLookup = true;
-        return row;
-      });
-      isValidated = hasValidSnapshotRecords(rows, available);
-      if (!isValidated && !hasOutsideLookup) return false;
+    if (hasValidLocalRecords(rows, block)) {
+      continue;
     }
-    if (isValidated) continue;
-    // A shard describes storage placement. Validate cross-shard joins after
-    // all keys are known, without turning the stored model into one large table.
+    // A shard describes storage placement. Validate cross-shard and ledger
+    // joins once after all keys and shared inputs are registered.
     outside.push(pageKey);
   }
   pages.bindSharedInputs(mergedInputs);
-  const all = lookup((group, id) =>
-    readAnalysisRecord(pages.rows[group] as Record<string, Row>, id),
+  if (outside.length === 0) {
+    return true;
+  }
+  const all = lookup(
+    (group, id) =>
+      readAnalysisRecord(pages.rows[group] as Record<string, Row>, id),
+    mergedInputs,
   );
-  return outside.every((pageKey) =>
-    hasValidSnapshotRecords(pages.readScope(pageKey), all),
-  );
+  return outside.every((pageKey) => {
+    const rows = pages.readScope(pageKey);
+    return hasValidSnapshotRecords(rows, all);
+  });
 }
 
 export function openStoredAnalysisSnapshot(
@@ -228,7 +238,7 @@ export function openStoredAnalysisSnapshot(
       const spool = currentEvidenceSpool();
       envelopeBytes += bytes.length;
       if (spool === undefined)
-        captured.set(reference.digest, Buffer.from(bytes));
+        captured.set(reference.digest, copyOwnedBuffer(bytes));
       else {
         const room = residentSnapshotRoom(envelopeBytes);
         const page = compressEvidenceBytes(
@@ -258,8 +268,28 @@ export function openStoredAnalysisSnapshot(
   const blocks = new Map(
     source.facts.map((block) => [analysisBlockKey(block), block]),
   );
-  const load = (key: PageKey): SnapshotRecordGroups =>
-    parseStoredSnapshotRecords(source.read(blocks.get(key)!));
+  const coverageInternScope = createCoverageIndexInternScope();
+  const sharedCoverageHolder: {
+    indexes?: ReadonlyMap<string, SourceConfigCoverageIndex>;
+  } = {};
+  const coverageReader = createSharedCoverageIndexReader(
+    () => sharedCoverageHolder.indexes,
+  );
+  const load = (key: PageKey): SnapshotRecordGroups => {
+    const block = blocks.get(key)!;
+    return withCoverageIndexInterning(coverageInternScope, () =>
+      source.withVerifiedBlock(block, (bytes) =>
+        readVerifiedRecords(block, bytes, {
+          coverageReader,
+          ...(block.kind === 'ledger' && {
+            onSharedCoverageIndexes: (indexes) => {
+              sharedCoverageHolder.indexes = indexes;
+            },
+          }),
+        }),
+      ),
+    );
+  };
   const pages = new PagedAnalysisRecords(load, undefined, {
     maxLoadedScopes: MAX_STORED_LOADED_SCOPES,
     maxLoadedBytes: MAX_STORED_DECODED_BYTES,
@@ -276,10 +306,13 @@ export function openStoredAnalysisSnapshot(
   const summaries = new Map<string, StoredSourceScopeSummary>();
   const startup = options?.captureStartup && new SnapshotStartupRecords();
   let isOpen = false;
+  let isPagesClosed = false;
   try {
     if (
-      !withNativeFingerprintRecords(() =>
-        hasValidPages(blocks, pages, summaries, startup),
+      !profileSnapshot('snapshot.validate-pages', () =>
+        withNativeFingerprintRecords(() =>
+          hasValidPages(blocks, pages, summaries, startup),
+        ),
       )
     )
       return undefined;
@@ -287,7 +320,26 @@ export function openStoredAnalysisSnapshot(
     const snapshot = markStoredSnapshot(
       pages.snapshot(root, freezeStoredAnalysisRecords),
     );
-    registerStoredSourceScopeSummaries(snapshot, summaries, readCapturedBytes);
+    // Defer building per-shard InvalidationPage reverse indexes until an edit
+    // or context invalidation actually queries them (zero cost on warm hits).
+    bindInvalidationPages(snapshot, () => {
+      if (isPagesClosed) return [new InvalidationPage(snapshot)];
+      const built: InvalidationPage[] = [];
+      for (const [pageKey, block] of blocks) {
+        built.push(
+          indexInvalidationPage(() => pages.readScope(pageKey), block),
+        );
+      }
+      return built;
+    });
+    registerStoredSourceScopeSummaries(
+      snapshot,
+      summaries,
+      readCapturedBytes,
+      sharedCoverageHolder.indexes === undefined
+        ? undefined
+        : new Set(sharedCoverageHolder.indexes.keys()),
+    );
     if (startup !== undefined)
       options?.captureStartup?.({
         snapshot,
@@ -295,14 +347,18 @@ export function openStoredAnalysisSnapshot(
         importerVersions: startup.orderedImporters(snapshot.importers),
       });
     if (credit !== undefined || currentEvidenceSpool() !== undefined)
-      retainSnapshotPages(credit, captured, pages);
+      retainSnapshotPages(credit, captured, pages, coverageInternScope, () => {
+        isPagesClosed = true;
+      });
     isOpen = true;
     return snapshot;
   } finally {
     readStorage = undefined;
     if (!isOpen) {
+      isPagesClosed = true;
       pages.close();
       captured.clear();
+      coverageInternScope.clear();
       credit?.release();
     }
   }
@@ -312,12 +368,16 @@ function retainSnapshotPages(
   credit: EvidenceReservation | undefined,
   captured: Map<string, Buffer | CompressedEvidencePage>,
   pages: PagedAnalysisRecords,
+  coverageInternScope: CoverageIndexInternScope,
+  onClose: () => void,
 ): void {
   retainEvidenceReservation({
     resize: (bytes) => credit?.resize(bytes),
     release() {
+      onClose();
       pages.close();
       captured.clear();
+      coverageInternScope.clear();
       credit?.release();
     },
   });

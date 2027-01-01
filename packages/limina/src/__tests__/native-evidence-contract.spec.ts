@@ -16,7 +16,11 @@ import {
 import type { DependencyAnalysisResult } from '../core/build-graph/types';
 import { compilerFileKey } from '../core/typescript-semantic/compiler-coverage';
 import { observeCompilerMembership } from '../core/typescript-semantic/compiler-membership';
-import { compilerPathPolicy } from '../core/typescript-semantic/compiler-path-key';
+import {
+  compilerPathPolicy,
+  nativeCompilerPathPolicy,
+  nativeHostContract,
+} from '../core/typescript-semantic/compiler-path-key';
 import { independentModuleInputAbsence } from '../core/typescript-semantic/native-module-impact';
 import {
   captureNativeEvidenceOrigin,
@@ -1231,4 +1235,46 @@ describe('compiler host case policy for roots and JSON membership', () => {
       expectJsonMembership(jsonInputs.values(), ['/repo/src/Data.JSON'], false);
     },
   );
+});
+
+describe('compiler path policy and host contract caching', () => {
+  it('matches ts.toPath across normalized, hidden, relative, and case-folded inputs', () => {
+    const toPath = (
+      ts as typeof ts & {
+        toPath(
+          file: string,
+          cwd: string,
+          canonicalize: (value: string) => string,
+        ): string;
+      }
+    ).toPath;
+    for (const isCaseSensitive of [true, false]) {
+      const canonicalize = isCaseSensitive
+        ? (value: string) => value
+        : (value: string) => value.toLowerCase();
+      const policy = compilerPathPolicy(ts, {
+        getCurrentDirectory: () => '/workspace',
+        getCanonicalFileName: canonicalize,
+      });
+      for (const sample of [
+        '/',
+        '/workspace/src/Index.ts',
+        '/workspace/.limina/tsconfig.json',
+        '/workspace/a/..hidden/file.ts',
+        '/workspace/a//b/./c/../file.ts',
+        '/workspace/trailing/',
+        'relative/File.ts',
+      ]) {
+        expect(policy.key(sample)).toBe(
+          toPath(sample, '/workspace', canonicalize),
+        );
+      }
+    }
+    expect(nativeHostContract()).toBe(
+      nativeHostContract(ts, ts.createCompilerHost({})),
+    );
+    expect(nativeCompilerPathPolicy().identity).toBe(
+      compilerPathPolicy(ts, ts.createCompilerHost({})).identity,
+    );
+  });
 });

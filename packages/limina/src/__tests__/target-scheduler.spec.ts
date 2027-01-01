@@ -1,6 +1,7 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { GeneratedDependencyEdge } from '../core/build-graph/runner';
+import { createBuildDependencyPlan } from '../typecheck/build/dependency-plan';
 import { runBuildTargets } from '../typecheck/build/target-execution';
 import {
   createCheckerTargetId,
@@ -270,5 +271,172 @@ describe('checker target ready frontier', () => {
     await vi.runAllTimersAsync();
     expect(await run).toHaveLength(3);
     expect(events.slice(0, 3)).toEqual(['start:a', 'start:b', 'start:c']);
+  });
+});
+
+describe('createBuildDependencyPlan indexing and Kahn layering', () => {
+  it('plans deterministic Kahn layers across exact, wildcard, and id-addressed edges', () => {
+    const base: TypecheckTarget = {
+      args: [],
+      checkerName: 'tsc',
+      command: 'tsc',
+      configPath: '/virtual/.limina/base/tsconfig.dts.json',
+      cwd: '/virtual',
+      id: createCheckerTargetId(['tsc', '/virtual/base/tsconfig.json']),
+      sourceConfigPath: '/virtual/base/tsconfig.json',
+    };
+    const mid: TypecheckTarget = {
+      args: [],
+      checkerName: 'tsc',
+      command: 'tsc',
+      configPath: '/virtual/.limina/mid/tsconfig.dts.json',
+      cwd: '/virtual',
+      id: createCheckerTargetId(['tsc', '/virtual/mid/tsconfig.json']),
+      sourceConfigPath: '/virtual/mid/tsconfig.json',
+    };
+    const wildcard: TypecheckTarget = {
+      args: [],
+      checkerName: 'vue-tsc',
+      command: 'vue-tsc',
+      configPath: '/virtual/.limina/vue/tsconfig.build.json',
+      cwd: '/virtual',
+      id: createCheckerTargetId(['vue-tsc', 'solution']),
+    };
+    const app: TypecheckTarget = {
+      args: [],
+      checkerName: 'svelte-check',
+      command: 'svelte-check',
+      configPath: '/virtual/.limina/app/tsconfig.check.json',
+      cwd: '/virtual',
+      id: createCheckerTargetId(['svelte-check', '/virtual/app/tsconfig.json']),
+      sourceConfigPath: '/virtual/app/tsconfig.json',
+    };
+
+    const plan = createBuildDependencyPlan(
+      [base, mid, wildcard, app],
+      [
+        {
+          cacheReuse: 'reusable',
+          file: '/virtual/mid/index.ts',
+          fromChecker: 'tsc',
+          fromConfigPath: '/virtual/mid/tsconfig.json',
+          importedSpecifier: 'base',
+          kind: 'declaration-provider',
+          resolvedFilePath: '/virtual/base/index.ts',
+          toChecker: 'tsc',
+          toConfigPath: '/virtual/base/tsconfig.json',
+        },
+        {
+          file: '/virtual/vue/index.vue',
+          fromChecker: 'vue-tsc',
+          fromConfigPath: '/virtual/vue/tsconfig.json',
+          importedSpecifier: 'mid',
+          kind: 'framework-schedule',
+          resolvedFilePath: '/virtual/mid/index.ts',
+          toChecker: 'tsc',
+          toConfigPath: '/virtual/mid/tsconfig.json',
+        },
+      ],
+      [
+        {
+          consumerTargetId: app.id,
+          file: '/virtual/app/index.svelte',
+          fromChecker: 'svelte-check',
+          fromConfigPath: '/virtual/app/tsconfig.json',
+          importedSpecifier: 'vue',
+          kind: 'framework-declaration',
+          providerTargetId: wildcard.id,
+          resolvedFilePath: '/virtual/vue/index.vue',
+          toChecker: 'vue-tsc',
+          toConfigPath: '/virtual/vue/tsconfig.json',
+        } as GeneratedDependencyEdge,
+      ],
+    );
+
+    expect(plan.layers).toEqual([[0], [1], [2], [3]]);
+    expect(plan.executionDependenciesByTargetId?.get(app.id)).toEqual([
+      wildcard.id,
+    ]);
+    expect(plan.executionDependenciesByTargetId?.get(base.id)).toEqual([]);
+  });
+
+  it('rejects a declaration-provider cycle while preserving framework-schedule SCCs', () => {
+    const first: TypecheckTarget = {
+      args: [],
+      checkerName: 'tsc',
+      command: 'tsc',
+      configPath: '/virtual/.limina/a/tsconfig.dts.json',
+      cwd: '/virtual',
+      id: createCheckerTargetId(['tsc', '/virtual/a/tsconfig.json']),
+      sourceConfigPath: '/virtual/a/tsconfig.json',
+    };
+    const second: TypecheckTarget = {
+      args: [],
+      checkerName: 'tsc',
+      command: 'tsc',
+      configPath: '/virtual/.limina/b/tsconfig.dts.json',
+      cwd: '/virtual',
+      id: createCheckerTargetId(['tsc', '/virtual/b/tsconfig.json']),
+      sourceConfigPath: '/virtual/b/tsconfig.json',
+    };
+
+    expect(() =>
+      createBuildDependencyPlan(
+        [first, second],
+        [
+          {
+            cacheReuse: 'reusable',
+            file: '/virtual/a/index.ts',
+            fromChecker: 'tsc',
+            fromConfigPath: '/virtual/a/tsconfig.json',
+            importedSpecifier: 'b',
+            kind: 'declaration-provider',
+            resolvedFilePath: '/virtual/b/index.ts',
+            toChecker: 'tsc',
+            toConfigPath: '/virtual/b/tsconfig.json',
+          },
+          {
+            cacheReuse: 'reusable',
+            file: '/virtual/b/index.ts',
+            fromChecker: 'tsc',
+            fromConfigPath: '/virtual/b/tsconfig.json',
+            importedSpecifier: 'a',
+            kind: 'declaration-provider',
+            resolvedFilePath: '/virtual/a/index.ts',
+            toChecker: 'tsc',
+            toConfigPath: '/virtual/a/tsconfig.json',
+          },
+        ],
+      ),
+    ).toThrow('Declaration dependency cycle is not schedulable');
+
+    const schedulePlan = createBuildDependencyPlan(
+      [first, second],
+      [
+        {
+          file: '/virtual/a/index.ts',
+          fromChecker: 'tsc',
+          fromConfigPath: '/virtual/a/tsconfig.json',
+          importedSpecifier: 'b',
+          kind: 'framework-schedule',
+          resolvedFilePath: '/virtual/b/index.ts',
+          toChecker: 'tsc',
+          toConfigPath: '/virtual/b/tsconfig.json',
+        },
+        {
+          file: '/virtual/b/index.ts',
+          fromChecker: 'tsc',
+          fromConfigPath: '/virtual/b/tsconfig.json',
+          importedSpecifier: 'a',
+          kind: 'framework-schedule',
+          resolvedFilePath: '/virtual/a/index.ts',
+          toChecker: 'tsc',
+          toConfigPath: '/virtual/a/tsconfig.json',
+        },
+      ],
+    );
+    expect(schedulePlan.components).toHaveLength(1);
+    expect(schedulePlan.components[0]).toEqual([first, second]);
+    expect(schedulePlan.layers).toEqual([[0]]);
   });
 });

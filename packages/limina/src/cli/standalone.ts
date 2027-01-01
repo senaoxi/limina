@@ -1,30 +1,71 @@
 import type {
   BuiltinTaskName,
+  ExecutableBuiltinTaskName,
   LiminaCommand,
   ResolvedLiminaConfig,
 } from '#config/runner';
-import { planCapabilitySubscriptions } from '#core';
 import { shouldUseColor } from '#utils/reporting';
+import { requestSignal } from '#utils/request-signal';
 import { currentProfile } from '../application/analysis/observability';
 import { defaultTaskFailureCode } from '../check-reporting/codes';
 import {
   collectFrameworkInferenceIssues,
   formatFrameworkInferenceWarnings,
+  isFrameworkInferenceWarning,
 } from '../check-reporting/framework-inference';
-import { writeStandaloneFailureInvocation } from '../check-reporting/invocation-snapshot';
+import { formatCheckIssueDetails } from '../check-reporting/human/report';
+import {
+  selectStandaloneFailureIssues,
+  type StandaloneIssueInvocationSnapshot,
+  writeStandaloneFailureInvocation,
+} from '../check-reporting/invocation-snapshot';
 import {
   createTaskFailureIssue,
   type LiminaCheckIssue,
+  type LiminaCheckRunSummary,
 } from '../check-reporting/snapshot';
 import {
   createStandaloneInvocationCommand,
   renderGeneratedCommandVariants,
 } from '../check-reporting/standalone-invocation-command';
-import { runObservedTask } from '../execution/task-observers';
-import { formatErrorMessage } from '../logger';
+import {
+  formatCheckRunSummaryHuman,
+  type StandaloneSummaryDomain,
+} from '../check-reporting/summary';
+import { planCapabilitySubscriptions } from '../core/facts/subscription';
+import {
+  createTaskProgressReporter,
+  type TaskProgressReporter,
+} from '../execution/progress';
+import {
+  createCheckRunRecorder,
+  type LiminaCheckRunTaskStats,
+} from '../execution/run-recorder';
+import { withExecutionTaskContext } from '../execution/task-context';
+import { firstIssueDetail, runObservedTask } from '../execution/task-observers';
+import {
+  taskId as createTaskId,
+  type ExecutionTaskIdentity,
+} from '../execution/tasks';
+import type { LiminaFlowTreeNode } from '../flow';
+import { formatErrorMessage, withDeferredCommandReports } from '../logger';
 import { LiminaPreflightManager } from '../preflight';
+import {
+  beginDaemonFinish,
+  currentDaemonSession,
+  markDaemonPublished,
+} from '../preflight/daemon-bridge';
 import { loadStandaloneContext } from './command-runtime';
-import { createCliFlow, runCheckWithCliFlowCleanup } from './flow';
+import {
+  createCliFlow,
+  runCheckWithCliFlowCleanup,
+  standaloneFlow,
+} from './flow';
+import {
+  currentInvocation,
+  finishCommand,
+  reportAfterCommand,
+} from './invocation';
 import type { GlobalFlags, StandaloneIssueSession } from './types';
 
 interface StandaloneOptions {
@@ -32,11 +73,15 @@ interface StandaloneOptions {
   deferSnapshot: true;
   flow: ReturnType<typeof createCliFlow>;
   issues: LiminaCheckIssue[];
+  onStats?: (stats: LiminaCheckRunTaskStats) => void;
   preflight: LiminaPreflightManager;
-  report: { command: string; verbose?: boolean };
+  progress?: TaskProgressReporter;
+  report: { command: string; defer?: boolean; verbose?: boolean };
 }
 
 interface StandaloneCommand {
+  outputBuildTarget?: string;
+  command?: string;
   domain:
     | 'build'
     | 'checker'
@@ -45,12 +90,21 @@ interface StandaloneCommand {
     | 'proof'
     | 'release'
     | 'source';
-  task: BuiltinTaskName;
+  subscriptionTasks?: readonly BuiltinTaskName[];
+  task: ExecutableBuiltinTaskName;
   title: string;
   flags: GlobalFlags & { verbose?: boolean };
   configCommand?: LiminaCommand;
   analysisCache?: boolean | 'read-only';
   validate?(): void;
+  publish?(session: StandaloneIssueSession): Promise<void>;
+  formatDetails?(
+    session: StandaloneIssueSession,
+    hasColor: boolean,
+  ): {
+    details: string;
+    matchedIssues?: readonly LiminaCheckIssue[];
+  } | null;
   run(
     config: ResolvedLiminaConfig,
     options: StandaloneOptions,
@@ -58,10 +112,77 @@ interface StandaloneCommand {
 }
 
 interface StandaloneFlowState {
+  check?: {
+    domain: StandaloneSummaryDomain;
+    label: string;
+    preplanned?: LiminaFlowTreeNode;
+    run?: LiminaCheckRunSummary;
+  };
   commandError?: unknown;
   commandPassed: boolean;
   profileTaskStartedAt?: number;
   session?: StandaloneIssueSession;
+}
+
+function startStandaloneCheck(
+  session: StandaloneIssueSession,
+  node: LiminaFlowTreeNode,
+  domain: StandaloneSummaryDomain,
+) {
+  const task: ExecutionTaskIdentity = {
+    generation: Number(session.preflight.run.generation),
+    id: createTaskId(session.task),
+    issueTask: session.task,
+    kind: 'task',
+    label: domain === 'build' ? 'build' : session.task,
+  };
+  const recorder = createCheckRunRecorder({
+    command: session.command,
+    configPath: session.config.configPath,
+    plannedTasks: [task],
+    rootDir: session.config.rootDir,
+  });
+  let stats: LiminaCheckRunTaskStats | undefined;
+  node.start();
+  const startedAt = performance.now();
+  recorder.start(
+    task,
+    new Date(performance.timeOrigin + startedAt).toISOString(),
+  );
+  let completedAt = startedAt;
+  return {
+    async run(isTaskPassed: () => Promise<boolean>) {
+      try {
+        return await withExecutionTaskContext(task.id, isTaskPassed);
+      } finally {
+        completedAt = performance.now();
+      }
+    },
+    onStats(value: LiminaCheckRunTaskStats) {
+      stats = value;
+    },
+    finish(isPassed: boolean) {
+      const durationMs = completedAt - startedAt;
+      const result = {
+        completedAt: new Date(
+          performance.timeOrigin + completedAt,
+        ).toISOString(),
+        durationMs,
+        stats,
+      };
+      if (isPassed) {
+        recorder.pass(task, result);
+        node.pass(undefined, { elapsedTimeMs: durationMs });
+      } else {
+        recorder.fail(task, result);
+        node.fail(undefined, { elapsedTimeMs: durationMs });
+      }
+      const telemetry = currentDaemonSession()?.telemetryCollector?.snapshot();
+      if (telemetry) recorder.recordDaemonTelemetry(telemetry);
+      recorder.finish({ state: isPassed ? 'passed' : 'failed' });
+      return recorder.getRunSummary();
+    },
+  };
 }
 
 function createFallbackIssue(session: StandaloneIssueSession, error: unknown) {
@@ -92,28 +213,96 @@ function formatInvocationQueryLines(
   );
 }
 
-async function writeStandaloneFailureSession(
+function writeStandaloneCheckSummary(
+  options: StandaloneCommand,
   session: StandaloneIssueSession,
-  error?: unknown,
-): Promise<void> {
-  const invocation = await writeStandaloneFailureInvocation({
-    artifactNamespace: session.preflight.artifactNamespace,
-    command: session.command,
-    createFallbackIssue: () => createFallbackIssue(session, error),
-    error,
-    issues: [
-      ...session.issues,
-      ...collectFrameworkInferenceIssues(session.preflight),
-    ],
-    rootDir: session.config.rootDir,
+  domain: StandaloneSummaryDomain,
+  run: LiminaCheckRunSummary,
+  issues: readonly LiminaCheckIssue[],
+): void {
+  const hasColor = shouldUseColor();
+  const { verbose } = options.flags;
+  const report =
+    issues.length > 0 ? options.formatDetails?.(session, hasColor) : undefined;
+  const rerun =
+    domain === 'build' && issues[0]?.task === 'checker:build'
+      ? issues[0].verifyCommands?.[0]
+      : undefined;
+  const details =
+    report?.details ??
+    formatCheckIssueDetails({
+      color: hasColor,
+      command: rerun ?? session.command,
+      issues,
+      verbose,
+    });
+  if (details) process.stderr.write(`\n${details}\n`);
+  const { rootDir } = session.config;
+  const matchedIssues = report?.matchedIssues;
+  reportAfterCommand((commandDurationMs) => {
+    const summary = formatCheckRunSummaryHuman({
+      color: hasColor,
+      commandDurationMs,
+      daemonBacked: run.daemon !== undefined,
+      issues,
+      rootDir,
+      run,
+      standalone: { domain, matchedIssues },
+      verbose,
+    });
+    process.stdout.write(`\n${summary}\n`);
   });
+}
+
+async function reportStandaloneResult(
+  options: StandaloneCommand,
+  state: StandaloneFlowState,
+): Promise<void> {
+  const { check, session, commandError } = state;
+  if (!session || requestSignal()?.aborted) return;
+  const failure = state.commandPassed
+    ? undefined
+    : {
+        artifactNamespace: session.preflight.artifactNamespace,
+        command: session.command,
+        createFallbackIssue: () => createFallbackIssue(session, commandError),
+        error: commandError,
+        issues: [
+          ...session.issues,
+          ...collectFrameworkInferenceIssues(session.preflight),
+        ],
+        rootDir: session.config.rootDir,
+      };
+  let invocation: StandaloneIssueInvocationSnapshot | undefined;
+  try {
+    if (failure) invocation = await writeStandaloneFailureInvocation(failure);
+  } finally {
+    if (check?.run) {
+      const issues = failure
+        ? (invocation?.issues ?? selectStandaloneFailureIssues(failure)).filter(
+            (issue) => !isFrameworkInferenceWarning(issue),
+          )
+        : session.issues;
+      writeStandaloneCheckSummary(
+        options,
+        session,
+        check.domain,
+        check.run,
+        issues,
+      );
+    }
+  }
+  if (!invocation) return;
+  const active = currentInvocation();
+  if (active) active.result.invocationId = invocation.invocationId;
   const queryLines = formatInvocationQueryLines(
     session,
     invocation.invocationId,
   );
-  process.stdout.write(
-    `\nStandalone issue invocation: ${invocation.invocationId}\n${queryLines.join('\n')}\n`,
-  );
+  const query = `\nStandalone issue invocation: ${invocation.invocationId}\n${queryLines.join('\n')}\n`;
+  reportAfterCommand(() => {
+    process.stdout.write(query);
+  });
 }
 
 async function isExecuteStandaloneCommand(
@@ -126,8 +315,26 @@ async function isExecuteStandaloneCommand(
   const isExecute = async () => {
     const { domain, task, title, flags, analysisCache } = options;
     const command =
-      domain === 'build' ? 'limina build' : `limina ${task.replace(':', ' ')}`;
-    flow.intro(command);
+      options.command ??
+      (domain === 'build'
+        ? 'limina build'
+        : `limina ${task.replace(':', ' ')}`);
+    const { check } = state;
+    if (!check?.preplanned) {
+      flow.intro(command);
+      if (check && flow.interactive) {
+        flow.setLiveFooter({
+          command,
+          phase: currentDaemonSession() ? 'syncing' : 'preparing',
+        });
+      }
+    }
+    const detail = check
+      ? (check.preplanned ??
+        flow.tree(check.label, {
+          collapseChildrenOnPass: flags.verbose !== true,
+        }))
+      : undefined;
     options.validate?.();
     const { commandContext, config } = await loadStandaloneContext(
       flags,
@@ -143,16 +350,23 @@ async function isExecuteStandaloneCommand(
       );
     }
     const preflight = new LiminaPreflightManager({
+      outputBuildTarget: options.outputBuildTarget,
       config,
       ...(analysisCache && { analysisCache }),
+      ...(domain === 'source' && {
+        sourceQueries: 'standalone' as const,
+        sourceOnly: true,
+      }),
       ...(analysisCache !== false &&
         domain !== 'package' &&
         domain !== 'release' && {
-          subscriptionPlan: planCapabilitySubscriptions([task]),
+          subscriptionPlan: planCapabilitySubscriptions(
+            options.subscriptionTasks ?? [task],
+          ),
         }),
     });
     const issues: LiminaCheckIssue[] = [];
-    state.session = {
+    const session = {
       command,
       commandContext,
       config,
@@ -161,15 +375,51 @@ async function isExecuteStandaloneCommand(
       task,
       title,
     };
+    state.session = session;
     if (observer !== undefined) state.profileTaskStartedAt = performance.now();
-    return options.run(config, {
-      clearScreen: false,
-      deferSnapshot: true,
-      flow,
-      issues,
-      preflight,
-      report: { command, verbose: flags.verbose },
-    });
+    const recording =
+      check && detail
+        ? startStandaloneCheck(session, detail, check.domain)
+        : undefined;
+    if (check && flow.interactive)
+      flow.setLiveFooter({ command, phase: 'running' });
+    const isActionPassed = async () => {
+      const runTask = () =>
+        options.run(config, {
+          clearScreen: false,
+          deferSnapshot: true,
+          flow,
+          issues,
+          onStats: recording?.onStats,
+          preflight,
+          progress: createTaskProgressReporter(detail),
+          report: {
+            command,
+            defer: check !== undefined,
+            verbose: flags.verbose,
+          },
+        });
+      const didPass = await (recording ? recording.run(runTask) : runTask());
+      requestSignal()?.throwIfAborted();
+      if (check && flow.interactive)
+        flow.setLiveFooter({ command, phase: 'finalizing' });
+      // Completed policy failures still have valid compiler observations.
+      // Exceptions, cancellation and incomplete analysis cannot publish them.
+      if (domain === 'source')
+        await preflight.getAnalysisCache()?.publishSourceQueries();
+      await beginDaemonFinish();
+      await options.publish?.(session);
+      return didPass;
+    };
+    let isPassed = false;
+    try {
+      isPassed = await (currentDaemonSession()?.completion
+        ? withDeferredCommandReports(isActionPassed)
+        : isActionPassed());
+      return isPassed;
+    } finally {
+      if (check && recording) check.run = recording.finish(isPassed);
+    }
   };
   let runnerCompletedAt: number | undefined;
   try {
@@ -187,6 +437,7 @@ async function isExecuteStandaloneCommand(
             }
           },
           isPassed: Boolean,
+          failureDetail: () => firstIssueDetail(state.session?.issues),
         }));
     return state.commandPassed;
   } catch (error) {
@@ -215,17 +466,36 @@ async function isExecuteStandaloneCommand(
 export async function runStandaloneCommand(
   options: StandaloneCommand,
 ): Promise<void> {
-  const flow = createCliFlow();
-  const state: StandaloneFlowState = { commandPassed: false };
+  const active = currentInvocation();
+  const standalone = active?.structured
+    ? undefined
+    : standaloneFlow(
+        options.domain,
+        options.task === `${options.domain}:check`,
+      );
+  const preinitialized =
+    standalone && !active?.preinitializedFlow?.adopted
+      ? active?.preinitializedFlow
+      : undefined;
+  if (preinitialized) preinitialized.adopted = true;
+  const flow =
+    preinitialized?.flow ?? createCliFlow({ check: standalone !== undefined });
+  const state: StandaloneFlowState = {
+    commandPassed: false,
+    check: standalone
+      ? {
+          ...standalone,
+          preplanned: preinitialized?.preplannedNodes?.get(standalone.label),
+        }
+      : undefined,
+  };
   try {
     try {
       await runCheckWithCliFlowCleanup(flow, `limina ${options.domain}`, () =>
         isExecuteStandaloneCommand(options, flow, state),
       );
     } finally {
-      if (!state.commandPassed && state.session !== undefined) {
-        await writeStandaloneFailureSession(state.session, state.commandError);
-      }
+      await reportStandaloneResult(options, state);
     }
   } finally {
     if (state.session !== undefined) {
@@ -233,9 +503,13 @@ export async function runStandaloneCommand(
         collectFrameworkInferenceIssues(state.session.preflight),
         shouldUseColor(),
       );
-      if (warnings.length > 0) process.stderr.write(`\n${warnings}\n`);
+      if (warnings.length > 0)
+        reportAfterCommand(() => {
+          process.stderr.write(`\n${warnings}\n`);
+        });
       state.session.preflight.dispose();
     }
   }
-  if (!state.commandPassed) process.exitCode = 1;
+  finishCommand(state.commandPassed, state.session?.issues ?? []);
+  markDaemonPublished();
 }

@@ -24,6 +24,7 @@ export type CheckerToolchainPackageName = 'svelte2tsx';
 
 export type LiminaRuntimePackageName =
   | '@arethetypeswrong/core'
+  | '@modelcontextprotocol/server'
   | 'knip'
   | 'npm-package-json-lint'
   | 'publint'
@@ -38,6 +39,12 @@ export const liminaRuntimeDependencyContracts: Readonly<
     ownership: 'limina-runtime',
     packageName: '@arethetypeswrong/core',
     supportedRange: '^0.18.3',
+  },
+  '@modelcontextprotocol/server': {
+    optional: true,
+    ownership: 'limina-runtime',
+    packageName: '@modelcontextprotocol/server',
+    supportedRange: '^2.5.0',
   },
   knip: {
     optional: true,

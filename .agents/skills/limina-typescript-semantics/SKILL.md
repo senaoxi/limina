@@ -17,7 +17,7 @@ description: 'Investigate or change TypeScript Project References, Native eviden
    [source anchors](references/source-anchors.md), not their names alone.
 3. Keep physical file identity, compiler member identity, source ownership,
    semantic authority, and execution ownership distinct. Separately trace source
-   dependency, TypeEvidence, Compilation Obligation, declaration dependency,
+   dependency, runtime classification, Compilation Obligation, declaration dependency,
    Project Reference, framework scheduling, and output attribution. A resolved
    path or a semantic graph edge alone does not authorize changing raw references.
 4. Follow declaration-provider selection, actual declaration inputs/outputs,

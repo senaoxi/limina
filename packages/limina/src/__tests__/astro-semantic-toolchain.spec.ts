@@ -4,7 +4,15 @@ import {
   type AstroTestPackage,
   readAstroTestToolchain,
 } from '@limina/gates/test-support/astro-toolchain';
-import { mkdir, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  readFile,
+  rename,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,20 +25,34 @@ import {
 import { isRunSourceCheck } from '../commands/source';
 import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
-import { readFrameworkTools } from '../core/analysis-cache/framework-tools';
+import { EvidenceScope } from '../core/analysis-cache/evidence-scope';
+import {
+  observeFrameworkTools,
+  readFrameworkTools,
+} from '../core/analysis-cache/framework-tools';
 import { NativeAnalysisCache } from '../core/analysis-cache/native-cache';
+import { openStoredAnalysisSnapshot } from '../core/analysis-cache/snapshot-paged-reader';
 import { isUnchangedCache } from '../core/analysis-cache/snapshot-records';
 import { parseAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
+import {
+  ANALYSIS_STORAGE,
+  encodeAnalysisBlocks,
+} from '../core/analysis-cache/snapshot-shards';
 import { AstroSemanticContextManager } from '../core/astro-semantic/context';
 import {
   prepareAstroSemanticDependencies,
   prepareAstroSemanticDependenciesWithManager,
 } from '../core/astro-semantic/preparation';
 import { prewarmAstroRuntimeQueries } from '../core/astro-semantic/prewarm';
-import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
+import { createAnalysisProviders } from '../core/index';
+import {
+  createWorkspaceSourceBoundary,
+  createWorkspaceSourceBoundaryFromProjects,
+} from '../core/typescript-semantic/workspace-source-boundary';
 import { LiminaDependencyError } from '../dependency-contract';
 import { LiminaPreflightManager } from '../preflight/manager';
 import type { SourceCheckIssue } from '../source-check/report';
+import { subscribeToolchainResolved } from '../utils/toolchain-observation';
 import { roundTripAnalysisSnapshot } from './helpers/analysis-snapshot';
 import { createTemporaryDirectory, writeText } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
@@ -501,6 +523,7 @@ describe('Astro semantic toolchain', () => {
       'src/Component.astro': [
         '---',
         'import { value } from "./render";',
+        'require.resolve("./render");',
         '---',
         '<output>{value}</output>',
         '<script>import "./client";</script>',
@@ -536,15 +559,30 @@ describe('Astro semantic toolchain', () => {
     const preparation = prepareAstroSemanticDependencies({
       context,
       filePath: component,
+      includeRuntimeOnly: true,
     });
     if (preparation.kind === 'unsupported') throw new Error(preparation.reason);
     const requests = new Map(
-      preparation.facts.map(({ importRecord, target }) => [
-        importRecord.specifier,
-        target?.resolvedFileName,
-      ]),
+      preparation.facts
+        .filter((fact) => !fact.runtimeOnly)
+        .map(({ importRecord, target }) => [
+          importRecord.specifier,
+          target?.resolvedFileName,
+        ]),
     );
     expect(requests.get('./render')).toBe(render);
+    expect(preparation.facts.filter((fact) => fact.runtimeOnly)).toMatchObject([
+      {
+        importRecord: {
+          filePath: component,
+          kind: 'require-resolve',
+          line: 3,
+          specifier: './render',
+        },
+        provenance: 'strict-source-map',
+        target: { resolvedFileName: render },
+      },
+    ]);
     if (explicitRoot) expect(requests.get('./client')).toBe(client);
     else expect(requests.has('./client')).toBe(false);
   });
@@ -555,7 +593,7 @@ describe('Astro semantic toolchain', () => {
     const config: ResolvedLiminaConfig = withFixtureGovernanceRoot({
       configPath: fixture.path('limina.config.mjs'),
       rootDir: fixture.rootDir,
-      scope: { checkers: { astro: { include: ['tsconfig.json'] } } },
+      regions: { checkers: { astro: { include: ['tsconfig.json'] } } },
       source: { knip: false },
     });
     const createProjectConfig = (file: string) =>
@@ -620,7 +658,6 @@ describe('Astro semantic toolchain', () => {
       provenance: 'strict-source-map',
       target: { resolvedFileName: componentPath },
     });
-    expect(fact?.typeEvidence).toBeUndefined();
     const expectedEntries = [
       expect.objectContaining({
         framework: 'astro',
@@ -810,6 +847,35 @@ describe('Astro semantic toolchain', () => {
         expect.stringContaining('@napi-rs/wasm-runtime/helper.js'),
       ]),
     );
+  });
+
+  it('rechecks a same-size Astro transform change after its mtime is restored', async () => {
+    const fixture = await createToolchainFixture({
+      astro2tsxBackend: true,
+      selfContainedTypeScript: true,
+    });
+    const tools = readFrameworkTools('astro', fixture.rootDir)!;
+    const wasm = tools.files.find((file) =>
+      file.endsWith('astro2tsx.wasm32-wasi.wasm'),
+    )!;
+    const date = new Date('2024-04-01T10:22:33Z');
+    const observe = (previous?: EpochInputs) => {
+      const inputs = new EpochInputs();
+      inputs.run(() => observeFrameworkTools(tools, previous));
+      return inputs;
+    };
+    await utimes(wasm, date, date);
+    const previous = observe();
+    const current = observe(previous);
+    expect(current.snapshot()).toEqual(previous.snapshot());
+    await writeFile(wasm, 'next-wasm');
+    await utimes(wasm, date, date);
+    await expect(current.assertStable()).rejects.toThrow(
+      AnalysisInputDriftError,
+    );
+    const fresh = observe();
+    expect(fresh.snapshot()).not.toEqual(previous.snapshot());
+    expect(observe(previous).snapshot()).toEqual(fresh.snapshot());
   });
 
   it('fails closed in framework tool fingerprinting when ESM @astrojs/astro2tsx uses dynamic import', async () => {
@@ -1011,6 +1077,7 @@ describe('Astro semantic toolchain', () => {
     const fixture = await createInstalledToolchainFixture();
     const metrics: string[] = [];
     const manager = new AstroSemanticContextManager({
+      maxCachedContexts: 4,
       metrics: {
         record(measurement) {
           metrics.push(measurement.name);
@@ -1386,5 +1453,340 @@ describe('Astro semantic toolchain', () => {
       editedMetrics.filter((name) => name === 'astro-context-materialize'),
     ).toHaveLength(1);
     expect(isUnchangedCache(editedCache)).toBe(false);
+  });
+
+  it.each([false, true])(
+    'loads local declaration requests under node_modules and stops at package imports with libReplacement=%s',
+    async (libraryReplacement) => {
+      const fixture = await createInstalledToolchainFixture();
+      const component = fixture.path('src/Page.astro');
+      const configPath = fixture.path('tsconfig.json');
+      const alias = fixture.path('node_modules/mapped/index.d.ts');
+      const relative = fixture.path('node_modules/mapped/relative.d.ts');
+      const referenced = fixture.path('node_modules/mapped/referenced.d.ts');
+      const external = fixture.path('node_modules/external/index.d.ts');
+      await writeFixtureFiles(fixture.path, {
+        'src/Page.astro': [
+          '---',
+          'import "mapped";',
+          'import { value } from "local";',
+          '---',
+          '<p>{value}</p>',
+        ].join('\n'),
+        'node_modules/mapped/index.d.ts': [
+          '/// <reference path="./referenced.d.ts" />',
+          'export { value } from "./relative.js";',
+        ].join('\n'),
+        'node_modules/mapped/relative.d.ts':
+          'export { value } from "external";',
+        'node_modules/mapped/referenced.d.ts': 'export {};',
+        'node_modules/external/index.d.ts':
+          'export declare const value: number;',
+      });
+      const roots = {
+        configPath,
+        fileNames: [component],
+        packageRootDir: fixture.rootDir,
+      };
+      const context = createContextManager().acquire(
+        createAstroSemanticProject({
+          analysisGeneration: 0,
+          configPath,
+          packageRootDir: fixture.rootDir,
+          projectFingerprint: 'local-declarations',
+          readSnapshot: () => ({
+            checkerExtensions: ['.astro'],
+            compilerOptions: {
+              libReplacement: libraryReplacement,
+              moduleResolution: ts.ModuleResolutionKind.Bundler,
+              noLib: true,
+              paths: { local: [alias] },
+              types: [],
+            },
+            configClosure: [],
+            fileNames: roots.fileNames,
+            projectReferences: undefined,
+          }),
+        }),
+      );
+      const preparation = prepareAstroSemanticDependencies({
+        context,
+        filePath: component,
+        supportInputBoundary: createWorkspaceSourceBoundaryFromProjects([
+          roots,
+        ]),
+      });
+      if (preparation.kind === 'unsupported')
+        throw new Error(preparation.reason);
+      expect(preparation.declarationClosure?.incomplete).toEqual([]);
+      expect(preparation.declarationClosure?.links).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            target: alias,
+            stop: 'external-public-declaration',
+          }),
+          ...[alias, relative, referenced].map((target) =>
+            expect.objectContaining({ target, expansion: true }),
+          ),
+          expect.objectContaining({
+            target: external,
+            stop: 'external-public-declaration',
+          }),
+        ]),
+      );
+      expect(context.program.getSourceFile(external)).toBeUndefined();
+    },
+  );
+
+  it('bounds external node_modules declarations while preserving Astro ambient modules, workspace symlink re-entry, and shared default-lib ASTs', async () => {
+    const fixture = await createInstalledToolchainFixture();
+    const workspacePackageDirectory = fixture.path('packages/shared-pkg');
+    const workspaceLink = fixture.path('node_modules/@workspace/shared-pkg');
+    const externalDependencyDirectory = fixture.path(
+      'node_modules/external-unmanaged',
+    );
+    await mkdir(workspacePackageDirectory, { recursive: true });
+    await mkdir(path.dirname(workspaceLink), { recursive: true });
+    await mkdir(externalDependencyDirectory, { recursive: true });
+    await writeFixtureFiles(fixture.path, {
+      'packages/shared-pkg/package.json': JSON.stringify({
+        name: '@workspace/shared-pkg',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'packages/shared-pkg/index.d.ts':
+        'export declare const sharedWorkspaceValue: number;\n',
+      'node_modules/external-unmanaged/package.json': JSON.stringify({
+        name: 'external-unmanaged',
+        version: '1.0.0',
+        types: 'index.d.ts',
+      }),
+      'node_modules/external-unmanaged/index.d.ts':
+        'export declare const unmanagedValue: number;\n',
+      'src/p0/Page.astro': [
+        '---',
+        'import { getImage } from "astro:assets";',
+        'import { sharedWorkspaceValue } from "@workspace/shared-pkg";',
+        'import { unmanagedValue } from "external-unmanaged";',
+        'void getImage; void sharedWorkspaceValue; void unmanagedValue;',
+        '---',
+        '<p>first</p>',
+      ].join('\n'),
+      'src/p1/Page.astro': ['---', 'const ok = 1;', '---', '<p>{ok}</p>'].join(
+        '\n',
+      ),
+    });
+    await symlink(workspacePackageDirectory, workspaceLink, 'junction');
+
+    const rootManifest = JSON.parse(
+      await readFile(fixture.path('package.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    const manager = new AstroSemanticContextManager({
+      governanceRoot: {
+        manifest: rootManifest,
+        manifestPath: fixture.path('package.json'),
+        rootDir: fixture.rootDir,
+      },
+    });
+    disposers.push(() => manager.dispose());
+    const makeProject = (index: number) =>
+      createAstroSemanticProject({
+        analysisGeneration: 0,
+        configPath: fixture.path(`tsconfig.p${index}.json`),
+        packageRootDir: fixture.rootDir,
+        projectFingerprint: `bounded-scope-${index}`,
+        readSnapshot: () => ({
+          checkerExtensions: ['.astro'],
+          compilerOptions: {
+            lib: ['lib.es5.d.ts'],
+            module: ts.ModuleKind.ESNext,
+            moduleResolution: ts.ModuleResolutionKind.Bundler,
+            types: [],
+          },
+          configClosure: [],
+          fileNames: [fixture.path(`src/p${index}/Page.astro`)],
+          projectReferences: undefined,
+        }),
+      });
+    const first = manager.acquire(makeProject(0));
+    const second = manager.acquire(makeProject(1));
+    const loadedFiles = first.program
+      .getSourceFiles()
+      .map((sourceFile) => sourceFile.fileName);
+
+    expect(
+      loadedFiles.some((file) =>
+        file.endsWith('external-unmanaged/index.d.ts'),
+      ),
+    ).toBe(false);
+    expect(loadedFiles.some((file) => file.includes('/astro/dist/'))).toBe(
+      false,
+    );
+    expect(
+      loadedFiles.some((file) => file.endsWith('/astro/client.d.ts')),
+    ).toBe(true);
+    expect(
+      loadedFiles.some((file) => file.endsWith('shared-pkg/index.d.ts')),
+    ).toBe(true);
+
+    const firstLibrary = first.program
+      .getSourceFiles()
+      .find((sourceFile) => sourceFile.fileName.endsWith('/lib.es5.d.ts'));
+    const secondLibrary = second.program
+      .getSourceFiles()
+      .find((sourceFile) => sourceFile.fileName.endsWith('/lib.es5.d.ts'));
+    expect(firstLibrary).toBeDefined();
+    expect(secondLibrary).toBe(firstLibrary);
+  });
+
+  it('memoizes Astro toolchain discovery while notifying observers and invalidating leaf manifest edits', async () => {
+    const fixture = await createInstalledToolchainFixture();
+    const observedScopes: string[] = [];
+    const unsubscribe = subscribeToolchainResolved((observation) => {
+      observedScopes.push(observation.scopeDir);
+    });
+    try {
+      const first = resolveAstroSemanticToolchain(fixture.rootDir);
+      const second = resolveAstroSemanticToolchain(fixture.rootDir);
+      expect(second).not.toBe(first);
+      expect(second.tsModule).toBe(first.tsModule);
+      expect(observedScopes).toEqual([
+        toPortablePath(fixture.rootDir),
+        toPortablePath(fixture.rootDir),
+      ]);
+
+      await writeText(
+        fixture.path('package.json'),
+        JSON.stringify({ name: 'fixture', private: true }, null, 2),
+      );
+      expect(() => resolveAstroSemanticToolchain(fixture.rootDir)).toThrow(
+        /not declared/u,
+      );
+    } finally {
+      unsubscribe();
+    }
+  });
+
+  it('flushes dirty Astro context records before closing paged analysis evidence during provider disposal', async () => {
+    const fixture = await createInstalledToolchainFixture();
+    const configPath = fixture.path('tsconfig.json');
+    const component = fixture.path('src/Page.astro');
+    const render = fixture.path('src/render.ts');
+    await writeFixtureFiles(fixture.path, {
+      'src/Page.astro': [
+        '---',
+        'import { value } from "./render";',
+        '---',
+        '<p>{value}</p>',
+      ].join('\n'),
+      'src/render.ts': 'export const value = 1;\n',
+      'tsconfig.json': JSON.stringify({
+        compilerOptions: {
+          lib: ['lib.es5.d.ts'],
+          moduleResolution: 'bundler',
+          types: [],
+        },
+        include: ['src'],
+      }),
+    });
+    const boundary = createWorkspaceSourceBoundary([]);
+    const project = createAstroSemanticProject({
+      analysisGeneration: 0,
+      configPath,
+      packageRootDir: fixture.rootDir,
+      projectFingerprint: 'astro-dispose-order',
+      readSnapshot: () => ({
+        checkerExtensions: ['.astro'],
+        compilerOptions: {
+          lib: ['lib.es5.d.ts'],
+          moduleResolution: ts.ModuleResolutionKind.Bundler,
+          types: [],
+        },
+        configClosure: [],
+        fileNames: [component, render],
+        projectReferences: undefined,
+      }),
+    });
+
+    const coldCache = new NativeAnalysisCache(
+      'astro-dispose-order',
+      undefined,
+      'v1',
+    );
+    const coldManager = new AstroSemanticContextManager({
+      analysisCache: coldCache,
+    });
+    expect(
+      prepareAstroSemanticDependenciesWithManager({
+        filePath: component,
+        manager: coldManager,
+        project,
+        supportInputBoundary: boundary,
+      }).kind,
+    ).toBe('supported');
+    coldManager.dispose();
+
+    const snapshot = coldCache.snapshot();
+    const blocks = [...encodeAnalysisBlocks(snapshot)];
+    const disk = new Map(
+      blocks.map(({ reference, bytes }) => [reference.digest, bytes]),
+    );
+    const index = {
+      header: snapshot.header,
+      configModules: snapshot.configModules,
+      storage: {
+        version: ANALYSIS_STORAGE,
+        blocks: blocks.map(({ reference }) => reference),
+      },
+    };
+
+    vi.stubEnv('LIMINA_WORKFLOW', 'active');
+    const scope = new EvidenceScope();
+    let isScopeDisposed = false;
+    try {
+      const opened = scope.run(() =>
+        openStoredAnalysisSnapshot(
+          index,
+          (reference) => disk.get(reference.digest)!,
+          'astro-dispose-order',
+          'v1',
+        ),
+      );
+      expect(opened).toBeDefined();
+
+      await writeFile(render, 'export const value = 2;\n');
+      const warmCache = new NativeAnalysisCache(
+        'astro-dispose-order',
+        opened,
+        'v1',
+      );
+      const config = {
+        configPath: fixture.path('limina.config.ts'),
+        rootDir: fixture.rootDir,
+      } as ResolvedLiminaConfig;
+      const providers = scope.run(() =>
+        createAnalysisProviders(config, undefined, undefined, {
+          analysisCache: warmCache,
+        }),
+      );
+      expect(
+        prepareAstroSemanticDependenciesWithManager({
+          filePath: component,
+          manager: providers.astroSemanticContexts,
+          project,
+          supportInputBoundary: boundary,
+        }).kind,
+      ).toBe('supported');
+
+      // Release the outer EvidenceScope first (matching LiminaPreflightManager.dispose),
+      // so AnalysisProviderSet holds the last EvidenceScope owner.
+      scope.dispose();
+      isScopeDisposed = true;
+      expect(() => providers.dispose()).not.toThrow();
+      expect(warmCache.snapshot().astroContexts[configPath]).toBeDefined();
+    } finally {
+      if (!isScopeDisposed) scope.dispose();
+      vi.unstubAllEnvs();
+    }
   });
 });

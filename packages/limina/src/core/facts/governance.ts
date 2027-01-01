@@ -71,7 +71,7 @@ export async function prepareRuntimeProjectFacts(options: {
         facts: providers.facts,
         ownership: await providers.ownership.getOwnershipProjection(),
         unit,
-        importAnalysis: providers.imports.context,
+        importAnalysis: providers.imports,
       });
     }
     return options.view.getRuntimeProjectDependencies(unit);
@@ -88,6 +88,6 @@ export async function prepareRuntimeProjectFacts(options: {
       packageRootDir: options.packageRootDir,
       workspaceSourceBoundary: options.workspaceSourceBoundary,
     }),
-    importAnalysis: providers.imports.context,
+    importAnalysis: providers.imports,
   });
 }

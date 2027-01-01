@@ -162,14 +162,23 @@ function formatLimitedDetails(
   return result;
 }
 
+function resolveGroupLocations(
+  group: IssueGroup,
+  getLocations?: (group: IssueGroup) => readonly string[],
+): readonly string[] {
+  return getLocations === undefined
+    ? getGroupLocations(group)
+    : getLocations(group);
+}
+
 function getMultiLocationDetails(
   group: IssueGroup,
   detailLimit: number,
+  getLocations?: (group: IssueGroup) => readonly string[],
 ): string[] | null {
-  const locations = getGroupLocations(group);
-  const hasMultipleIssueLocations =
-    locations.length > 0 && group.issues.length > 1;
-  return hasMultipleIssueLocations
+  if (group.issues.length <= 1) return null;
+  const locations = resolveGroupLocations(group, getLocations);
+  return locations.length > 0
     ? formatVisibleLocations({ group, limit: detailLimit, locations })
     : null;
 }
@@ -187,36 +196,43 @@ function getSingleIssueDetailBlock(
 function formatFallbackLocations(
   group: IssueGroup,
   detailLimit: number,
+  getLocations?: (group: IssueGroup) => readonly string[],
 ): string[] {
   return formatVisibleLocations({
     group,
     limit: detailLimit,
-    locations: getGroupLocations(group),
+    locations: resolveGroupLocations(group, getLocations),
   });
 }
 
 function formatNonVerboseGroupDetails(
   group: IssueGroup,
   detailLimit: number,
+  getLocations?: (group: IssueGroup) => readonly string[],
 ): string[] {
-  const candidates = [
-    formatGraphPrepareGroupExamples(group, detailLimit),
-    getMultiLocationDetails(group, detailLimit),
-    getSingleIssueDetailBlock(group, detailLimit),
-  ];
   return (
-    candidates.find((candidate) => candidate !== null) ??
-    formatFallbackLocations(group, detailLimit)
+    formatGraphPrepareGroupExamples(group, detailLimit) ??
+    getMultiLocationDetails(group, detailLimit, getLocations) ??
+    getSingleIssueDetailBlock(group, detailLimit) ??
+    formatFallbackLocations(group, detailLimit, getLocations)
   );
 }
 
 export function formatGroupDetails(
   group: IssueGroup,
-  options: { detailLimit: number; verbose: boolean },
+  options: {
+    detailLimit: number;
+    getLocations?: (group: IssueGroup) => readonly string[];
+    verbose: boolean;
+  },
 ): string[] {
   return options.verbose
     ? formatVerboseGroupDetails(group)
-    : formatNonVerboseGroupDetails(group, options.detailLimit);
+    : formatNonVerboseGroupDetails(
+        group,
+        options.detailLimit,
+        options.getLocations,
+      );
 }
 
 function appendSummary(lines: string[], summary: string | undefined): void {
@@ -233,7 +249,11 @@ function appendVerifyCommands(
 
 export function formatIssueGroup(
   group: IssueGroup,
-  options: { detailLimit: number; verbose: boolean },
+  options: {
+    detailLimit: number;
+    getLocations?: (group: IssueGroup) => readonly string[];
+    verbose: boolean;
+  },
 ): string[] {
   const lines = [
     `${group.title}  ${group.issues.length} ${plural(

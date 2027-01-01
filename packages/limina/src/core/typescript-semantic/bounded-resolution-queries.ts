@@ -2,6 +2,7 @@ import { normalizeAbsolutePath } from '#utils/path';
 import type ts from 'typescript';
 import { analysisHash, nativeContextId } from '../analysis-cache/identity';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
+import type { TracedSiblingResolution } from '../analysis-cache/resolution-queries';
 import { effectiveCompilerOptions } from './compiler-options';
 import type { TypeScriptSemanticProject } from './contracts';
 import { nativeSourceTextVersion } from './native-file-identity';
@@ -32,7 +33,25 @@ type BoundedQueryOrigin =
   | { kind: 'library'; libraryFileName: string }
   | { kind: 'compiler' };
 
+function formatLocations(
+  source?: ts.SourceFile,
+): readonly string[] | undefined {
+  return (
+    source as
+      | (ts.SourceFile & { packageJsonLocations?: readonly string[] })
+      | undefined
+  )?.packageJsonLocations;
+}
+
 const owned = new WeakSet<object>();
+
+function rawContainingDirectory(filePath: string): string {
+  const slashIndex = Math.max(
+    filePath.lastIndexOf('/'),
+    filePath.lastIndexOf('\\'),
+  );
+  return slashIndex === -1 ? '' : filePath.slice(0, slashIndex);
+}
 
 export function isBoundedQueryIdentity(value: unknown): boolean {
   return Array.isArray(value) && owned.has(value);
@@ -46,11 +65,10 @@ export class BoundedResolutionQueries {
     ts.CompilerOptions,
     Map<ts.ResolvedProjectReference | undefined, string[]>
   >();
-  readonly #sources = new WeakMap<ts.SourceFile, string>();
-  readonly #sourceOrigins = new WeakMap<
-    ts.SourceFile,
-    { readonly kind: 'source'; readonly version: string }
-  >();
+  readonly #origins = {
+    module: new WeakMap<ts.SourceFile, BoundedQueryOrigin>(),
+    type: new WeakMap<ts.SourceFile, BoundedQueryOrigin>(),
+  };
   readonly #options = new WeakMap<ts.CompilerOptions, string>();
   readonly ids: Set<string> = new Set<string>();
   constructor(cache: NativeAnalysisCache, project: TypeScriptSemanticProject) {
@@ -59,19 +77,29 @@ export class BoundedResolutionQueries {
     const owner = project.sourceConfigPath ?? project.configPath;
     this.#ownerClosure = cache.configClosures.get(owner) ?? [owner];
   }
-  #sourceVersion(source: ts.SourceFile): string {
-    let version = this.#sources.get(source);
-    if (version === undefined) {
-      const inputs = this.#cache.inputs;
-      version = analysisHash([
-        nativeSourceTextVersion(source.text, source),
-        inputs.observe(source.fileName, 'content').expectedVersion,
-        inputs.observe(source.fileName, 'binding').expectedVersion,
-      ]);
-      this.#cache.increment('resolutionSourceHashes');
-      this.#sources.set(source, version);
-    }
-    return version;
+  #sourceVersion(source: ts.SourceFile, channel: 'module' | 'type'): string {
+    const inputs = this.#cache.inputs;
+    const content = inputs.observe(source.fileName, 'content');
+    const binding = inputs.observe(source.fileName, 'binding');
+    this.#cache.increment('resolutionSourceHashes');
+    // The Program must reread edited text and issue the callback again. The
+    // module resolver sees the current request and format, not occurrence
+    // positions or the rest of the importer's text.
+    return analysisHash(
+      channel === 'module'
+        ? [
+            'module-callback-v1',
+            source.fileName,
+            binding.expectedVersion,
+            source.impliedNodeFormat,
+            formatLocations(source),
+          ]
+        : [
+            nativeSourceTextVersion(source.text, source),
+            content.expectedVersion,
+            binding.expectedVersion,
+          ],
+    );
   }
   #optionsId(options: ts.CompilerOptions): string {
     let id = this.#options.get(options);
@@ -85,10 +113,14 @@ export class BoundedResolutionQueries {
     if (request.channel === 'library')
       return { kind: 'library', libraryFileName: request.libraryFileName };
     if (request.source === undefined) return { kind: 'compiler' };
-    let origin = this.#sourceOrigins.get(request.source);
+    const origins = this.#origins[request.channel];
+    let origin = origins.get(request.source);
     if (origin === undefined) {
-      origin = { kind: 'source', version: this.#sourceVersion(request.source) };
-      this.#sourceOrigins.set(request.source, origin);
+      origin = {
+        kind: 'source',
+        version: this.#sourceVersion(request.source, request.channel),
+      };
+      origins.set(request.source, origin);
     }
     return origin;
   }
@@ -121,35 +153,50 @@ export class BoundedResolutionQueries {
     request: CallbackRequest,
     frontier: NativeProgramFrontier,
     resolve: (host: ts.ModuleResolutionHost) => T,
+    siblingCache?: Map<string, TracedSiblingResolution>,
   ): T {
     const redirected = request.redirect?.commandLine.options;
     const configPaths = this.#configPaths(request);
+    const effectiveOptions = this.#optionsId(request.effective);
+    const redirectedOptions = redirected ? this.#optionsId(redirected) : null;
+    const redirectedConfig = request.redirect?.sourceFile.fileName ?? null;
     const identity = [
       request.channel,
       retainSourceSpecifier(request.name, request.source),
       {
         mode: request.mode ?? null,
-        effectiveOptions: this.#optionsId(request.effective),
-        redirectedOptions: redirected ? this.#optionsId(redirected) : null,
-        redirectedConfig: request.redirect?.sourceFile.fileName ?? null,
+        effectiveOptions,
+        redirectedOptions,
+        redirectedConfig,
         origin: this.#origin(request),
         configPaths,
       },
     ];
     owned.add(identity);
+    const siblingReuse =
+      siblingCache !== undefined && request.channel === 'module'
+        ? {
+            cache: siblingCache,
+            key: JSON.stringify([
+              rawContainingDirectory(request.file),
+              request.name,
+              request.mode ?? null,
+              effectiveOptions,
+              redirectedOptions,
+              redirectedConfig,
+            ]),
+          }
+        : undefined;
     return this.#cache.query({
       contextId: this.#contextId,
       file: normalizeAbsolutePath(request.file),
       identity,
       // TypeScript can determine the importer's implied format before it calls the resolver.
-      formatManifests: (
-        request.source as
-          | (ts.SourceFile & { packageJsonLocations?: readonly string[] })
-          | undefined
-      )?.packageJsonLocations,
+      formatManifests: formatLocations(request.source),
       host,
       resolve,
       receipts: this.ids,
+      ...(siblingReuse !== undefined && { siblingReuse }),
       owners: (target) => {
         const { coverage } = frontier.inspect(target);
         return coverage.completeness === 'complete' &&

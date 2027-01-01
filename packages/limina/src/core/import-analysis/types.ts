@@ -10,13 +10,16 @@ import type ts from 'typescript';
 import type { CheckerRequestInventory } from '../../domain/analysis/declaration-governance';
 import type { VueGraphFactReader } from '../analysis-cache/vue-graph-facts';
 import type { AstroSemanticContextManager } from '../astro-semantic/context';
-import type { FrameworkCompilerRequest } from '../framework-semantic/compiler-requests';
 import type {
   FrameworkSemanticDependencyPreparation,
   FrameworkSemanticEvidence,
   FrameworkSemanticFailure,
 } from '../framework-semantic/contracts';
 import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
+import type {
+  ComponentScope,
+  SvelteNativeImport,
+} from '../svelte-semantic/component-history';
 import type { SvelteSemanticContextManager } from '../svelte-semantic/context';
 import type { SvelteSemanticProject } from '../svelte-semantic/types';
 import type {
@@ -93,8 +96,10 @@ export interface ImportAnalysisContext {
   ) => VueGraphFactReader | undefined;
   observeSvelteNativeComponentRequests?: (
     project: SvelteSemanticProject,
-  ) => FrameworkCompilerRequest[];
+    scope?: ComponentScope,
+  ) => SvelteNativeImport[];
   prewarmSvelteComponents?: (options: {
+    scope?: ComponentScope;
     fileNames: readonly string[];
     project: SvelteSemanticProject;
   }) => void;
@@ -165,9 +170,6 @@ export interface ImportAnalysisContext {
   resolveInternalImport: (
     ...arguments_: ImportResolutionArguments
   ) => string | null;
-  resolveImportEvidence: (
-    ...arguments_: ImportRecordResolutionArguments
-  ) => CanonicalImportResolutionEvidence;
   resolveOxcImport: (...arguments_: ImportResolutionArguments) => string | null;
   resolveModulePair: (
     ...arguments_: ImportResolutionArguments
@@ -194,8 +196,6 @@ export interface ImportAnalysisMetricsRecorder {
       | 'astro-context-dispose'
       | 'astro-context-materialize'
       | 'astro-context-reuse'
-      | 'astro-semantic-cache-hit'
-      | 'astro-semantic-cache-miss'
       | 'astro-semantic-failure'
       | 'astro-semantic-host-resolution'
       | 'import-resolution-cache-hit'
@@ -257,7 +257,6 @@ export interface NormalizedModuleResolutionRequest {
 export interface ImportAnalysisCaches {
   importsCache: Map<string, ImportRecord[]>;
   importsPromiseCache: Map<string, Promise<ImportRecord[]>>;
-  canonicalResolutionIndex: Map<string, CanonicalImportResolutionEvidence>;
   checkerResolutionIndex: Map<number, Record<string, ModuleResolutionPair>>;
   moduleResolutionIndex: Map<string, LazyModuleResolutionRecord>;
   moduleResolverIdentityCache: Map<string, number>;

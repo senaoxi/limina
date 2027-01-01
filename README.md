@@ -31,6 +31,7 @@ Limina respects the nearest `package.json`, adapts naturally to both single-pack
 - Guard source boundaries, detecting cross-package relative imports, unauthorized imports, undeclared dependencies, and source ownership issues.
 - Verify check coverage, identifying source files that are uncovered, redundantly covered, or assigned inconsistent check scopes.
 - Orchestrate check workflows, integrating build, dependency graph, source boundary, and check coverage checks into local development, CI, or release pipelines.
+- Emit JavaScript and declarations with `limina build [target]`. The target defaults to `./tsconfig.json` and must be managed by Limina.
 - Supplement pre-publish checks, validating package metadata, type entry points, published artifacts, and packed contents.
 - Support incremental governance, reusing analysis results across runs via a persistent analysis cache.
 

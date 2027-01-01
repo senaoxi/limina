@@ -1,6 +1,8 @@
 import { configFileStamp } from '#utils/config-file-stamp';
+import { ResidentAnalysis } from '#utils/resident-analysis';
 import { createHash } from 'node:crypto';
 import fs, {
+  type BigIntStats,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -19,6 +21,8 @@ import {
   AnalysisObserver,
   runWithProfile,
 } from '../application/analysis/observability';
+import { bindObservedConfig } from '../config/input-observation';
+import { ConfigLoadEvidence } from '../config/load-evidence';
 import {
   AnalysisInputDriftError,
   type AnalysisSnapshot,
@@ -36,13 +40,15 @@ import type { NativeDependencyFact } from '../core/typescript-semantic/dependenc
 import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
 import { nativeCollectionStatus } from '../domain/analysis/native-collection';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
+import { AnalysisCacheController } from '../preflight/analysis-cache';
 import { AnalysisCacheStore } from '../preflight/analysis-cache-store';
 import {
   readStoredAnalysisSnapshot,
   writeStoredAnalysisSnapshot,
 } from './helpers/analysis-snapshot';
+import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { collectSourceConfigCoverage } from './helpers/native-coverage';
-import { createFixturePathResolver } from './helpers/path';
+import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
 const fixtures: string[] = [];
 afterEach(() => {
@@ -894,6 +900,181 @@ it('uses the same physical Native roots with or without the cache and honors sta
   }
 });
 
+it('reuses only qualified resident bytes and still detects a backdated edit', async () => {
+  const text = 'export const a = 1;';
+  const { file, project } = createFixture({
+    'package.json': '{"name":"resident","private":true}',
+    'limina.config.mjs': 'export default {};',
+    'a.ts': text,
+    'b.ts': 'export const b = 1;',
+  });
+  const configPath = file('limina.config.mjs');
+  const evidence = new ConfigLoadEvidence('native');
+  evidence.capture(configPath);
+  evidence.loaded(configPath, {
+    format: 'module',
+    source: readFileSync(configPath),
+  });
+  const config = bindObservedConfig(
+    withFixtureGovernanceRoot({ configPath, rootDir: file() }),
+    evidence.inputs,
+    evidence,
+  );
+  const namespace = createLiminaArtifactNamespace({
+    rootDir: file(),
+    generation: 0,
+  });
+  const controller = () =>
+    new AnalysisCacheController(config, namespace, { publication: 'batch' });
+  const resident = new ResidentAnalysis(() => {});
+  const a = file('a.ts');
+  const b = file('b.ts');
+  const time = Math.floor(Date.now() / 1000) - 60;
+  for (const path of [a, b]) utimesSync(path, time, time);
+  const bounded = withCoverage(project(['a.ts', 'b.ts']));
+  await resident.runBatch(async () => {
+    const writer = controller();
+    await writer.analyze({
+      analyze: async () => {
+        const context = createTypeScriptDependencyContext(bounded, {
+          analysisCache: writer.cache,
+        });
+        context.getImportRecords(a);
+        context.getImportRecords(b);
+        context.dispose();
+        writer.cache.inputs.observe(b, 'bytes');
+      },
+      refresh: () => writer.refresh(),
+    });
+    await writer.rememberBatch();
+    return () => {};
+  });
+  const read = vi.spyOn(fs, 'readFileSync');
+  syncBuiltinESMExports();
+  try {
+    const open = () => resident.run(() => controller().cache);
+    const stable = open();
+    expect(stable.previousOrigin).toBe('invocation-memory');
+    expect(stable.previous).toBeDefined();
+    expect(stable.previous?.header.baselineTime).toBeUndefined();
+    const version = stable.inputs.observe(a, 'content');
+    stable.inputs.observe(b, 'bytes');
+    for (const path of [a, b]) {
+      const reads = read.mock.calls.filter(([p]) => p === path);
+      if (configFileStamp(path)) expect(reads).toHaveLength(0);
+      else expect(reads.length).toBeGreaterThan(0);
+    }
+    const changed = 'export const a = 2;';
+    writeFileSync(a, changed);
+    utimesSync(a, time, time);
+    try {
+      expect(() => stable.inputs.assertStable()).toThrow(
+        AnalysisInputDriftError,
+      );
+    } catch (error) {
+      // Sample diagnostics only after the original rejection assertion fails.
+      process.stderr.write(
+        `${JSON.stringify({
+          diagnostic: 'resident-byte-validation',
+          platform: process.platform,
+          sourceStamp: stable.inputs.sourceStamp(a) ?? null,
+          afterFailureStamp: configFileStamp(a) ?? null,
+          expectedVersion: version.expectedVersion,
+          changedVersion: createHash('sha256').update(changed).digest('hex'),
+        })}\n`,
+      );
+      throw error;
+    }
+    const after = open();
+    const current = after.inputs.observe(a, 'content');
+    expect(current.expectedVersion).not.toBe(version.expectedVersion);
+    expect(current.expectedVersion).toBe(
+      createHash('sha256').update(changed).digest('hex'),
+    );
+    after.inputs.assertStable();
+  } finally {
+    read.mockRestore();
+    syncBuiltinESMExports();
+  }
+});
+
+it.each(['content', 'bytes'] as const)(
+  'revalidates unstamped %s inputs after a backdated edit',
+  (kind) => {
+    const original = 'export const value = 1;';
+    const changed = 'export const value = 2;';
+    const { file } = createFixture({ 'a.ts': original });
+    const source = file('a.ts');
+    const time = Math.floor(Date.now() / 1000) - 60;
+    utimesSync(source, time, time);
+    const coarse = (read: typeof fs.statSync): typeof fs.statSync =>
+      ((...arguments_: Parameters<typeof fs.statSync>) => {
+        const result = read(...arguments_);
+        if (
+          result !== undefined &&
+          arguments_[1]?.bigint &&
+          toPortablePath(String(arguments_[0])) === source
+        ) {
+          // Keep the real file identity and mtime. Only represent a change
+          // time whose precision cannot qualify reuse of physical bytes.
+          const stat = result as BigIntStats;
+          stat.ctimeNs -= stat.ctimeNs % 1_000_000n;
+          stat.ctimeMs = stat.ctimeNs / 1_000_000n;
+          stat.ctime = new Date(Number(stat.ctimeMs));
+        }
+        return result;
+      }) as typeof fs.statSync;
+    const readStat = fs.statSync;
+    const readLstat = fs.lstatSync;
+    const stats = vi.spyOn(fs, 'statSync').mockImplementation(coarse(readStat));
+    const lstats = vi
+      .spyOn(fs, 'lstatSync')
+      .mockImplementation(coarse(readLstat));
+    const reads = vi.spyOn(fs, 'readFileSync');
+    syncBuiltinESMExports();
+    try {
+      expect(configFileStamp(source)).toBeUndefined();
+      const metrics = new NativeAnalysisCache('fixture').metrics;
+      const seed = new AnalysisInputs({}, metrics);
+      seed.observe(source, kind);
+      const open = () =>
+        new AnalysisInputs(
+          seed.records,
+          metrics,
+          undefined,
+          undefined,
+          Date.now(),
+        );
+      const stable = open();
+      const observed = stable.observe(source, kind);
+      expect(stable.sourceStamp(source, kind)).toBeUndefined();
+      const readCount = () =>
+        reads.mock.calls.filter(
+          ([name]) => toPortablePath(String(name)) === source,
+        ).length;
+      const before = readCount();
+      expect(() => stable.assertStable()).not.toThrow();
+      const validationReads = readCount() - before;
+      writeFileSync(source, changed);
+      utimesSync(source, time, time);
+      expect(() => stable.assertStable()).toThrow(AnalysisInputDriftError);
+      const after = open();
+      const current = after.observe(source, kind);
+      expect(current.expectedVersion).not.toBe(observed.expectedVersion);
+      expect(current.expectedVersion).toBe(
+        createHash('sha256').update(changed).digest('hex'),
+      );
+      after.assertStable();
+      expect(validationReads).toBe(1);
+    } finally {
+      reads.mockRestore();
+      lstats.mockRestore();
+      stats.mockRestore();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
 it('replays a native source without opening untouched text and checks edits before publication', async () => {
   const { file, write, project } = createFixture({
     'a.ts': 'export const a = 1;',
@@ -932,7 +1113,9 @@ it('replays a native source without opening untouched text and checks edits befo
     expect(
       await untouched.epoch.validate([{ ...record, binding: 'unrelated' }]),
     ).toBe(false);
-    expect(untouched.metrics.contentHashes).toBe(0);
+    expect(untouched.metrics.contentHashes).toBe(
+      configFileStamp(source) === undefined ? 1 : 0,
+    );
     write('a.ts', 'export const a = 1;');
     const beforeTouch = reads();
     const touched = await restore();
@@ -963,7 +1146,10 @@ it('uses one published cutoff for the same file in source and resolution roles',
   const warm = openInputs();
   expect(warm.valid(content)).toBe(true);
   expect(warm.valid(affecting)).toBe(true);
-  expect(warm.metrics.contentHashes).toBe(cold.metrics.contentHashes);
+  expect(warm.metrics.contentHashes).toBe(
+    cold.metrics.contentHashes +
+      (configFileStamp(manifestPath) === undefined ? 1 : 0),
+  );
   utimesSync(manifestPath, (cutoff + 2000) / 1000, (cutoff + 2000) / 1000);
   const touched = openInputs();
   expect(touched.valid(content)).toBe(true);
@@ -991,13 +1177,20 @@ it.each(['content', 'bytes'] as const)(
       (mtime - 60_000) / 1000,
       (mtime - 60_000) / 1000,
     );
-    const current = new AnalysisInputs(first.inputs.records, {
-      ...first.metrics,
-    });
-    expect(current.observe(file('input.ts'), kind).expectedVersion).not.toBe(
-      before.expectedVersion,
-    );
-    expect(current.metrics.reads).toBeGreaterThan(first.metrics.reads);
+    for (const baseline of [
+      undefined,
+      { baselineTime: mtime + 1, generation: 'published' },
+    ]) {
+      const current = new AnalysisInputs(
+        first.inputs.records,
+        { ...first.metrics },
+        baseline,
+      );
+      expect(current.observe(file('input.ts'), kind).expectedVersion).not.toBe(
+        before.expectedVersion,
+      );
+      expect(current.metrics.reads).toBeGreaterThan(first.metrics.reads);
+    }
   },
 );
 

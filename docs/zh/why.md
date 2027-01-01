@@ -10,7 +10,7 @@ Limina 是一个给 TypeScript 项目用的命令行工具。你可以用一条 
 export const tool: number = 'wrong';
 ```
 
-你运行了项目平时用的 `tsc --noEmit -p tsconfig.json`，没看到报错。打开配置一看，`include` 只写了 `src/**/*.ts`，里面的文件也没导入这个脚本。TypeScript 这次根本没读到它。
+项目的类型检查通过了。打开 `tsconfig.json` 一看，`include` 只写了 `src/**/*.ts`，里面的文件也没导入这个脚本。TypeScript 这次根本没读到它。
 
 Limina 会多做一次对照。它根据包和文件范围列出**应该检查的文件**，再看**哪些文件实际有配置负责**。这个脚本属于默认的 TypeScript 文件范围，因此即使还没有人导入它，Limina 也能指出它被遗漏了。
 

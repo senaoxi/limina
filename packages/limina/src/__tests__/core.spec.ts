@@ -7,9 +7,9 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { nativeAnalysisContexts } from '../core/build-graph/native-analysis-payload';
+import { collectProofInputs } from '../governance/proof-inputs';
 import { runPipeline } from '../pipeline/runner';
 import { LiminaPreflightManager } from '../preflight';
-import { collectCoverage } from '../proof/coverage-collection';
 import { createSourceCheckState } from '../source-check/run-state';
 import {
   createTemporaryDirectory,
@@ -18,11 +18,7 @@ import {
 } from './helpers/fixture-files';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { createTestMetricsRecorder } from './helpers/metrics';
-import {
-  createFixturePathResolver,
-  toPortablePath,
-  toPortablePaths,
-} from './helpers/path';
+import { createFixturePathResolver } from './helpers/path';
 
 const requireFromTest = createRequire(import.meta.url);
 
@@ -140,7 +136,7 @@ async function createCoreFixture(): Promise<{
   const config: ResolvedLiminaConfig = withFixtureGovernanceRoot({
     configPath: path.join(rootDirectory, 'limina.config.mjs'),
     rootDir: rootDirectory,
-    scope: {
+    regions: {
       checkers: {
         tsc: {
           include: ['packages/a/tsconfig.json'],
@@ -270,93 +266,85 @@ describe('AnalysisProviderSet', () => {
 
   it('scopes import records to a provider generation', async () => {
     const fixture = await createCoreFixture();
-    const filePath = path.join(fixture.rootDir, 'packages/a/src/index.ts');
+    const file = createFixturePathResolver(fixture.rootDir);
+    const filePath = file('packages/a/src/index.ts');
+    const specifiers = ({ imports }: AnalysisProviderSet) =>
+      imports
+        .collectImportsFromFile(filePath, fixture.rootDir)
+        .map((record) => record.specifier);
 
     try {
-      expect(
-        fixture.core.imports
-          .getImports(filePath)
-          .map((record) => record.specifier),
-      ).toEqual(['./dep']);
+      expect(specifiers(fixture.core)).toEqual(['./dep']);
 
       await writeText(filePath, "import './other';\nexport const value = 2;\n");
       await writeText(
-        path.join(fixture.rootDir, 'packages/a/src/other.ts'),
+        file('packages/a/src/other.ts'),
         'export const other = 1;\n',
       );
 
-      expect(
-        fixture.core.imports
-          .getImports(filePath)
-          .map((record) => record.specifier),
-      ).toEqual(['./dep']);
+      expect(specifiers(fixture.core)).toEqual(['./dep']);
 
       const nextGeneration = createAnalysisProviders(fixture.config);
-
-      expect(
-        nextGeneration.imports
-          .getImports(filePath)
-          .map((record) => record.specifier),
-      ).toEqual(['./other']);
+      try {
+        expect(specifiers(nextGeneration)).toEqual(['./other']);
+      } finally {
+        nextGeneration.dispose();
+      }
     } finally {
+      fixture.core.dispose();
       await fixture.cleanup();
     }
   });
 
-  it('resolves imports and project model through core services', async () => {
+  it('resolves a source import within its owning library project', async () => {
     const fixture = await createCoreFixture();
-    const projectPath = path.join(
-      fixture.rootDir,
-      'packages/a/tsconfig.lib.json',
-    );
-    const filePath = path.join(fixture.rootDir, 'packages/a/src/index.ts');
+    const file = createFixturePathResolver(fixture.rootDir);
+    const projectPath = file('packages/a/tsconfig.lib.json');
+    const filePath = file('packages/a/src/index.ts');
+    const preflight = new LiminaPreflightManager({
+      config: fixture.config,
+      providers: fixture.core,
+    });
 
     try {
       const project = await fixture.core.tsconfig.getProject(projectPath);
+      expect(project.configPath).toBe(projectPath);
+      expect(project.fileNames).toContain(filePath);
+      expect(project.ownedFileNames).toContain(filePath);
+      expect(project.resolverConfigPath).toBe(projectPath);
 
-      expect(toPortablePath(project.configPath)).toBe(
-        toPortablePath(projectPath),
-      );
-      expect(toPortablePaths(project.fileNames)).toContain(
-        toPortablePath(filePath),
-      );
-      expect(toPortablePaths(project.ownedFileNames)).toContain(
-        toPortablePath(filePath),
-      );
-      expect(toPortablePath(project.resolverConfigPath)).toBe(
-        toPortablePath(projectPath),
-      );
-      expect(
-        toPortablePath(
-          fixture.core.imports.resolveImport({
-            containingFile: filePath,
-            project,
-            specifier: './dep',
-          }) ?? '',
-        ),
-      ).toBe(
-        toPortablePath(path.join(fixture.rootDir, 'packages/a/src/dep.ts')),
-      );
+      const route = await preflight.ensureSourceGraphProjectExtensions();
+      const { entries, projectFacts } =
+        await preflight.ensureSourceGovernanceFacts(route);
+      expect(entries).toHaveLength(1);
+      const [entry] = entries;
+      expect(entry!.sourceConfigPath).toBe(projectPath);
+      const runtime = projectFacts.get(entry!.project.configPath)!.runtime;
+      expect(runtime.failures).toEqual([]);
+      expect(runtime.dependencies).toMatchObject([
+        {
+          importRecord: { filePath, specifier: './dep' },
+          resolvedFilePath: file('packages/a/src/dep.ts'),
+        },
+      ]);
     } finally {
+      preflight.dispose();
       await fixture.cleanup();
     }
   });
 
-  it('builds package domains from generated graph data', async () => {
+  it('keeps the package root and owned files of the named library config', async () => {
     const fixture = await createCoreFixture();
+    const file = createFixturePathResolver(fixture.rootDir);
 
     try {
-      const domain = await fixture.core.packages.getPackageDomain('@fixture/a');
+      const graph = await fixture.core.buildGraph.getGraph();
+      const unit = graph.governedSources
+        .get('tsc')
+        ?.get(file('packages/a/tsconfig.lib.json'));
 
-      expect(domain.package.name).toBe('@fixture/a');
-      expect(toPortablePaths(domain.sourceConfigPaths)).toContain(
-        toPortablePath(
-          path.join(fixture.rootDir, 'packages/a/tsconfig.lib.json'),
-        ),
-      );
-      expect(toPortablePaths(domain.sourceModulePaths)).toContain(
-        toPortablePath(path.join(fixture.rootDir, 'packages/a/src/index.ts')),
-      );
+      expect(unit?.packageRootDir).toBe(file('packages/a'));
+      expect(unit?.ownedFileNames).toContain(file('packages/a/src/index.ts'));
     } finally {
       await fixture.cleanup();
     }
@@ -423,26 +411,24 @@ describe('AnalysisProviderSet', () => {
   });
 
   for (const family of ['astro', 'svelte'] as const) {
-    it(`governs pure .${family} sources across ownership, graph, proof, and package domains`, async () => {
+    it(`governs pure .${family} sources across the graph, Source and Proof`, async () => {
       const fixture = await createCoreFixture();
       const fixturePath = createFixturePathResolver(fixture.rootDir);
       const sourceConfigPath = fixturePath('packages/a/tsconfig.lib.json');
       const sourceFilePath = fixturePath(`packages/a/src/App.${family}`);
-      fixture.config.scope = {
-        ...fixture.config.scope,
+      fixture.config.regions = {
+        ...fixture.config.regions,
         checkers: {
           [family === 'astro' ? 'astro' : 'svelte-check']: {
             include: ['packages/a/tsconfig.json'],
           },
         },
-        source: { include: [`**/*.${family}`] },
       };
       await writeText(
         sourceConfigPath,
         stringifyJson({
           compilerOptions: buildCompilerOptions,
           include: [`src/**/*.${family}`],
-          liminaOptions: { graphRules: ['framework'] },
         }),
       );
       await writeText(sourceFilePath, '<h1>Framework source</h1>\n');
@@ -467,8 +453,6 @@ describe('AnalysisProviderSet', () => {
         const sourceProject = sourceGraph.projects.find(
           (project) => project.configPath === projectedConfigPath,
         );
-        const owner =
-          await fixture.core.tsconfig.findOwningProject(sourceFilePath);
         const preflight = new LiminaPreflightManager({
           config: fixture.config,
           providers: fixture.core,
@@ -476,35 +460,25 @@ describe('AnalysisProviderSet', () => {
         const sourceState = await createSourceCheckState(fixture.config, {
           preflight,
         });
-        const coverage = collectCoverage({
-          checkerTargets: [],
-          config: fixture.config,
-          generatedGraph: graph,
-          graphRoutes: [],
-          sourceFiles: new Set([sourceFilePath]),
-          virtualFiles: graph.generatedFiles,
-        });
-        const domain =
-          await fixture.core.packages.getPackageDomain('@fixture/a');
+        const { coverage } = await collectProofInputs(
+          fixture.config,
+          preflight,
+          graph,
+        );
 
+        expect(unit?.packageRootDir).toBe(fixturePath('packages/a'));
         expect(unit?.ownedFileNames).toEqual([sourceFilePath]);
         expect(sourceProject?.ownedFileNames).toEqual([sourceFilePath]);
-        expect(sourceProject?.labels).toEqual(['framework']);
-        expect(owner?.resolverConfigPath).toBe(sourceConfigPath);
+        expect(sourceProject?.resolverConfigPath).toBe(sourceConfigPath);
         expect(
           sourceState.sourceProjectEntries.find(
             (entry) => entry.project.configPath === projectedConfigPath,
           )?.fileNames,
         ).toEqual([sourceFilePath]);
-        expect(coverage.get(sourceFilePath)).toMatchObject([
-          {
-            checkerName,
-            projectPath: sourceConfigPath,
-            type: 'graph',
-          },
-        ]);
-        expect(domain.sourceConfigPaths).toContain(sourceConfigPath);
-        expect(domain.sourceModulePaths).toContain(sourceFilePath);
+        expect(coverage.files).toBeGreaterThan(0);
+        expect(coverage.gaps.map((gap) => gap.file)).not.toContain(
+          sourceFilePath,
+        );
       } finally {
         await fixture.cleanup();
       }
@@ -523,7 +497,7 @@ describe('AnalysisProviderSet', () => {
       const lookupIndex = await core.workspace.getLookupIndex();
       expect(await core.workspace.getPathIndex()).toBe(pathIndex);
       expect(await core.workspace.getLookupIndex()).toBe(lookupIndex);
-      await expect(core.packages.findOwner(filePath)).resolves.toMatchObject({
+      expect(lookupIndex.findOwnerForFile(filePath)).toMatchObject({
         name: '@fixture/a',
       });
 

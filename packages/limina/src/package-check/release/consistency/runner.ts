@@ -14,6 +14,10 @@ import { validateReleaseTarballHygiene } from '../tarball-hygiene';
 import { visitWorkspacePackageDependencies } from '../workspace/dependencies';
 import { createReleaseConsistencyState } from './dependencies';
 import { createReleaseConsistencyError } from './error';
+import {
+  getOrCreateReleaseCheckSharedCache,
+  resolveReleaseDependencyConcurrency,
+} from './shared-cache';
 import type {
   AssertPackageReleaseConsistencyOptions,
   PackedPackageContentFile,
@@ -41,6 +45,8 @@ function createContext(
     state: createReleaseConsistencyState(
       options.registryConfiguration,
       options.packageArtifacts,
+      getOrCreateReleaseCheckSharedCache(options.registryConfiguration),
+      resolveReleaseDependencyConcurrency(options.config),
     ),
     tarballPath,
     workspacePackages: options.workspacePackages.filter(

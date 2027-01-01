@@ -1,11 +1,15 @@
 import type { CheckerProjectConfigCache } from '#checkers';
 import type { ResolvedLiminaInputs } from '#config/runner';
+import { compareCodeUnits } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
 import { TypeScriptConfigInputError } from '../../checker/project-base';
+import { vueCompilerPathPolicy } from '../../checker/vue-semantic-identity';
 import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import { AnalysisInputDriftError } from '../analysis-cache/contracts';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import { bindDeclarationRegions } from '../declaration-governance/regions';
+import { isDeclarationFile } from '../import-graph/declaration-classifier';
+import { nativeCompilerPathPolicy } from '../typescript-semantic/compiler-path-key';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 import type {
   AutoScopeProject,
@@ -23,11 +27,13 @@ import {
   SourceConfigDiscovery,
 } from './source-config-discovery';
 import { sourcePackageScopeProblems } from './source-package-scope';
+import { sourceRootProblems } from './source-root-admission';
 import type { AutoScope } from './types';
 
 interface PreparationInput {
   activatedRegions: WorkspaceRegionPathIndex;
   activeEntryPaths: readonly string[];
+  autoChecker: 'tsc' | 'tsgo';
   cache?: NativeAnalysisCache;
   candidates: ReadonlyMap<string, SourceConfigCandidate>;
   config: ResolvedLiminaInputs;
@@ -126,6 +132,42 @@ function unavailableExtendsProblem(
   ].join('\n');
 }
 
+// Only the Checker's actual roots convey ownership. The wider discovery
+// inventory also contains possible inputs for other framework adapters.
+function implementationConflicts(
+  config: ResolvedLiminaInputs,
+  projects: Iterable<AutoScopeProject>,
+): string[] {
+  const owners = new Map<string, string>();
+  const conflicts = new Map<string, Set<string>>();
+  for (const project of projects) {
+    const vue = project.context.vueSemanticIdentity;
+    const { key } = vue
+      ? vueCompilerPathPolicy(vue)
+      : nativeCompilerPathPolicy();
+    for (const file of project.fileNames) {
+      if (file.endsWith('.json') || isDeclarationFile(file)) continue;
+      const identity = key(file);
+      const prior = owners.get(identity);
+      if (prior === undefined) owners.set(identity, project.configPath);
+      else if (prior !== project.configPath) {
+        const group = conflicts.get(file) ?? new Set([prior]);
+        group.add(project.configPath);
+        conflicts.set(file, group);
+      }
+    }
+  }
+  return Array.from(conflicts, ([file, paths]) =>
+    [
+      'Duplicate implementation owner:',
+      `  file: ${toRelativePath(config.rootDir, file)}`,
+      ...[...paths]
+        .sort(compareCodeUnits)
+        .map((path) => `  config: ${toRelativePath(config.rootDir, path)}`),
+    ].join('\n'),
+  );
+}
+
 export function prepareSourceConfigProjects(
   input: PreparationInput,
 ): PreparedSourceConfigProjects {
@@ -180,7 +222,7 @@ export function prepareSourceConfigProjects(
         input.config,
         input.activatedRegions,
         configPath,
-        members,
+        frozen.project.fileNames,
       );
       if (scopeProblems.length > 0) {
         problems.push(...scopeProblems);
@@ -217,13 +259,32 @@ export function prepareSourceConfigProjects(
     }
   }
   removeEmptyProjects(input.plan, empty);
+  problems.push(
+    ...implementationConflicts(input.config, projectByConfigPath.values()),
+  );
   if (input.scopes.every((scope) => !scope.collection.incompleteTopology))
     discovery.close();
+  const coverage = bindDeclarationRegions(
+    discovery.snapshot(),
+    input.activatedRegions,
+  );
+  for (const entry of coverage.configurations) {
+    const frozen = frozenProjectsByConfigPath.get(entry.configId);
+    if (!frozen || entry.state !== 'enumerated') continue;
+    const state = input.plan.typeConfigs.get(entry.configId)!;
+    const owner = state.localOwner;
+    const issues = sourceRootProblems({
+      checker: owner.kind === 'resolved' ? owner.checker : input.autoChecker,
+      frozen,
+      members: entry.members,
+      rootDir: input.config.rootDir,
+    });
+    if (issues.length === 0) continue;
+    problems.push(...issues);
+    state.semanticAuthorityUnavailable = 'invalid-source-root';
+  }
   return {
-    coverage: bindDeclarationRegions(
-      discovery.snapshot(),
-      input.activatedRegions,
-    ),
+    coverage,
     frozenProjectsByConfigPath,
     problems,
     preparationFailures,

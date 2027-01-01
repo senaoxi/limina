@@ -4,24 +4,26 @@ import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import { currentProfile } from '../../../application/analysis/observability';
-import { observeAsyncWork, observeWork } from '../../analysis-profile';
+import { observeAsyncWork } from '../../analysis-profile';
 import type { WorkspacePackage } from '../actions';
 import type { ExtendedPackageScope, WorkspaceRegionBoundary } from '../regions';
-import { collectPackageIsland } from './descriptors/island';
+import { collectPackageIslands } from './descriptors/island';
 import { resolveStableDescriptors } from './descriptors/stability';
+import type { DirectoryReplay } from './descriptors/types';
 import {
   applyWorkspacePackageExclusions,
   compileExclusionRules,
-  excludeTsconfigDescriptors,
-  validatePackageScopeExclusions,
+  validateNestedPackageExclusions,
   validateWorkspacePackageExclusions,
 } from './exclusions';
 import { createValidatedOutputAuthorities } from './outputs/authorities';
-import { collectOutputDeclarations } from './outputs/collection';
+import { collectPackageOutputDeclarations } from './outputs/collection';
+import { createOutputRootValidator } from './outputs/validation';
 import {
   assertNoSameRootOverlap,
   collectPackageIdentities,
 } from './package-identities';
+import { registerSourceInventory } from './source-inventory';
 import type {
   ValidatedWorkspaceContext,
   WorkspaceDescriptorCandidate,
@@ -38,22 +40,21 @@ interface CollectedWorkspaceIslands {
 async function collectWorkspaceIslands(options: {
   config: ResolvedLiminaInputs;
   identities: readonly WorkspacePackageIdentity[];
-  packages: readonly WorkspacePackage[];
+  replay?: DirectoryReplay;
   rules: ReturnType<typeof compileExclusionRules>;
+  workspacePackageRoots: ReadonlySet<string>;
 }): Promise<CollectedWorkspaceIslands> {
-  const activatedIdentities = options.identities.filter((identity) =>
-    options.packages.includes(identity.package),
+  const islands = await collectPackageIslands(options);
+  const descriptorStamps = new Map(
+    islands.flatMap((island) => [...island.descriptorStamps]),
   );
-  const islands = await Promise.all(
-    options.packages.map((owner) =>
-      collectPackageIsland({
-        activatedIdentities,
-        activatedPackages: options.packages,
-        config: options.config,
-        owner,
-        rules: options.rules,
-      }),
-    ),
+  registerSourceInventory(
+    descriptorStamps,
+    options.identities.map(({ package: owner }, index) => [
+      owner.directory,
+      islands[index]!,
+    ]),
+    options.replay,
   );
   return {
     boundaries: [
@@ -61,9 +62,7 @@ async function collectWorkspaceIslands(options: {
       ...islands.flatMap((island) => island.boundaries),
     ],
     extendedPackageScopes: islands.flatMap((island) => island.extendedScopes),
-    descriptorStamps: new Map(
-      islands.flatMap((island) => [...island.descriptorStamps]),
-    ),
+    descriptorStamps,
     universe: islands.flatMap((island) => island.descriptors),
   };
 }
@@ -102,6 +101,7 @@ function collectStableSourceConfigPaths(
 export async function collectWorkspaceInputSnapshot(options: {
   config: ResolvedLiminaInputs;
   rawPackages: readonly WorkspacePackage[];
+  replay?: DirectoryReplay;
 }): Promise<{
   islands: Awaited<ReturnType<typeof collectWorkspaceIslands>>;
   packageIdentities: Awaited<ReturnType<typeof collectPackageIdentities>>;
@@ -125,6 +125,11 @@ export async function collectWorkspaceInputSnapshot(options: {
     config: options.config,
     packages,
   });
+  const workspacePackageRoots = new Set(
+    options.rawPackages.map((workspacePackage) =>
+      normalizeAbsolutePath(workspacePackage.directory),
+    ),
+  );
   const islands = await observeAsyncWork(
     currentProfile(),
     'workspace-island-discovery',
@@ -132,8 +137,9 @@ export async function collectWorkspaceInputSnapshot(options: {
       collectWorkspaceIslands({
         config: options.config,
         identities: packageIdentities,
-        packages,
+        replay: options.replay,
         rules,
+        workspacePackageRoots,
       }),
   );
   const activatedPackageRoots = packages.map((workspacePackage) =>
@@ -143,8 +149,10 @@ export async function collectWorkspaceInputSnapshot(options: {
 }
 
 export async function collectValidatedWorkspaceContext(options: {
+  deferOutputFields?: boolean;
   config: ResolvedLiminaInputs;
   rawPackages: readonly WorkspacePackage[];
+  replay?: DirectoryReplay;
 }): Promise<ValidatedWorkspaceContext> {
   return collectValidatedWorkspaceContextFromSnapshot({
     ...options,
@@ -206,6 +214,7 @@ function appendVirtualTsconfigDescriptors(options: {
 // config/region authority; output declarations and physical write authority
 // are validated again for each projection.
 export async function collectValidatedWorkspaceContextFromSnapshot(options: {
+  deferOutputFields?: boolean;
   config: ResolvedLiminaInputs;
   rawPackages: readonly WorkspacePackage[];
   inputSnapshot: Awaited<ReturnType<typeof collectWorkspaceInputSnapshot>>;
@@ -213,35 +222,36 @@ export async function collectValidatedWorkspaceContextFromSnapshot(options: {
   const { islands, packageIdentities, packages, activatedPackageRoots, rules } =
     options.inputSnapshot;
   const governanceRoot = options.config.governanceRoot;
-  const universe = excludeTsconfigDescriptors({
+  const universe = appendVirtualTsconfigDescriptors({
+    candidates: islands.universe,
     config: options.config,
-    candidates: appendVirtualTsconfigDescriptors({
-      candidates: islands.universe,
-      config: options.config,
-    }),
   });
-  const declarations = await collectOutputDeclarations({
+  const validateOutputRoot = createOutputRootValidator(
+    options.config,
+    activatedPackageRoots,
+  );
+  const declarations = await collectPackageOutputDeclarations({
     activatedPackageRoots,
     config: options.config,
-    universe,
+    validateOutputRoot,
   });
-  const packageBoundaries = islands.boundaries.filter(
-    (boundary) => boundary.kind === 'package-scope',
-  );
-  const stable = observeWork(
+  const stable = await observeAsyncWork(
     currentProfile(),
     'workspace-region-projection',
     () =>
       resolveStableDescriptors({
+        deferOutputFields: options.deferOutputFields,
+        activatedPackageRoots,
+        boundaries: islands.boundaries,
         config: options.config,
-        explicitOutputs: declarations.explicitOutputs,
-        packageBoundaries,
         packageOutputs: declarations.packageOutputs,
         universe,
+        validateOutputRoot,
       }),
   );
-  validatePackageScopeExclusions({
+  validateNestedPackageExclusions({
     config: options.config,
+    rawPackages: options.rawPackages,
     rules,
     stableCandidates: stable.candidates,
     workspaceBoundaries: islands.boundaries.filter(
@@ -255,8 +265,10 @@ export async function collectValidatedWorkspaceContextFromSnapshot(options: {
   const authorities = await createValidatedOutputAuthorities({
     activatedPackageRoots,
     config: options.config,
-    declarations,
-    stableSourceConfigPaths: new Set(sourceConfigPaths),
+    declarations: new Map([
+      ...declarations.declaredPackageOutputs,
+      ...stable.explicitOutputs,
+    ]),
   });
   return {
     boundaries: filterStableBoundaries({

@@ -1,4 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { requestSignal } from '#utils/request-signal';
 import { withPreflight } from '../preflight/resolve';
 import type { RunSourceCheckOptions } from '../source-check/runner';
 import {
@@ -21,6 +22,7 @@ export async function isRunSourceCheck(
     try {
       return await isExecuteSourceCommand(context);
     } catch (error) {
+      requestSignal()?.throwIfAborted();
       return isHandleSourceCommandError(context, error);
     }
   });

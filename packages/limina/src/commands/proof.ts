@@ -1,4 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { requestSignal } from '#utils/request-signal';
 import { withPreflight } from '../preflight/resolve';
 import type { RunProofCheckOptions } from '../proof/runner';
 import {
@@ -21,6 +22,7 @@ export async function isRunProofCheck(
     try {
       return await isExecuteProofCommand(context);
     } catch (error) {
+      requestSignal()?.throwIfAborted();
       return handleProofCommandError(context, error);
     }
   });

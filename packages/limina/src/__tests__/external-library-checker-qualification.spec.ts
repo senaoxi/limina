@@ -174,7 +174,7 @@ async function createFixture(
       rootDir: fixture.root,
       configPath: fixture.path('limina.config.mjs'),
       cache: false,
-      scope: {
+      regions: {
         checkers: {
           [checker]: {
             include: ['a/tsconfig.json', 'b/tsconfig.json', 'c/tsconfig.json'],
@@ -267,7 +267,7 @@ async function createCacheCheckerFixture(isCompatible: boolean) {
         "lockfileVersion: '9.0'\nimporters:\n  .: {}\n  a: {}\n  b: {}\n  c: {}\n",
       'node_modules/.modules.yaml': `packageManager: ${packageManager}\n`,
       'limina.config.mjs':
-        'export default {scope:{checkers:{tsgo:{include:["a/tsconfig.json","b/tsconfig.json","c/tsconfig.json"]}}}};',
+        'export default {regions:{checkers:{tsgo:{include:["a/tsconfig.json","b/tsconfig.json","c/tsconfig.json"]}}}};',
       'cache-runner.mjs': `
 import {loadConfig} from ${JSON.stringify(url('config/loader'))};
 import {LiminaPreflightManager} from ${JSON.stringify(url('preflight/manager'))};
@@ -686,7 +686,7 @@ describe('external-library semantic authority and Checker execution', () => {
   });
 
   it.each([false, true])(
-    'restores host facts and invalidates them after the tsgo executor changes (succeeds: %s)',
+    'restores host facts across tsgo executor changes (succeeds: %s)',
     async (isCompatible) => {
       await withCacheCheckerFixture(isCompatible, async (fixture) => {
         const cold = fixture.run();
@@ -697,11 +697,7 @@ describe('external-library semantic authority and Checker execution', () => {
         // Change only a fixture-owned tool identity; do not mutate the shared installation.
         await replaceFixtureNativePackage(fixture);
         const changed = fixture.run();
-        expect(
-          changed.events
-            .filter((event) => event.kind === 'restoredContexts')
-            .reduce((sum, event) => sum + (event.count ?? 0), 0),
-        ).toBe(0);
+        expectRestoredContexts(changed);
         expectGraphBuild(changed);
         for (const result of [cold, restored, changed]) {
           expect(result.launches).toBe(1);

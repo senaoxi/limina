@@ -27,26 +27,22 @@ contract. Config modules execute code, so inspect unfamiliar modules before runs
 
 Every top-level field is optional:
 
-| Field             | Responsibility                                                   |
-| ----------------- | ---------------------------------------------------------------- |
-| `scope.regions`   | Activated governance regions and explicit owner cuts             |
-| `scope.source`    | Source coverage include/exclude selectors                        |
-| `scope.checkers`  | Named checker scopes plus automatic discovery policy             |
-| `graph.rules`     | Labeled deny/allow rules for project relations and imports       |
-| `source`          | Import authority grants, relative import policy, and Knip policy |
-| `proof.allowlist` | Reasoned exceptions for otherwise uncovered files                |
-| `package.entries` | Named publishable output roots and per-tool settings             |
-| `release`         | Release content comparison and package-manifest lint policy      |
-| `pipelines`       | Named ordered task/command sequences                             |
-| `concurrency`     | Task, checker, package, and release execution budgets            |
-| `cache`           | Persistent analysis cache policy and extra file inputs           |
+| Field              | Responsibility                                                             |
+| ------------------ | -------------------------------------------------------------------------- |
+| `regions.scope`    | Activated governance regions and explicit owner cuts                       |
+| `regions.checkers` | Named checker scopes plus automatic discovery policy                       |
+| `graph.rules`      | Source-config-scoped deny/allow rules for project references               |
+| `source`           | Import authority grants, dependency deny rules, relative imports, and Knip |
+| `proof`            | Coverage exceptions and optional ancestor entry placement                  |
+| `package.entries`  | Named publishable output roots and per-tool settings                       |
+| `release`          | Release content comparison and package-manifest lint policy                |
+| `pipelines`        | Named ordered task/command sequences                                       |
+| `concurrency`      | Task, checker, package, and release execution budgets                      |
+| `cache`            | Persistent analysis cache policy and extra file inputs                     |
 
-Do not generate the removed `config`, `regions`, `execution`, `checks`, or
-`configDependencies` top-level shapes. Move old `regions` to `scope.regions`,
-`config.source` to `scope.source`, `config.checkers` to `scope.checkers`,
-`execution` to `concurrency`, and `configDependencies` to `cache.dependencies`.
-Do not mechanically move old parser settings such as `config.imports`: current
-checker toolchains own semantic discovery.
+Use the installed version’s public fields. Keep Checker selection in
+`regions.checkers` and direct-input policies in `source`. Review coverage gaps
+before deciding which files need a `proof.allowlist` exception.
 
 Most public selectors are relative to the governance root. `cache.dependencies`
 is relative to the config file; `liminaOptions` paths are relative to their
@@ -58,7 +54,7 @@ declaring tsconfig. Preserve these different anchors.
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
+  regions: {
     checkers: {
       auto: { exclude: ['examples/scratch/tsconfig.json'] },
       'vue-tsc': { include: ['apps/web/tsconfig.json'] },
@@ -89,25 +85,47 @@ when its framework inputs require it.
 
 Named selectors may select only default `tsconfig.json` entries. A named leaf
 such as `tsconfig.lib.json` must be reachable from one. A nested solution must
-also use the default name. `exclude` removes direct entries, not valid references
-reached from another selected entry. `scope.source.exclude` is a different boundary.
+also use the default name. `regions.checkers.auto.exclude` skips automatic
+discovery only. A named checker or a selected solution can still reach the
+project. Proof can still report files that lose coverage.
 Do not explicitly assign every shared TypeScript leaf: connected build projects
 may need one compatible declaration checker; contradictory fixed owners fail.
 
 ## Boundaries and exceptions
 
-- `scope.regions.exclude` entries require `kind`, `include`, and `reason`.
-  Kinds are `package-scope`, `workspace-package`, and `tsconfig`. Check the actual
-  owner cut before adding one; a glob cannot activate an otherwise foreign region.
-- Omit `scope.source.exclude` for defaults. An explicit array replaces defaults;
-  include `'...'` to extend them. An empty array is invalid.
-- Activate a `graph.rules` label in the relevant tsconfig's
-  `liminaOptions.graphRules`. A rule definition alone does not select projects.
-  `deny.deps` entries use `{ name, reason }`; `deny.refs` and `allow.refs` use
-  `{ path, reason }`. Use package names, `#imports` patterns, or Node builtins for
-  dependency names, not file paths or URLs.
-- `proof.allowlist` uses `{ file, reason }` only for uncovered files inside the
-  source boundary. Already-covered or outside-boundary files are errors.
+- `regions.scope.exclude` entries require `kind`, `include`, and `reason`.
+  Use `workspace-package` for a workspace member or `nested-package` for a nested
+  package boundary inside an active package. Each `include` entry must match at
+  least one candidate of its declared `kind`. A glob cannot activate an otherwise
+  foreign region.
+- Proof inventories TypeScript implementations and declarations plus the main
+  component suffixes of named or inferred framework checkers. It includes
+  admitted hidden directories and skips declared output directories. Directly
+  selecting output files as source is an error. Extended inputs such as
+  `allowJs` members still follow Source policy and region boundaries.
+- `graph.rules` is an array of centralized rule objects
+  `{ from, allow?, deny? }` governing TypeScript project references. `from`
+  accepts a POSIX glob string or string array relative to `config.rootDir`
+  matching activated source `tsconfig*.json` files (always write the filename or
+  wildcard explicitly—no bare-directory shorthand). When multiple rules match a
+  source config, they combine by logical AND. `deny.refs` and `allow.refs` use
+  `{ path, reason }`. `allow.refs` acts as a whitelist intersected before
+  subtracting `deny.refs` (`deny` wins over `allow`); it does not exempt extra
+  references (use `liminaOptions.implicitRefs` for edges static analysis cannot
+  see).
+- `source.rules` is an array of centralized dependency deny rule objects
+  `{ from, deny }` evaluated during `source:check`. `from` uses the same
+  explicit activated source-config path/glob semantics as `graph.rules`. `deny`
+  entries use `{ dep, reason }` and accept package roots (matching subpaths and
+  resolved targets), `#imports` patterns, or Node built-ins (`fs`, `node:fs`,
+  `node:*`), not file paths or URLs. Multiple matching rules combine by logical
+  AND, and `source.runtimeModules` does not bypass `source.rules`.
+- `proof.allowlist` accepts `{ file, reason }` or `{ glob, reason }` for uncovered
+  files. Paths are relative to `config.rootDir`. Literal brackets remain literal
+  in `file`. An unused exception has no effect.
+- `proof.requireAncestorEntry` defaults to false. When enabled, one associated
+  `tsconfig.json` must sit in or above the common directory of all directly
+  owned files, including JS. An unrelated closer entry has no bearing.
 - `source.importAuthority.allow` grants specific owners access to specified
   workspace-root dependencies, with reasons and optional file selectors. It is
   not a blanket permission to consume any root dependency.
@@ -117,11 +135,23 @@ may need one compatible declaration checker; contradictory fixed owners fail.
   positive bare or protocol specifier strings/globs and do not bypass workspace
   packages or installed third-party runtime packages.
 - `source.forbidCrossPackageRelativeImports: true` restricts ordinary relative imports to the nearest package manifest.
+  Enabling Knip implies this setting. Explicit false then fails configuration.
+- Cross-workspace package subpaths require a public `exports` match even if
+  TypeScript resolves a path alias. A more specific `null` blocks a wider pattern.
 - `source.knip` can be `false`, `true`, or a Limina policy object containing
   `root` and `workspaces`. Read the current source validator before adding
   `entry`, `ignoreDependencies`, or `ignoreFiles`; these entries require reasons.
-  Limina policy is not arbitrary Knip config passthrough. Do not disable Knip
-  just to hide missing reachability or dependency evidence.
+  When enabled, Limina also inherits a static `knip.json` directly under
+  `config.rootDir` (never child or ancestor directories) using layered priority:
+  explicit fields in `source.knip.root` / `source.knip.workspaces[pkg]` >
+  `config.rootDir/knip.json` (including plugins, `project`, and
+  `ignoreWorkspaces` overrides) > Limina defaults (governed `project` and
+  `regions.scope`-excluded `ignoreWorkspaces`), while keeping activated
+  workspace scope and reported files within `regions.scope`. Do not disable
+  Knip just to hide missing reachability or dependency evidence.
+  Each package runs with root context and no sibling callers. Declare an
+  independent tool in its provider workspace's `entry`. A root grant exempts
+  only matching root workspace dependencies from the unused check.
 
 ## Ordered pipelines
 

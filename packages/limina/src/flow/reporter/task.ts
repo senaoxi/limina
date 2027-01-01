@@ -7,7 +7,11 @@ import {
   syncSpinnerTimer,
   writeControl,
 } from './rendering';
-import { createRenderSnapshot, isSendProcessSnapshot } from './state';
+import {
+  cancelPendingProcessSnapshot,
+  createRenderSnapshot,
+  flushPendingProcessSnapshot,
+} from './state';
 import {
   beginTerminalTracking,
   clearInteractiveTaskBlock,
@@ -27,6 +31,7 @@ async function suspendInteractiveRendering(
   if (!state.interactive) return;
   stopSpinner(state);
   if (state.processRenderer?.active === true) {
+    flushPendingProcessSnapshot(state);
     await state.processRenderer.suspend();
     return;
   }
@@ -39,6 +44,8 @@ async function suspendInteractiveRendering(
 function resumeInteractiveRendering(state: FlowReporterState): void {
   if (!state.interactive) return;
   if (state.processRenderer?.active === true) {
+    cancelPendingProcessSnapshot(state);
+    state.hasSentProcessSnapshot = true;
     state.processRenderer.resume(createRenderSnapshot(state));
     return;
   }
@@ -264,7 +271,11 @@ function emitCompletedTask(options: {
     replaceStart(options);
   } else {
     emitFlow(options.reporterState, {
-      meta: { persistInteractive: options.persistInteractive },
+      meta: {
+        persistInteractive: options.persistInteractive,
+        redrawHistory:
+          options.status === 'pass' && shouldRedrawCollapsedHistory(options),
+      },
       options: options.taskOptions,
       rawMessage: options.message,
       status: options.status,
@@ -335,14 +346,17 @@ function removeTransientTask(options: {
     options.reporterState.processTransientHistory.filter(
       (entry) => entry.taskId !== options.taskState.processTransientTaskId,
     );
-  isSendProcessSnapshot(options.reporterState);
 }
 
 function shouldRedrawCollapsedHistory(options: {
   persistInteractive: boolean;
   taskState: FlowTaskState;
 }): boolean {
-  return options.persistInteractive && options.taskState.depth === 0;
+  return (
+    options.taskState.shouldTrack &&
+    options.persistInteractive &&
+    options.taskState.depth === 0
+  );
 }
 
 function hasActiveProcessRenderer(state: FlowReporterState): boolean {
@@ -359,8 +373,8 @@ function clearTrackedPass(options: {
     removeTransientTask(options);
     return;
   }
+  if (shouldRedrawCollapsedHistory(options)) return;
   clearInteractiveTaskBlock({
-    redrawHistory: shouldRedrawCollapsedHistory(options),
     startLine: options.taskState.startLine,
     state: options.reporterState,
   });

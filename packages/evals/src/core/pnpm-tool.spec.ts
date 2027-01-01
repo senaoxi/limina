@@ -2,8 +2,9 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
+  constants,
+  copyFileSync,
   existsSync,
-  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -43,7 +44,7 @@ function fixture(t: TestContext) {
 const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(process.env.PNPM_TEST_LOG, JSON.stringify({ args, node: process.execPath, offline: process.env.npm_config_offline, hooks: process.env.npm_config_ignore_scripts, verify: process.env.npm_config_verify_deps_before_run }) + '\\n');
-if (process.env.PNPM_TEST_BUILD && args.includes('build')) {
+if (process.env.PNPM_TEST_BUILD && args.at(-2) === 'run' && args.at(-1) === 'build') {
   const result = require('node:child_process').spawnSync(process.execPath, [process.env.PNPM_TEST_BUILD], { stdio: 'inherit' });
   process.exit(result.status ?? 90);
 }
@@ -81,7 +82,7 @@ test('native tool PATH guards raw child and nested build invocations in an ESM w
   const build = path.join(f.workspace, 'build.cjs');
   writeFileSync(
     build,
-    `const result = require('node:child_process').spawnSync('pnpm', ['exec', 'tsc', '--noEmit'], { stdio: 'inherit' }); process.exit(result.status ?? 91);`,
+    `const result = require('node:child_process').spawnSync('pnpm', ['exec', 'limina', 'build', 'tsconfig.lib.json'], { stdio: 'inherit' }); process.exit(result.status ?? 91);`,
   );
   const { readableToolRoots, toolDirectories } = taskTools(
     f.workspace,
@@ -126,7 +127,7 @@ test('native tool PATH guards raw child and nested build invocations in an ESM w
     [
       ['--version'],
       [...guardArguments, 'run', 'build'],
-      [...guardArguments, 'exec', 'tsc', '--noEmit'],
+      [...guardArguments, 'exec', 'limina', 'build', 'tsconfig.lib.json'],
     ],
   );
   for (const event of f.readEvents().slice(1)) {
@@ -226,7 +227,9 @@ test('guard executes a pinned Node path containing spaces and a quote without PA
   const binaries = path.join(f.root, "pinned node's tools");
   mkdirSync(binaries);
   const node = path.join(binaries, 'node');
-  linkSync(process.execPath, node);
+  // Adding a hard link changes the running interpreter's ctime, invalidating
+  // unrelated builds and daemon handshakes that verify their toolchain.
+  copyFileSync(process.execPath, node, constants.COPYFILE_FICLONE);
   const unrelated = path.join(f.root, 'unrelated-tools');
   mkdirSync(unrelated);
   writeFileSync(path.join(unrelated, 'node'), '#!/bin/sh\nexit 99\n', {

@@ -12,7 +12,6 @@ export type SemanticEligibility =
 interface EligibilityOptions {
   checkerExtensions: readonly string[];
   importRecord: ImportRecord;
-  oxcResolvedFilePath: string | null;
   project: AstroSemanticProject | undefined;
   specifier: string;
 }
@@ -88,18 +87,6 @@ const eligibilityRules: readonly EligibilityRule[] = [
     return {
       kind: 'skip',
       reason: 'The specifier has an explicit non-source extension.',
-    };
-  },
-  (options) => {
-    if (
-      options.oxcResolvedFilePath === null ||
-      isKnownSourcePath(options.oxcResolvedFilePath, options.checkerExtensions)
-    ) {
-      return null;
-    }
-    return {
-      kind: 'skip',
-      reason: 'Cheap Oxc/filesystem evidence identifies a resource target.',
     };
   },
 ];

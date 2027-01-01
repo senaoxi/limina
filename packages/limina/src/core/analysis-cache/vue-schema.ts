@@ -41,29 +41,6 @@ const target = z
     isExternalLibraryImport: z.boolean(),
   })
   .refine(hasDeclarationReceipt);
-const managedSource = z
-  .object({
-    checkerNames: texts,
-    declarationFilePath: text,
-    mappedSourceFilePath: text,
-    reason: z.literal('owned-source'),
-    sourceConfigPath: text,
-  })
-  .optional();
-const evidence = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('missing') }),
-  z.object({
-    kind: z.literal('ambient'),
-    declarationFilePaths: texts,
-    modulePattern: text,
-  }),
-  z.object({ kind: z.literal('checker-source'), filePath: text }),
-  z.object({
-    kind: z.literal('concrete-declaration'),
-    filePath: text,
-    managedSource,
-  }),
-]);
 const compilerRequest = z.object({
   fileName: text,
   start: z.number(),
@@ -79,7 +56,7 @@ const compilationObligation = z.object({
   reason: text,
   requests: z.array(compilerRequest),
 });
-const compilerFact = z.object({
+const compilerFact = z.strictObject({
   compilationObligation,
   eligibility: requestEligibilitySchema.optional(),
   framework: z.literal('vue'),
@@ -94,15 +71,6 @@ const compilerFact = z.object({
   semanticSpecifier: text,
   target: target.nullable(),
   redirect: redirectSchema.optional(),
-  typeEvidence: evidence.optional(),
-  typeEvidenceOrigin: z
-    .object({
-      contextIdentity: text,
-      fileName: text,
-      start: z.number(),
-      end: z.number(),
-    })
-    .optional(),
   compilerMembership: z
     .enum(['covered', 'not-covered', 'unobserved'])
     .optional(),
@@ -121,8 +89,6 @@ const runtimeFact = z.strictObject({
   runtimeOnly: z.literal(true),
   semanticSpecifier: text,
   target: target.nullable(),
-  typeEvidence: z.never().optional(),
-  typeEvidenceOrigin: z.never().optional(),
 });
 const preparation = z.object({
   kind: z.literal('supported'),
@@ -159,7 +125,6 @@ const schemas = {
     compilationObligation,
     redirect: redirectSchema.optional(),
   }),
-  evidence,
   preparation,
   'runtime-preparation': preparation.extend({
     facts: z.array(z.union([compilerFact, runtimeFact])),
@@ -359,60 +324,6 @@ function isNonNegativeSafeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-function isFastEvidenceQuery(data: unknown): boolean {
-  if (!isPlainRecord(data)) return false;
-  switch (data.kind) {
-    case 'missing': {
-      return Object.keys(data).length === 1;
-    }
-    case 'checker-source': {
-      return (
-        Object.keys(data).length === 2 && typeof data.filePath === 'string'
-      );
-    }
-    case 'ambient': {
-      if (
-        Object.keys(data).length !== 3 ||
-        typeof data.modulePattern !== 'string' ||
-        !Array.isArray(data.declarationFilePaths)
-      )
-        return false;
-      for (const item of data.declarationFilePaths) {
-        if (typeof item !== 'string') return false;
-      }
-      return true;
-    }
-    case 'concrete-declaration': {
-      const expectedKeys = data.managedSource === undefined ? 2 : 3;
-      if (
-        Object.keys(data).length !== expectedKeys ||
-        typeof data.filePath !== 'string'
-      )
-        return false;
-      if (data.managedSource !== undefined) {
-        const managed = data.managedSource;
-        if (
-          !isPlainRecord(managed) ||
-          Object.keys(managed).length !== 5 ||
-          !Array.isArray(managed.checkerNames) ||
-          typeof managed.declarationFilePath !== 'string' ||
-          typeof managed.mappedSourceFilePath !== 'string' ||
-          managed.reason !== 'owned-source' ||
-          typeof managed.sourceConfigPath !== 'string'
-        )
-          return false;
-        for (const name of managed.checkerNames) {
-          if (typeof name !== 'string') return false;
-        }
-      }
-      return true;
-    }
-    default: {
-      return false;
-    }
-  }
-}
-
 function isFastRuntimeResolutionQuery(data: unknown): boolean {
   return (
     isPlainRecord(data) &&
@@ -501,9 +412,6 @@ function isFastVueQuery(kind: VueQueryKind, data: unknown): boolean {
     case 'request-inventory': {
       return isFastRequestInventoryQuery(data);
     }
-    case 'evidence': {
-      return isFastEvidenceQuery(data);
-    }
     case 'runtime-resolution': {
       return isFastRuntimeResolutionQuery(data);
     }
@@ -531,8 +439,9 @@ export function parseVueQuery<K extends VueQueryKind>(
 export function decodeVueQuery<K extends VueQueryKind>(
   kind: K,
   data: unknown,
+  decodeValues?: WeakMap<object, unknown>,
 ): VueQueryResults[K] | undefined {
-  const value = qualifiedVueQuery(kind, data);
+  const value = qualifiedVueQuery(kind, data, decodeValues);
   freezeQueryResult(value);
   return value;
 }

@@ -1,7 +1,7 @@
 import process from 'node:process';
 
 const ANSI_RESET = '\u{1B}[0m';
-export const REPORT_BLOCK_MIN_WIDTH = 88;
+const REPORT_BLOCK_DEFAULT_WIDTH = 88;
 const REPORT_BLOCK_HORIZONTAL_PADDING = 2;
 const REPORT_BLOCK_BORDER_WIDTH = 2;
 const LABEL_WRAP_PREFIX_PATTERN =
@@ -12,6 +12,14 @@ interface LineWrapPrefix {
   content: string;
   firstPrefix: string;
   nextPrefix: string;
+}
+
+export function formatSubsecondDuration(
+  durationMs: number,
+  isCacheHit = false,
+): string {
+  if (durationMs < 1) return isCacheHit ? 'cached' : '<1ms';
+  return `${Math.round(durationMs)}ms`;
 }
 
 export function plural(
@@ -44,16 +52,23 @@ export function shouldUseColor(): boolean {
   });
 }
 
-export function getReportBlockWidth(requiredContentWidth: number): number {
+export function getReportBlockWidth(requiredContentWidth = 0): number {
+  const { columns, isTTY } = process.stdout;
+  const width =
+    isTTY && columns > 0
+      ? Math.min(columns, REPORT_BLOCK_DEFAULT_WIDTH)
+      : REPORT_BLOCK_DEFAULT_WIDTH;
   return Math.max(
-    REPORT_BLOCK_MIN_WIDTH,
+    width,
     requiredContentWidth +
       REPORT_BLOCK_BORDER_WIDTH +
       REPORT_BLOCK_HORIZONTAL_PADDING,
   );
 }
 
-export function getReportBlockContentWidth(blockWidth: number): number {
+export function getReportBlockContentWidth(
+  blockWidth: number = getReportBlockWidth(),
+): number {
   return Math.max(
     1,
     blockWidth - REPORT_BLOCK_BORDER_WIDTH - REPORT_BLOCK_HORIZONTAL_PADDING,

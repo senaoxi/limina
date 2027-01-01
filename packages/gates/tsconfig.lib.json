@@ -1,5 +1,6 @@
 {
   "extends": "../../tsconfig.base.json",
+  "liminaOptions": { "outputs": { "rootDir": "src", "outDir": "dist" } },
   "compilerOptions": {
     "types": ["node"],
     "allowJs": true,

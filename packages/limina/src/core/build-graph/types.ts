@@ -42,6 +42,7 @@ import type { GeneratedTsconfigGraphManifest } from './manifest-types';
 import type { NativeAnalysisEvidence } from './native-analysis-evidence';
 import type { OutputProjectionReceipt } from './output-projection';
 import type { SupplementalAssessment } from './pending-supplemental-assessment';
+import type { OutputBuildRequest } from './prepare-state';
 import type {
   ProducerBuildReceipt,
   ProducerOutputMapping,
@@ -148,12 +149,25 @@ export interface ProducerBuildPlan extends TsconfigGraphArtifacts {
   purpose: 'producer-build';
 }
 
+// A Source check reads routing and compiler inputs. Only the other purposes
+// can earn a candidate seal and be applied as a build.
+export interface SourceGovernanceGraph extends TsconfigGraphArtifacts {
+  purpose: 'source';
+}
+export type SourceCheckGraph =
+  | GeneratedTsconfigGraphResult
+  | SourceGovernanceGraph;
+
 export type PreparedTsconfigGraph =
   | GeneratedTsconfigGraphResult
   | ProducerBuildPlan;
+export type AnalyzedTsconfigGraph =
+  | PreparedTsconfigGraph
+  | SourceGovernanceGraph;
 
 export interface PrepareGeneratedTsconfigGraphOptions {
   coreAnalysisWork?: string;
+  outputBuild?: OutputBuildRequest;
   retainCoreRelations?: boolean;
   precomputedCheckerSelection?: ObservedCheckerSelection;
   producerBuildReceipt?: ProducerBuildReceipt;
@@ -186,7 +200,6 @@ export interface SourceProject {
   dtsConfigPath: string;
   fileNames: string[];
   frameworkPromotion?: TypeConfigOwnershipState['frameworkPromotion'];
-  graphRules: string[];
   ownedFileNames: string[];
   outputConfigPath: string;
   outputOptions: OutputOptions | null;
@@ -279,6 +292,7 @@ export interface CrossCheckerSourceReference {
 }
 
 export interface GeneratedGraphWriteContext {
+  outputRoot?: string;
   changes: ArtifactChange[];
   changed: boolean;
   expectedFiles: Set<string>;
@@ -415,8 +429,8 @@ export interface AutoScope {
 }
 
 export function hasGovernedSources(
-  generatedGraph: GeneratedTsconfigGraphResult | undefined,
-): generatedGraph is GeneratedTsconfigGraphResult {
+  generatedGraph: SourceCheckGraph | undefined,
+): generatedGraph is SourceCheckGraph {
   return (
     generatedGraph !== undefined &&
     generatedGraph.governedSources instanceof Map &&

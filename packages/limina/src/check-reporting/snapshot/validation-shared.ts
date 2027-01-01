@@ -1,8 +1,11 @@
+import { isIntegerNumber } from '#utils/validation/is-integer';
 import { isPlainRecord } from '#utils/values';
 import {
   type CheckIssueSnapshotStatus,
+  LIMINA_CHECK_DAEMON_ANALYSIS_MODES,
   LIMINA_CHECK_ITEM_UNITS,
   LIMINA_CHECK_TASK_NAMES,
+  type LiminaCheckDaemonAnalysisMode,
   type LiminaCheckIssueSeverity,
   type LiminaCheckItemUnit,
   type LiminaCheckRunCheckItemStatus,
@@ -18,7 +21,10 @@ export const CHECKER_TARGET_ID_PATTERN: RegExp =
   /^checker-target:[a-f0-9]{64}$/u;
 
 export function isAllValid(values: readonly boolean[]): boolean {
-  return values.every(Boolean);
+  for (const isValid of values) {
+    if (!isValid) return false;
+  }
+  return true;
 }
 
 export function firstProblem(
@@ -84,6 +90,9 @@ const TASK_STATUSES = new Set<LiminaCheckRunTaskStatus>([
   'skipped',
 ]);
 const ISSUE_TASKS = new Set<string>(LIMINA_CHECK_TASK_NAMES);
+const DAEMON_ANALYSIS_MODES = new Set<string>(
+  LIMINA_CHECK_DAEMON_ANALYSIS_MODES,
+);
 
 export function isSourceIssueSnapshotStatus(
   value: unknown,
@@ -98,9 +107,11 @@ export function isCheckIssueSnapshotStatus(
 }
 
 export function isStringArray(value: unknown): value is string[] {
-  return (
-    Array.isArray(value) && value.every((entry) => typeof entry === 'string')
-  );
+  if (!Array.isArray(value)) return false;
+  for (const entry of value) {
+    if (typeof entry !== 'string') return false;
+  }
+  return true;
 }
 
 export function isLiminaCheckIssueSeverity(
@@ -152,6 +163,20 @@ export function isKnownIssueTask(value: string): value is LiminaCheckTaskName {
   return ISSUE_TASKS.has(value);
 }
 
+export function isLiminaCheckDaemonAnalysisMode(
+  value: unknown,
+): value is LiminaCheckDaemonAnalysisMode {
+  return typeof value === 'string' && DAEMON_ANALYSIS_MODES.has(value);
+}
+
+export function isNonNegativeInteger(value: unknown): value is number {
+  return isIntegerNumber(value) && value >= 0;
+}
+
+export function isOptionalNonNegativeInteger(value: unknown): boolean {
+  return value === undefined || isNonNegativeInteger(value);
+}
+
 export function isFiniteNonNegativeNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
@@ -172,12 +197,30 @@ export function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0;
 }
 
+const allowedKeySets = new WeakMap<readonly string[], ReadonlySet<string>>();
+
+function getAllowedKeySet(
+  keys: readonly string[] | ReadonlySet<string>,
+): ReadonlySet<string> {
+  if (keys instanceof Set) return keys;
+  const keyArray = keys as readonly string[];
+  let cached = allowedKeySets.get(keyArray);
+  if (cached === undefined) {
+    cached = new Set(keyArray);
+    allowedKeySets.set(keyArray, cached);
+  }
+  return cached;
+}
+
 export function hasOnlyKeys(
   value: Record<string, unknown>,
-  keys: readonly string[],
+  keys: readonly string[] | ReadonlySet<string>,
 ): boolean {
-  const allowed = new Set(keys);
-  return Object.keys(value).every((key) => allowed.has(key));
+  const allowed = getAllowedKeySet(keys);
+  for (const key in value) {
+    if (Object.hasOwn(value, key) && !allowed.has(key)) return false;
+  }
+  return true;
 }
 
 export function isOptionalRecord<T>(
@@ -191,9 +234,12 @@ export function isOptionalArray<T>(
   value: unknown,
   isPredicate: (entry: unknown) => entry is T,
 ): boolean {
-  return (
-    value === undefined || (Array.isArray(value) && value.every(isPredicate))
-  );
+  if (value === undefined) return true;
+  if (!Array.isArray(value)) return false;
+  for (const entry of value) {
+    if (!isPredicate(entry)) return false;
+  }
+  return true;
 }
 
 export function isRecord(value: unknown): value is Record<string, unknown> {

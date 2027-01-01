@@ -1,5 +1,7 @@
 import { shouldUseColor } from '#utils/reporting';
+import { currentProfile } from '../application/analysis/observability';
 import { writeCompletedStandaloneSourceCheckSnapshots } from '../check-reporting/snapshot';
+import { recordGovernanceDurations } from '../execution/stats';
 import { SourceLogger } from '../logger';
 import { formatSourceCheckHumanReport, type SourceCheckIssue } from './report';
 import type { SourceCheckState } from './run-state';
@@ -15,8 +17,7 @@ type SourceCheckResultInput = Readonly<
     | 'preflight'
     | 'readView'
     | 'sourceIssues'
-    | 'sourceProjectEntries'
-  >
+  > & { projectCount: number }
 >;
 
 function collectStructuredIssues(
@@ -88,7 +89,7 @@ function logFailure(
 function isReportSuccess(state: SourceCheckResultInput): true {
   if (state.options.logSuccess !== false) {
     SourceLogger.success(
-      `Checked ${state.sourceProjectEntries.length} source project owners; package scopes are valid.`,
+      `Checked ${state.projectCount} source project owners; package scopes are valid.`,
     );
   }
 
@@ -104,6 +105,19 @@ export async function isFinishSourceCheck(
   state: SourceCheckResultInput,
 ): Promise<boolean> {
   state.readView?.assertCurrent();
+  recordGovernanceDurations('source', state.checkItems);
+  currentProfile()?.metric(
+    'governance.source.checks',
+    ['invocation'],
+    'items',
+    state.checks.value,
+  );
+  currentProfile()?.metric(
+    'governance.source.projects',
+    ['invocation'],
+    'items',
+    state.projectCount,
+  );
   const issues = collectStructuredIssues(state);
 
   publishStructuredIssues(state, issues);

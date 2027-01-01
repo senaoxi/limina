@@ -1,14 +1,18 @@
 import {
   type AnalysisRead,
   observeAnalysisRead,
+  readStampedContentInput,
   withAnalysisReads,
 } from '#utils/analysis-input';
 import { configFileStamp } from '#utils/config-file-stamp';
 import { pathBinding, PathBindingReplay } from '#utils/path-binding';
+import { PhysicalFileReplay } from '#utils/physical-file-identity';
+import { ResidentAnalysis } from '#utils/resident-analysis';
+import { readTypeScriptDirectoryWithReplay } from '#utils/typescript-directory-replay';
 import { workflowMode } from '#utils/workflow-mode';
 import fs from 'node:fs';
 import { mkdir, rename, symlink, unlink, writeFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import ts from 'typescript';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
@@ -25,13 +29,18 @@ import {
 import { observeNativeHostInputs } from '../core/typescript-semantic/native-host-inputs';
 import { NativeIdentityObservations } from '../core/typescript-semantic/native-identity-observations';
 import { observedResolutionHost } from '../core/typescript-semantic/observed-resolution-host';
-import { withVirtualResolutionFiles } from '../core/typescript-semantic/virtual-resolution-host';
+import {
+  areVirtualResolutionInputsCurrent,
+  VirtualResolutionInputs,
+  withVirtualResolutionFiles,
+} from '../core/typescript-semantic/virtual-resolution-host';
 import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
+  syncBuiltinESMExports();
   await Promise.all(cleanups.splice(0).map((cleanup) => cleanup()));
 });
 
@@ -194,6 +203,36 @@ it('keeps a copied observation bound to its own reader', async () => {
   await expect(custom.scope.assertStable(undefined, replay)).rejects.toThrow(
     target,
   );
+});
+
+it('matches unbatched root aliases and rechecks the physical parent on each boundary', async () => {
+  const { path } = await setup();
+  const alias = path('roots');
+  const names = Array.from(
+    { length: 12 },
+    (_, index) => `member ${index}#源.ts`,
+  );
+  for (const parent of ['first', 'second']) {
+    await mkdir(path(parent));
+    for (const name of names)
+      await writeFile(path(`${parent}/${name}`), 'export {};');
+  }
+  const roots = names.map((name) => path(`roots/${name}`));
+  await symlink(path('first'), alias, 'junction');
+  const first = createWorkspaceSourceBoundary(roots);
+  expect(first.identity).toBe(
+    createWorkspaceSourceBoundary(roots.values()).identity,
+  );
+  expect(first.has(path(`first/${names[0]}`))).toBe(true);
+  await unlink(alias);
+  await symlink(path('second'), alias, 'junction');
+  const second = createWorkspaceSourceBoundary(roots);
+  expect(second.identity).not.toBe(first.identity);
+  expect(second.identity).toBe(
+    createWorkspaceSourceBoundary(roots.values()).identity,
+  );
+  expect(second.has(path(`first/${names[0]}`))).toBe(false);
+  expect(second.has(path(`second/${names[0]}`))).toBe(true);
 });
 
 it('keeps replayed leaf bindings frozen and specific to the path and round', async () => {
@@ -422,6 +461,39 @@ it('preserves exact receipt order and drift checks across overlapping compacted 
     );
 });
 
+it('qualifies a staged resolution by actual reads, missing alternatives and directory probes', async () => {
+  const { path } = await setup();
+  const declaration = path('mirror/module.d.ts');
+  const source = path('mirror/module.ts');
+  const files = new Map([[declaration, 'export declare const value: 1;']]);
+  const overlay = new VirtualResolutionInputs();
+  const host = withVirtualResolutionFiles(standardHost(), files, [], {
+    overlay,
+  });
+  const resolve = (resolver: ts.ModuleResolutionHost) =>
+    ts.resolveModuleName(
+      './mirror/module',
+      path('app.ts'),
+      {
+        moduleResolution: ts.ModuleResolutionKind.Bundler,
+      },
+      resolver,
+    ).resolvedModule?.resolvedFileName;
+  expect(resolve(host)).toBe(declaration);
+  expect(host.readFile(declaration)).toBe(files.get(declaration));
+  expect(host.directoryExists!(path('other'))).toBe(false);
+
+  const isCurrent = (key: string, value: string) =>
+    areVirtualResolutionInputsCurrent(overlay, new Map(files).set(key, value));
+  expect(isCurrent(path('unused/module.ts'), 'export {}')).toBe(true);
+  expect(isCurrent(declaration, 'export declare const value: 2;')).toBe(false);
+  expect(isCurrent(path('other/new.ts'), 'export {}')).toBe(false);
+  const shadow = new Map(files).set(source, 'export const value = 2;');
+  const shadowHost = withVirtualResolutionFiles(standardHost(), shadow);
+  expect(resolve(shadowHost)).toBe(source);
+  expect(areVirtualResolutionInputsCurrent(overlay, shadow)).toBe(false);
+});
+
 it('isolates staged directory inventories from replaced keys and planned outputs', async () => {
   const { path } = await setup();
   const overlay = new Map([[path('first/a.ts'), 'before']]);
@@ -443,62 +515,79 @@ it('isolates staged directory inventories from replaced keys and planned outputs
   expect(createHost().directoryExists!(path('third'))).toBe(false);
 });
 
-it('reuses the stamped TypeScript implementation across uncached contexts without duplicating reads', async () => {
-  const { path: fixturePath } = await setup();
-  const entry = fixturePath('src/index.ts');
-  const configPath = fixturePath('tsconfig.json');
-  await mkdir(fixturePath('src'), { recursive: true });
-  await writeFile(entry, 'export const answer = 42;\n');
-  const typeScriptPath = createRequire(import.meta.url).resolve('typescript');
-  const project = {
-    configPath,
-    fileNames: [entry],
-    options: {},
-    workspaceSourceBoundary: createWorkspaceSourceBoundary([entry]),
-  };
-  const reads = vi.spyOn(fs, 'readFileSync');
-  const countTypeScriptReads = () =>
-    reads.mock.calls.filter(([file]) => file === typeScriptPath).length;
-  const collectUncached = () => {
-    const scope = new EpochInputs();
-    const result = scope.collect(() => nativeContextInputs(project));
-    const published: AnalysisRead[] = [];
-    withAnalysisReads(
-      (input) => {
-        published.push(input);
-      },
-      () => scope.publish(),
-    );
-    const implementationRead = published.find(
-      (input) => input.path === typeScriptPath,
-    );
-    return {
-      fingerprint: result.context.inputs.typescriptImplementation,
-      implementationRead,
-      scope,
+it.each(['uncached', 'resident'] as const)(
+  'replays the stamped TypeScript implementation without rereading it across %s contexts',
+  async (mode) => {
+    const { path: fixturePath } = await setup();
+    const entry = fixturePath('src/index.ts');
+    const configPath = fixturePath('tsconfig.json');
+    await mkdir(fixturePath('src'), { recursive: true });
+    await writeFile(entry, 'export const answer = 42;\n');
+    const typeScriptPath = createRequire(import.meta.url).resolve('typescript');
+    const project = {
+      configPath,
+      fileNames: [entry],
+      options: {},
+      workspaceSourceBoundary: createWorkspaceSourceBoundary([entry]),
     };
-  };
+    const reads = vi.spyOn(fs, 'readFileSync');
+    syncBuiltinESMExports();
+    const countTypeScriptReads = () =>
+      reads.mock.calls.filter(([file]) => file === typeScriptPath).length;
+    const resident = new ResidentAnalysis(() => {});
+    const collect = () => {
+      const cache =
+        mode === 'resident'
+          ? new NativeAnalysisCache('typescript', undefined, {
+              allowResidentReuse: true,
+            })
+          : undefined;
+      const scope = new EpochInputs(cache?.inputs);
+      const result = scope.collect(() => nativeContextInputs(project, cache));
+      const published: AnalysisRead[] = [];
+      withAnalysisReads(
+        (input) => {
+          published.push(input);
+        },
+        () => scope.publish(),
+      );
+      const implementationRead = published.find(
+        (input) => input.path === typeScriptPath,
+      );
+      return {
+        fingerprint: result.context.inputs.typescriptImplementation,
+        implementationRead,
+        scope,
+      };
+    };
 
-  const first = collectUncached();
-  const afterFirst = countTypeScriptReads();
-  const rest = Array.from({ length: 4 }, () => collectUncached());
-  const afterRest = countTypeScriptReads();
+    const first = resident.run(collect);
+    const afterFirst = countTypeScriptReads();
+    if (mode === 'resident') expect(afterFirst).toBeGreaterThan(0);
+    const rest = Array.from({ length: 4 }, () => resident.run(collect));
+    const afterRest = countTypeScriptReads();
 
-  expect(first.implementationRead).toBeDefined();
-  if (configFileStamp(typeScriptPath) !== undefined) {
-    expect(afterRest - afterFirst).toBe(0);
-    for (const run of rest) {
-      expect(run.fingerprint).toBe(first.fingerprint);
-      expect(run.implementationRead).toBe(first.implementationRead);
+    expect(first.implementationRead).toBeDefined();
+    if (configFileStamp(typeScriptPath) !== undefined) {
+      expect(afterRest - afterFirst).toBe(0);
+      for (const run of rest) {
+        expect(run.fingerprint).toBe(first.fingerprint);
+        expect(run.implementationRead).toBe(first.implementationRead);
+      }
+      if (mode === 'resident') {
+        const separate = new ResidentAnalysis(() => {}).run(collect);
+        expect(separate.fingerprint).toBe(first.fingerprint);
+        expect(countTypeScriptReads()).toBeGreaterThan(afterRest);
+      }
     }
-  }
-  const replay = new EpochInputReplay();
-  for (const run of [first, ...rest]) {
-    await expect(
-      run.scope.assertStable(undefined, replay),
-    ).resolves.toBeUndefined();
-  }
-});
+    const replay = new EpochInputReplay();
+    for (const run of [first, ...rest]) {
+      await expect(
+        run.scope.assertStable(undefined, replay),
+      ).resolves.toBeUndefined();
+    }
+  },
+);
 
 it('matches nativeFingerprint across key orders, numeric-index keys, toJSON, and frozen canonical trees', () => {
   const sorted = Object.freeze({
@@ -540,4 +629,111 @@ it('matches nativeFingerprint across key orders, numeric-index keys, toJSON, and
       nativeFingerprint(customToJsonCanonical),
     );
   });
+});
+
+it('preserves exact pathBinding link tuples for symlinked leaves and ancestors after canonical siblings', async () => {
+  const { path } = await setup();
+  const realDirectory = path('real');
+  const aliasDirectory = path('alias-dir');
+  await mkdir(realDirectory, { recursive: true });
+  const regularA = path('real/a.ts');
+  const regularB = path('real/b.ts');
+  const targetOutside = path('outside.ts');
+  const linkedLeaf = path('real/linked.ts');
+  const missingLeaf = path('real/missing.ts');
+  await writeFile(regularA, 'export const a = 1;');
+  await writeFile(regularB, 'export const b = 2;');
+  await writeFile(targetOutside, 'export const outside = 3;');
+  await symlink(targetOutside, linkedLeaf);
+  await symlink(realDirectory, aliasDirectory, 'junction');
+  const viaAlias = path('alias-dir/a.ts');
+
+  const probes = [regularA, regularB, linkedLeaf, missingLeaf, viaAlias];
+  const expected = probes.map(pathBinding);
+  const actual = new PathBindingReplay({ reuseLeafBindings: true }).run(() =>
+    probes.map(pathBinding),
+  );
+  expect(actual).toEqual(expected);
+  expect(actual[2]).not.toEqual([linkedLeaf, 'file', linkedLeaf, []]);
+  expect(actual[4]).not.toEqual([viaAlias, 'file', viaAlias, []]);
+});
+
+it('matches stock ts.sys.readDirectory across symlinks, dangling links, cycles, and custom overrides', async () => {
+  const { path } = await setup();
+  const root = path('project');
+  const sourceDirectory = path('project/src');
+  const externalDirectory = path('external');
+  await mkdir(sourceDirectory, { recursive: true });
+  await mkdir(externalDirectory, { recursive: true });
+  await writeFile(path('project/src/index.ts'), 'export {};');
+  await writeFile(path('project/src/view.vue'), '<template />');
+  await writeFile(path('external/extra.ts'), 'export {};');
+  await symlink(path('external/extra.ts'), path('project/src/linked-file.ts'));
+  await symlink(externalDirectory, path('project/src/linked-dir'), 'junction');
+  await symlink(path('does-not-exist.ts'), path('project/src/dangling.ts'));
+  if (process.platform !== 'win32') {
+    await symlink(sourceDirectory, path('project/src/cycle'), 'dir');
+  }
+
+  const queries: Parameters<typeof ts.sys.readDirectory>[] = [
+    [root, ['.ts', '.tsx'], undefined, ['src/**/*'], undefined],
+    [root, ['.vue', '.svelte', '.astro'], undefined, ['src/**/*'], undefined],
+    [root, ['.ts'], ['**/linked-dir/**'], ['src/**/*'], 3],
+  ];
+  const expected = queries.map((arguments_) =>
+    ts.sys.readDirectory(...arguments_),
+  );
+  const actual = new PhysicalFileReplay().run(() =>
+    queries.map((arguments_) =>
+      readTypeScriptDirectoryWithReplay(ts, true, arguments_),
+    ),
+  );
+  expect(actual).toEqual(expected);
+
+  const customResult = [path('project/src/override.ts')];
+  vi.spyOn(ts.sys, 'readDirectory').mockReturnValue(customResult);
+  const overridden = new PhysicalFileReplay().run(() =>
+    readTypeScriptDirectoryWithReplay(ts, false, queries[0]!),
+  );
+  expect(overridden).toEqual(customResult);
+});
+
+it('detects drift on stamped content reads and strict restored typescript-content probes', async () => {
+  const { path, generation } = await setup();
+  const manifestPath = path('package.json');
+  const declarationPath = path('types.d.ts');
+  await writeFile(manifestPath, '{"name":"pkg-a"}');
+  await writeFile(declarationPath, 'export type Value = 1;');
+
+  let manifestReadCount = 0;
+  const manifestScope = scoped(generation, () =>
+    readStampedContentInput(manifestPath, () => {
+      manifestReadCount += 1;
+      return fs.readFileSync(manifestPath, 'utf8');
+    }),
+  );
+  const declarationRecords = scoped(generation, () =>
+    standardHost().readFile(declarationPath),
+  ).scope.snapshot()!;
+  const strictScope = new EpochInputs();
+  expect(
+    strictScope.validateSynchronous(
+      declarationRecords,
+      new EpochInputReplay({ strictConfigContents: true }),
+    ),
+  ).toBe(true);
+
+  const countBeforeStable = manifestReadCount;
+  await expect(manifestScope.scope.assertStable()).resolves.toBeUndefined();
+  await expect(strictScope.assertStable()).resolves.toBeUndefined();
+  if (configFileStamp(manifestPath) !== undefined) {
+    expect(manifestReadCount).toBe(countBeforeStable);
+  }
+
+  await writeFile(manifestPath, '{"name":"pkg-b"}');
+  await writeFile(declarationPath, 'export type Value = 2;');
+  await expect(manifestScope.scope.assertStable()).rejects.toThrow(
+    manifestPath,
+  );
+  await expect(strictScope.assertStable()).rejects.toThrow(declarationPath);
 });

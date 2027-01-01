@@ -9,8 +9,8 @@ import {
   type NativeFrontierDecision,
 } from '../../domain/analysis/native-evidence';
 import {
-  hasDeclarationRegions,
   inDeclarationRegion,
+  regionsForCoverage,
 } from '../declaration-governance/regions';
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import { deriveCompilerCoverage } from './compiler-coverage';
@@ -47,7 +47,6 @@ export class NativeProgramFrontier {
     index: SourceConfigCoverageIndex,
     validation?: TypeScriptSemanticProject['declarationContextValidation'],
     fileKey: (file: string) => string = nativeCompilerPathPolicy().key,
-    role?: 'type-evidence',
   ) {
     const coverageMemo = nativeCoverageMemo(index, fileKey);
     this.#coverageMemo = coverageMemo;
@@ -58,8 +57,8 @@ export class NativeProgramFrontier {
     this.configId = configId;
     this.index = index;
     this.validation = validation;
-    if (role === undefined && validation === undefined)
-      this.declarationScope = hasDeclarationRegions(index)
+    if (validation === undefined)
+      this.declarationScope = regionsForCoverage(index)
         ? 'regions'
         : 'standalone';
     this.fileKey = fileKey;

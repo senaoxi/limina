@@ -26,7 +26,7 @@ export function createFrameworkInferenceIssue(options: {
       'Selected semantic authority: TypeScript',
       'Local owner before Build Checker Coloring: Pending',
     ],
-    fix: 'Optionally select a checker with scope.checkers.<checker>.include, or remove the configuration/source features that trigger unwanted inference.',
+    fix: 'Optionally select a checker with regions.checkers.<checker>.include, or remove the configuration/source features that trigger unwanted inference.',
   });
 }
 

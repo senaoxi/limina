@@ -101,6 +101,7 @@ async function taskCodeIdentity(files: string[]): Promise<string> {
     '../tasks/v2/index.ts',
     '../tasks/v2_1/index.ts',
     '../tasks/v2_2/index.ts',
+    '../graders/typescript.ts',
     '../graders/v2_2/I01.ts',
     '../graders/v2_2/K01.ts',
     '../graders/v2_2/K03.ts',

@@ -5,6 +5,7 @@ import type {
   CommandEvidence,
   DockerVerifier,
 } from '../runner/docker-verifier.ts';
+import { typescriptProject } from './typescript.ts';
 const consumptionAssertions = [
   'external-runtime',
   'external-types',
@@ -130,14 +131,9 @@ process.stdout.write('extracted-exact-files');
       });
       if (extracted.exitCode === 0) {
         const runtime = await run(['/tmp/eval-consumer/index.mjs']);
-        const tsc = '/opt/limina-evals/runtime/node_modules/typescript/bin/tsc';
-        const arguments_ = [
-          tsc,
-          '-p',
+        const arguments_ = typescriptProject(
           '/tmp/eval-consumer/tsconfig.json',
-          '--pretty',
-          'false',
-        ];
+        );
         const types = await run(arguments_);
         assertions.push(
           {

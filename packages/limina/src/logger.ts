@@ -1,70 +1,55 @@
 import { createLogger } from 'logaria';
-import { isIntegerNumber } from './utils/validation/is-integer';
-
 import type { ScopedLogger } from 'logaria/types';
-import readline from 'node:readline';
-import { isSupportsInteractiveTerminal } from './terminal-environment';
+import { AsyncLocalStorage } from 'node:async_hooks';
+
+// Keep standalone results private until the command can publish them. Progress
+// is still live, and an interrupted action drops only its own buffered reports.
+const pendingReports = new AsyncLocalStorage<(() => void)[]>();
+
+export function reportCommandResult(report: () => void): void {
+  const reports = pendingReports.getStore();
+  if (reports) reports.push(report);
+  else report();
+}
+
+export async function withDeferredCommandReports<T>(
+  run: () => Promise<T>,
+): Promise<T> {
+  const reports: (() => void)[] = [];
+  const result = await pendingReports.run(reports, run);
+  for (const report of reports) report();
+  return result;
+}
 
 const logger = createLogger({
   main: 'limina',
 });
 
+function commandLogger(group: string): ScopedLogger {
+  const scoped = logger.getLoggerByGroup(group);
+  return {
+    debug: (message) => scoped.debug(message),
+    info: (message, options) => scoped.info(message, options),
+    warn: (message, options) => scoped.warn(message, options),
+    success: (message, options) =>
+      reportCommandResult(() => scoped.success(message, options)),
+    error: (message, options) =>
+      reportCommandResult(() => scoped.error(message, options)),
+  };
+}
+
 export const CliLogger: ScopedLogger = logger.getLoggerByGroup('task.cli');
-export const GraphLogger: ScopedLogger = logger.getLoggerByGroup('task.graph');
+export const GraphLogger: ScopedLogger = commandLogger('task.graph');
 export const InitLogger: ScopedLogger = logger.getLoggerByGroup('task.init');
 export const MigrationLogger: ScopedLogger =
   logger.getLoggerByGroup('task.migration');
 export const PackageLogger: ScopedLogger =
   logger.getLoggerByGroup('task.package');
-export const ProofLogger: ScopedLogger = logger.getLoggerByGroup('task.proof');
+export const ProofLogger: ScopedLogger = commandLogger('task.proof');
 export const ReleaseLogger: ScopedLogger =
   logger.getLoggerByGroup('task.release');
-export const SourceLogger: ScopedLogger =
-  logger.getLoggerByGroup('task.source');
-export const TypecheckLogger: ScopedLogger =
-  logger.getLoggerByGroup('task.typecheck');
-
-function canClearCliScreen(): boolean {
-  return isSupportsInteractiveTerminal(process.env, process.stdout);
-}
-
-function isIntegerCliScreenRows(rows: number | undefined): rows is number {
-  return isIntegerNumber(rows);
-}
-
-function resolveCliScreenRows(rows: number | undefined): number | undefined {
-  if (!isIntegerCliScreenRows(rows)) {
-    return undefined;
-  }
-
-  return rows >= 2 ? rows : undefined;
-}
-
-function createScreenPadding(rows: number): string {
-  const repeatCount = rows - 2;
-  return repeatCount > 0 ? '\n'.repeat(repeatCount) : '';
-}
-
-function writeScreenPadding(rows: number): void {
-  const padding = createScreenPadding(rows);
-  if (padding.length > 0) {
-    process.stdout.write(padding);
-  }
-}
-
-export function clearCliScreen(): void {
-  if (!canClearCliScreen()) {
-    return;
-  }
-
-  const rows = resolveCliScreenRows(process.stdout.rows);
-  if (rows === undefined) {
-    return;
-  }
-
-  writeScreenPadding(rows);
-  readline.cursorTo(process.stdout, 0, 1);
-  readline.clearScreenDown(process.stdout);
-}
+export const SourceLogger: ScopedLogger = commandLogger('task.source');
+export const TypecheckLogger: ScopedLogger = commandLogger('task.typecheck');
 
 export { formatErrorMessage } from 'logaria/helper';
+export { clearCliScreen } from './terminal-screen';

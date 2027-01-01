@@ -10,7 +10,7 @@ import { defineConfig } from 'limina';
 export default defineConfig({});
 ```
 
-An `.mts` or `.ts` config can itself enter the default source scope. If no project `tsconfig` covers it, adjust coverage or source scope as described in [the setup guide](../existing-project.md#config-coverage).
+A `.ts` or `.mts` config itself [requires coverage](../existing-project.md#config-coverage) inside active regions.
 
 A config module can export an object, a `Promise`, or a function that receives `{ command, mode }`. `defineConfig` provides type hints and preserves its input; Limina handles loading and validation. See the [configuration overview](./index.md) for each field's responsibility.
 
@@ -54,13 +54,13 @@ The `native` loader imports the config directly through the current runtime and 
 
 ## Default checks {#default-governance}
 
-Save the file and run `pnpm exec limina check`. Even `{}` schedules the [five default tasks](../built-in-tasks.md#understand-the-default-check-first). Use `scope` to choose inputs and checkers. Omit `graph`, `source`, and `proof` to keep the base reference, dependency, and coverage checks without additional rules. Setting `source.knip: false` disables only optional Knip analysis. Run package and release checks separately.
+Save the file and run `pnpm exec limina check`. Even `{}` schedules the [five default tasks](../built-in-tasks.md#understand-the-default-check-first). Use `regions` to choose inputs and checkers. Omit `graph`, `source`, and `proof` to keep the base reference, dependency, and coverage checks without additional rules. Setting `source.knip: false` disables only optional Knip analysis. Run package and release checks separately.
 
-The outer config can be empty. Once you add a group of rules, supply its required fields. For example, to clear your graph rules, omit `graph` or write `graph: { rules: {} }`. Writing `graph: {}` fails during loading.
+The outer config can be empty. Once you add a group of rules, supply its required fields. For example, to clear your graph rules, omit `graph` or write `graph: { rules: [] }`. Writing `graph: {}` fails during loading.
 
-- `graph` requires `rules`. Use `rules: {}` when there are no additional rules.
-- `proof` requires `allowlist`. Use `allowlist: []` when there are no exceptions.
-- `source` requires at least one of `knip`, `forbidCrossPackageRelativeImports`, `importAuthority`, or `runtimeModules`. `importAuthority` requires `allow` (`allow: {}` grants no root exceptions), and `runtimeModules: []` disables default runtime module exemptions. The object form of `knip` requires `root` or `workspaces`.
+- `graph` requires `rules`. Use `rules: []` when there are no additional rules.
+- `proof` accepts `allowlist`, `requireAncestorEntry` or both. An empty allowlist permits no gaps.
+- `source` requires at least one of `knip`, `forbidCrossPackageRelativeImports`, `importAuthority`, `rules`, or `runtimeModules`. `importAuthority` requires `allow` (`allow: {}` grants no root exceptions), `rules: []` declares no additional dependency deny rules, and `runtimeModules: []` disables default runtime module exemptions. The object form of `knip` requires `root` or `workspaces`.
 
 The `graph`, `source`, and `proof` domains and their nested fields do not accept an explicit `undefined`. Omit a field when you want its default. Unknown fields, invalid types, and empty domains fail at loading. Checks report paths, ownership, and coverage problems that require examining the workspace.
 
@@ -103,7 +103,7 @@ Run `pnpm exec limina --mode ci check`. This limits how many top-level tasks run
 | `graph ...`, `source check`, `proof check`                 | `'graph'`, `'source'`, or `'proof'`, respectively |
 | `package check`, `release check`                           | `'package'` or `'release'`, respectively          |
 | `checker build`, `checker typecheck` without a config path | `'check'`                                         |
-| `checker build <config>`, `build <config>`                 | `'build'`                                         |
+| `checker build <config>`, `build [target]`                 | `'build'`                                         |
 | `limina-migrate`                                           | `'migration'`                                     |
 
 Package output entries serve package and release checks, but `outDir` also participates in workspace output discovery and source filtering. Keep an entry during daily checks if its directory must be recognized as output then.
@@ -137,7 +137,7 @@ A named pipeline loads the config once with `command: 'check'`. Its `package:che
 
 Object form enables caching and requires `dependencies: string[]`. An empty array is valid; `{}` is invalid. Unknown fields such as `enabled` and `force` are rejected. `CacheOptions` is exported from `limina`.
 
-`check` and `graph prepare` can read and publish eligible analysis facts. `graph check`, `graph export`, and `source check` have read-only access. `limina check [pipeline] --force` skips persistent reuse for this invocation and normally publishes the new eligible facts. With `cache: false`, force has no additional effect on persistent analysis caching. Force does not delete snapshots or force checker rebuilds. It remains incompatible with `--issues`.
+`check` and `graph prepare` can read and publish eligible analysis facts. `graph check`, `graph export`, `source check`, and `build` have read-only access. `limina check [pipeline] --force` skips persistent reuse for this invocation and normally publishes the new eligible facts. With `cache: false`, force has no additional effect on persistent analysis caching. Force does not delete snapshots or force checker rebuilds. It remains incompatible with `--issues`.
 
 Usually you can leave caching alone. After switching branches, moving source, or changing a config, run `pnpm exec limina check` as usual. Limina rediscovers projects and checkers and uses the current files, configs, and toolchain to decide what to reuse. Structural changes can require analyzing a whole project again.
 
@@ -151,7 +151,7 @@ This reanalyzes the inputs. If changing an external rules file didn't update a r
 
 ::: details Which changes affect reuse?
 
-Persistent analysis works without a lockfile. Each run rediscovers configs and aggregators. Manifest identity, modification and change times, and package boundaries can invalidate the associated projects. Limina also tracks local type directories and the manifests and links of installed type packages. Where the impact can be determined, ordinary TypeScript projects can reanalyze just the affected entries. A checker can still load the unchanged files they use.
+Persistent analysis works without a lockfile. An independent run rediscovers configs and aggregators. Before reuse, the daemon checks recorded inputs and directory membership alongside delivered changes. Manifest identity, modification and change times, and package boundaries can invalidate the associated projects. Limina also tracks local type directories and the manifests and links of installed type packages. Where the impact can be determined, ordinary TypeScript projects can reanalyze just the affected entries. A checker can still load the unchanged files they use.
 
 For previously observed source whose path still refers to the same file, Limina can reuse the content identity when the modification time is no later than the last saved analysis. Edits that preserve or roll back timestamps may escape that content check. That's when `--force` is useful.
 
@@ -164,16 +164,17 @@ For previously observed source whose path still refers to the same file, Limina 
 
 With caching enabled, a warm run can reuse a validated analysis model; a cold run analyzes the current inputs again. Both evaluate the configuration in a fresh CLI process. Declare local files that affect configuration or checking but are read outside Node's module system.
 
+`cache.dependencies` applies to the entire configuration. For per-package Knip caching (disabling Knip cache or declaring extra files that affect only specific packages' Knip results), use [per-package Knip cache settings](./source-checks.md#knip-cache). Those dependency paths are relative to each package's directory.
+
 For example, create a `rules.json` file beside the Limina config:
 
 ```json
-{
-  "browser": {
-    "deny": {
-      "deps": [{ "name": "node:*", "reason": "Browser code cannot depend on Node built-ins" }]
-    }
+[
+  {
+    "from": "apps/web/tsconfig.json",
+    "deny": [{ "dep": "node:*", "reason": "Browser code cannot depend on Node built-ins" }]
   }
-}
+]
 ```
 
 This `limina.config.mjs` reads the file with `fs.readFileSync()` and declares it as a cache dependency:
@@ -186,11 +187,11 @@ const rules = JSON.parse(readFileSync(new URL('./rules.json', import.meta.url), 
 
 export default defineConfig({
   cache: { dependencies: ['./rules.json'] },
-  graph: { rules },
+  source: { rules },
 });
 ```
 
-Merge these fields into any existing config. The `browser` rule only applies to source configs that use that label; see [Graph Rules](./graph-rules.md) for how to apply it.
+Merge these fields into any existing config. Each rule applies to activated source configs matching `from`; see [Source Checks](./source-checks.md#rules) for details.
 
 Once you use this config, a few details matter for the next check.
 
@@ -199,6 +200,12 @@ Once you use this config, a few details matter for the next check.
 - When the modification time changes, Limina recomputes the content hash. Touching a file without changing its contents can still allow reuse. Changed contents invalidate the analysis even if the returned config is unchanged. If an edit restored the original timestamp, run `pnpm exec limina check --force` to avoid reusing an old hash.
 
 If a script generates `rules.json`, let it finish before starting Limina. After evaluating the config, Limina records file contents and checks again before using the analysis and saving the cache. A change in contents or file bindings during those checks stops the command. Completed checker runs and writes are not replayed. This mechanism cannot catch every change between the config's own read and registration of the dependency.
+
+### When should I list a lockfile?
+
+List a lockfile when an installation change should invalidate analysis. Limina applies the workspace package manager’s selection rules and checks for added and removed members on the next check. A package matching an existing glob needs no lockfile edit or `--force`. A change outside watched directories may trigger no idle preparation. Limina does not subscribe to `node_modules` or use a parent workspace’s lockfile as an automatic invalidation signal.
+
+If the Limina config sits beside the pnpm workspace files, you can opt in to both signals with `cache: { dependencies: ['./pnpm-lock.yaml', './pnpm-workspace.yaml'] }`. A change to either file's effective version makes the next invocation rebind the configuration and discover members again. Use the actual relative paths for a nested config. After an installation change without a declared signal, use `pnpm exec limina check --force` to refresh Limina’s analysis. Each Checker manages its own incremental cache.
 
 ### Which external files should I list myself?
 
@@ -216,6 +223,29 @@ The `limina` root entry exports `defineConfig` at runtime. Use `import type` to 
 
 ## Configuration structure {#configuration-structure}
 
-`scope` selects governance regions, source, and checker entries. `graph`, `source`, `proof`, `package`, `release`, `pipelines`, `concurrency`, and `cache` are top-level fields. Configure them as needed; omitted fields use their respective defaults.
+The two optional `regions` fields apply across the active packages.
+
+| Field                               | What it controls                                                                   |
+| ----------------------------------- | ---------------------------------------------------------------------------------- |
+| [`regions.scope`](./regions.md)     | Which packages participate and where discovery stops at nested package boundaries. |
+| [`regions.checkers`](./checkers.md) | Which project entries to use and which checkers own them.                          |
+
+For example, suppose `scripts/tsconfig.json` covers tools in `scripts/.tools/`. This config lets discovery continue through eligible nested package scopes, adds the hidden tools to the default coverage requirements and assigns the scripts project to `tsc`.
+
+```js
+import { defineConfig } from 'limina';
+
+export default defineConfig({
+  regions: {
+    scope: { extendNestedPackageScopes: true },
+    checkers: { tsc: { include: ['scripts/tsconfig.json'] } },
+  },
+  source: { forbidCrossPackageRelativeImports: true },
+});
+```
+
+The top-level [`source`](./source-checks.md) sets import policy. The example prohibits cross-package relative imports. See [required coverage](./source-boundary.md) for the files Proof inventories across active regions.
+
+The other top-level fields are `graph`, `proof`, `package`, `release`, `pipelines`, `concurrency` and `cache`. Omitted fields use their defaults.
 
 Paths do not all share the same base. Source and region selectors are relative to the governance root, `config.rootDir`, while `cache.dependencies` is relative to the config file. `package.entries[].outDir` participates in output discovery and source filtering even when package checks are not running. See the [configuration overview](./index.md) for what each field does.

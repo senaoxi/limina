@@ -356,10 +356,18 @@ class ObservationSources {
     roots: readonly string[],
     addedRoots: readonly string[],
     hasRemovedRoots: boolean,
+    canPrune: boolean,
   ): string[] | undefined {
     const selected = new Set<string>(addedRoots);
     if (this.dirty.values().some((source) => !this.#trace(source, selected)))
       return undefined;
+    if (
+      canPrune &&
+      !this.#environmentDirty &&
+      this.dirty.size === 0 &&
+      selected.size === 0
+    )
+      return [];
     if (
       (hasRemovedRoots || this.#environmentDirty) &&
       selected.size === 0 &&
@@ -489,10 +497,30 @@ export function planBoundedObservation(
     )
       sources.dirty.add(file);
   }
+  // Only a closed set of directly observed roots with an unchanged implicit
+  // environment can shrink without asking the compiler for a new seed.
+  const previousRoots =
+    candidate.removedRoots.length > 0
+      ? new Set(candidate.previousRoots)
+      : undefined;
+  const canPrune =
+    previousRoots !== undefined &&
+    candidate.addedRoots.length === 0 &&
+    !project.projectReferences?.length &&
+    !record.native.inventory.inclusions?.projectReferences.length &&
+    record.native.inventory.members.every((file) => previousRoots.has(file)) &&
+    record.native.snapshot.requests.every(
+      (request) => request.sourceFile != null || request.channel === 'library',
+    ) &&
+    candidate.removedRoots.every((file) => {
+      const facts = cache.previousFileSyntax(project, file);
+      return facts && !facts.noDefaultLib && facts.libraries.length === 0;
+    });
   const observationRoots = sources.observationRoots(
     candidate.roots,
     candidate.addedRoots,
     candidate.removedRoots.length > 0,
+    canPrune,
   );
   return observationRoots === undefined
     ? undefined

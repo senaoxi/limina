@@ -1,83 +1,32 @@
-# Choose which files should be checked
+# Which files require checker coverage?
 
-Suppose you just added `packages/ui/src/Button.vue`. You want each new component checked without maintaining a list of filenames. Put a pattern in `scope.source` to tell Limina which files should have coverage. This example keeps the default TypeScript patterns and adds Vue components under each package's `src`.
+Run `pnpm exec limina proof check` after adding a file. Limina inventories files in [active regions](./regions.md) independently of each TypeScript project's `files` and `include`. It can therefore find a new `scripts/tool.ts` even if every project omits it.
 
-```js
-import { defineConfig } from 'limina';
+## Required files
 
-export default defineConfig({
-  scope: {
-    source: {
-      include: ['...', 'packages/**/src/**/*.vue'],
-    },
-  },
-});
-```
+| When                       | File suffixes                                              |
+| -------------------------- | ---------------------------------------------------------- |
+| Always                     | `.ts`, `.tsx`, `.d.ts`, `.mts`, `.d.mts`, `.cts`, `.d.cts` |
+| `vue-tsc` is selected      | `.vue`                                                     |
+| `astro` is selected        | `.astro`                                                   |
+| `svelte-check` is selected | `.svelte`                                                  |
 
-Save the config and run `pnpm exec limina proof check`. If the report lists `Button.vue` as uncovered, Limina found it. Check the Vue project's `tsconfig` and checker next. For restrictions on the packages a component may import, see [Source Checks](./source-checks.md).
+A named [checker](./checkers.md) or [framework inference](./checkers.md#framework-inference) on an active source config adds its main extension across active regions. Installing a framework or sharing a declaration build with a framework checker alone does not activate that extension. A file such as `types.d.mts` counts once.
 
-| Setting                                        | What you decide                                                        |
-| ---------------------------------------------- | ---------------------------------------------------------------------- |
-| `scope.source.include` and `exclude`           | Which files you expect to have coverage                                |
-| TypeScript's `files`, `include`, and `exclude` | Which files a specific project starts checking from                    |
-| `source`                                       | How to check imports, package dependencies, and optionally unused code |
+Coverage requires a checker entry that reaches a source config with the file as a direct input. An import that pulls a file into a TypeScript program is insufficient. If `LIMINA_PROOF_UNCOVERED_SOURCE_FILE` names a file that belongs in the project, check the entry's `references` and the source config's `files`, `include` and `exclude`. Rerun Proof, then run `pnpm exec limina check` for the actual checker diagnostics.
 
-## `include`
+Proof and Graph reject a direct input if it is missing or the project's checker cannot process it with the effective settings. For example, listing `Other.vue` in a Svelte project's `files` fails even if another project uses `vue-tsc`. Move the file's entry to the Vue project. A Proof exception cannot make an invalid input valid.
 
-- **Type:** `string[]`
+## Hidden directories and outputs {#dot-segments}
 
-`include` uses glob patterns to select source files that need checking. When omitted, Limina uses the default TypeScript patterns. An explicit value replaces them; retain the defaults by including `...` in the array as shown above.
+A hidden directory participates when the governance tree admits a config through it. For example, a selected solution may reference `docs/.vitepress/tsconfig.json`. Proof can then find a missed `docs/.vitepress/theme/panel.ts`. Selecting that config does not open every nested hidden directory. Proof skips dependency trees, managed outputs and VitePress cache and distribution directories.
 
-Explicit `include` and `exclude` values must be non-empty arrays of non-empty strings, with at most one `...` in each array.
+Proof skips files under [active output directories](./regions.md#output-directories), including handwritten files placed there. If a project directly selects one of those files, Limina reports a [source boundary violation](../troubleshooting.md#output-directory). A Proof exception cannot fix that conflict.
 
-Paths start at the selected project root (`config.rootDir`). For example, `packages/**/src/**/*.vue` matches `packages/ui/src/Button.vue`. Use `../` for participating packages outside the root. Patterns only filter files discovered within each package. They cannot add an inactive package or reach through an excluded directory.
+## Additional compiler inputs
 
-::: details Default `include` globs
-`**/*.ts`, `**/*.tsx`, `**/*.d.ts`, `**/*.cts`, `**/*.d.cts`, `**/*.mts`, and `**/*.d.mts`.
-:::
+A source config with `allowJs: true` can directly include `scripts/tool.js`. Proof does not search for missing JavaScript files. Once a project includes that script, region and package boundaries, [Source rules](./source-checks.md) and the optional [ancestor entry constraint](./proof-allowlist.md#ancestor-entry) apply. The same distinction holds for additional framework extensions. A declaration can be shared under the declaration context rules. Conflicting direct owners of one implementation fail during project preparation.
 
-Checker extensions are not added automatically. To govern both the default TypeScript source and Vue files under `packages/**/src`, expand the defaults and explicitly add the Vue glob. New matching files then enter source and coverage-proof checks automatically.
+## What to do with an uncovered file
 
-This only changes the files Limina expects to be covered. A suitable `tsconfig` and a compatible checker must also include them. See [Include framework components](./checkers.md#components) for the Vue setup.
-
-## `exclude`
-
-- **Type:** `string[]`
-
-`exclude` lists directories or globs that stay outside the governed source set. Use it for fixtures, generated caches, and other files that should not be treated as checked source. When omitted, Limina uses the default exclusions. To add a generated directory to those exclusions:
-
-`limina.config.mjs`:
-
-```js
-import { defineConfig } from 'limina';
-
-export default defineConfig({
-  scope: {
-    source: {
-      exclude: ['...', 'packages/**/src/generated/**'],
-    },
-  },
-});
-```
-
-An explicit `exclude` replaces the default set. Use the exact string `...` to retain those defaults, including the root `.gitignore`, as in the example. Without `...`, the default file filters are not expanded; structural region boundaries, fixed discovery ignores, and validated output roots still constrain the candidate set. The root `.gitignore` applies only to candidates inside `config.rootDir`, never to external activated packages.
-
-::: details Default exclusions
-`node_modules`, `bower_components`, `jspm_packages`, validated output roots from `package.entries` and currently visible `liminaOptions.outputs` declarations, and the root `.gitignore` for candidates inside `config.rootDir` only.
-:::
-
-Declaring `liminaOptions.outputs: {}` makes `./dist`, relative to that source config, an output root; an explicit `outDir` uses the specified path instead. Without an `outputs` declaration or a package output entry, Limina does not infer an output merely from the name `dist`. Output paths apply only to the declaring config or package entry, not to every directory with the same name.
-
-`liminaOptions.outputs.outDir` is relative to the declaring source config. Limina reads it only from structurally reachable tsconfigs that are not already inside unconditional package-entry outputs. The declaration remains effective only while that tsconfig stays visible in the stable workspace output calculation.
-
-## Review the tsconfig When Excluding Files
-
-`scope.source.exclude` changes only Limina's governed source set. It does not rewrite a checker's `files`, `include`, or files admitted through imports. If a checker or generated graph still covers those files, `proof check` can report `LIMINA_PROOF_SOURCE_BOUNDARY_MISMATCH`: the two sides describe different file sets.
-
-For example, if `packages/core/src/generated/runtime.ts` is excluded from the source boundary but remains in the effective file set of `tsconfig.lib.json`, adding the exclusion alone does not resolve coverage. Choose according to the file's actual purpose:
-
-- It is project source: keep it in `scope.source` and assign it to one source leaf config.
-- It is outside this run's governance: also adjust the relevant tsconfig coverage, and watch for imports that can bring it back into the checker.
-- It remains governed but intentionally has no ordinary coverage: use a [proof allowlist](./proof-allowlist.md) entry with a reason.
-
-A coverage allowlist explains uncovered files; it does not resolve checker coverage that remains outside the source boundary.
+Check whether the file belongs in an active project. Include it in that project or add a [reasoned exception](./proof-allowlist.md) for an intentional gap. Excluding an automatic checker entry leaves its files in the inventory. Use [scope exclusions](./regions.md) to remove a whole package or package scope from governance.

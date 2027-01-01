@@ -2,7 +2,6 @@ import type { LiminaConfig } from '#config/runner';
 import { ConfigError } from '../domain/validation/errors';
 import { formatLiminaConfigShapeIssue } from './schema/format';
 import { governanceDataSchema } from './schema/governance-data';
-import { legacyConfigProblems } from './schema/legacy';
 import { liminaConfigShapeSchema } from './schema/root';
 
 function collectLiminaConfigShapeProblems(value: unknown): string[] {
@@ -12,11 +11,6 @@ function collectLiminaConfigShapeProblems(value: unknown): string[] {
     return data.error.issues.map((issue) =>
       formatLiminaConfigShapeIssue(undefined, issue),
     );
-  const legacy = legacyConfigProblems(value);
-  return legacy.length > 0 ? legacy : collectShapeProblems(value);
-}
-
-function collectShapeProblems(value: unknown): string[] {
   const result = liminaConfigShapeSchema.safeParse(value);
   return result.success
     ? []
@@ -32,4 +26,10 @@ export function validateLiminaConfig(config: LiminaConfig): void {
     problems.join('\n\n'),
     problems.map((message) => ({ message, path: [] })),
   );
+}
+
+export function normalizeConfig(value: unknown): LiminaConfig {
+  const config = value as LiminaConfig;
+  validateLiminaConfig(config);
+  return config;
 }

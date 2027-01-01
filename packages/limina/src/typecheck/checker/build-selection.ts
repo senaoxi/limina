@@ -55,8 +55,8 @@ function createUnmanagedConfigProblem(options: {
       options.projectRootDir,
       options.sourceConfigPath,
     )}`,
-    '  reason: limina checker build <config> only accepts source configs managed by Limina checker.include.',
-    '  fix: add the owning tsconfig.json entry to checker.include, or use limina build <config> --raw --preset <checker> for a direct raw build.',
+    '  reason: limina checker build <config> requires a managed source or solution config.',
+    '  fix: include the owning tsconfig.json in regions.checkers, or reference this source config from a managed solution.',
   ].join('\n');
 }
 

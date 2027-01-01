@@ -23,7 +23,7 @@ import {
 import { createCheckerTargetId } from '../typecheck/target-types';
 import { configFileStamp } from '../utils/config-file-stamp';
 import {
-  digestAnalysisTool,
+  digestCheckInput,
   digestFile,
   withCheckFileDigests,
 } from '../utils/file-digest';
@@ -172,7 +172,7 @@ describe('bounded file hashing', () => {
       opens.mock.calls.filter(([name]) => name === file).length;
     try {
       await withCheckFileDigests(async () => {
-        expect(digestAnalysisTool(file).hash).toBe(expected);
+        expect(digestCheckInput(file).hash).toBe(expected);
         await Promise.resolve();
         expect(captureConfigDependencyIdentity(file).hash).toBe(expected);
         expect(reads()).toBe(configFileStamp(file) === undefined ? 2 : 1);
@@ -181,7 +181,7 @@ describe('bounded file hashing', () => {
       await withCheckFileDigests(async () => {
         expect(captureConfigDependencyIdentity(file).hash).toBe(expected);
         expect(reads()).toBe(before + 1);
-        expect(digestAnalysisTool(file).hash).toBe(expected);
+        expect(digestCheckInput(file).hash).toBe(expected);
         expect(reads()).toBe(before + 2);
       });
     } finally {
@@ -212,7 +212,7 @@ describe('bounded file hashing', () => {
     syncBuiltinESMExports();
     try {
       await withCheckFileDigests(async () => {
-        expect(digestAnalysisTool(link).hash).toBe(
+        expect(digestCheckInput(link).hash).toBe(
           createHash('sha256').update('switched').digest('hex'),
         );
         expect(captureConfigDependencyIdentity(link).targetHash).toBe(

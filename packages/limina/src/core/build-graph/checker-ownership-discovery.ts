@@ -16,6 +16,7 @@ import type { ProjectDependencyCaches } from '../project-dependencies/contracts'
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 import { retainAnalysisFailure } from './analysis-failure';
 import type { AutoScopeProject } from './auto-checker-types';
+import type { BuildOutputDiagnostics } from './build-output-diagnostics';
 import { resolveOwnershipEntries } from './checker-ownership-entries';
 import {
   collectOwnershipScopes,
@@ -122,6 +123,7 @@ function createExplicitOwnerByEntryPath(options: {
 }
 
 export async function discoverCheckerOwnership(options: {
+  buildOutputDiagnostics?: BuildOutputDiagnostics;
   cache?: NativeAnalysisCache;
   activatedRegions: WorkspaceRegionPathIndex;
   config: ResolvedLiminaInputs;
@@ -137,8 +139,7 @@ export async function discoverCheckerOwnership(options: {
       resolveOwnershipEntries({
         config: options.config,
         sourceConfigPaths: options.workspaceSourceConfigPaths,
-        packageRootForPath: (configPath) =>
-          options.activatedRegions.findPackageForPath(configPath)?.directory,
+        activatedRegions: options.activatedRegions,
       }),
   );
   for (const configPath of activeEntryPaths)
@@ -152,6 +153,7 @@ export async function discoverCheckerOwnership(options: {
   });
   const scopes = observeWork(observer, 'checker-scope-discovery', () =>
     collectOwnershipScopes({
+      buildOutputDiagnostics: options.buildOutputDiagnostics,
       onInputError: (configPath, error) => {
         if (!inputFailures.has(configPath))
           inputFailures.set(configPath, error);
@@ -169,6 +171,7 @@ export async function discoverCheckerOwnership(options: {
   const cache = options.cache ?? options.projectDependencyCaches?.analysisCache;
   const directReferences = createDirectSolutionReferences(scopes);
   const plan = createOwnershipPlan({
+    config: options.config,
     directReferences,
     candidates,
   });
@@ -190,6 +193,10 @@ export async function discoverCheckerOwnership(options: {
     }),
   );
   collectionProblems.push(...authorities.problems);
+  const autoChecker = getAutoCheckerConfig(options.config.regions?.checkers)
+    .useTsgo
+    ? 'tsgo'
+    : 'tsc';
   const {
     coverage: sourceCoverage,
     frozenProjectsByConfigPath,
@@ -198,8 +205,11 @@ export async function discoverCheckerOwnership(options: {
     projectByConfigPath,
     unavailableProjects,
   } = prepareSourceConfigProjects({
-    ...options,
+    activatedRegions: options.activatedRegions,
+    config: options.config,
+    projectConfigCache: options.projectConfigCache,
     activeEntryPaths,
+    autoChecker,
     cache,
     candidates,
     plan,
@@ -217,6 +227,12 @@ export async function discoverCheckerOwnership(options: {
     (entryPath) =>
       plan.typeConfigs.has(entryPath) || plan.solutions.has(entryPath),
   );
+  // Entry ancestry is fixed by the user's solution references before any
+  // generated references or Checker promotion can affect the build graph.
+  for (const entry of managedEntryPaths) {
+    const sources = plan.solutions.get(entry)?.sourceConfigPaths ?? [entry];
+    plan.sourceConfigPathsByEntry.set(entry, [...sources]);
+  }
   if (observer !== undefined) {
     for (const configPath of plan.typeConfigs.keys())
       observer.project(configPath, {
@@ -277,9 +293,7 @@ export async function discoverCheckerOwnership(options: {
     sourceConfigCoverage: sourceCoverage,
     activatedRegions: options.activatedRegions,
     activeEntryPaths: managedEntryPaths,
-    autoChecker: getAutoCheckerConfig(options.config.scope?.checkers).useTsgo
-      ? 'tsgo'
-      : 'tsc',
+    autoChecker,
     explicitOwnerByEntryPath,
     plan,
     projectByConfigPath,

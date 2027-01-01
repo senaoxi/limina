@@ -29,7 +29,7 @@ import {
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
-import repoConfig from '../../limina.config.mjs';
+import repoConfig from '../../limina.config.js';
 
 function releaseConfig(version: string): ResolvedReleasePackageConfig {
   return {
@@ -425,14 +425,30 @@ it('publishes the governed product artifact from a private workspace root', () =
   assert.notEqual(product.private, true);
   assert.equal(release?.relativeDir, 'packages/limina');
   assert.equal(release?.packageName, product.name);
+  const entries = repoConfig.package?.entries ?? [];
+  const publishableEntries = entries.filter(
+    ({ checks }) => checks === undefined || checks.length > 0,
+  );
+  const outputOnlyEntries = entries.filter(
+    ({ checks }) => checks !== undefined && checks.length === 0,
+  );
   assert.deepEqual(
-    repoConfig.package?.entries?.map(({ name, outDir }) => ({
-      name,
-      outDir,
-    })),
+    publishableEntries.map(({ name, outDir }) => ({ name, outDir })),
     getReleasePackageConfigs().map((config) => ({
       name: config.packageName,
       outDir: config.publishRelativeDir,
     })),
   );
+  for (const entry of outputOnlyEntries) {
+    const manifestPath = new URL(
+      `../../${path.posix.dirname(entry.outDir)}/package.json`,
+      import.meta.url,
+    );
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      name?: string;
+      private?: boolean;
+    };
+    assert.equal(manifest.name, entry.name);
+    assert.equal(manifest.private, true);
+  }
 });

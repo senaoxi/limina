@@ -3,9 +3,11 @@ import {
   preflightMutationBoundary,
   recheckMutationBoundary,
 } from '#utils/mutation-boundary';
+import type { ManagedCheckerWriterScope } from '#utils/mutation/checker-writers';
 import { toRelativePath } from '#utils/path';
 import type { TypecheckTarget } from '../targets';
 import { invalidateStaleBuildInfo } from './build-info';
+import { withTargetLeafConfigPass } from './config';
 import { proveManagedCheckerMutationContext } from './proof';
 import {
   ManagedCheckerEmitBoundaryError,
@@ -16,24 +18,25 @@ import {
 async function collectInitialProofs(
   options: ManagedMutationCoordinatorOptions,
 ): Promise<Map<TypecheckTarget['id'], ProvenManagedCheckerMutationContext>> {
-  const proofs = new Map<
-    TypecheckTarget['id'],
-    ProvenManagedCheckerMutationContext
-  >();
-  for (const target of options.targets) {
-    proofs.set(
-      target.id,
-      await proveManagedCheckerMutationContext({
-        artifactNamespace: options.artifactNamespace,
-        checkers: options.checkers,
-        generatedGraph: options.generatedGraph,
-        projectRootDir: options.config.rootDir,
-        target,
-        workspaceContext: options.workspaceContext,
-      }),
+  return withTargetLeafConfigPass(options.generatedGraph, async () => {
+    const entries = await Promise.all(
+      options.targets.map(
+        async (target) =>
+          [
+            target.id,
+            await proveManagedCheckerMutationContext({
+              artifactNamespace: options.artifactNamespace,
+              checkers: options.checkers,
+              generatedGraph: options.generatedGraph,
+              projectRootDir: options.config.rootDir,
+              target,
+              workspaceContext: options.workspaceContext,
+            }),
+          ] as const,
+      ),
     );
-  }
-  return proofs;
+    return new Map(entries);
+  });
 }
 
 function getAllMutationTargets(
@@ -89,6 +92,7 @@ export class ManagedCheckerMutationCoordinator {
   >();
 
   readonly #options: ManagedMutationCoordinatorOptions;
+  readonly #refreshBuildInfo = new Set<string>();
 
   private constructor(
     options: ManagedMutationCoordinatorOptions,
@@ -107,7 +111,8 @@ export class ManagedCheckerMutationCoordinator {
     proofs: readonly ProvenManagedCheckerMutationContext[],
     previousFingerprint?: string,
   ): Promise<void> {
-    for (const proof of proofs) {
+    if (proofs.length === 1) {
+      const proof = proofs[0]!;
       this.#layerSnapshots.set(
         proof.targetId,
         await preflightMutationBoundary(
@@ -115,6 +120,22 @@ export class ManagedCheckerMutationCoordinator {
           previousFingerprint,
         ),
       );
+      return;
+    }
+    const snapshots = await Promise.all(
+      proofs.map(
+        async (proof) =>
+          [
+            proof.targetId,
+            await preflightMutationBoundary(
+              proof.mutationTargets,
+              previousFingerprint,
+            ),
+          ] as const,
+      ),
+    );
+    for (const [targetId, snapshot] of snapshots) {
+      this.#layerSnapshots.set(targetId, snapshot);
     }
   }
 
@@ -135,37 +156,68 @@ export class ManagedCheckerMutationCoordinator {
     return this.#initialProofs.get(target.id)?.projectedOutputPaths ?? [];
   }
 
+  writerScopes(target: TypecheckTarget): readonly ManagedCheckerWriterScope[] {
+    const proof = this.#initialProofs.get(target.id);
+    if (!proof)
+      throw new ManagedCheckerEmitBoundaryError(
+        `No managed checker mutation proof for ${target.configPath}.`,
+      );
+    return proof.buildStateProofs.map((leaf) => leaf.writerScope);
+  }
+
+  requireBuildInfoRefresh(scopes: readonly ManagedCheckerWriterScope[]): void {
+    for (const scope of scopes) this.#refreshBuildInfo.add(scope.producer);
+  }
+
   async beforeLayerRun(
     targets: readonly TypecheckTarget[],
     authorize?: () => Promise<void>,
   ): Promise<void> {
-    const layerProofs: ProvenManagedCheckerMutationContext[] = [];
-    for (const target of targets) {
-      const current = await this.#prove(target);
-      assertMatchingProof({
-        current,
-        expected: this.#initialProofs.get(target.id),
-        message: `Managed checker emit proof drifted before provider layer: ${toRelativePath(this.#options.config.rootDir, target.configPath)}.`,
-      });
-      this.#layerProofs.set(target.id, current);
-      layerProofs.push(current);
-    }
+    const layerProofs = await withTargetLeafConfigPass(
+      this.#options.generatedGraph,
+      async () => {
+        const computed = await Promise.all(
+          targets.map((target) => this.#prove(target)),
+        );
+        const proofs: ProvenManagedCheckerMutationContext[] = [];
+        for (const [index, target] of targets.entries()) {
+          const current = computed[index]!;
+          assertMatchingProof({
+            current,
+            expected: this.#initialProofs.get(target.id),
+            message: `Managed checker emit proof drifted before provider layer: ${toRelativePath(this.#options.config.rootDir, target.configPath)}.`,
+          });
+          this.#layerProofs.set(target.id, current);
+          proofs.push(current);
+        }
+        return proofs;
+      },
+    );
     const layerSnapshot = await preflightMutationBoundary(
       layerProofs.flatMap((proof) => proof.mutationTargets),
       layerProofs.length === 1 ? this.#initialBoundaryFingerprint : undefined,
     );
     await authorize?.();
-    const buildInfo = await invalidateStaleBuildInfo(layerProofs);
+    const buildInfo = await invalidateStaleBuildInfo(
+      layerProofs,
+      this.#refreshBuildInfo,
+    );
     await this.#captureLayerSnapshots(
       layerProofs,
       buildInfo === 'unchanged' && layerProofs.length === 1
         ? layerSnapshot.fingerprint
         : undefined,
     );
+    for (const proof of layerProofs)
+      for (const leaf of proof.buildStateProofs)
+        this.#refreshBuildInfo.delete(leaf.writerScope.producer);
   }
 
   async beforeTargetRun(target: TypecheckTarget): Promise<void> {
-    const current = await this.#prove(target);
+    const current = await withTargetLeafConfigPass(
+      this.#options.generatedGraph,
+      () => this.#prove(target),
+    );
     const expected =
       this.#layerProofs.get(target.id) ?? this.#initialProofs.get(target.id);
     assertMatchingProof({

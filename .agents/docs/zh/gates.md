@@ -12,7 +12,9 @@
 
 [提交规则](../../../packages/gates/src/commit/config.mjs)、[消息入口](../../../packages/gates/src/commit/message.ts)、[隐私扫描器](../../../packages/gates/src/privacy/index.ts)、[发布模块](../../../packages/gates/src/release/release.ts)与 [ESLint 配置](../../../packages/gates/src/eslint/general.ts)位于同一个私有包中。第三方引擎、catalog 与 release-age／security 控制保留既有版本和 authority。外部服务检查及 audit／报告步骤仍由对应 workflow 持有。
 
-`build:tools` 独立于 Limina 产品，先编译门禁包，再编译构建工具。构建工具通过门禁包导出消费许可证守卫；门禁包不依赖构建工具或任一产品。该包不属于公开发布组，也不进入已发布产品清单。提交与隐私入口使用 Node 原生 TypeScript 支持，依赖安装后无需生成的 `dist` 文件即可运行。发布／ESLint 导出使用编译产物。
+`build:tools` 在产品分发文件尚不存在时就通过[源码 CLI](../../../packages/limina/bin/limina.js) 启动。启动器用 `--import` 把包内解析出的 `tsx` 加载器交给 Node。这样即使冻结工作区的临时目录过长，超出 `tsx` 命令的 Unix 套接字路径上限，自举和公开声明检查也可以运行。构建工具通过门禁包导出消费许可证守卫；门禁包不依赖构建工具或任一产品。该包不属于公开发布组，也不进入已发布产品清单。提交与隐私入口使用 Node 原生 TypeScript 支持，依赖安装后无需生成的 `dist` 文件即可运行。发布／ESLint 导出使用编译产物。
+
+`limina build packages/build-tools` 按依赖顺序构建两个私有包。保留[构建工具的 source 条件](../../../packages/build-tools/tsconfig.json)，让许可证模块在全新检出时也能解析到[门禁源码](../../../packages/gates/tsconfig.lib.json)。两个源码叶都声明 `liminaOptions.outputs`。在[根配置](../../../limina.config.ts)的 `package.entries` 中登记两个 `dist` 目录并保留 `checks: []`，以标明私有产物位置并跳过发布检查。干净构建必须在打包器加载插件之前生成门禁的许可证模块及其声明。
 
 门禁包的 TypeScript scope 与根／构建工具中的 typed consumer 使用同一个 build checker。集中模块后，这些 scope 之间形成声明关系；同一个内部声明 component 必须具有同一个 checker owner。修改 checker 路由时保持这一关系，不绕过 graph validation。
 
@@ -20,7 +22,7 @@
 
 [根 flat config](../../../eslint.config.mjs)依次组合编译后的共享[通用配置](../../../packages/gates/src/eslint/general.ts)、明确的[根 presets](../../../packages/gates/src/eslint/presets/root.ts)与仓库覆盖。两个产品的 `src/**/*.ts`（包括声明文件）显式关闭 `complexity`、`max-depth`、`max-lines`、`max-lines-per-function` 与 `max-params`。局部类型、自然参数和内聚状态分支不应仅为满足数字预算而引入转发文件或参数包，不再保留逐文件产品预算例外。
 
-仓库测试覆盖位于脚本／工具覆盖之后，即使工具测试同时匹配脚本 glob，也保留共享测试规则和 portable-path 断言守卫。脚本与工具的 warning 预算保留既有范围，并在配置指定时排除空行／纯注释行；它们不成为产品源码限制。当前 [lint pipeline](../../../limina.config.mts)显式传入根配置，未设置 `--max-warnings`；改变调用层 warning 策略时必须重新审查这些范围。既有 fixture 与生成输出忽略保持各自 authority。
+仓库测试覆盖位于脚本／工具覆盖之后，即使工具测试同时匹配脚本 glob，也保留共享测试规则和 portable-path 断言守卫。脚本与工具的 warning 预算保留既有范围，并在配置指定时排除空行／纯注释行；它们不成为产品源码限制。当前 [lint pipeline](../../../limina.config.ts)显式传入根配置，未设置 `--max-warnings`；改变调用层 warning 策略时必须重新审查这些范围。既有 fixture 与生成输出忽略保持各自 authority。
 
 共享配置继续在相应范围内负责未使用代码、类型导入、错误与过期 disable 检查；[portable-path plugin](../../../packages/gates/src/eslint/plugins/portable-path-plugin/rules/portable-path-comparison-rule.ts)负责测试路径比较。此策略不引入新的 type-aware preset。包导入授权仍由[source checking](../../../packages/limina/src/source-check/source-import-validation.ts)负责，运行时相对导入循环及 scheduler／materialization 能力限制由[架构守卫](../../../packages/limina/src/__tests__/architecture-boundaries.spec.ts)负责，workspace-only export 删除由[发布 hook](../../../packages/limina/packagePlugin.ts)负责。规模规则不能替代这些检查。
 

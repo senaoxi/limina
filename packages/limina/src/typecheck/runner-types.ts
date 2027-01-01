@@ -9,6 +9,7 @@ import type { LiminaFlowReporter } from '../flow';
 import type { LiminaPreflightManager } from '../preflight';
 import type { ExecutionAdmission } from './admission/execution-admission';
 import type { ExecutionAdmissionRejection } from './admission/types';
+import type { CheckerOutput } from './host-protocol';
 import type {
   CheckerTargetId,
   CheckerTargetOutcome,
@@ -17,12 +18,14 @@ import type {
 } from './targets';
 
 export interface RunCheckerBuildOptions {
+  isWatchRecovery?: boolean;
   clearScreen?: boolean;
   checker?: BuildCheckerPreset;
   configPath?: string;
   config: ResolvedLiminaConfig;
   providers?: AnalysisProviderSet;
   cwd?: string;
+  enforceReferencePolicy?: boolean;
   flow?: LiminaFlowReporter;
   flowDepth?: number;
   generatedGraphProvider?: () => Promise<GeneratedTsconfigGraphResult>;
@@ -76,26 +79,27 @@ export interface CheckerBuildExecutionResult {
 }
 
 export interface RunBuildOptions {
+  checkerOutput?: 'inherit' | CheckerOutput;
   clearScreen?: boolean;
-  checker?: BuildCheckerPreset;
   configPath?: string;
   config: ResolvedLiminaConfig;
   providers?: AnalysisProviderSet;
   cwd?: string;
+  enforceReferencePolicy?: boolean;
   flow?: LiminaFlowReporter;
   flowDepth?: number;
   generatedGraphProvider?: () => Promise<GeneratedTsconfigGraphResult>;
   preflight?: LiminaPreflightManager;
+  progress?: TaskProgressReporter;
   report?: CheckIssueReportOptions;
   checkerPackageResolver?: CheckerPackageResolver;
   project?: string;
-  raw?: boolean;
   runner?: TypecheckRunner;
   tscCommand?: string;
-  watch?: boolean;
 }
 
 export interface RunBuildResult {
+  phases?: readonly ExecutionPhaseItemSnapshot[];
   targetResults?: TypecheckTargetResult[];
   targetOutcomes?: CheckerTargetOutcome[];
   failedTargets: CheckerFailureTarget[];
@@ -112,6 +116,7 @@ export interface RunCheckerTypecheckOptions {
   config: ResolvedLiminaConfig;
   providers?: AnalysisProviderSet;
   cwd?: string;
+  enforceReferencePolicy?: boolean;
   flow?: LiminaFlowReporter;
   flowDepth?: number;
   generatedGraphProvider?: () => Promise<GeneratedTsconfigGraphResult>;

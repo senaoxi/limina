@@ -60,7 +60,7 @@ export function checkCrossProjectRequests(
     else symlinkSync(vueCli, path.join(root, 'node_modules/.bin/vue-tsc'));
     write(
       'limina.config.mjs',
-      `export default {scope:{source:{include:['*/**/*.ts','*/**/*.vue']},checkers:{'vue-tsc':{include:['*/tsconfig.json']}}}};`,
+      `export default {regions:{checkers:{'vue-tsc':{include:['*/tsconfig.json']}}}};`,
     );
     const options = {
       composite: true,

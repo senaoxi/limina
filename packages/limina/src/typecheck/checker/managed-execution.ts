@@ -1,10 +1,13 @@
+import type { CheckerOutputWriter } from '#utils/mutation/checker-writers';
 import {
   currentProfile,
   observeAsyncWork,
 } from '../../application/analysis/observability';
+import { checkerConfigRoot } from '../../domain/artifacts/build-scope';
 import type { TaskProgressReporter } from '../../execution/progress';
 import type { ExecutionAdmission } from '../admission/execution-admission';
 import type { ProducerPreparation } from '../admission/execution-prerequisites';
+import { outputDeclarationVersion } from '../managed/build-info';
 import { ManagedCheckerMutationCoordinator } from '../managed/coordinator';
 import {
   type MeasuredPhaseInterval,
@@ -20,6 +23,7 @@ export async function executeAuthorizedBuild(
   options: Parameters<typeof executeCheckerBuildTargets>[0] & {
     onAdmissionInterval?: (interval: MeasuredPhaseInterval) => void;
     preparation?: ProducerPreparation;
+    writer: CheckerOutputWriter;
     progress?: TaskProgressReporter;
   },
   admission: ExecutionAdmission,
@@ -61,33 +65,49 @@ export async function executeAuthorizedBuild(
                 );
           return new Set(initial.projectedOutputPaths(target));
         },
-        async (recordWrites, releaseAtLaunch) => {
-          const mutation = await admission.withAuthorizedTarget(
-            target,
-            'mutation',
-            async (permit) => {
-              await initial.beforeLayerRun([target], async () => {
-                await admission.assertPermit(permit, target, 'mutation');
-                recordWrites();
-              });
-              await initial.beforeTargetRun(target);
-            },
+        async (recordWrites, releaseAtLaunch, inputs) => {
+          const { scope } = admission.graph.artifactPlan;
+          const declarationVersion =
+            scope &&
+            outputDeclarationVersion(
+              inputs,
+              options.workspaceContext.outputRoots,
+              new Set(initial.projectedOutputPaths(target)),
+            );
+          const refresh = await options.writer.reserve(
+            initial
+              .writerScopes(target)
+              .map((writer) => ({ ...writer, declarationVersion })),
+            [
+              checkerConfigRoot(options.preflight.artifactNamespace, scope),
+              ...(admission.graph.auxiliaryArtifacts ?? []).map(
+                ({ namespace }) => namespace.canonicalRootDir,
+              ),
+            ],
           );
-          if (mutation.state === 'refused') return mutation.rejection;
-          const launched = await admission.withAuthorizedTarget(
+          initial.requireBuildInfoRefresh(refresh);
+          const launched = await admission.withManagedBuild(
             target,
-            'launch',
-            async (permit) => {
-              await admission.assertPermit(permit, target, 'launch');
+            initial,
+            recordWrites,
+            async () => {
               isLaunchedProcess = true;
               recordWrites();
               if (options.watch === true) releaseAtLaunch();
               const admissionTiming = finishAdmission;
               finishAdmission = undefined;
+              const runner = resolveTypecheckRunner(
+                options.runnerOptions,
+                host,
+              );
               return runCheckerTargetProcess({
                 finishAdmission: admissionTiming,
                 progress: options.progress,
-                runner: resolveTypecheckRunner(options.runnerOptions, host),
+                runner: (current, runOptions) =>
+                  runner(current, {
+                    ...runOptions,
+                    beforeDispatch: options.writer.beforeDispatch,
+                  }),
                 target,
               });
             },

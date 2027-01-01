@@ -1,7 +1,15 @@
 import { type FlowWritableChunk, toWritableText } from '../render-model';
 import type { FlowWriteStream } from '../terminal-frame';
-import { redrawInteractiveHistory, writeTracked } from './rendering';
-import { isSendProcessSnapshot } from './state';
+import {
+  redrawInteractiveHistory,
+  stopInlineResize,
+  writeTracked,
+} from './rendering';
+import {
+  flushPendingProcessSnapshot,
+  isSendProcessSnapshot,
+  isSendProcessSnapshotNow,
+} from './state';
 import type { FlowReporterState, LiminaFlowOutputOptions } from './types';
 
 function writeLine(state: FlowReporterState, message: string): void {
@@ -38,8 +46,9 @@ function isReportProcessOutro(
   message: string,
 ): boolean {
   if (state.processRenderer?.active !== true) return false;
+  state.liveFooter = undefined;
   state.outroMessage = message;
-  isSendProcessSnapshot(state);
+  isSendProcessSnapshotNow(state);
   return true;
 }
 
@@ -47,8 +56,10 @@ function reportInteractiveOutro(
   state: FlowReporterState,
   message: string,
 ): void {
+  stopInlineResize(state);
   if (isReportProcessOutro(state, message)) return;
   if (state.statusOnly) {
+    state.liveFooter = undefined;
     state.outroMessage = message;
     redrawInteractiveHistory(state);
     return;
@@ -107,6 +118,7 @@ function isWriteProcessOutput(options: {
   state: FlowReporterState;
 }): boolean {
   if (options.state.processRenderer?.active !== true) return false;
+  flushPendingProcessSnapshot(options.state);
   options.state.processRenderer.writeOutput({
     stream: options.outputOptions.stream,
     text: toWritableText(options.message),

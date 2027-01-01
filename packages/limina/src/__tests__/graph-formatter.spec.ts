@@ -20,7 +20,7 @@ const finding: GraphReferenceMissingFinding = {
   code: LIMINA_CHECK_ISSUE_CODES.graphReferenceMissing,
   evidence: [
     {
-      label: 'semantic-only evidence',
+      label: 'compiler observation',
       value: '@example/lib',
     },
   ],
@@ -76,7 +76,7 @@ describe('typed Graph finding formatter', () => {
     expect(output).toContain(
       'importing project: packages/app/tsconfig.lib.dts.json',
     );
-    expect(output).not.toContain('semantic-only evidence');
+    expect(output).not.toContain('compiler observation');
     expect(issue.evidence).toEqual(finding.evidence);
   });
 

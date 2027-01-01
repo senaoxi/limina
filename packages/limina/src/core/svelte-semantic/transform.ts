@@ -20,6 +20,8 @@ interface CachedTransform {
 
 export type SvelteTransformCache = Map<string, CachedTransform>;
 
+const MAX_CACHED_TRANSFORMS = 2048;
+
 export function transformSvelteComponent(
   filename: string,
   sourceText: string,
@@ -37,8 +39,11 @@ export function transformSvelteComponent(
     cached.parse === parse &&
     cached.version === version &&
     cached.transform === transform
-  )
+  ) {
+    cache!.delete(filename);
+    cache!.set(filename, cached);
     return cached.output;
+  }
 
   const { code, map } = observeWork(currentProfile(), 'svelte-transform', () =>
     transform(sourceText, {
@@ -50,14 +55,22 @@ export function transformSvelteComponent(
     }),
   );
   const output = { code, map };
-  cache?.set(filename, {
-    sourceText,
-    namespace,
-    compiler,
-    parse,
-    version,
-    transform,
-    output,
-  });
+  if (cache !== undefined) {
+    cache.delete(filename);
+    while (cache.size >= MAX_CACHED_TRANSFORMS) {
+      const oldest = cache.keys().next().value;
+      if (oldest === undefined) break;
+      cache.delete(oldest);
+    }
+    cache.set(filename, {
+      sourceText,
+      namespace,
+      compiler,
+      parse,
+      version,
+      transform,
+      output,
+    });
+  }
   return output;
 }

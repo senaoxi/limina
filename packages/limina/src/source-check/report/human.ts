@@ -201,22 +201,35 @@ function formatNoMatchReport(
   return lines.join('\n');
 }
 
-export function formatSourceCheckHumanReport(options: {
-  color: boolean;
-  config: ResolvedLiminaConfig;
-  issues: readonly SourceCheckIssue[];
-  report?: SourceIssueReportOptions;
-}): string {
-  const context = createContext(options);
+function formatReport(
+  context: SourceReportContext,
+  shouldIncludeSummary: boolean,
+): string {
   const lines: string[] = [];
   appendUnknownRuleLines(lines, context.unknownRuleLines);
   if (isNoMatch(context)) return formatNoMatchReport(lines, context);
   lines.push(
     ...formatMatchedFilterHeader(context),
-    ...formatSummarySection(context),
+    ...(shouldIncludeSummary ? formatSummarySection(context) : []),
   );
   appendUnusedModuleBlocks(lines, context);
   appendUnusedDependencyBlocks(lines, context);
   appendGenericBlocks(lines, context);
   return lines.join('\n').trim();
+}
+
+export function formatSourceCheckHumanReport(
+  options: Parameters<typeof createContext>[0],
+): string {
+  return formatReport(createContext(options), true);
+}
+
+export function formatSourceCheckDetails(
+  options: Parameters<typeof createContext>[0],
+): { details: string; matchedIssues?: readonly SourceCheckIssue[] } {
+  const context = createContext(options);
+  return {
+    details: formatReport(context, false),
+    matchedIssues: context.activeFilters ? context.filteredIssues : undefined,
+  };
 }

@@ -19,6 +19,7 @@ import {
   PagedAnalysisRecords,
 } from '../core/analysis-cache/paged-analysis-records';
 import {
+  NonDataCacheRecordError,
   packInvocationData,
   unpackInvocationData,
 } from '../core/analysis-cache/project-row-page';
@@ -27,6 +28,7 @@ import { ScopedAnalysisRecords } from '../core/analysis-cache/scoped-records';
 import { emptySnapshot } from '../core/analysis-cache/snapshot-records';
 import { markStoredSnapshot } from '../core/analysis-cache/snapshot-schema';
 import { emptyRecords } from '../core/analysis-cache/snapshot-shards';
+import { StoredHashIndex } from '../core/analysis-cache/stored-key-index';
 
 function context(configPath: string): NativeContextRecord {
   return {
@@ -460,4 +462,103 @@ it('bounds decoded page retention by configured byte weight while preserving at 
   expect(() => heavy.readScope('x')).toThrow(
     'Stored analysis pages are closed.',
   );
+});
+
+it('matches exact lowercase hex digests in StoredHashIndex without accepting uppercase, non-hex, or near-miss keys', () => {
+  const scope = new EvidenceScope();
+  try {
+    scope.run(() => {
+      const ids = Array.from({ length: 300 }, (_, index) =>
+        analysisHash(`stored-index-${index}`),
+      );
+      const map = new Map<string, string | null>(
+        ids.map((id, index) => [id, `scope-${index % 7}`]),
+      );
+      const index = StoredHashIndex.capture({}, map)!;
+      expect(index).toBeDefined();
+      for (const [ordinal, id] of ids.entries()) {
+        expect(index.position(id)).toBe(ordinal);
+        expect(index.get(id)).toBe(`scope-${ordinal % 7}`);
+      }
+      const sample = ids[0]!;
+      const flip = (pos: number) =>
+        `${sample.slice(0, pos)}${sample[pos] === 'a' ? 'b' : 'a'}${sample.slice(pos + 1)}`;
+      expect(index.position(flip(0))).toBeUndefined();
+      expect(index.position(flip(31))).toBeUndefined();
+      expect(index.position(flip(63))).toBeUndefined();
+      expect(index.position(sample.toUpperCase())).toBeUndefined();
+      expect(index.position(`g${sample.slice(1)}`)).toBeUndefined();
+      expect(index.position(`${sample.slice(0, 63)}z`)).toBeUndefined();
+      expect(index.position(sample.slice(0, 63))).toBeUndefined();
+      expect(index.position(`${sample}0`)).toBeUndefined();
+    });
+  } finally {
+    scope.dispose();
+  }
+});
+
+it('preserves sparse arrays, extra array keys, and __proto__ while rejecting non-data descriptors', () => {
+  const sparse: unknown[] = [];
+  sparse.length = 3;
+  sparse[2] = { nested: 'ok' };
+  const annotated = Object.assign(sparse, { extra: 'tag' });
+  const prototypeCarrier: Record<string, unknown> = {};
+  Object.defineProperty(prototypeCarrier, '__proto__', {
+    value: { own: true },
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+
+  const restored = unpackInvocationData<{
+    annotated: unknown[] & { extra: string };
+    prototypeCarrier: Record<string, unknown>;
+  }>(packInvocationData({ annotated, prototypeCarrier }));
+
+  expect(restored.annotated).toHaveLength(3);
+  expect(0 in restored.annotated).toBe(false);
+  expect(1 in restored.annotated).toBe(false);
+  expect(restored.annotated[2]).toEqual({ nested: 'ok' });
+  expect(restored.annotated.extra).toBe('tag');
+  expect(Object.getPrototypeOf(restored.prototypeCarrier)).toBe(
+    Object.prototype,
+  );
+  expect(
+    Object.getOwnPropertyDescriptor(restored.prototypeCarrier, '__proto__')
+      ?.value,
+  ).toEqual({ own: true });
+
+  const nonEnumerable = {};
+  Object.defineProperty(nonEnumerable, 'hidden', {
+    value: 1,
+    enumerable: false,
+    writable: true,
+    configurable: true,
+  });
+  expect(() => packInvocationData(nonEnumerable)).toThrow(
+    NonDataCacheRecordError,
+  );
+
+  const nonWritable = {};
+  Object.defineProperty(nonWritable, 'fixed', {
+    value: 1,
+    enumerable: true,
+    writable: false,
+    configurable: true,
+  });
+  expect(() => packInvocationData(nonWritable)).toThrow(
+    NonDataCacheRecordError,
+  );
+
+  const withSymbol = { [Symbol('tag')]: 1 };
+  expect(() => packInvocationData(withSymbol)).toThrow(NonDataCacheRecordError);
+
+  let reads = 0;
+  const withGetter = {
+    get value() {
+      return ++reads;
+    },
+  };
+  expect(() => packInvocationData(withGetter)).toThrow(NonDataCacheRecordError);
+  expect(reads).toBe(0);
 });

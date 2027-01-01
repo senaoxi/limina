@@ -6,13 +6,13 @@ import {
   mkdtemp,
   readdir,
   realpath,
-  rm,
   writeFile,
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { removeTemporaryDirectory } from '../../src/__tests__/helpers/fixture-files';
 import { createFixturePathResolver } from '../../src/__tests__/helpers/path';
 
 const fixtureRoot = fileURLToPath(new URL('../../fixtures/', import.meta.url));
@@ -152,15 +152,6 @@ async function createTypeScriptDependencyBridge(options: {
   );
 }
 
-async function removeRuntimeDirectory(runtimeDirectory: string): Promise<void> {
-  await rm(runtimeDirectory, {
-    force: true,
-    maxRetries: 5,
-    recursive: true,
-    retryDelay: 100,
-  });
-}
-
 function assertFixtureName(fixtureName: string): void {
   if (/^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(fixtureName)) return;
   throw new Error(`Invalid fixture name: ${fixtureName}`);
@@ -210,7 +201,7 @@ async function resolveTypeScriptBridge(options: {
 function createFixtureCleanup(runtimeDirectory: string): () => Promise<void> {
   return async () => {
     if (process.env.LIMINA_PRESERVE_INTEGRATION_ARTIFACTS === '1') return;
-    await removeRuntimeDirectory(runtimeDirectory);
+    await removeTemporaryDirectory(runtimeDirectory);
   };
 }
 
@@ -251,7 +242,7 @@ export async function prepareFixture(
       sourceDir: sourceDirectory,
     });
   } catch (error) {
-    await removeRuntimeDirectory(runtimeDirectory);
+    await removeTemporaryDirectory(runtimeDirectory);
     throw error;
   }
 }

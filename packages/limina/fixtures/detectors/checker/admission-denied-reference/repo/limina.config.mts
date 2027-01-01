@@ -1,13 +1,14 @@
 export default {
-  scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+  regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
   graph: {
-    rules: {
-      consumer: {
+    rules: [
+      {
+        from: 'tsconfig.a.json',
         deny: {
           refs: [{ path: 'tsconfig.b.json', reason: 'Private provider' }],
         },
       },
-    },
+    ],
   },
   pipelines: { detector: ['checker:build'] },
 };

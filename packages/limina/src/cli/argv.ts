@@ -3,7 +3,7 @@ import {
   assertHumanIssueInventoryLimit,
   parseIssueInventoryFormat,
   parseIssueInventoryLimit,
-} from './parse';
+} from './issue-inventory';
 import type { GlobalFlags } from './types';
 
 const GLOBAL_OPTION_FIELDS = new Map<string, keyof GlobalFlags>([

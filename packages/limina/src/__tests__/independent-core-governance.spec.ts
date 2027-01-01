@@ -135,7 +135,7 @@ it.each(['direct', 'solution', 'same-family'] as const)(
       const input = withFixtureGovernanceRoot({
         configPath: f.path('limina.config.mjs'),
         rootDir: f.root,
-        scope: {
+        regions: {
           checkers: {
             tsc: {
               include: [entry, 'healthy/tsconfig.json', 'b/tsconfig.json'],

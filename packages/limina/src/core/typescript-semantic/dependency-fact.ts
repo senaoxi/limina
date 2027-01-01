@@ -5,7 +5,6 @@ import type {
   DeclarationReferenceRequirement,
   ProjectReferenceRedirect,
 } from '../dependency-semantics';
-import type { TypeEvidence } from '../type-evidence/cache';
 import type { TypeScriptSemanticResolution } from './contracts';
 export type { DeclarationReferenceRequirement } from '../dependency-semantics';
 
@@ -20,6 +19,5 @@ export interface NativeDependencyFact {
   admission: 'admitted' | 'excluded' | 'unresolved';
   referenceRequirement: DeclarationReferenceRequirement | null;
   resolution: TypeScriptSemanticResolution;
-  typeEvidence?: TypeEvidence;
   redirect?: ProjectReferenceRedirect;
 }

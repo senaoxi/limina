@@ -61,6 +61,8 @@ const REQUIRED_DIST_FILES = [
   'bin/limina.js',
   'cli.js',
   'checker-host-process.js',
+  'daemon-process.js',
+  'mcp-worker.js',
   'flow-renderer-process.js',
   'LICENSE.md',
   'index.js',
@@ -70,6 +72,7 @@ const REQUIRED_DIST_FILES = [
 const EXPECTED_PEER_RANGES = {
   '@arethetypeswrong/core': '^0.18.3',
   '@astrojs/check': '>=0.9.6 <0.10.0',
+  '@modelcontextprotocol/server': '^2.5.0',
   '@typescript/native-preview': '>=7.0.0-dev.20260421.2 <7.0.0',
   knip: '>=6.0.0 <7.0.0',
   'npm-package-json-lint': '>=9.1.0 <10.0.0',
@@ -500,15 +503,11 @@ async function writeConsumerFiles(
     `import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
+  regions: {
     checkers: {
       ${options.astroSemanticFixture ? 'astro' : 'tsc'}: {
         include: ['app/tsconfig.json'],
       },
-    },
-    source: {
-      include: [${options.astroSemanticFixture ? "'**/*.ts', '**/*.astro'" : "'**/*.ts'"}],
-      exclude: ['node_modules', '.limina', '.tsbuild', 'dist'],
     },
   },
   package: {

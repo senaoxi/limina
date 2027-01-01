@@ -23,7 +23,7 @@ A concurrency value can be a positive integer or `'auto'`. Actual concurrency ca
 | `concurrency.tasks`            | `'auto'` | Top-level task scheduling. The default check can use it concurrently; named pipelines still follow step order. |
 | `concurrency.checkerBuild`     | `'auto'` | The build-mode checker pool inside `checker:build`.                                                            |
 | `concurrency.checkerTypecheck` | `2`      | The non-build checker pool inside `checker:typecheck`.                                                         |
-| `concurrency.packageEntries`   | `'auto'` | How many package output entries `package:check` checks at once.                                                |
+| `concurrency.packageEntries`   | `'auto'` | Package output checks and package-level Knip processes. Knip runs at most four packages concurrently.          |
 | `concurrency.releaseEntries`   | `2`      | How many release entries `release:check` checks at once.                                                       |
 
 ::: details How does auto choose a limit?

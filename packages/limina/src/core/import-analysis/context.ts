@@ -66,11 +66,11 @@ export function createImportAnalysisContext(
       });
       return discoverSupplementalTarget(request);
     },
-    observeSvelteNativeComponentRequests: (project) =>
-      svelte.manager.acquire(project).observeNativeComponentRequests(),
-    prewarmSvelteComponents: ({ fileNames, project }) => {
+    observeSvelteNativeComponentRequests: (project, scope) =>
+      svelte.manager.acquire(project).observeNativeComponentRequests(scope),
+    prewarmSvelteComponents: ({ fileNames, project, scope }) => {
       try {
-        svelte.manager.acquire(project).prewarmComponents(fileNames);
+        svelte.manager.acquire(project).prewarmComponents(fileNames, scope);
       } catch {
         // Defer toolchain acquisition failures to prepareCheckerSemanticDependencies
         // so each file reports the classified semantic failure stage.

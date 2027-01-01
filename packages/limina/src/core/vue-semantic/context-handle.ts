@@ -5,6 +5,8 @@ import type {
   VueProjectSemanticIdentity,
 } from '#checkers';
 import { cloneCompilerOptions } from '#utils/compiler-options';
+import { configFileStamp } from '#utils/config-file-stamp';
+import { isPathInsideDirectory, normalizeAbsolutePath } from '#utils/path';
 import path from 'node:path';
 import type ts from 'typescript';
 import {
@@ -16,6 +18,7 @@ import {
   parseVueConfigWithToolchain,
 } from '../../checker/vue-semantic-identity';
 import { createUnsupportedVueToolchainCompatibilityError } from '../../checker/vue-semantic-toolchain';
+import { recordBatchProgram } from '../analysis-cache/batch-observation';
 import { observeVueExecutionSystem } from '../analysis-cache/vue-execution-inputs';
 import type { VueInputTrace } from '../analysis-cache/vue-inputs';
 import {
@@ -31,6 +34,7 @@ import {
 import { FrameworkCompilerRequests } from '../framework-semantic/compiler-requests';
 import type { FrameworkRuntimeModuleResolver } from '../framework-semantic/runtime-dependencies';
 import { createVolarRuntimeResolution } from '../framework-semantic/volar-runtime-resolution';
+import { traceProgramCreation } from '../incremental-program';
 import { compilerPathPolicy } from '../typescript-semantic/compiler-path-key';
 import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
 import { createWorkspaceSourceBoundary } from '../typescript-semantic/workspace-source-boundary';
@@ -38,9 +42,158 @@ import {
   createMeasuredProgram,
   getCachedSemanticSourceFile,
   type ProgramCreationObserver,
+  type VueDirectiveSource,
+  type VueSemanticSource,
 } from './context-lazy-state';
 import { resolveModuleNameLiteralMap } from './context-resolution';
 import { vueProfileConfigPath, vueProjectConfigFiles } from './output-identity';
+
+function vueProgramRole(identity: VueProjectSemanticIdentity) {
+  return identity.outputProjection === undefined
+    ? (identity.declarationLoading?.purpose ?? 'source')
+    : 'output-projection';
+}
+
+const MAX_PINNED_VUE_LIB_DOCS = 256;
+const vueDocumentRegistriesByCompiler = new WeakMap<
+  typeof ts,
+  Map<string, ts.DocumentRegistry>
+>();
+
+function readVueSourceFileScriptKind(
+  sourceFile: ts.SourceFile,
+  fallback: ts.ScriptKind | undefined,
+): ts.ScriptKind | undefined {
+  return (
+    (sourceFile as ts.SourceFile & { readonly scriptKind?: ts.ScriptKind })
+      .scriptKind ?? fallback
+  );
+}
+
+function createPinnedVueLibraryRegistry(
+  raw: ts.DocumentRegistry,
+): ts.DocumentRegistry {
+  const pinned = new Map<
+    string,
+    {
+      readonly key: ts.DocumentRegistryBucketKey;
+      readonly path: ts.Path;
+      readonly scriptKind: ts.ScriptKind | undefined;
+      readonly impliedNodeFormat: ts.ResolutionMode;
+    }
+  >();
+  return {
+    acquireDocument: raw.acquireDocument.bind(raw),
+    acquireDocumentWithKey(
+      fileName,
+      pathKey,
+      compilationSettingsOrHost,
+      key,
+      scriptSnapshot,
+      version,
+      scriptKind,
+      sourceFileOptions,
+    ) {
+      const sourceFile = raw.acquireDocumentWithKey(
+        fileName,
+        pathKey,
+        compilationSettingsOrHost,
+        key,
+        scriptSnapshot,
+        version,
+        scriptKind,
+        sourceFileOptions,
+      );
+      if (version.startsWith('immutable-lib:')) {
+        const impliedNodeFormat = sourceFile.impliedNodeFormat;
+        const resolvedKind = readVueSourceFileScriptKind(
+          sourceFile,
+          scriptKind,
+        );
+        const id = `${key}\0${pathKey}\0${resolvedKind ?? ''}\0${impliedNodeFormat ?? ''}`;
+        if (pinned.has(id)) {
+          const existing = pinned.get(id)!;
+          pinned.delete(id);
+          pinned.set(id, existing);
+        } else {
+          raw.acquireDocumentWithKey(
+            fileName,
+            pathKey,
+            compilationSettingsOrHost,
+            key,
+            scriptSnapshot,
+            version,
+            scriptKind,
+            sourceFileOptions,
+          );
+          pinned.set(id, {
+            key,
+            path: pathKey,
+            scriptKind: resolvedKind,
+            impliedNodeFormat,
+          });
+          while (pinned.size > MAX_PINNED_VUE_LIB_DOCS) {
+            const oldestKey = pinned.keys().next().value;
+            if (oldestKey === undefined) break;
+            const oldest = pinned.get(oldestKey)!;
+            pinned.delete(oldestKey);
+            try {
+              if (oldest.scriptKind === undefined) {
+                raw.releaseDocumentWithKey(oldest.path, oldest.key);
+              } else {
+                raw.releaseDocumentWithKey(
+                  oldest.path,
+                  oldest.key,
+                  oldest.scriptKind,
+                  oldest.impliedNodeFormat,
+                );
+              }
+            } catch {
+              // Ignore if already released.
+            }
+          }
+        }
+      }
+      return sourceFile;
+    },
+    updateDocument: raw.updateDocument.bind(raw),
+    updateDocumentWithKey: raw.updateDocumentWithKey.bind(raw),
+    getKeyForCompilationSettings: raw.getKeyForCompilationSettings.bind(raw),
+    releaseDocument: raw.releaseDocument.bind(raw),
+    releaseDocumentWithKey: raw.releaseDocumentWithKey.bind(raw),
+    reportStats: raw.reportStats.bind(raw),
+  };
+}
+
+function getSharedVueDocumentRegistry(
+  tsModule: typeof ts,
+  host: ts.LanguageServiceHost,
+): ts.DocumentRegistry | undefined {
+  if (typeof tsModule.createDocumentRegistry !== 'function') return undefined;
+  const isCaseSensitiveFileNames =
+    host.useCaseSensitiveFileNames?.() ??
+    tsModule.sys.useCaseSensitiveFileNames;
+  const jsDocumentParsingMode = host.jsDocParsingMode;
+  const key = `${String(isCaseSensitiveFileNames)}:${String(jsDocumentParsingMode ?? '')}`;
+  let byKey = vueDocumentRegistriesByCompiler.get(tsModule);
+  if (byKey === undefined) {
+    byKey = new Map();
+    vueDocumentRegistriesByCompiler.set(tsModule, byKey);
+  }
+  let registry = byKey.get(key);
+  if (registry === undefined) {
+    registry = createPinnedVueLibraryRegistry(
+      tsModule.createDocumentRegistry(
+        isCaseSensitiveFileNames,
+        '',
+        jsDocumentParsingMode,
+      ),
+    );
+    byKey.set(key, registry);
+  }
+  return registry;
+}
+
 interface SnapshotEntry {
   snapshot: ts.IScriptSnapshot;
   text: string;
@@ -167,7 +320,7 @@ export class VueSemanticContext {
 
   #program: ts.Program | undefined;
 
-  readonly #semanticSourceFiles = new Map<string, ts.SourceFile>();
+  readonly #semanticSourceFiles = new Map<string, VueSemanticSource>();
 
   readonly #scriptRegistry: Map<string, VolarSourceScript>;
 
@@ -354,9 +507,57 @@ export class VueSemanticContext {
         workspaceSourceBoundary: createWorkspaceSourceBoundary([]),
       },
     });
-    this.languageService = this.tsModule.createLanguageService(
+    const rawGetScriptVersion = this.#boundedHost.host.getScriptVersion.bind(
       this.#boundedHost.host,
     );
+    const defaultLibraryDirectory =
+      typeof this.tsModule.getDefaultLibFilePath === 'function'
+        ? normalizeAbsolutePath(
+            path.dirname(this.tsModule.getDefaultLibFilePath(identity.options)),
+          )
+        : undefined;
+    const canShareImmutableLibs =
+      defaultLibraryDirectory !== undefined &&
+      identity.options.libReplacement !== true &&
+      !('mock' in this.tsModule.sys.readFile);
+    const versionPrefix = `${identity.generation}:${identity.id}:`;
+    this.#boundedHost.host.getScriptVersion = (fileName) => {
+      if (canShareImmutableLibs) {
+        const normalized = normalizeAbsolutePath(fileName);
+        if (
+          !identity.virtualFiles.has(normalized) &&
+          isPathInsideDirectory(normalized, defaultLibraryDirectory!) &&
+          /^lib(?:\.[^/]+)?\.d\.ts$/u.test(path.basename(normalized))
+        ) {
+          const stamp = configFileStamp(normalized);
+          if (stamp !== undefined) return `immutable-lib:${stamp}`;
+        }
+      }
+      return `${versionPrefix}${rawGetScriptVersion(fileName)}`;
+    };
+    const sharedRegistry = getSharedVueDocumentRegistry(
+      this.tsModule,
+      this.#boundedHost.host,
+    );
+    this.languageService =
+      sharedRegistry === undefined
+        ? this.tsModule.createLanguageService(this.#boundedHost.host)
+        : this.tsModule.createLanguageService(
+            this.#boundedHost.host,
+            sharedRegistry,
+          );
+  }
+
+  #semanticSource(fileName: string, directiveProgram?: ts.Program) {
+    this.assertActive();
+    return getCachedSemanticSourceFile({
+      cache: this.#semanticSourceFiles,
+      directiveProgram,
+      fileName: path.resolve(fileName),
+      host: this.languageServiceHost,
+      identity: this.identity,
+      tsModule: this.tsModule,
+    });
   }
 
   #createProgram(): ts.Program {
@@ -381,7 +582,7 @@ export class VueSemanticContext {
           }
         : undefined;
     do {
-      pass++;
+      const passNumber = ++pass;
       observeWork(
         observer,
         'vue-bounded-host-prepare',
@@ -393,22 +594,42 @@ export class VueSemanticContext {
         languageService: this.languageService,
         observer: this.#onProgramCreated,
       };
+      const create = () =>
+        traceProgramCreation(
+          () => ({
+            category: 'vue',
+            config: vueProfileConfigPath(this.identity),
+            role: vueProgramRole(this.identity),
+            pass: passNumber,
+            roots: this.identity.fileNames,
+          }),
+          () => createMeasuredProgram(request),
+        );
+      recordBatchProgram();
       const program =
         observer === undefined
-          ? createMeasuredProgram(request)
+          ? create()
           : observeWork(
               observer,
               'vue-program-create',
-              () => createMeasuredProgram(request),
+              create,
               scope,
               pass,
               'computed',
             );
       if (!this.#boundedHost.needsRebuild(observeInputs)) return program;
       this.languageService.dispose();
-      this.languageService = this.tsModule.createLanguageService(
+      const sharedRegistry = getSharedVueDocumentRegistry(
+        this.tsModule,
         this.#boundedHost.host,
       );
+      this.languageService =
+        sharedRegistry === undefined
+          ? this.tsModule.createLanguageService(this.#boundedHost.host)
+          : this.tsModule.createLanguageService(
+              this.#boundedHost.host,
+              sharedRegistry,
+            );
     } while (true);
   }
 
@@ -421,10 +642,7 @@ export class VueSemanticContext {
       configPath: vueProfileConfigPath(this.identity),
       checker: 'vue-tsc',
       provider: 'vue',
-      role:
-        this.identity.outputProjection === undefined
-          ? (this.identity.declarationLoading?.purpose ?? 'source')
-          : 'output-projection',
+      role: vueProgramRole(this.identity),
     });
   }
 
@@ -435,15 +653,11 @@ export class VueSemanticContext {
   }
 
   getSemanticSourceFile(fileName: string): ts.SourceFile | undefined {
-    this.assertActive();
-    const normalizedFileName = path.resolve(fileName);
-    return getCachedSemanticSourceFile({
-      cache: this.#semanticSourceFiles,
-      fileName: normalizedFileName,
-      host: this.languageServiceHost,
-      identity: this.identity,
-      tsModule: this.tsModule,
-    });
+    return this.#semanticSource(fileName)?.file;
+  }
+
+  getDirectiveSource(fileName: string): VueDirectiveSource | undefined {
+    return this.#semanticSource(fileName, this.#program)?.directives;
   }
 
   assertActive(): void {

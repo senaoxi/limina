@@ -1,10 +1,9 @@
-import { isLiminaCheckIssueCode } from '../check-reporting/codes';
 import {
   type CheckIssueInventoryPresentationOptions,
   DEFAULT_PRIMARY_BLOCKER_LIMIT,
   DEFAULT_VISIBLE_ISSUE_LIMIT,
   type InventoryGlobalCommandContext,
-} from '../check-reporting/inventory-presentation';
+} from '../check-reporting/inventory/types';
 import type {
   CheckIssueInventoryFilters,
   CheckIssueInventoryFormat,
@@ -31,20 +30,6 @@ function hasInventoryFilterValues(
 ): boolean {
   return Object.values(filters).some(
     (values) => values !== undefined && values.length > 0,
-  );
-}
-
-export function assertKnownCheckRuleCodes(rules: string[] | undefined): void {
-  if (rules === undefined) return;
-  const unknown = rules.filter((rule) => !isLiminaCheckIssueCode(rule));
-  if (unknown.length === 0) return;
-  const label = unknown.length > 1 ? 'codes' : 'code';
-  const quoted = unknown.map((rule) => `"${rule}"`).join(', ');
-  throw new Error(
-    [
-      `Unknown check --rule ${label} ${quoted}.`,
-      'Run `limina check --issues --rule --help` to see supported rule codes.',
-    ].join('\n'),
   );
 }
 

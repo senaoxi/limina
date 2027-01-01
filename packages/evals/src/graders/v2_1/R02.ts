@@ -5,9 +5,9 @@ import type {
   CommandEvidence,
   DockerVerifier,
 } from '../../runner/docker-verifier.ts';
+import { typescriptProject } from '../typescript.ts';
 
 const cli = '/opt/limina-evals/runtime/node_modules/limina/bin/limina.js';
-const tsc = '/opt/limina-evals/runtime/node_modules/typescript/lib/tsc.js';
 const runtimeResults = '["42","-7","1.25"]';
 
 export async function gradeDeclarationConditionsV21(
@@ -48,14 +48,7 @@ export async function gradeDeclarationConditionsV21(
       const result = await run([cli, ...arguments_]);
       assertions.push({ id, passed: result.exitCode === 0 });
     }
-    const consumer = await run([
-      tsc,
-      '--noEmit',
-      '-p',
-      'tsconfig.consumer.json',
-      '--pretty',
-      'false',
-    ]);
+    const consumer = await run(typescriptProject('tsconfig.consumer.json'));
     assertions.push({
       id: 'consumer-typechecks',
       passed: consumer.exitCode === 0,
@@ -90,14 +83,7 @@ export async function gradeDeclarationConditionsV21(
       '-e',
       `require('node:fs').writeFileSync('consumer/index.ts',${JSON.stringify(invalidConsumer)});`,
     ]);
-    const rejected = await run([
-      tsc,
-      '--noEmit',
-      '-p',
-      'tsconfig.consumer.json',
-      '--pretty',
-      'false',
-    ]);
+    const rejected = await run(typescriptProject('tsconfig.consumer.json'));
     assertions.push({
       id: 'declaration-diagnostic',
       passed:

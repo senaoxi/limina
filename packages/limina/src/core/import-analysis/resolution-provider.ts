@@ -1,4 +1,3 @@
-import { createCanonicalResolver } from './canonical-resolution-provider';
 import { createCheckerDependencyPreparation } from './checker-dependency-preparation';
 import { createCheckerSemanticResolver } from './checker-resolution-provider';
 import { createCheckerRuntimeResolver } from './checker-runtime-resolution';
@@ -69,7 +68,6 @@ export function createResolutionProvider(
     resolveCheckerRuntimeImportEvidence:
       createCheckerRuntimeResolver(dependencies),
     resolveInternalImport: createInternalResolver(dependencies),
-    resolveImportEvidence: createCanonicalResolver(dependencies),
     resolveModulePair: createPairResolver(dependencies),
     resolveOxcImport: createOxcResolver(dependencies),
     resolveTypeScriptImport: createTypeScriptResolver(dependencies),

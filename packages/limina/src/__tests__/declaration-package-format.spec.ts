@@ -1,11 +1,11 @@
 import { mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import ts from 'typescript';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import {
+  createDeclarationPackageValidator,
   declarationPackageFiles,
-  validateDeclarationPackageFormat,
 } from '../core/build-graph/declaration-package-format';
 import { withVirtualResolutionFiles } from '../core/typescript-semantic/virtual-resolution-host';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
@@ -40,12 +40,11 @@ async function fixture() {
   });
   const observe = () =>
     epoch.run(() =>
-      validateDeclarationPackageFormat({
-        sourceConfig: f.path('tsconfig.json'),
-        sourceFile: f.path('src/nested/value.ts'),
-        outputFile: output,
-        files,
-      }),
+      createDeclarationPackageValidator(files)(
+        { sourceConfig: f.path('tsconfig.json') },
+        f.path('src/nested/value.ts'),
+        output,
+      ),
     );
   const emit = async () => {
     for (const [file, content] of files) {
@@ -149,3 +148,96 @@ it.each(['source-package', 'new-output-package', 'symlink'] as const)(
     }
   },
 );
+
+it('reads a package once per provider and detects new nested boundaries on the next validation', async () => {
+  const f = await fixture();
+  const read = vi.spyOn(ts.sys, 'readFile');
+  try {
+    const provider = { sourceConfig: f.path('tsconfig.json') };
+    const validate = createDeclarationPackageValidator(f.files);
+    const nested = f.path('src/nested/value.ts');
+    f.epoch.run(() => {
+      validate(provider, f.path('src/top.ts'), f.path('.limina/dts/top.d.ts'));
+      validate(provider, nested, f.output);
+    });
+    expect(
+      read.mock.calls.filter(([path]) => path === f.path('package.json')),
+    ).toHaveLength(1);
+    await writeFile(f.path('src/nested/package.json'), '{"type":"commonjs"}');
+    await expect(f.epoch.assertStable()).rejects.toThrow(
+      'Analysis input changed during analysis',
+    );
+    expect(() =>
+      createDeclarationPackageValidator(f.files)(provider, nested, f.output),
+    ).toThrow('Compiler reference output changes package format');
+  } finally {
+    read.mockRestore();
+    await f.cleanup();
+  }
+});
+
+it('preserves distinct staged package types when the compiler folds file names', async () => {
+  const f = await fixture();
+  try {
+    const sourceConfig = f.path('tsconfig.json');
+    const inputs = [f.path('src/X/a.ts'), f.path('src/x/b.ts')];
+    const files = new Map([
+      [f.path('src/X/package.json'), '{"type":"module"}'],
+      [f.path('src/x/package.json'), '{"type":"commonjs"}'],
+    ]);
+    const staged = declarationPackageFiles({
+      sourceConfig,
+      compiler: { ...ts, sys: { ...ts.sys, useCaseSensitiveFileNames: false } },
+      parsed: { ...f.parse(), fileNames: inputs },
+      files,
+    });
+    const validate = createDeclarationPackageValidator(
+      new Map([...files, ...staged]),
+    );
+    const provider = { sourceConfig };
+    const common = f.path('.limina/dts/x/b.d.ts');
+    const esm = f.path('.limina/dts/X/a.d.ts');
+    validate(provider, inputs[0], esm);
+    validate(provider, inputs[1], common);
+    expect(() => validate(provider, inputs[0], common)).toThrow(
+      'Compiler reference output changes package format',
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+it('propagates cached physical package reads to subsequent EpochInputs scopes when hoisted', async () => {
+  const f = await fixture();
+  const read = vi.spyOn(ts.sys, 'readFile');
+  try {
+    const provider = { sourceConfig: f.path('tsconfig.json') };
+    const validate = createDeclarationPackageValidator(f.files);
+    const epochA = new EpochInputs();
+    const epochB = new EpochInputs();
+    epochA.collect(() => {
+      validate(provider, f.path('src/top.ts'), f.path('.limina/dts/top.d.ts'));
+    });
+    epochB.collect(() => {
+      validate(provider, f.path('src/top.ts'), f.path('.limina/dts/top.d.ts'));
+    });
+    expect(
+      read.mock.calls.filter(
+        ([filePath]) => filePath === f.path('package.json'),
+      ),
+    ).toHaveLength(1);
+    await writeFile(
+      f.path('package.json'),
+      '{"private":true,"type":"commonjs"}',
+    );
+    await expect(epochA.assertStable()).rejects.toThrow(
+      'Analysis input changed during analysis',
+    );
+    await expect(epochB.assertStable()).rejects.toThrow(
+      'Analysis input changed during analysis',
+    );
+  } finally {
+    read.mockRestore();
+    await f.cleanup();
+  }
+});

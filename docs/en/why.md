@@ -10,7 +10,7 @@ Suppose you added `scripts/tool.ts` and accidentally assigned a string to a numb
 export const tool: number = 'wrong';
 ```
 
-Your usual `tsc --noEmit -p tsconfig.json` finishes without errors. In the config, `include` selects only `src/**/*.ts` and none of those files import the script. TypeScript never read it.
+The project's type check passes. Its `tsconfig.json` selects only `src/**/*.ts` through `include`, and none of those files import the script. TypeScript never read it.
 
 Limina makes an extra comparison. It lists **the files you expect to check** based on package and file selection, then looks for **the configs that actually cover them**. The script matches the default TypeScript patterns. Limina can flag the omission even before anyone imports the file.
 

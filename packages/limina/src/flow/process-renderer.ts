@@ -85,15 +85,24 @@ function getRendererCloseResult(
 }
 
 export class FlowProcessRenderer {
-  static start(): FlowProcessRenderer | undefined {
+  static start(
+    options: { reservedTopRows?: number } = {},
+  ): FlowProcessRenderer | undefined {
     const entry = resolveRendererEntry();
 
     if (!entry) {
       return undefined;
     }
 
+    const environment: NodeJS.ProcessEnv =
+      options.reservedTopRows === undefined
+        ? process.env
+        : {
+            ...process.env,
+            LIMINA_FLOW_RESERVED_TOP_ROWS: String(options.reservedTopRows),
+          };
     const child = spawn(entry.command, entry.args, {
-      env: process.env,
+      env: environment,
       stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
     });
 

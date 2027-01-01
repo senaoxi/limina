@@ -1,8 +1,6 @@
-const ENABLED_CI_VALUES = new Set(['1', 'true']);
+import { isEnabledEnvironmentValue } from './utils/validation/enabled-environment';
 
-function isEnabledEnvironmentValue(value: string | undefined): boolean {
-  return ENABLED_CI_VALUES.has(String(value).toLowerCase());
-}
+export const CLI_RESERVED_TOP_ROWS = 1;
 
 export function isCapturedTerminalEnvironment(
   environment: NodeJS.ProcessEnv,

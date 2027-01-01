@@ -1,4 +1,4 @@
-import pkg from 'limina/package.json';
+import pkg from 'limina/package.json' with { type: 'json' };
 import type { DefaultTheme, LocaleSpecificConfig } from 'vitepress';
 import { resolveCommitId } from '../.vitepress/build-metadata';
 
@@ -92,7 +92,7 @@ const sidebar: DefaultTheme.SidebarItem[] = [
         link: '/zh/config/regions',
       },
       {
-        text: '选择要检查的文件',
+        text: '必须覆盖的文件',
         link: '/zh/config/source-boundary',
       },
       {
@@ -104,7 +104,7 @@ const sidebar: DefaultTheme.SidebarItem[] = [
         link: '/zh/config/graph-rules',
       },
       {
-        text: '设置文件覆盖例外',
+        text: '覆盖例外和入口祖先约束',
         link: '/zh/config/proof-allowlist',
       },
       {

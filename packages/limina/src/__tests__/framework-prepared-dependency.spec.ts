@@ -1,13 +1,7 @@
 import ts from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
-import type {
-  FrameworkSemanticCandidate,
-  PreparedDependencyFact,
-} from '../core/framework-semantic/contracts';
-import {
-  canonicalTypeEvidenceIdentity,
-  prepareResolvedFrameworkCandidates,
-} from '../core/framework-semantic/prepared-dependency';
+import type { FrameworkSemanticCandidate } from '../core/framework-semantic/contracts';
+import { prepareResolvedFrameworkCandidates } from '../core/framework-semantic/prepared-dependency';
 import type {
   ImportRecord,
   ImportRecordKind,
@@ -69,7 +63,6 @@ function prepare(
   program?: ts.Program,
 ) {
   return prepareResolvedFrameworkCandidates({
-    checkerName: 'vue-tsc',
     framework: 'vue',
     program,
     resolved,
@@ -208,7 +201,7 @@ describe('prepared framework dependency canonical merge', () => {
 
   it('merges structural misses without consulting a type checker', () => {
     const getTypeChecker = vi.fn(() => {
-      throw new Error('Ordinary preparation must not request type evidence.');
+      throw new Error('Ordinary preparation must not request the TypeChecker.');
     });
     const result = prepare(
       [
@@ -233,47 +226,10 @@ describe('prepared framework dependency canonical merge', () => {
     );
     expect(result).toMatchObject({
       kind: 'supported',
-      facts: [{ target: null, typeEvidence: undefined }],
+      facts: [{ target: null }],
     });
     if (result.kind === 'supported') expect(result.facts).toHaveLength(1);
     expect(getTypeChecker).not.toHaveBeenCalled();
-  });
-
-  it('canonicalizes ambient paths and complete managed-source identity', () => {
-    const ambient: PreparedDependencyFact['typeEvidence'] = {
-      declarationFilePaths: ['/types/z.d.ts', '/types/a.d.ts'],
-      kind: 'ambient',
-      modulePattern: '*.css',
-    };
-    const reversed = {
-      ...ambient,
-      declarationFilePaths: ambient.declarationFilePaths.toReversed(),
-    } as typeof ambient;
-    expect(canonicalTypeEvidenceIdentity(ambient)).toBe(
-      canonicalTypeEvidenceIdentity(reversed),
-    );
-
-    const declaration: PreparedDependencyFact['typeEvidence'] = {
-      filePath: '/types/generated.d.ts',
-      kind: 'concrete-declaration',
-      managedSource: {
-        checkerNames: ['vue-tsc', 'tsc'],
-        declarationFilePath: '/types/generated.d.ts',
-        mappedSourceFilePath: '/source/generated.ts',
-        reason: 'owned-source',
-        sourceConfigPath: '/source/tsconfig.json',
-      },
-    };
-    const changed = {
-      ...declaration,
-      managedSource: {
-        ...declaration.managedSource!,
-        mappedSourceFilePath: '/source/other.ts',
-      },
-    } as typeof declaration;
-    expect(canonicalTypeEvidenceIdentity(declaration)).not.toBe(
-      canonicalTypeEvidenceIdentity(changed),
-    );
   });
 
   it('preserves unresolved candidates as unobserved without a Program', () => {
@@ -287,7 +243,7 @@ describe('prepared framework dependency canonical merge', () => {
 
     expect(result).toMatchObject({
       kind: 'supported',
-      facts: [{ target: null, typeEvidence: undefined }],
+      facts: [{ target: null }],
     });
   });
 });

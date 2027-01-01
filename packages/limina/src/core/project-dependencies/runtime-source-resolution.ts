@@ -39,12 +39,12 @@ export class RuntimeSourceResolver {
   }
 
   #createBoundedContext() {
-    return (this.#bounded ??= createCollectionContext(
-      this.#request,
-      (query) => {
+    return (this.#bounded ??= createCollectionContext(this.#request, {
+      current: this.#native,
+      capture: (query) => {
         this.#query = query;
       },
-    ));
+    }));
   }
 
   #prepare(record: ImportRecord, explicitMode: ts.ResolutionMode) {

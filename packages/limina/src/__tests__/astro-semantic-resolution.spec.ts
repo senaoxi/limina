@@ -373,10 +373,10 @@ async function setupAstroScenario(options: {
     metrics: recorder,
     projectRootDir: rootDirectory,
   });
+  cleanupTasks.push(async () => context.dispose?.());
 
-  const source =
-    options.source ??
-    frontmatter(`import '${options.specifier ?? './target.ts'}';`);
+  const defaultSpecifier = options.specifier ?? './target.ts';
+  const source = options.source ?? frontmatter(`import '${defaultSpecifier}';`);
   const sourceFile = fixturePath('src', 'entry.astro');
   const extraEntries: readonly (readonly [string, string])[] = [
     ...(options.emptyFiles ?? []).map(
@@ -426,20 +426,28 @@ async function setupAstroScenario(options: {
     overrides: Partial<ImportResolveContextFields> = {},
   ): ImportResolveContextFields => ({
     astroSemanticProject: targetProject,
-    checkerPresets: ['tsc'],
+    checkerPresets: ['astro'],
     configPath: targetProject.seed.configPath,
     extensions: ['.astro'],
+    semanticFamily: 'astro',
     ...overrides,
   });
+  const resolveOxc = () =>
+    context.resolveOxcImport(
+      defaultSpecifier,
+      sourceFile,
+      compilerOptions,
+      createResolveContext(),
+    );
   const resolveImport = (
-    specifier = options.specifier ?? './target.ts',
+    specifier = defaultSpecifier,
     resolveOptions: {
       occurrence?: number;
       overrides?: Partial<ImportResolveContextFields>;
       project?: typeof project;
     } = {},
   ) =>
-    context.resolveImportEvidence(
+    context.resolveCheckerImportEvidence(
       createRecord(sourceFile, source, specifier, resolveOptions.occurrence),
       sourceFile,
       compilerOptions,
@@ -456,6 +464,7 @@ async function setupAstroScenario(options: {
     metricsNamed,
     project,
     resolveImport,
+    resolveOxc,
     sourceFile,
     state,
   };
@@ -507,12 +516,9 @@ describe('Astro bounded semantic resolution', () => {
       specifier: './target.d.ts',
     });
     const preparation = scenario.context.prepareCheckerSemanticDependencies({
-      context: {
-        ...scenario.createResolveContext(scenario.project, {
-          resolverConfigPath: scenario.project.seed.configPath,
-        }),
-        semanticFamily: 'astro',
-      },
+      context: scenario.createResolveContext(scenario.project, {
+        resolverConfigPath: scenario.project.seed.configPath,
+      }),
       filePath: scenario.sourceFile,
     });
     expect(preparation).toMatchObject({
@@ -616,7 +622,7 @@ describe('Astro bounded semantic resolution', () => {
       specifier: './theme.css',
     });
     const evidence = scenario.resolveImport();
-    expect(evidence.eligibility.kind).toBe('skip');
+    expect(evidence.semanticEvidence).toBeUndefined();
     expect(evidence.runtimeEvidence.classification).toBe('resource');
     expect(scenario.state.toolchainResolution).toBe(0);
     expect(scenario.state.hostResolution).toBe(0);
@@ -642,8 +648,6 @@ describe('Astro bounded semantic resolution', () => {
       const evidence = scenario.resolveImport(specifier, {
         overrides: { resolverConfigPath: scenario.project.seed.configPath },
       });
-      // The query is not a skip authority: the Astro host was actually asked.
-      expect(evidence.eligibility).toEqual({ kind: 'eligible' });
       expect(scenario.state.hostResolution).toBe(1);
       expect(evidence.semanticFailure).toBeUndefined();
       expect(evidence.semanticEvidence?.framework).toBe('astro');
@@ -671,6 +675,7 @@ describe('Astro bounded semantic resolution', () => {
     expect(scenario.state.hostResolution).toBe(1);
     expect(scenario.state.createLanguageService).toBe(0);
     expect(scenario.state.createProgram).toBe(0);
+    expect(scenario.metricsNamed('oxc-resolution')).toHaveLength(0);
     expect(scenario.metricsNamed('astro-candidate-count')[0]?.count).toBe(1);
     expect(
       scenario.metricsNamed('astro-semantic-host-resolution')[0]?.count,
@@ -694,10 +699,12 @@ describe('Astro bounded semantic resolution', () => {
       analysisGeneration: 6,
       emptyFiles: ['src/target.ts'],
     });
-    const evidence = scenario.resolveImport();
-    expect(evidence.oxcResolvedFilePath).toBe(
+    expect(scenario.resolveOxc()).toBe(
       scenario.fixture.path('src', 'target.ts'),
     );
+    const evidence = scenario.resolveImport();
+    expect(evidence.oxcResolvedFilePath).toBeNull();
+    expect(evidence.semanticFailure).toBeUndefined();
     expect(evidence.semanticEvidence?.target).toBeNull();
     expect(evidence.typeScriptResolution).toBeNull();
   });
@@ -708,13 +715,32 @@ describe('Astro bounded semantic resolution', () => {
       emptyFiles: ['src/target.ts', 'src/semantic.ts'],
       resolutions: { './target.ts': 'src/semantic.ts' },
     });
-    const evidence = scenario.resolveImport();
-    expect(evidence.oxcResolvedFilePath).toBe(
+    expect(scenario.resolveOxc()).toBe(
       scenario.fixture.path('src', 'target.ts'),
     );
+    const evidence = scenario.resolveImport();
+    expect(evidence.oxcResolvedFilePath).toBeNull();
     expect(evidence.typeScriptResolution?.resolvedFileName).toBe(
       scenario.fixture.path('src', 'semantic.ts'),
     );
+  });
+
+  it('asks Astro about an extensionless request even when Oxc finds a resource', async () => {
+    const scenario = await setupAstroScenario({
+      analysisGeneration: 6,
+      specifier: './card',
+      extraFiles: {
+        'src/card/package.json': JSON.stringify({ main: './style.css' }),
+        'src/card/style.css': '.card {}',
+      },
+    });
+    expect(scenario.resolveOxc()).toBe(
+      scenario.fixture.path('src', 'card', 'style.css'),
+    );
+    const evidence = scenario.resolveImport();
+    expect(scenario.state.hostResolution).toBe(1);
+    expect(evidence.semanticEvidence?.semanticSpecifier).toBe('./card');
+    expect(evidence.typeScriptResolution).toBeNull();
   });
 
   it.each([
@@ -728,10 +754,11 @@ describe('Astro bounded semantic resolution', () => {
         emptyFiles: ['src/target.ts'],
       });
       scenario.state[failureField] = new Error(`${stage} fixture failure`);
-      const evidence = scenario.resolveImport();
-      expect(evidence.oxcResolvedFilePath).toBe(
+      expect(scenario.resolveOxc()).toBe(
         scenario.fixture.path('src', 'target.ts'),
       );
+      const evidence = scenario.resolveImport();
+      expect(evidence.typeScriptResolution).toBeNull();
       expect(evidence.semanticFailure).toMatchObject({
         framework: 'astro',
         stage,
@@ -803,11 +830,13 @@ describe('Astro bounded semantic resolution', () => {
         "export { value } from './target.ts';",
       ),
     });
-    for (const occurrence of [0, 1]) {
-      scenario.resolveImport('./target.ts', { occurrence });
+    for (const occurrence of [0, 1, 0, 1]) {
+      const evidence = scenario.resolveImport('./target.ts', { occurrence });
+      expect(evidence.semanticEvidence?.sourceRecord.locator.occurrence).toBe(
+        occurrence,
+      );
     }
     expect(scenario.state.hostResolution).toBe(2);
-    expect(scenario.metricsNamed('astro-semantic-cache-miss')).toHaveLength(2);
   });
 
   it('reports source-map-mismatch only when the real ImportRecord is unprovable', async () => {

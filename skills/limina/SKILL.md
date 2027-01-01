@@ -58,7 +58,7 @@ export default defineConfig({});
 
 Automatic checker discovery is enabled without an explicit checker declaration.
 Add only the policy the project needs. Current governance selectors live under
-`scope`; check settings such as `graph`, `source`, and `package` remain top-level.
+`regions`; check settings such as `graph`, `source`, and `package` remain top-level.
 See the configuration reference before adapting older examples.
 
 The project still needs source tsconfig coverage. A TypeScript Limina config can
@@ -102,8 +102,9 @@ Review the resulting diff and follow the project's dependency installation rules
 - Checker entry selectors match default `tsconfig.json` files. Named configs enter
   through supported solution references. Excluding a direct entry does not sever
   a reference closure that still reaches it.
-- `checker build` produces internal declarations. `build <config>` uses managed
-  artifact outputs. Neither substitutes for an arbitrary production bundle.
+- `checker build` produces internal declarations. `build [target]` emits managed
+  outputs for one target, defaulting to the current directory's `tsconfig.json`.
+  Check the target and its required projects before writing to output directories.
 - `package check` and `release check` validate built outputs. They do not publish;
   skipped optional tools or unavailable evidence do not establish full coverage.
 - Fix the cause of a failure. Do not broaden exclusions, add allowlists, disable

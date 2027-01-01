@@ -3,7 +3,7 @@ import {
   isOrdinaryTypecheckConfigPath,
   readJsonConfig,
 } from '#core/tsconfig/actions';
-import { normalizeAbsolutePath } from '#utils/path';
+import { isInsideNodeModules, normalizeAbsolutePath } from '#utils/path';
 import { isPlainRecord } from '#utils/values';
 import path from 'pathe';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
@@ -15,7 +15,6 @@ import type {
 import { isDeclarationFile } from '../import-graph/declaration-classifier';
 import { deriveCompilerCoverage } from '../typescript-semantic/compiler-coverage';
 import { observeNativeFileIdentity } from '../typescript-semantic/native-file-identity';
-import { isNodeModulesPath } from '../workspace/lookup/shared';
 import { managedDeclarationRoots } from './source-config-discovery';
 
 type Selection = DeclarationContextDecision['selection'];
@@ -186,7 +185,7 @@ export function createDeclarationContextPolicy(input: {
     | { state: 'valid'; config: string }
     | { state: 'invalid' | 'unavailable'; reason: string } {
     const configPath = choice.config.lexicalPath;
-    if (isNodeModulesPath(choice.file.lexicalPath))
+    if (isInsideNodeModules(choice.file.lexicalPath))
       return {
         state: 'invalid',
         reason: 'external declaration outside managed source coverage',

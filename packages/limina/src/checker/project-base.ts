@@ -8,7 +8,13 @@ import { cloneCompilerOptions } from '#utils/compiler-options';
 import { normalizeAbsolutePath } from '#utils/path';
 import { parseLiveConfig } from '#utils/resolved-config-cache';
 import { readSourceConfigText } from '#utils/source-config-text';
+import {
+  getTypeScriptDirectoriesWithReplay,
+  readTypeScriptDirectoryWithReplay,
+} from '#utils/typescript-directory-replay';
 import ts from 'typescript';
+import { currentDaemonGovernanceCollector } from '../application/analysis/daemon-governance-profile';
+import { currentIncrementalTrace } from '../application/analysis/incremental-trace';
 import {
   currentProfile,
   observeWork,
@@ -48,6 +54,7 @@ export function observeConfigParse<T>(
 ): T {
   const observer = currentProfile();
   if (observer === undefined) return parse();
+  observer.metric(`${operation}.calls`, ['invocation'], 'calls', 1);
   if (operation === 'source-config.role-probe')
     return observeWork(observer, operation, parse, [
       'project',
@@ -107,7 +114,13 @@ export function createProjectParseHost(
     getDirectories: (fileName) =>
       readAnalysisInput(
         fileName,
-        () => base.getDirectories(fileName),
+        () =>
+          getTypeScriptDirectoriesWithReplay(
+            compiler,
+            compiler === ts &&
+              base.getDirectories === projectParseSystem.getDirectories,
+            fileName,
+          ),
         'directories',
       ),
     realpath:
@@ -120,7 +133,14 @@ export function createProjectParseHost(
         )),
     readDirectory: (...arguments_) => {
       config?.rootSelectors?.push(arguments_);
-      const read = () => base.readDirectory(...arguments_);
+      const read = () =>
+        readTypeScriptDirectoryWithReplay(
+          compiler,
+          compiler === ts &&
+            base.readDirectory === projectParseSystem.readDirectory &&
+            base.realpath === projectParseSystem.realpath,
+          arguments_,
+        );
       const value = read();
       observeAnalysisRead({
         path: arguments_[0],
@@ -295,6 +315,41 @@ export function parseTypeScriptCommandLine(
 }
 
 function parseConfig(options: ConfigParseRequest): ResolvedConfigProjection {
+  const trace = currentIncrementalTrace();
+  const collector = currentDaemonGovernanceCollector();
+  if (!trace && !collector) return readConfig(options);
+  const started = trace?.now();
+  const startUs = collector?.now();
+  let result: ResolvedConfigProjection | undefined;
+  try {
+    result = readConfig(options);
+    return result;
+  } finally {
+    const role = options.roleOnly ? 'probe' : 'project';
+    const outcome = result ? 'parsed' : 'failed';
+    if (collector !== undefined && startUs !== undefined) {
+      collector.recordConfigParse(
+        options.parseOptions.configPath,
+        role,
+        outcome,
+        [startUs, Math.max(startUs, collector.now())],
+      );
+    }
+    trace?.emit({
+      kind: 'config-parse',
+      config: trace.path(options.parseOptions.configPath),
+      role,
+      outcome,
+      durationUs: trace.elapsed(started),
+      roots: result && trace.paths(result.parsed.fileNames, 4096),
+      closure:
+        result &&
+        trace.paths(result.configClosure.map((entry) => entry.filePath)),
+    });
+  }
+}
+
+function readConfig(options: ConfigParseRequest): ResolvedConfigProjection {
   const diagnostics: ts.Diagnostic[] = [];
   const contentByPath = new Map<string, string>();
   const rootSelectors: Parameters<typeof ts.sys.readDirectory>[] = [];

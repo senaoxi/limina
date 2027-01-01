@@ -41,13 +41,12 @@ edge; an empty edges array is expected and is not evidence for edge inference.
   `invocation`, not at the top level).
 - **Invalid view:** `python3 "$CONTROL" drive "$RUN" graph-invalid limina graph export --view invalid --output invalid.json`.
   Require nonzero exit, a view validation diagnostic and no `invalid.json`.
-- **Stdout entry:** omit `--output` with a new label and run with `CI=1` (or
-  `TERM=dumb`) and without `--profile`, e.g.
-  `CI=1 python3 "$CONTROL" drive "$RUN" graph-stdout limina graph export`, then
-  parse the JSON in `$RUN/graph-stdout/terminal.txt`; keep the command result,
-  not only the exported file path. Without `CI=1`/`CODEX_CI=1`/`TERM=dumb`,
-  Limina clears the interactive PTY screen before printing JSON, and `--profile`
-  appends stderr summary lines into the PTY stream.
+- **Check stdout** with
+  `CI=0 CODEX_CI=0 TERM=xterm-256color python3 "$CONTROL" drive "$RUN" graph-stdout limina graph export`.
+  Parse the whole `$RUN/graph-stdout/terminal.txt` as JSON, including any leading
+  bytes. Require the seeded node and no edges. Keep the command exit status.
+  Omit `--profile` here because the PTY combines stderr and stdout. Check the
+  profiled export separately with `--output` as above.
 
 ## Gotchas
 

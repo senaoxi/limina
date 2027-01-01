@@ -9,14 +9,26 @@ import type {
   LiminaCheckRunSummary,
 } from '../snapshot';
 
-export interface CheckRunSummaryHumanOptions {
+export type StandaloneSummaryDomain = 'build' | 'graph' | 'source' | 'proof';
+
+export type CheckRunSummaryHumanOptions = {
   color: boolean;
+  commandDurationMs?: number;
+  daemonBacked?: boolean;
   issues: readonly LiminaCheckIssue[];
-  queryContext?: InventoryQueryContext;
   rootDir?: string;
   run: LiminaCheckRunSummary;
   verbose?: boolean;
-}
+} & (
+  | { standalone?: undefined; queryContext?: InventoryQueryContext }
+  | {
+      standalone: {
+        domain: StandaloneSummaryDomain;
+        matchedIssues?: readonly LiminaCheckIssue[];
+      };
+      queryContext?: never;
+    }
+);
 
 export interface CheckIssueSnapshotSummaryHumanOptions {
   color: boolean;

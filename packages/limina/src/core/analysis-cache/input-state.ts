@@ -1,8 +1,13 @@
 import { compareCodeUnits } from '#utils/collections';
-import { resolvePhysicalPath } from '#utils/physical-file-identity';
+import {
+  readReplayStat,
+  resolvePhysicalPath,
+} from '#utils/physical-file-identity';
 import { typeScriptBomText } from '#utils/typescript-bom';
+import { getTypeScriptDirectoriesWithReplay } from '#utils/typescript-directory-replay';
 import { createHash } from 'node:crypto';
 import {
+  type BigIntStats,
   type Dirent,
   readdirSync,
   readFileSync,
@@ -33,7 +38,20 @@ function isMissing(error: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
-export function inputStat(filePath: string): Stats | undefined {
+export interface InputStat {
+  readonly mtimeMs: number;
+  isFile(): boolean;
+  isDirectory(): boolean;
+}
+
+function bigIntMtimeMs(stat: BigIntStats): number {
+  // Match Node's Stats.mtimeMs formula (sec * 1e3 + nsec / 1e6).
+  const sec = Number(stat.mtimeNs / 1_000_000_000n);
+  const nsec = Number(stat.mtimeNs % 1_000_000_000n);
+  return sec * 1e3 + nsec / 1e6;
+}
+
+function liveInputStat(filePath: string): Stats | undefined {
   try {
     return statSync(filePath, { throwIfNoEntry: false });
   } catch (error) {
@@ -42,13 +60,23 @@ export function inputStat(filePath: string): Stats | undefined {
   }
 }
 
+export function inputStat(filePath: string): InputStat | undefined {
+  const stat = readReplayStat(filePath);
+  if (stat === undefined) return undefined;
+  return {
+    mtimeMs: bigIntMtimeMs(stat),
+    isFile: () => stat.isFile(),
+    isDirectory: () => stat.isDirectory(),
+  };
+}
+
 function readStructural(filePath: string, kind: InputKind): unknown {
   if (kind === 'manifest') return packageManifestState(filePath);
   if (kind === 'type-packages') return typePackageInventory(filePath);
   if (kind === 'directory-identity')
     return [pathBinding(filePath), physicalEntry(filePath)];
   if (kind === 'binding') return pathBinding(filePath);
-  const stat = inputStat(filePath);
+  const stat = readReplayStat(filePath);
   return stat === undefined
     ? missingStructural(kind)
     : structuralReaders[kind]!(filePath, stat);
@@ -60,13 +88,21 @@ function missingStructural(kind: InputKind): unknown {
     : kind !== 'file' && kind !== 'directory' && null;
 }
 
+const defaultTypeScriptGetDirectories = ts.sys.getDirectories;
+
 const structuralReaders: Partial<
-  Record<InputKind, (file: string, stat: Stats) => unknown>
+  Record<InputKind, (file: string, stat: BigIntStats) => unknown>
 > = {
   file: (_file, stat) => stat.isFile(),
   directory: (_file, stat) => stat.isDirectory(),
   directories: (file, stat) =>
-    stat.isDirectory() ? ts.sys.getDirectories(file) : [],
+    stat.isDirectory()
+      ? getTypeScriptDirectoriesWithReplay(
+          ts,
+          ts.sys.getDirectories === defaultTypeScriptGetDirectories,
+          file,
+        )
+      : [],
   entries: (file, stat) => (stat.isDirectory() ? readEntries(file) : null),
   realpath: (file) => resolvePhysicalPath(file),
 };
@@ -77,6 +113,7 @@ interface InputReadOptions {
   previous?: AnalysisInput;
   metrics: AnalysisCacheMetrics;
   baseline?: { baselineTime: number; generation: string };
+  contentCutoff?: number;
   captureTextVersions?: boolean;
   observeMtime?(path: string, mtime: number | undefined): void;
 }
@@ -124,15 +161,16 @@ function observedMtime(options: InputReadOptions): number | undefined {
 
 const absentVersion = analysisHash(null);
 
-function canReusePublishedInput(
+function canReuseInputVersion(
   options: InputReadOptions,
   mtime: number,
+  cutoff = options.baseline?.baselineTime,
 ): boolean {
   return (
     options.previous !== undefined &&
     options.previous.version !== absentVersion &&
-    options.baseline !== undefined &&
-    mtime <= options.baseline.baselineTime
+    cutoff !== undefined &&
+    mtime <= cutoff
   );
 }
 
@@ -143,7 +181,7 @@ function readModifiedTime(options: InputReadOptions): AnalysisInput {
       : 'affectingMtimeChecks';
   options.metrics[metric] += 1;
   const mtime = observedMtime(options);
-  if (mtime !== undefined && canReusePublishedInput(options, mtime))
+  if (mtime !== undefined && canReuseInputVersion(options, mtime))
     return options.previous!;
   const version =
     mtime === undefined
@@ -156,7 +194,8 @@ function readContent(options: InputReadOptions): AnalysisInput {
   const mtime = observedMtime(options);
   if (mtime === undefined)
     return { path: options.path, kind: options.kind, version: absentVersion };
-  if (canReusePublishedInput(options, mtime)) return options.previous!;
+  if (canReuseInputVersion(options, mtime, options.contentCutoff))
+    return options.previous!;
   const start = performance.now();
   const bytes = readFileSync(options.path);
   options.metrics.reads += 1;
@@ -171,7 +210,7 @@ function readContent(options: InputReadOptions): AnalysisInput {
   });
 }
 
-export function isRegularFile(stat: Stats | undefined): stat is Stats {
+export function isRegularFile(stat: InputStat | undefined): stat is InputStat {
   return stat !== undefined && stat.isFile();
 }
 
@@ -198,7 +237,7 @@ export function observedFile(options: {
       (options.metrics.textVersionHashes ?? 0) + (text === undefined ? 1 : 2);
   }
   options.metrics.hashMs += performance.now() - start;
-  if (inputStat(path)?.mtimeMs !== options.beforeMtime)
+  if (liveInputStat(path)?.mtimeMs !== options.beforeMtime)
     throw new AnalysisInputDriftError(path);
   return input;
 }

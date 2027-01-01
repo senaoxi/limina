@@ -46,7 +46,22 @@ export default defineConfig({});
 
 ## 已经有项目引用，哪些能保留？ {#已有项目引用时先迁移}
 
-先找出写着 `references` 的配置。普通 TypeScript 项目可以用 `pnpm exec tsc -p tsconfig.json --showConfig` 查看生效设置和展开的文件列表。检查其他配置时，换成那份配置的路径。即使写着 `files: []`，也要看本文件或继承来的 `include` 有没有选中源码。框架组件还要看对应检查器实际读入的文件。
+先找出写着 `references` 的配置。在安装了 TypeScript 的目录里运行下面的只读命令。逐份检查时，把末尾的 `tsconfig.json` 换成对应的配置路径。
+
+```sh
+node --input-type=commonjs -e "
+const ts = require('typescript')
+const path = require('node:path').resolve(process.argv[1])
+const config = ts.getParsedCommandLineOfConfigFile(path, {}, {
+  ...ts.sys,
+  onUnRecoverableConfigFileDiagnostic(d) { throw Error(ts.flattenDiagnosticMessageText(d.messageText, ' ')) }
+})
+for (const d of config.errors) console.error(ts.flattenDiagnosticMessageText(d.messageText, ' '))
+console.log(JSON.stringify({ options: config.options, files: config.fileNames }, null, 2))
+" tsconfig.json
+```
+
+先处理命令报告的配置错误。TypeScript API 会打印解析后的编译选项，包括继承的设置，并在 `files` 中列出根文件。即使原配置写着 `files: []`，本文件或继承来的 `include` 仍可能选中源码。框架组件还要看对应检查器实际读入的文件。
 
 | 你看到的配置                                                     | 如何处理                                                                   |
 | ---------------------------------------------------------------- | -------------------------------------------------------------------------- |
@@ -101,20 +116,18 @@ pnpm exec limina init
 
 已有 `limina.config.mts` 时，直接检查这份文件的归属即可，无需重新初始化。
 
-默认源码范围包含 `.ts`、`.tsx`、`.mts`、`.cts` 及对应声明文件。因此，如果使用 `limina.config.mts`，它也需要被合适的 `tsconfig` 覆盖，或者根据项目实际情况从 `scope.source` 排除，否则可能报告这个文件未被覆盖。手动配置使用 `.mjs` 时不会因扩展名落入这组默认 TypeScript 匹配模式。
+激活区域内的 `limina.config.mts` 本身也[需要获得覆盖](./config/source-boundary.md)。把它纳入合适的 `tsconfig` 后再运行检查。`.mjs` 不在必须覆盖的 TypeScript 后缀内。
 
-例如，若这份 `.mts` 文件不应由项目检查，也没有被 `tsconfig` 包含，可以在 `scope.source` 中添加排除项：
-
-`limina.config.mts`：
+如果这份配置有意交给其他任务检查，请在 `limina.config.mts` 里写下例外和原因。
 
 ```ts
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
-    source: { exclude: ['...', 'limina.config.mts'] },
+  proof: {
+    allowlist: [{ file: 'limina.config.mts', reason: '由工具链流水线单独检查' }],
   },
 });
 ```
 
-其中 `...` 保留默认排除项，再额外排除这个配置文件。如果已有源码范围配置，请将这条排除项合并进去。已有 `scope.source.exclude` 数组时，只需向其中添加 `limina.config.mts`。也可以选择让合适的 `tsconfig` 包含该文件，再运行检查。
+运行 `pnpm exec limina proof check`，查看有多少缺口由[例外](./config/proof-allowlist.md)放行。

@@ -113,6 +113,7 @@ function compactAnchors(page: PackedProjectRows): void {
 }
 
 const publishedPages = new WeakSet<PackedProjectRows>();
+const denseArrayPages = new WeakSet<PackedInvocationData>();
 
 export function isPublishedProjectRowPage(page: PackedProjectRows): boolean {
   return publishedPages.has(page);
@@ -220,6 +221,7 @@ export function packInvocationData(
   const tokens: object[] = [];
   const occurrences: ImportRecord[] = [];
   const seen = new Map<object, object>();
+  let hasOnlyDenseArrays = true;
   function pack(value: unknown): unknown {
     if (
       value === null ||
@@ -261,34 +263,62 @@ export function packInvocationData(
       seen.set(value, token);
       return token;
     }
+    if (Object.getOwnPropertySymbols(value).length > 0)
+      throw new NonDataCacheRecordError('Non-data cache record');
+    const names = Object.getOwnPropertyNames(value);
     const result: object = isArray ? [] : {};
-    if (isArray && Array.isArray(result)) result.length = value.length;
-    seen.set(value, result);
-    for (const key of Object.keys(value)) {
-      const property = Object.getOwnPropertyDescriptor(value, key)!;
+    if (isArray && Array.isArray(result)) {
+      const length = value.length;
+      result.length = length;
       if (
+        hasOnlyDenseArrays &&
+        (names.length !== length + 1 ||
+          (length > 0 && names[length - 1] !== String(length - 1)))
+      ) {
+        hasOnlyDenseArrays = false;
+      }
+    }
+    seen.set(value, result);
+    const record = result as Record<string, unknown>;
+    for (const key of names) {
+      if (isArray && key === 'length') continue;
+      const property = Object.getOwnPropertyDescriptor(value, key);
+      if (
+        property === undefined ||
         !('value' in property) ||
+        !property.enumerable ||
         !property.writable ||
         !property.configurable
       )
         throw new NonDataCacheRecordError('Non-data cache record');
-      Object.defineProperty(result, key, {
-        ...property,
-        value: pack(property.value),
-      });
+      const raw = property.value;
+      const packed =
+        raw === null || (typeof raw !== 'object' && typeof raw !== 'function')
+          ? raw
+          : pack(raw);
+      if (key === '__proto__') {
+        Object.defineProperty(result, key, {
+          value: packed,
+          enumerable: true,
+          writable: true,
+          configurable: true,
+        });
+      } else {
+        record[key] = packed;
+      }
     }
-    if (
-      Reflect.ownKeys(value).length !==
-      Object.keys(value).length + (isArray ? 1 : 0)
-    )
-      throw new NonDataCacheRecordError('Non-data cache record');
     return result;
   }
   const root = pack(data);
-  return {
-    ...compressedEvidencePage({ root, tokens, occurrences }),
+  const page: PackedInvocationData = {
+    ...compressedEvidencePage(
+      { root, tokens, occurrences },
+      { trustedPlain: hasOnlyDenseArrays },
+    ),
     anchors,
   };
+  if (hasOnlyDenseArrays) denseArrayPages.add(page);
+  return page;
 }
 
 type Projection = ReturnType<ArchivedNativeSnapshot['projectFacts']>;
@@ -417,6 +447,7 @@ export function unpackInvocationData<T>(
   if (index !== tokens.length)
     throw new Error('Incomplete cache page anchors.');
   const seen = new Set<object>();
+  const hasOnlyDenseArrays = denseArrayPages.has(page);
   for (const occurrence of occurrences)
     seen.add(freezeOwnedImportRecord(occurrence));
   function unpack(value: unknown): unknown {
@@ -434,14 +465,29 @@ export function unpackInvocationData<T>(
       const entries = [...value];
       value.clear();
       for (const [key, item] of entries) value.set(unpack(key), unpack(item));
-    } else if (types.isSet(value)) {
+      return value;
+    }
+    if (types.isSet(value)) {
       const restored = [...value].map(unpack);
       value.clear();
       for (const item of restored) value.add(item);
+      return value;
     }
-    for (const key of Object.keys(value)) {
-      const record = value as Record<string, unknown>;
-      record[key] = unpack(record[key]);
+    if (hasOnlyDenseArrays && Array.isArray(value)) {
+      for (let slot = 0; slot < value.length; slot += 1) {
+        const item = value[slot];
+        if (typeof item === 'object' && item !== null) {
+          value[slot] = unpack(item);
+        }
+      }
+      return value;
+    }
+    const record = value as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      const item = record[key];
+      if (typeof item === 'object' && item !== null) {
+        record[key] = unpack(item);
+      }
     }
     return value;
   }

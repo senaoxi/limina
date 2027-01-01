@@ -1,7 +1,10 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
 import type { WorkspaceRootDescriptor } from '#utils/workspace-root';
 import type { WorkspacePackage } from './package-types';
-import { collectValidatedWorkspaceContext } from './validated-context';
+import {
+  collectValidatedWorkspaceContext,
+  type DirectoryReplay,
+} from './validated-context';
 
 interface WorkspaceRegionBoundaryBase {
   rootDir: string;
@@ -77,13 +80,20 @@ export async function collectWorkspaceRegionTopology(
   config: ResolvedLiminaInputs,
   options: {
     provider: WorkspacePackagesProvider;
+    deferOutputFields?: boolean;
     rawPackages?: readonly WorkspacePackage[];
+    replay?: DirectoryReplay;
   },
 ): Promise<WorkspaceRegionTopology> {
   const rawPackages = options.rawPackages
     ? [...options.rawPackages]
     : await options.provider(config);
-  return collectValidatedWorkspaceContext({ config, rawPackages });
+  return collectValidatedWorkspaceContext({
+    config,
+    rawPackages,
+    deferOutputFields: options.deferOutputFields,
+    replay: options.replay,
+  });
 }
 
 export async function collectWorkspaceRegionBoundaries(

@@ -47,7 +47,7 @@ export function conditionalReferenceFiles(
       packages: { '': packageIdentity },
     }),
     'limina.config.mjs':
-      'export default {cache:true, scope:{checkers:{tsc:{include:["tsconfig.json"]}}}};',
+      'export default {cache:true, regions:{checkers:{tsc:{include:["tsconfig.json"]}}}};',
     'tsconfig.json': JSON.stringify({
       files: [],
       references: [

@@ -16,7 +16,7 @@ export async function projectLifecycle(options: {
   options.context.state.transition(options.task.id, options.event);
   await projectRecorderAndFlow({
     event: options.event,
-    flowNode: options.context.flowNodes.get(options.task.id),
+    flowProjection: options.context.flowProjection,
     recorder: options.context.options.checkRunRecorder,
     task: options.task,
   });
@@ -38,7 +38,7 @@ async function cleanupRegisteredStart(options: {
   options.context.state.transition(options.entry.task.id, cleanupEvent);
   const cleanup = projectRecorderAndFlow({
     event: cleanupEvent,
-    flowNode: options.context.flowNodes.get(options.entry.task.id),
+    flowProjection: options.context.flowProjection,
     recorder: options.context.options.checkRunRecorder,
     task: options.entry.task,
   });
@@ -94,7 +94,7 @@ export async function startTask(options: {
     isStateBecameRunning = true;
     await projectRecorderAndFlow({
       event,
-      flowNode: options.context.flowNodes.get(options.task.id),
+      flowProjection: options.context.flowProjection,
       recorder: options.context.options.checkRunRecorder,
       task: options.task,
     });

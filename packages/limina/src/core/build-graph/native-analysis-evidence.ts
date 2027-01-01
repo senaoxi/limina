@@ -40,6 +40,37 @@ const archivedEntries = new WeakMap<
   NativeAnalysisEvidence
 >();
 
+// Published units are cloned. Reuse coverage only for the same checker and
+// source config in the analysis that observed the package resolutions.
+const coveredTypeScriptInputs = new WeakMap<
+  DependencyAnalysisResult,
+  Map<string, string>
+>();
+
+export function recordCoveredTypeScriptInputs(
+  analysis: DependencyAnalysisResult,
+  configPath: string,
+  checkerName: string,
+): void {
+  let projects = coveredTypeScriptInputs.get(analysis);
+  if (!projects) {
+    projects = new Map();
+    coveredTypeScriptInputs.set(analysis, projects);
+  }
+  projects.set(configPath, checkerName);
+}
+
+export function hasCoveredTypeScriptInputs(
+  analysis: DependencyAnalysisResult | undefined,
+  configPath: string,
+  checkerName: string,
+): boolean {
+  return (
+    analysis !== undefined &&
+    coveredTypeScriptInputs.get(analysis)?.get(configPath) === checkerName
+  );
+}
+
 export function archiveNativeAnalysisEntry(
   snapshot: NativeEvidenceSnapshot,
   archive: ArchivedNativeSnapshot,
@@ -147,6 +178,9 @@ export function mergeNativeAnalysis(
   target: DependencyAnalysisResult,
   source: DependencyAnalysisResult,
 ): void {
+  const coveredProjects = coveredTypeScriptInputs.get(source) ?? [];
+  for (const [configPath, checker] of coveredProjects)
+    recordCoveredTypeScriptInputs(target, configPath, checker);
   if (source.unresolvedDependencies?.length)
     appendRecords(
       (target.unresolvedDependencies ??= []),

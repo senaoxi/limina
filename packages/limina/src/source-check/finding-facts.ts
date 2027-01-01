@@ -14,6 +14,20 @@ export interface SourceCrossGovernanceBoundaryFacts {
   readonly specifier: string;
 }
 
+export interface SourceDependencyDeniedFacts {
+  readonly deniedDependency: string;
+  readonly importerPath: string;
+  readonly importingConfigPath: string;
+  readonly kind: 'source-dependency-denied';
+  readonly line: number;
+  readonly packageManifestPath: string;
+  readonly packageName?: string;
+  readonly resolvedTargetPath?: string;
+  readonly ruleId: string;
+  readonly ruleReason: string;
+  readonly specifier: string;
+}
+
 export interface SourceImportAuthorityInvalidFacts {
   readonly field: string;
   readonly grantIndex?: number;
@@ -44,7 +58,12 @@ export interface SourceKnipConfigInvalidFacts {
   readonly field: string;
   readonly file?: string;
   readonly importerName?: string;
-  readonly kind: 'dependency-ignore' | 'entry' | 'file-ignore' | 'workspace';
+  readonly kind:
+    | 'dependency-ignore'
+    | 'entry'
+    | 'file-ignore'
+    | 'root-config'
+    | 'workspace';
   readonly packageName?: string;
   readonly value?: unknown;
 }
@@ -135,14 +154,6 @@ export interface SourceRelativeImportEscapesScopeFacts {
   readonly targetPackageManifestPath?: string;
 }
 
-export type SourceResourceTypeEvidenceKind =
-  | 'unobserved'
-  | 'ambient'
-  | 'checker-source'
-  | 'concrete-declaration'
-  | 'missing'
-  | 'unsupported-checker';
-
 export interface SourceResourceModuleNotFoundFacts {
   readonly checkedPath?: string;
   readonly checkerName: string;
@@ -151,7 +162,13 @@ export interface SourceResourceModuleNotFoundFacts {
   readonly kind: 'resource-module-not-found';
   readonly line: number;
   readonly specifier: string;
-  readonly typeEvidenceKind: SourceResourceTypeEvidenceKind;
+}
+
+export interface SourceRuleInvalidFacts {
+  readonly configPath: string;
+  readonly field: string;
+  readonly kind: 'source-rule';
+  readonly value?: unknown;
 }
 
 export type SourceTsconfigGovernanceFacts =
@@ -178,19 +195,6 @@ export type SourceTsconfigGovernanceFacts =
         | 'declaration leaf'
         | 'governed source'
         | 'typecheck companion';
-    }
-  | {
-      readonly candidateConfigPaths: readonly string[];
-      readonly filePath: string;
-      readonly kind: 'module-owner-unresolved';
-      readonly matchedConfigPaths: readonly string[];
-      readonly resolverConfigPath?: string;
-      readonly status: 'missing' | 'multiple' | 'unmatched';
-    }
-  | {
-      readonly configPaths: readonly string[];
-      readonly filePath: string;
-      readonly kind: 'multiple-governance-units';
     };
 
 export interface SourceUnusedModuleFacts {

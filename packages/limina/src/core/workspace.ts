@@ -5,7 +5,9 @@ import {
   findPackageForSpecifier,
   type ImporterInfo,
   type PackageOwner,
+  readSelectedWorkspacePackages,
   type WorkspacePackage,
+  type WorkspaceSelection,
 } from '#core/workspace/actions';
 import path from 'pathe';
 import { AnalysisInputDriftError } from './analysis-cache/contracts';
@@ -34,6 +36,7 @@ import {
   type WorkspaceRegionTopology,
 } from './workspace/regions';
 import {
+  type DirectoryReplay,
   type ValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
 } from './workspace/validated-context';
@@ -64,7 +67,9 @@ export interface WorkspaceValidatedHandoff {
 }
 
 export interface WorkspaceCoreDependencies {
+  readonly deferOutputFields?: boolean;
   readonly handoff?: WorkspaceValidatedHandoff;
+  readonly selection?: WorkspaceSelection;
   readonly runWithInputs?: <T>(operation: () => T) => T;
   readonly collectRawWorkspacePackages?: (
     config: ResolvedLiminaInputs,
@@ -72,6 +77,7 @@ export interface WorkspaceCoreDependencies {
 }
 
 export class WorkspaceCore {
+  readonly #deferOutputFields: boolean;
   readonly #handoff: WorkspaceValidatedHandoff | undefined;
   readonly #runWithInputs: <T>(operation: () => T) => T;
   readonly #collectRawWorkspacePackages: (
@@ -110,8 +116,13 @@ export class WorkspaceCore {
     dependencies: WorkspaceCoreDependencies = {},
   ) {
     this.#handoff = dependencies.handoff;
+    this.#deferOutputFields = dependencies.deferOutputFields === true;
+    const selection = dependencies.selection;
     this.#collectRawWorkspacePackages =
-      dependencies.collectRawWorkspacePackages ?? collectRawWorkspacePackages;
+      dependencies.collectRawWorkspacePackages ??
+      (selection
+        ? async () => readSelectedWorkspacePackages(selection)
+        : collectRawWorkspacePackages);
     this.#runWithInputs = inputRunner(dependencies);
     this.#config = config;
     this.#metrics = metrics;
@@ -148,7 +159,15 @@ export class WorkspaceCore {
     return mapPromise(this.getValidatedContext(), cloneWorkspaceRegionTopology);
   }
 
-  getValidatedContext(): Promise<ValidatedWorkspaceContext> {
+  hydrateValidatedContext(context: ValidatedWorkspaceContext): void {
+    const cloned = cloneValidatedWorkspaceContext(context);
+    this.#resolvedTopology = cloned;
+    this.#topologyPromise = Promise.resolve(cloned);
+  }
+
+  getValidatedContext(
+    replay?: DirectoryReplay,
+  ): Promise<ValidatedWorkspaceContext> {
     this.#topologyPromise ??= (async () => {
       const handoff = this.#handoff;
       if (handoff !== undefined) {
@@ -173,7 +192,9 @@ export class WorkspaceCore {
         this.#topologyInputs.collect(() =>
           collectWorkspaceRegionTopology(this.#config, {
             provider: collectRawWorkspacePackages,
+            deferOutputFields: this.#deferOutputFields,
             rawPackages,
+            replay,
           }),
         ),
       );
@@ -289,7 +310,6 @@ export class WorkspaceCore {
           owners,
           packages,
           pathIndex,
-          rootDir: this.rootDir,
           metrics: this.#metrics,
         }),
     );

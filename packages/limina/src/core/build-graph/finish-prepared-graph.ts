@@ -1,6 +1,11 @@
-import { isSourceKnipEnabled, type ResolvedLiminaInputs } from '#config/runner';
+import {
+  isSourceKnipEnabled,
+  type ResolvedCheckerConfig,
+  type ResolvedLiminaInputs,
+} from '#config/runner';
 import { workflowMode } from '#utils/workflow-mode';
 import { setImmediate } from 'node:timers/promises';
+import path from 'pathe';
 import type { AnalysisMetricsRecorder } from '../../application/analysis/analysis-run';
 import { currentProfile } from '../../application/analysis/observability';
 import type { NativeEvidenceSnapshot } from '../../domain/analysis/native-evidence';
@@ -55,8 +60,8 @@ import { assertProducerBuildReceipt } from './producer-receipt';
 import { validateStagedReferences } from './reference-validation';
 import { sourceCompletenessSeal } from './source-completeness-seal';
 import type {
+  AnalyzedTsconfigGraph,
   DependencyAnalysisResult,
-  PreparedTsconfigGraph,
   PrepareGeneratedTsconfigGraphOptions,
   SourceProject,
 } from './types';
@@ -67,14 +72,15 @@ import {
 import { writeGeneratedGraphConfigs } from './write-generated-graph';
 
 export async function finishPreparedGraph(input: {
+  sourceOnly: boolean;
   isAnalysisOnly: boolean;
-  checkers: Parameters<typeof prepareGeneratedKnip>[0]['checkers'];
+  checkers: ResolvedCheckerConfig[];
   config: ResolvedLiminaInputs;
   state: ReturnType<typeof createGeneratedGraphPreparationState>;
   workspaceContext: ValidatedWorkspaceContext;
   options: PrepareGeneratedTsconfigGraphOptions;
   projectDependencyCaches: ProjectDependencyCaches;
-}): Promise<PreparedTsconfigGraph | DependencyAnalysisResult> {
+}): Promise<AnalyzedTsconfigGraph | DependencyAnalysisResult> {
   const {
     config,
     checkers,
@@ -83,7 +89,7 @@ export async function finishPreparedGraph(input: {
     workspaceContext,
     projectDependencyCaches,
   } = input;
-  if (input.isAnalysisOnly) {
+  if (input.isAnalysisOnly || input.sourceOnly) {
     if (
       workflowMode() === 'active' &&
       state.dependencyAnalysis.complete &&
@@ -96,17 +102,21 @@ export async function finishPreparedGraph(input: {
       state.dependencyAnalysis,
       projectDependencyCaches,
     );
-    return state.dependencyAnalysis;
+    if (input.isAnalysisOnly) return state.dependencyAnalysis;
   }
   if (releaseReferenceInferenceMemos(projectDependencyCaches, state) > 0)
     await setImmediate();
   state.sourceConfigCoverage = projectDependencyCaches.sourceConfigCoverage;
   const generatedKnip = prepareGeneratedKnip({
-    checkers,
     config,
     state,
     workspaceContext,
   });
+  if (state.outputSelection?.scope)
+    state.writeContext.outputRoot = path.join(
+      options.artifactNamespace.rootDir,
+      state.outputSelection?.scope.directory,
+    );
   await writeGeneratedGraphConfigs({
     cache: projectDependencyCaches.analysisCache,
     checkers,
@@ -115,6 +125,32 @@ export async function finishPreparedGraph(input: {
     state,
   });
   validateStagedReferences(state);
+  const finalize = () =>
+    finalizeGeneratedGraph({
+      artifactNamespace: options.artifactNamespace,
+      checkers,
+      config,
+      generatedKnip,
+      state,
+    });
+  if (input.sourceOnly) {
+    // Reference validation belongs to Source as well. Output/declaration
+    // validation and the candidate seal belong to a later complete request.
+    const analysis = state.dependencyAnalysis;
+    if (analysis.referenceValidation?.state !== 'admitted') {
+      finishAnalysisOutcome(
+        analysis,
+        projectDependencyCaches,
+        analysis.outcome!.governance,
+      );
+      assertGeneratedGraphAdmission({ config, state });
+    }
+    const view = await finalize();
+    view.dependencyAnalysis = analysis;
+    view.sourceConfigCoverage = projectDependencyCaches.sourceConfigCoverage;
+    assertGeneratedReferenceBinding(view, config);
+    return { ...view, purpose: 'source' };
+  }
   const moduleProjectionCache = createModuleProjectionCache(
     projectDependencyCaches.analysisCache,
     state.writeContext.files,
@@ -166,14 +202,7 @@ export async function finishPreparedGraph(input: {
   const result = await observeAsyncWork(
     observer,
     'graph.finalize.artifacts',
-    () =>
-      finalizeGeneratedGraph({
-        artifactNamespace: options.artifactNamespace,
-        checkers,
-        config,
-        generatedKnip,
-        state,
-      }),
+    finalize,
   );
   result.dependencyAnalysis = state.dependencyAnalysis;
   result.sourceConfigCoverage = projectDependencyCaches.sourceConfigCoverage;
@@ -241,23 +270,14 @@ function releaseReferenceInferenceMemos(
 }
 
 function prepareGeneratedKnip(options: {
-  checkers: Parameters<
-    typeof prepareGeneratedKnipPackageConfigs
-  >[0]['checkers'];
   config: ResolvedLiminaInputs;
   state: ReturnType<typeof createGeneratedGraphPreparationState>;
   workspaceContext: ValidatedWorkspaceContext;
 }): ReturnType<typeof prepareGeneratedKnipPackageConfigs> {
-  if (!isSourceKnipEnabled(options.config)) {
-    return { configs: [], diagnostics: [] };
-  }
-  return prepareGeneratedKnipPackageConfigs({
-    checkers: options.checkers,
-    config: options.config,
-    configToOutputBuildByChecker: options.state.configToOutputBuildByChecker,
-    workspacePackages: options.workspaceContext.packages,
-    workspaceContext: options.workspaceContext,
-  });
+  return options.state.outputBuild !== undefined ||
+    !isSourceKnipEnabled(options.config)
+    ? { configs: [], diagnostics: [] }
+    : prepareGeneratedKnipPackageConfigs(options);
 }
 
 function validateStagedDeclarationContexts(

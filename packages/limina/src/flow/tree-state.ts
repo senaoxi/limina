@@ -1,7 +1,9 @@
 import type { FlowRenderTreeNode, FlowTreeNodeStatus } from './render-model';
 
 export interface FlowTreeNodeInternal {
+  isCacheHit?: boolean;
   children: FlowTreeNodeInternal[];
+  collapseChildrenOnPass?: boolean;
   completedAt?: number;
   depth: number;
   elapsedTimeMs?: number;
@@ -49,9 +51,13 @@ export function getElapsedOutsideChildNodes(
 export function createFlowTreeNode(
   message: string,
   depth: number,
+  shouldCollapseChildrenOnPass?: boolean,
 ): FlowTreeNodeInternal {
   return {
     children: [],
+    ...(shouldCollapseChildrenOnPass === true && {
+      collapseChildrenOnPass: true,
+    }),
     depth,
     message,
     status: 'planned',
@@ -62,8 +68,13 @@ export function appendFlowTreeChild(
   parent: FlowTreeNodeInternal,
   message: string,
   depth: number,
+  shouldCollapseChildrenOnPass?: boolean,
 ): FlowTreeNodeInternal {
-  const childNode = createFlowTreeNode(message, depth);
+  const childNode = createFlowTreeNode(
+    message,
+    depth,
+    shouldCollapseChildrenOnPass,
+  );
 
   parent.children.push(childNode);
 
@@ -74,7 +85,11 @@ export function cloneFlowTreeNode(
   node: FlowTreeNodeInternal,
 ): FlowRenderTreeNode {
   return {
+    ...(node.isCacheHit && { isCacheHit: true }),
     children: node.children.map(cloneFlowTreeNode),
+    ...(node.collapseChildrenOnPass !== undefined && {
+      collapseChildrenOnPass: node.collapseChildrenOnPass,
+    }),
     depth: node.depth,
     elapsedTimeMs: node.elapsedTimeMs,
     message: node.message,

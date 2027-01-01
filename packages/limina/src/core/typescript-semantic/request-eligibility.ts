@@ -10,6 +10,7 @@ export function requestEligibility(
   options?: {
     externalModule?: boolean;
     filePath?: string;
+    literal?: ts.StringLiteralLike | null;
   },
 ): { governance: boolean; expansion: boolean } {
   const filePath = options?.filePath ?? file.fileName;
@@ -18,7 +19,13 @@ export function requestEligibility(
   const isIgnored = [
     isDocumentationOnly(filePath, record),
     record.kind === 'require-resolve',
-    isInvalidAmbientImport(file, record, compiler, isExternalModule),
+    isInvalidAmbientImport(
+      file,
+      record,
+      compiler,
+      isExternalModule,
+      options?.literal,
+    ),
   ].some(Boolean);
   return {
     governance: !isIgnored,
@@ -64,14 +71,18 @@ function isInvalidAmbientImport(
   record: ImportRecord,
   compiler: typeof ts,
   isExternalModule: boolean,
+  literal?: ts.StringLiteralLike | null,
 ): boolean {
   if (!isRelativeAmbientCandidate(isExternalModule, record)) return false;
-  const literal = findImportRecordLiteral({
-    importRecord: record,
-    sourceFile: file,
-    tsModule: compiler,
-  });
-  return hasAmbientParent(literal?.parent, compiler);
+  const matched =
+    literal === undefined
+      ? findImportRecordLiteral({
+          importRecord: record,
+          sourceFile: file,
+          tsModule: compiler,
+        })
+      : literal;
+  return hasAmbientParent(matched?.parent, compiler);
 }
 function hasDeclareModifier(
   node: ts.ModuleDeclaration,
@@ -129,17 +140,14 @@ export function potentialAugmentations(
   filePath: string = file.fileName,
 ): ImportRecord[] {
   const records: ImportRecord[] = [];
+  let occurrences: Map<string, number> | undefined;
   for (const statement of file.statements) {
     const name = augmentationName(file, statement, compiler);
     if (name === undefined) continue;
-    records.push(
-      augmentationRecord(
-        file,
-        filePath,
-        name,
-        records.filter((record) => record.specifier === name.text).length,
-      ),
-    );
+    occurrences ??= new Map();
+    const occurrence = occurrences.get(name.text) ?? 0;
+    occurrences.set(name.text, occurrence + 1);
+    records.push(augmentationRecord(file, filePath, name, occurrence));
   }
   return records;
 }

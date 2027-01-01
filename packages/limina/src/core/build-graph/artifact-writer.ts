@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { isPathInsideDirectory } from '#utils/path';
 import { readFile } from 'node:fs/promises';
 import type { BoundArtifactByteSource } from '../../domain/artifacts/content';
 import type {
@@ -22,7 +22,8 @@ function getGeneratedArtifactKind(filePath: string): ArtifactKind {
   if (
     filePath.endsWith(generatedManifestPath) ||
     filePath.endsWith('/generated-artifacts/manifest.json') ||
-    filePath.endsWith('/producer-manifest.json')
+    filePath.endsWith('/producer-manifest.json') ||
+    filePath.endsWith('/build-manifest.json')
   ) {
     return 'generated-manifest';
   }
@@ -41,8 +42,19 @@ function createGeneratedArtifact(
   };
 }
 
+function isMissingFileError(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && error.code === 'ENOENT';
+}
+
 async function readExistingContent(filePath: string): Promise<string | null> {
-  return existsSync(filePath) ? readFile(filePath, 'utf8') : null;
+  try {
+    return await readFile(filePath, 'utf8');
+  } catch (error) {
+    if (isMissingFileError(error)) {
+      return null;
+    }
+    throw error;
+  }
 }
 
 async function getArtifactWriteStatus(options: {
@@ -88,7 +100,16 @@ export async function writeGeneratedContent(options: {
   filePath: string;
   content: string;
 }): Promise<void> {
-  const content = options.content;
+  const { content, context, filePath } = options;
+  // Native evidence still sees the workspace's virtual declaration projects.
+  // Only the requested output closure belongs to this materialization.
+  if (
+    context.outputRoot !== undefined &&
+    !isPathInsideDirectory(filePath, context.outputRoot)
+  ) {
+    context.files.set(filePath, content);
+    return;
+  }
   const status = await getArtifactWriteStatus({
     content,
     filePath: options.filePath,
@@ -139,13 +160,17 @@ export function stageGeneratedByteSource(options: {
 }): void {
   const { context, filePath, source, digest } = options;
   let status: 'create' | 'unchanged' | 'update';
-  if (existsSync(filePath)) {
+  try {
     status =
       artifactDigest(readArtifactBytes(filePath)) === digest
         ? 'unchanged'
         : 'update';
-  } else {
-    status = 'create';
+  } catch (error) {
+    if (isMissingFileError(error)) {
+      status = 'create';
+    } else {
+      throw error;
+    }
   }
   context.expectedFiles.add(filePath);
   context.files.set(filePath, '');

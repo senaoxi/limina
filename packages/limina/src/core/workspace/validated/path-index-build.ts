@@ -1,3 +1,4 @@
+import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import type { WorkspacePackage } from '../actions';
@@ -17,6 +18,7 @@ import type {
 
 export interface WorkspacePathIndexState {
   boundaryEntryCount: number;
+  hasOutputs: boolean;
   packageEntryCount: number;
   root: GovernanceTrieNode;
   packages: WorkspacePackage[];
@@ -130,6 +132,30 @@ function insertBoundaries(options: {
   return count;
 }
 
+function insertOutputs(
+  root: GovernanceTrieNode,
+  context: ValidatedWorkspaceContext,
+  canonicalize: (file: string) => string,
+): void {
+  if (context.outputRoots.length === 0) return;
+  // Only validated roots establish the boundary. Optional write authorities
+  // supply declaration locations for diagnostics, never membership.
+  const byRoot = Map.groupBy(
+    context.outputMutationAuthorities?.values() ?? [],
+    (entry) => entry.outputRoot,
+  );
+  for (const outputRoot of context.outputRoots) {
+    const declaredBy = (byRoot.get(outputRoot) ?? [])
+      .map((entry) => entry.declaringSourceConfig)
+      .sort(compareCodeUnits);
+    const output = { rootDir: outputRoot, declaredBy };
+    const canonical = canonicalize(outputRoot);
+    insertGovernancePath(root, canonical).output = output;
+    if (canonical !== outputRoot)
+      insertGovernancePath(root, outputRoot).output = output;
+  }
+}
+
 export function createWorkspacePathIndexState(
   context: ValidatedWorkspaceContext,
   canonicalize: (filePath: string) => string,
@@ -148,15 +174,31 @@ export function createWorkspacePathIndexState(
     identities,
     root,
   });
+  insertOutputs(root, context, canonicalize);
   precomputeGovernanceState(root, events);
+  const knownSourceConfigCanonical = new Map<string, string>();
+  for (const candidate of context.descriptorCandidates) {
+    if (candidate.kind === 'tsconfig') {
+      knownSourceConfigCanonical.set(
+        normalizeAbsolutePath(candidate.path),
+        candidate.canonicalPath,
+      );
+    }
+  }
+  const sourceConfigIdentities = new Set<string>();
+  for (const configPath of context.sourceConfigPaths) {
+    const normalized = normalizeAbsolutePath(configPath);
+    sourceConfigIdentities.add(
+      knownSourceConfigCanonical.get(normalized) ?? canonicalize(normalized),
+    );
+  }
   return {
     boundaryEntryCount,
+    hasOutputs: context.outputRoots.length > 0,
     packageEntryCount: identities.size,
     packages: clonePackages(context.packages),
     root,
     rootDir: normalizeAbsolutePath(context.configRootDir),
-    sourceConfigIdentities: new Set(
-      context.sourceConfigPaths.map(canonicalize),
-    ),
+    sourceConfigIdentities,
   };
 }

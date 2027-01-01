@@ -1,5 +1,6 @@
 import type { ResolvedCheckerConfig } from '#config/runner';
 import type { PreparedTsconfigGraph } from '#core/build-graph/runner';
+import { withCheckerWriter } from '#utils/mutation/checker-writers';
 import {
   currentProfile,
   observeAsyncWork,
@@ -19,6 +20,7 @@ import {
 } from '../admission/reporting';
 import { runBuildTargets } from '../build/target-execution';
 import { copySuccessfulBuildTarget } from '../managed-build-copy';
+import { createTscWatchTarget } from '../managed/tsc-watch';
 import {
   collectFailedCheckerTargets,
   createCheckerTargetFlow,
@@ -75,6 +77,14 @@ const CHECKER_BUILD_LEASE = {
 export async function executeCheckerBuildTargets(
   options: CheckerBuildExecutionOptions,
 ): Promise<CheckerBuildExecutionResult> {
+  const { isWatchRecovery } = options.runnerOptions;
+  if (isWatchRecovery !== undefined && options.watch)
+    return executeBuildTargets({
+      ...options,
+      targets: options.targets.map((target) =>
+        createTscWatchTarget(target, isWatchRecovery),
+      ),
+    });
   if (options.watch === true || options.targets.length === 0)
     return executeBuildTargets(options);
 
@@ -103,6 +113,7 @@ async function executeBuildTargets(
     options.preflight,
     options.generatedGraph,
     options.targets,
+    { enforceReferencePolicy: options.runnerOptions.enforceReferencePolicy },
   );
   const runner = resolveTypecheckRunner(options.runnerOptions);
   const phases: ExecutionPhaseItemSnapshot[] = [];
@@ -143,55 +154,58 @@ async function executeBuildTargets(
     {
       executionPrerequisites: prerequisites.dependencies,
       isDeliveryComplete,
-      executeTarget: async (target) => {
-        const progress = taskFlow.progress(target);
-        const result = await executeAuthorizedBuild(
-          {
-            ...options,
-            onAdmissionInterval: (interval) => {
-              admissionIntervals.push(interval);
-            },
-            preparation: prerequisites.preparations.get(target),
-            progress,
-          },
-          admission,
-          target,
-        );
-        if (result.status === 0 && options.watch !== true) {
-          const deliveryStartedAt = performance.now();
-          let hasDeliveryFailed = false;
-          try {
-            const delivery = await measureTaskProgress(
+      executeTarget: (target) =>
+        withCheckerWriter(async (writer) => {
+          const progress = taskFlow.progress(target);
+          const result = await executeAuthorizedBuild(
+            {
+              ...options,
+              onAdmissionInterval: (interval) => {
+                admissionIntervals.push(interval);
+              },
+              preparation: prerequisites.preparations.get(target),
+              writer,
               progress,
-              'publish build declarations',
-              () =>
-                copySuccessfulBuildTarget(
-                  {
-                    admission,
-                    preflight: options.preflight,
-                    request: options.runnerOptions,
-                    projectRootDir: options.projectRootDir,
-                    flowDepth: options.flowDepth,
-                  },
-                  target,
-                ),
-              isDeclarationDeliveryComplete,
-            );
-            hasDeliveryFailed = !isDeclarationDeliveryComplete(delivery);
-            deliveries.set(target.id, delivery);
-          } catch (error) {
-            hasDeliveryFailed = true;
-            throw error;
-          } finally {
-            deliveryIntervals.push({
-              completedAt: performance.now(),
-              failed: hasDeliveryFailed,
-              startedAt: deliveryStartedAt,
-            });
+            },
+            admission,
+            target,
+          );
+          if (result.status === 0 && options.watch !== true) {
+            const deliveryStartedAt = performance.now();
+            let hasDeliveryFailed = false;
+            try {
+              const delivery = await measureTaskProgress(
+                progress,
+                'publish build declarations',
+                () =>
+                  copySuccessfulBuildTarget(
+                    {
+                      admission,
+                      preflight: options.preflight,
+                      request: options.runnerOptions,
+                      projectRootDir: options.projectRootDir,
+                      flowDepth: options.flowDepth,
+                    },
+                    target,
+                  ),
+                isDeclarationDeliveryComplete,
+              );
+              hasDeliveryFailed = !isDeclarationDeliveryComplete(delivery);
+              deliveries.set(target.id, delivery);
+              if (!hasDeliveryFailed) writer.confirmDelivery();
+            } catch (error) {
+              hasDeliveryFailed = true;
+              throw error;
+            } finally {
+              deliveryIntervals.push({
+                completedAt: performance.now(),
+                failed: hasDeliveryFailed,
+                startedAt: deliveryStartedAt,
+              });
+            }
           }
-        }
-        return result;
-      },
+          return result;
+        }),
       config: options.config,
       onTargetOutcome: (target, result) =>
         taskFlow.complete(target, result, !isDeliveryComplete(target.id)),

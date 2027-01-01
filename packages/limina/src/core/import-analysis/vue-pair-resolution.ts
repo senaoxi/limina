@@ -12,23 +12,7 @@ import {
   resolveVueSemanticImport,
 } from '../vue-semantic/resolution';
 import type { ImportRecord } from './records';
-import type {
-  ModuleResolutionPair,
-  NormalizedModuleResolutionRequest,
-} from './types';
-
-export function shouldUseVueSemanticResolution(options: {
-  importRecord: ImportRecord;
-  request: NormalizedModuleResolutionRequest;
-}): boolean {
-  const identity = options.request.context.vueSemanticIdentity;
-  return (
-    identity !== undefined &&
-    identity.profilesByFileName.has(
-      normalizeAbsolutePath(options.importRecord.filePath),
-    )
-  );
-}
+import type { ModuleResolutionPair } from './types';
 
 export function resolveVueSemanticPair(options: {
   identity: VueProjectSemanticIdentity;

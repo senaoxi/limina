@@ -96,7 +96,7 @@ function traceRoute(
   ];
   return routes.find(([pattern]) => pattern.test(message))?.[1];
 }
-function requiresReceipt(
+export function requiresReceipt(
   compiler: typeof ts,
   resolved: Resolved | undefined,
 ): boolean {
@@ -131,12 +131,16 @@ function attachOrigin(
 
 export function resolveModuleWithOrigin(
   compiler: typeof ts,
-  ...arguments_: Parameters<typeof ts.resolveModuleName>
+  ...arguments_: [
+    ...query: Parameters<typeof ts.resolveModuleName>,
+    work?: { typescriptCalls: number },
+  ]
 ): ReturnType<typeof ts.resolveModuleName> {
-  const [name, file, options, host, cache, redirect, mode] = arguments_;
+  const [name, file, options, host, cache, redirect, mode, work] = arguments_;
   const trace = new OriginTrace();
   const observedHost = traceHost(host, options, trace);
   const observedOptions = withTraceResolution(options);
+  if (work) work.typescriptCalls++;
   let result = compiler.resolveModuleName(
     name,
     file,
@@ -148,6 +152,7 @@ export function resolveModuleWithOrigin(
   );
   const previous = result.resolvedModule;
   if (trace.cached && requiresReceipt(compiler, result.resolvedModule)) {
+    if (work) work.typescriptCalls++;
     result = compiler.resolveModuleName(
       name,
       file,

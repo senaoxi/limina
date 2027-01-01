@@ -7,6 +7,7 @@ import type {
   CommandEvidence,
   DockerVerifier,
 } from '../runner/docker-verifier.ts';
+import { typescriptProject } from './typescript.ts';
 
 const cli = '/opt/limina-evals/runtime/node_modules/limina/bin/limina.js';
 function readJson(
@@ -120,14 +121,7 @@ export async function gradeEntryCoverage(
         String.raw`require('fs').writeFileSync(${JSON.stringify(file)},'export const injected: number = "not a number";\n')`,
       ]);
       const rejected = await run([cli, 'checker', 'build']);
-      const diagnostic = await run([
-        '/opt/limina-evals/runtime/node_modules/typescript/bin/tsc',
-        '-p',
-        `${name}/${config}`,
-        '--pretty',
-        'false',
-        '--noEmit',
-      ]);
+      const diagnostic = await run(typescriptProject(`${name}/${config}`));
       assertions.push({
         id: `${name}-diagnostic`,
         passed:

@@ -9,12 +9,31 @@ export interface BuildDependencyPlan {
   layers: number[][];
 }
 
+interface IndexedTarget {
+  readonly index: number;
+  readonly key: string;
+  readonly target: TypecheckTarget;
+}
+
+interface TargetIndex {
+  readonly byCheckerAndSource: Map<
+    string | undefined,
+    Map<string, IndexedTarget[]>
+  >;
+  readonly byId: Map<CheckerTargetId, IndexedTarget[]>;
+  readonly entries: IndexedTarget[];
+  readonly orderedKeys: string[];
+  readonly targetByKey: Map<string, TypecheckTarget>;
+  readonly wildcardByChecker: Map<string | undefined, IndexedTarget[]>;
+}
+
 interface TargetDependencyContext {
   declarationDependenciesByTargetKey: Map<string, Set<string>>;
   dependenciesByTargetKey: Map<string, Set<string>>;
-  targetKeyByTarget: ReadonlyMap<TypecheckTarget, string>;
-  targets: readonly TypecheckTarget[];
+  index: TargetIndex;
 }
+
+const emptyTargets: readonly IndexedTarget[] = [];
 
 function getBuildTargetDependencyKey(target: TypecheckTarget): string {
   return [
@@ -24,42 +43,109 @@ function getBuildTargetDependencyKey(target: TypecheckTarget): string {
   ].join('\0');
 }
 
-function isSourceConfigMatches(
-  sourceConfigPath: string | undefined,
-  edgeConfigPath: string,
-): boolean {
-  return sourceConfigPath === undefined || sourceConfigPath === edgeConfigPath;
+function appendIndexedTarget<K>(
+  map: Map<K, IndexedTarget[]>,
+  key: K,
+  entry: IndexedTarget,
+): void {
+  const existing = map.get(key);
+  if (existing === undefined) {
+    map.set(key, [entry]);
+  } else {
+    existing.push(entry);
+  }
 }
 
-function isDependencyEdgeMatchesConsumer(
-  edge: GeneratedDependencyEdge,
-  target: TypecheckTarget,
-): boolean {
-  return 'consumerTargetId' in edge
-    ? edge.consumerTargetId === target.id
-    : target.checkerName === edge.fromChecker &&
-        isSourceConfigMatches(target.sourceConfigPath, edge.fromConfigPath);
-}
+function createTargetIndex(targets: readonly TypecheckTarget[]): TargetIndex {
+  const byId = new Map<CheckerTargetId, IndexedTarget[]>();
+  const byCheckerAndSource = new Map<
+    string | undefined,
+    Map<string, IndexedTarget[]>
+  >();
+  const wildcardByChecker = new Map<string | undefined, IndexedTarget[]>();
+  const targetByKey = new Map<string, TypecheckTarget>();
+  const entries: IndexedTarget[] = [];
+  const orderedKeys: string[] = [];
 
-function isDependencyEdgeMatchesProvider(
-  edge: GeneratedDependencyEdge,
-  target: TypecheckTarget,
-): boolean {
-  return 'providerTargetId' in edge
-    ? edge.providerTargetId === target.id
-    : target.checkerName === edge.toChecker &&
-        isSourceConfigMatches(target.sourceConfigPath, edge.toConfigPath);
-}
+  for (const [index, target] of targets.entries()) {
+    const key = getBuildTargetDependencyKey(target);
+    const entry: IndexedTarget = { index, key, target };
+    entries.push(entry);
+    orderedKeys.push(key);
+    targetByKey.set(key, target);
+    appendIndexedTarget(byId, target.id, entry);
 
-function getProviderDependencyKey(
-  providerKey: string | undefined,
-  consumerKey: string,
-): string | null {
-  if (providerKey === undefined) {
-    return null;
+    if (target.sourceConfigPath === undefined) {
+      appendIndexedTarget(wildcardByChecker, target.checkerName, entry);
+    } else {
+      let bySource = byCheckerAndSource.get(target.checkerName);
+      if (bySource === undefined) {
+        bySource = new Map();
+        byCheckerAndSource.set(target.checkerName, bySource);
+      }
+      appendIndexedTarget(bySource, target.sourceConfigPath, entry);
+    }
   }
 
-  return providerKey === consumerKey ? null : providerKey;
+  return {
+    byCheckerAndSource,
+    byId,
+    entries,
+    orderedKeys,
+    targetByKey,
+    wildcardByChecker,
+  };
+}
+
+function matchByCheckerAndConfig(
+  index: TargetIndex,
+  checkerName: string,
+  configPath: string,
+): readonly IndexedTarget[] {
+  const exact = index.byCheckerAndSource.get(checkerName)?.get(configPath);
+  const wildcard = index.wildcardByChecker.get(checkerName);
+  if (wildcard === undefined) return exact ?? emptyTargets;
+  if (exact === undefined) return wildcard;
+
+  const merged: IndexedTarget[] = [];
+  let left = 0;
+  let right = 0;
+  while (left < exact.length && right < wildcard.length) {
+    if (exact[left]!.index <= wildcard[right]!.index) {
+      merged.push(exact[left]!);
+      left += 1;
+    } else {
+      merged.push(wildcard[right]!);
+      right += 1;
+    }
+  }
+  while (left < exact.length) {
+    merged.push(exact[left]!);
+    left += 1;
+  }
+  while (right < wildcard.length) {
+    merged.push(wildcard[right]!);
+    right += 1;
+  }
+  return merged;
+}
+
+function getEdgeConsumerTargets(
+  edge: GeneratedDependencyEdge,
+  index: TargetIndex,
+): readonly IndexedTarget[] {
+  return 'consumerTargetId' in edge
+    ? (index.byId.get(edge.consumerTargetId as CheckerTargetId) ?? emptyTargets)
+    : matchByCheckerAndConfig(index, edge.fromChecker, edge.fromConfigPath);
+}
+
+function getEdgeProviderTargets(
+  edge: GeneratedDependencyEdge,
+  index: TargetIndex,
+): readonly IndexedTarget[] {
+  return 'providerTargetId' in edge
+    ? (index.byId.get(edge.providerTargetId as CheckerTargetId) ?? emptyTargets)
+    : matchByCheckerAndConfig(index, edge.toChecker, edge.toConfigPath);
 }
 
 function getRequiredDependencies(
@@ -73,98 +159,52 @@ function getRequiredDependencies(
   return dependencies;
 }
 
-function addProviderDependency(options: {
-  consumerKey: string;
-  context: TargetDependencyContext;
-  declaration: boolean;
-  providerTarget: TypecheckTarget;
-}): void {
-  const providerKey = options.context.targetKeyByTarget.get(
-    options.providerTarget,
-  );
-
-  const dependencyKey = getProviderDependencyKey(
-    providerKey,
-    options.consumerKey,
-  );
-
-  if (dependencyKey === null) {
-    return;
-  }
-
-  getRequiredDependencies(
-    options.context.dependenciesByTargetKey,
-    options.consumerKey,
-  ).add(dependencyKey);
-  if (options.declaration) {
-    getRequiredDependencies(
-      options.context.declarationDependenciesByTargetKey,
-      options.consumerKey,
-    ).add(dependencyKey);
-  }
-}
-
-function addConsumerDependencies(options: {
-  consumerTarget: TypecheckTarget;
-  context: TargetDependencyContext;
-  declaration: boolean;
-  providerTargets: readonly TypecheckTarget[];
-}): void {
-  const consumerKey = options.context.targetKeyByTarget.get(
-    options.consumerTarget,
-  );
-
-  if (consumerKey === undefined) {
-    return;
-  }
-
-  for (const providerTarget of options.providerTargets) {
-    addProviderDependency({
-      consumerKey,
-      context: options.context,
-      declaration: options.declaration,
-      providerTarget,
-    });
-  }
-}
-
 function addEdgeDependencies(
   edge: GeneratedDependencyEdge,
   context: TargetDependencyContext,
 ): void {
-  const consumerTargets = context.targets.filter((target) =>
-    isDependencyEdgeMatchesConsumer(edge, target),
-  );
-  const providerTargets = context.targets.filter((target) =>
-    isDependencyEdgeMatchesProvider(edge, target),
-  );
+  const consumerTargets = getEdgeConsumerTargets(edge, context.index);
+  if (consumerTargets.length === 0) return;
+  const providerTargets = getEdgeProviderTargets(edge, context.index);
+  if (providerTargets.length === 0) return;
+  const isDeclaration = edge.kind === 'declaration-provider';
 
-  for (const consumerTarget of consumerTargets) {
-    addConsumerDependencies({
-      consumerTarget,
-      context,
-      declaration: edge.kind === 'declaration-provider',
-      providerTargets,
-    });
+  for (const consumer of consumerTargets) {
+    const consumerKey = consumer.key;
+    const dependencies = getRequiredDependencies(
+      context.dependenciesByTargetKey,
+      consumerKey,
+    );
+    const declarationDependencies = isDeclaration
+      ? getRequiredDependencies(
+          context.declarationDependenciesByTargetKey,
+          consumerKey,
+        )
+      : undefined;
+
+    for (const provider of providerTargets) {
+      if (provider.key === consumerKey) continue;
+      dependencies.add(provider.key);
+      declarationDependencies?.add(provider.key);
+    }
   }
 }
 
 function createTargetDependencyContext(
-  targets: readonly TypecheckTarget[],
+  index: TargetIndex,
 ): TargetDependencyContext {
-  const targetEntries = targets.map(
-    (target) => [target, getBuildTargetDependencyKey(target)] as const,
-  );
+  const declarationDependenciesByTargetKey = new Map<string, Set<string>>();
+  const dependenciesByTargetKey = new Map<string, Set<string>>();
+
+  for (const entry of index.entries) {
+    declarationDependenciesByTargetKey.set(entry.key, new Set<string>());
+    dependenciesByTargetKey.set(entry.key, new Set<string>());
+  }
 
   return {
-    declarationDependenciesByTargetKey: new Map(
-      targetEntries.map(([, key]) => [key, new Set<string>()]),
-    ),
-    dependenciesByTargetKey: new Map(
-      targetEntries.map(([, key]) => [key, new Set<string>()]),
-    ),
-    targetKeyByTarget: new Map(targetEntries),
-    targets,
+    declarationDependenciesByTargetKey,
+    dependenciesByTargetKey,
+    index,
   };
 }
 
@@ -173,16 +213,19 @@ export function createBuildDependencyPlan(
   dependencyEdges: GeneratedDependencyEdge[],
   executionPrerequisites: GeneratedDependencyEdge[] = [],
 ): BuildDependencyPlan {
-  const context = createTargetDependencyContext(targets);
+  const index = createTargetIndex(targets);
+  const context = createTargetDependencyContext(index);
 
-  for (const edge of [...dependencyEdges, ...executionPrerequisites]) {
+  for (const edge of dependencyEdges) {
+    addEdgeDependencies(edge, context);
+  }
+  for (const edge of executionPrerequisites) {
     addEdgeDependencies(edge, context);
   }
 
-  const execution = executionDependencies(targets, executionPrerequisites);
-  const orderedKeys = targets.map(getBuildTargetDependencyKey);
+  const execution = executionDependencies(index, executionPrerequisites);
   const components = collectStronglyConnectedComponents(
-    orderedKeys,
+    index.orderedKeys,
     (key) => context.dependenciesByTargetKey.get(key) ?? [],
   );
   assertNoDeclarationCycles({
@@ -193,17 +236,17 @@ export function createBuildDependencyPlan(
   const dependenciesByComponentIndex = createComponentDependencies({
     components,
     dependenciesByTargetKey: context.dependenciesByTargetKey,
-    orderedKeys,
+    orderedKeys: index.orderedKeys,
   });
-  const targetByKey = new Map(
-    targets.map((target) => [getBuildTargetDependencyKey(target), target]),
-  );
 
   return {
-    components: resolveComponentTargets({ components, targetByKey }),
+    components: resolveComponentTargets({
+      components,
+      targetByKey: index.targetByKey,
+    }),
     executionDependenciesByTargetId: targetPrerequisites(
       execution,
-      targetByKey,
+      index.targetByKey,
     ),
     dependenciesByComponentIndex,
     layers: createComponentLayers({
@@ -214,10 +257,10 @@ export function createBuildDependencyPlan(
 }
 
 function executionDependencies(
-  targets: TypecheckTarget[],
+  index: TargetIndex,
   edges: GeneratedDependencyEdge[],
 ): TargetDependencyContext {
-  const context = createTargetDependencyContext(targets);
+  const context = createTargetDependencyContext(index);
   for (const edge of edges) addEdgeDependencies(edge, context);
   return context;
 }
@@ -226,16 +269,18 @@ function targetPrerequisites(
   context: TargetDependencyContext,
   targets: ReadonlyMap<string, TypecheckTarget>,
 ): Map<CheckerTargetId, CheckerTargetId[]> {
-  return new Map(
-    context.targets.map((target) => [
-      target.id,
-      [
-        ...(context.dependenciesByTargetKey.get(
-          getBuildTargetDependencyKey(target),
-        ) ?? []),
-      ].map((key) => targets.get(key)!.id),
-    ]),
-  );
+  const prerequisites = new Map<CheckerTargetId, CheckerTargetId[]>();
+  for (const entry of context.index.entries) {
+    const dependencyKeys = context.dependenciesByTargetKey.get(entry.key);
+    const ids: CheckerTargetId[] = [];
+    if (dependencyKeys !== undefined) {
+      for (const key of dependencyKeys) {
+        ids.push(targets.get(key)!.id);
+      }
+    }
+    prerequisites.set(entry.target.id, ids);
+  }
+  return prerequisites;
 }
 
 function createComponentIndex(
@@ -252,89 +297,34 @@ function createComponentIndex(
   return componentIndexByKey;
 }
 
-function getDependencyComponentIndex(
-  dependencyComponentIndex: number | undefined,
-  componentIndex: number,
-): number | null {
-  if (dependencyComponentIndex === undefined) {
-    return null;
-  }
-
-  return dependencyComponentIndex === componentIndex
-    ? null
-    : dependencyComponentIndex;
-}
-
-function addComponentDependency(options: {
-  componentIndex: number;
-  dependenciesByComponentIndex: Map<number, Set<number>>;
-  dependencyComponentIndex: number | undefined;
-}): void {
-  const dependencyComponentIndex = getDependencyComponentIndex(
-    options.dependencyComponentIndex,
-    options.componentIndex,
-  );
-
-  if (dependencyComponentIndex === null) {
-    return;
-  }
-
-  options.dependenciesByComponentIndex
-    .get(options.componentIndex)
-    ?.add(dependencyComponentIndex);
-}
-
-function getTargetDependencies(
-  dependenciesByTargetKey: ReadonlyMap<string, ReadonlySet<string>>,
-  key: string,
-): ReadonlySet<string> {
-  const dependencies = dependenciesByTargetKey.get(key);
-  return dependencies === undefined ? new Set<string>() : dependencies;
-}
-
-function addTargetComponentDependencies(options: {
-  componentIndexByKey: ReadonlyMap<string, number>;
-  dependenciesByComponentIndex: Map<number, Set<number>>;
-  dependenciesByTargetKey: ReadonlyMap<string, ReadonlySet<string>>;
-  key: string;
-}): void {
-  const componentIndex = options.componentIndexByKey.get(options.key);
-
-  if (componentIndex === undefined) {
-    return;
-  }
-
-  const dependencyKeys = getTargetDependencies(
-    options.dependenciesByTargetKey,
-    options.key,
-  );
-
-  for (const dependencyKey of dependencyKeys) {
-    addComponentDependency({
-      componentIndex,
-      dependenciesByComponentIndex: options.dependenciesByComponentIndex,
-      dependencyComponentIndex: options.componentIndexByKey.get(dependencyKey),
-    });
-  }
-}
-
 function createComponentDependencies(options: {
   components: readonly (readonly string[])[];
   dependenciesByTargetKey: ReadonlyMap<string, ReadonlySet<string>>;
   orderedKeys: readonly string[];
 }): Map<number, Set<number>> {
   const componentIndexByKey = createComponentIndex(options.components);
-  const dependenciesByComponentIndex = new Map<number, Set<number>>(
-    options.components.map((_, index) => [index, new Set<number>()]),
-  );
+  const dependenciesByComponentIndex = new Map<number, Set<number>>();
+  for (let index = 0; index < options.components.length; index += 1) {
+    dependenciesByComponentIndex.set(index, new Set<number>());
+  }
 
   for (const key of options.orderedKeys) {
-    addTargetComponentDependencies({
-      componentIndexByKey,
-      dependenciesByComponentIndex,
-      dependenciesByTargetKey: options.dependenciesByTargetKey,
-      key,
-    });
+    const componentIndex = componentIndexByKey.get(key);
+    if (componentIndex === undefined) continue;
+    const dependencyKeys = options.dependenciesByTargetKey.get(key);
+    if (dependencyKeys === undefined || dependencyKeys.size === 0) continue;
+    const componentDependencies =
+      dependenciesByComponentIndex.get(componentIndex)!;
+
+    for (const dependencyKey of dependencyKeys) {
+      const dependencyComponentIndex = componentIndexByKey.get(dependencyKey);
+      if (
+        dependencyComponentIndex !== undefined &&
+        dependencyComponentIndex !== componentIndex
+      ) {
+        componentDependencies.add(dependencyComponentIndex);
+      }
+    }
   }
 
   return dependenciesByComponentIndex;
@@ -344,101 +334,83 @@ function resolveComponentTargets(options: {
   components: readonly (readonly string[])[];
   targetByKey: ReadonlyMap<string, TypecheckTarget>;
 }): TypecheckTarget[][] {
-  return options.components.map((component) =>
-    component
-      .map((key) => options.targetByKey.get(key))
-      .filter((target): target is TypecheckTarget => target !== undefined),
-  );
-}
-
-function getDependencies(
-  dependencies: ReadonlySet<number> | undefined,
-): ReadonlySet<number> {
-  return dependencies === undefined ? new Set<number>() : dependencies;
-}
-
-function isDependenciesAreCompleted(options: {
-  completed: ReadonlySet<number>;
-  dependencies: ReadonlySet<number> | undefined;
-}): boolean {
-  return [...getDependencies(options.dependencies)].every((dependency) =>
-    options.completed.has(dependency),
-  );
-}
-
-function isReadyComponent(options: {
-  completed: ReadonlySet<number>;
-  componentIndex: number;
-  dependenciesByComponentIndex: ReadonlyMap<number, ReadonlySet<number>>;
-  remaining: ReadonlySet<number>;
-}): boolean {
-  if (!options.remaining.has(options.componentIndex)) {
-    return false;
-  }
-
-  return isDependenciesAreCompleted({
-    completed: options.completed,
-    dependencies: options.dependenciesByComponentIndex.get(
-      options.componentIndex,
-    ),
+  return options.components.map((component) => {
+    const resolved: TypecheckTarget[] = [];
+    for (const key of component) {
+      const target = options.targetByKey.get(key);
+      if (target !== undefined) resolved.push(target);
+    }
+    return resolved;
   });
-}
-
-function createComponentIndexes(componentCount: number): number[] {
-  return Array.from({ length: componentCount }, (_, index) => index);
-}
-
-function collectReadyComponents(options: {
-  completed: ReadonlySet<number>;
-  componentCount: number;
-  dependenciesByComponentIndex: ReadonlyMap<number, ReadonlySet<number>>;
-  remaining: ReadonlySet<number>;
-}): number[] {
-  return createComponentIndexes(options.componentCount).filter(
-    (componentIndex) =>
-      isReadyComponent({
-        completed: options.completed,
-        componentIndex,
-        dependenciesByComponentIndex: options.dependenciesByComponentIndex,
-        remaining: options.remaining,
-      }),
-  );
-}
-
-function completeLayer(options: {
-  completed: Set<number>;
-  layer: readonly number[];
-  remaining: Set<number>;
-}): void {
-  for (const componentIndex of options.layer) {
-    options.remaining.delete(componentIndex);
-    options.completed.add(componentIndex);
-  }
 }
 
 function createComponentLayers(options: {
   componentCount: number;
   dependenciesByComponentIndex: ReadonlyMap<number, ReadonlySet<number>>;
 }): number[][] {
-  const remaining = new Set(createComponentIndexes(options.componentCount));
-  const completed = new Set<number>();
+  const { componentCount, dependenciesByComponentIndex } = options;
+  if (componentCount === 0) return [];
+
+  const inDegree = new Int32Array(componentCount);
+  const dependents: number[][] = Array.from(
+    { length: componentCount },
+    () => [],
+  );
+  let ready: number[] = [];
+
+  for (
+    let componentIndex = 0;
+    componentIndex < componentCount;
+    componentIndex += 1
+  ) {
+    const dependencies = dependenciesByComponentIndex.get(componentIndex);
+    if (dependencies === undefined || dependencies.size === 0) {
+      ready.push(componentIndex);
+      continue;
+    }
+    inDegree[componentIndex] = dependencies.size;
+    for (const dependencyIndex of dependencies) {
+      dependents[dependencyIndex]!.push(componentIndex);
+    }
+  }
+
   const layers: number[][] = [];
+  let scheduledCount = 0;
 
-  while (remaining.size > 0) {
-    const layer = collectReadyComponents({
-      completed,
-      componentCount: options.componentCount,
-      dependenciesByComponentIndex: options.dependenciesByComponentIndex,
-      remaining,
-    });
+  while (ready.length > 0) {
+    layers.push(ready);
+    scheduledCount += ready.length;
+    const nextReady: number[] = [];
 
-    if (layer.length === 0) {
-      layers.push([...remaining]);
-      return layers;
+    for (const completedIndex of ready) {
+      const dependentIndices = dependents[completedIndex]!;
+      for (const dependentIndex of dependentIndices) {
+        const remaining = inDegree[dependentIndex]! - 1;
+        inDegree[dependentIndex] = remaining;
+        if (remaining === 0) {
+          nextReady.push(dependentIndex);
+        }
+      }
     }
 
-    layers.push(layer);
-    completeLayer({ completed, layer, remaining });
+    if (nextReady.length > 1) {
+      nextReady.sort((left, right) => left - right);
+    }
+    ready = nextReady;
+  }
+
+  if (scheduledCount < componentCount) {
+    const remaining: number[] = [];
+    for (
+      let componentIndex = 0;
+      componentIndex < componentCount;
+      componentIndex += 1
+    ) {
+      if (inDegree[componentIndex]! > 0) {
+        remaining.push(componentIndex);
+      }
+    }
+    layers.push(remaining);
   }
 
   return layers;
@@ -452,10 +424,11 @@ function isTargetHasDeclarationDependency(options: {
   const dependencies = options.declarationDependenciesByTargetKey.get(
     options.consumer,
   );
-  return (
-    dependencies !== undefined &&
-    [...dependencies].some((provider) => options.members.has(provider))
-  );
+  if (dependencies === undefined) return false;
+  for (const provider of dependencies) {
+    if (options.members.has(provider)) return true;
+  }
+  return false;
 }
 
 function isComponentHasDeclarationCycle(options: {

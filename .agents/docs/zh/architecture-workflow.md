@@ -12,16 +12,16 @@
 
 修改 identity、authority、phase contract、dependency relation、cache/context lifetime、失败语义或 artifact mutation 时，识别受影响的 [core invariants](./invariants.md)，并在同一变更中更新唯一 owning PCR 页面与最近的相关 executable guard。通过本 workflow 说明 invariant impact、反例、验证与剩余不确定性。
 
-| 修改入口                                                                        | 必须追踪到的消费者                                                        | Invariants / prose owner                        |
-| ------------------------------------------------------------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------- |
-| workspace discovery、regions、exclude、package identity、output scopes          | ownership、graph/source/proof、mutation authority                         | I01/I08/I10；system model / lifecycle           |
-| checker selection、semantic authority、pending/final owner、solution closure    | facts、coloring、checker target、proof                                    | I02/I04/I07/I08；system model / semantics       |
-| roots、tsconfig options/extends/types、module resolution、source maps           | occurrence identity、TypeEvidence、referenceRequirement、graph projection | I03/I04/I05/I06；semantics                      |
-| reference inference、implicitRefs、output attribution、edge type                | coloring、generated config、SCC、checker plan、export view                | I06/I07；system model                           |
-| cache key、provider/context ownership、async preparation、executor command step | invalidation、dispose、receipt、snapshot freshness                        | I09/I12；lifecycle                              |
-| namespace、materializer、managed output、migration                              | physical authority、revision、partial failure、recovery                   | I10/I11；lifecycle                              |
-| findings、issue identity、query、snapshot/schema                                | dedup、terminal/machine output、latest/standalone freshness               | I12；lifecycle                                  |
-| 公开 commands/config/package exports/checker tuple                              | schema、docs、tool availability、release/package contract                 | 入口 + 相关 owner；按 observable 决定 invariant |
+| 修改入口                                                                        | 必须追踪到的消费者                                                      | Invariants / prose owner                        |
+| ------------------------------------------------------------------------------- | ----------------------------------------------------------------------- | ----------------------------------------------- |
+| workspace discovery、regions、exclude、package identity、output scopes          | ownership、graph/source/proof、mutation authority                       | I01/I08/I10；system model / lifecycle           |
+| checker selection、semantic authority、pending/final owner、solution closure    | facts、coloring、checker target、proof                                  | I02/I04/I07/I08；system model / semantics       |
+| roots、tsconfig options/extends/types、module resolution、source maps           | occurrence identity、运行时分类、referenceRequirement、graph projection | I03/I04/I05/I06；semantics                      |
+| reference inference、implicitRefs、output attribution、edge type                | coloring、generated config、SCC、checker plan、export view              | I06/I07；system model                           |
+| cache key、provider/context ownership、async preparation、executor command step | invalidation、dispose、receipt、snapshot freshness                      | I09/I12；lifecycle                              |
+| namespace、materializer、managed output、migration                              | physical authority、revision、partial failure、recovery                 | I10/I11；lifecycle                              |
+| findings、issue identity、query、snapshot/schema                                | dedup、terminal/machine output、latest/standalone freshness             | I12；lifecycle                                  |
+| 公开 commands/config/package exports/checker tuple                              | schema、docs、tool availability、release/package contract               | 入口 + 相关 owner；按 observable 决定 invariant |
 
 review 必须回答具体问题，而不是勾选“架构没有影响”：
 

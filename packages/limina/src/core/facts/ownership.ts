@@ -14,11 +14,12 @@ import {
   type FrameworkInferenceAmbiguity,
   readFrameworkInferenceAmbiguities,
 } from '../build-graph/core-collection-run';
+import type { OutputBuildRequest } from '../build-graph/prepare-state';
 import type {
   CoreAnalysisPhaseObserver,
   ObservedCheckerSelection,
 } from '../build-graph/types';
-import type { ImportCore } from '../imports';
+import type { ImportAnalysisContext } from '../import-analysis/runner';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
 import { createWorkspaceSourceBoundaryFromProjects } from '../typescript-semantic';
 import type { WorkspaceCore } from '../workspace';
@@ -32,7 +33,7 @@ import type { CoreFactSession } from './session';
 export class CoreOwnershipProvider {
   readonly #config: ResolvedLiminaInputs;
   readonly #facts: CoreFactSession;
-  readonly #imports: ImportCore;
+  readonly #imports: ImportAnalysisContext;
   readonly #projectConfigs: CheckerProjectConfigCache;
   readonly #projectDependencies: ProjectDependencyCaches;
   readonly #workspace: WorkspaceCore;
@@ -44,14 +45,22 @@ export class CoreOwnershipProvider {
     | undefined;
   readonly #profileWork = new WeakMap<AnalysisObserver, string>();
 
+  readonly outputBuild?: OutputBuildRequest;
+
   constructor(options: {
+    outputBuildTarget?: string;
     config: ResolvedLiminaInputs;
     facts: CoreFactSession;
-    imports: ImportCore;
+    imports: ImportAnalysisContext;
     projectConfigs: CheckerProjectConfigCache;
     projectDependencies: ProjectDependencyCaches;
     workspace: WorkspaceCore;
   }) {
+    if (options.outputBuildTarget !== undefined)
+      this.outputBuild = {
+        sourceConfigPath: options.outputBuildTarget,
+        diagnostics: new Map(),
+      };
     this.#config = options.config;
     this.#facts = options.facts;
     this.#imports = options.imports;
@@ -78,9 +87,10 @@ export class CoreOwnershipProvider {
           );
           const resolution = await inputs.collect(() =>
             prepareCheckerOwnership({
+              buildOutputDiagnostics: this.outputBuild?.diagnostics,
               activatedRegions: workspacePathIndex,
               config: this.#config,
-              importAnalysisContext: this.#imports.context,
+              importAnalysisContext: this.#imports,
               onPhase: options?.onPhase,
               projectConfigCache: this.#projectConfigs,
               projectDependencyCaches: this.#projectDependencies,
@@ -95,6 +105,7 @@ export class CoreOwnershipProvider {
                     .values()
                     .map((frozen) => frozen.project)
                     .toArray(),
+                  { regions: workspacePathIndex },
                 ),
             );
           }

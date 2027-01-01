@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { currentIncrementalTrace } from '../../application/analysis/incremental-trace';
 import { EpochInputs } from '../../core/analysis-cache/epoch-inputs';
 import {
   type ExecutionInputScope,
@@ -10,6 +11,10 @@ import type { LiminaPreflightManager } from '../../preflight';
 import { isDeclarationInputFile } from '../output/plan';
 import type { TypecheckTarget } from '../targets';
 import { ExecutionInputValidation } from './input-validation';
+import {
+  captureOutputReadAliases,
+  includeStableReadAliases,
+} from './output-read-aliases';
 import {
   collectExecutionReferenceClosure,
   type ExecutionReferenceClosure,
@@ -146,10 +151,20 @@ export class ExecutionInputCoordinator {
   async #refreshInputs(target: TypecheckTarget): Promise<void> {
     const baseline = this.#baseline(target);
     const replay = this.#validation.read();
-    await baseline.assertStable(this.#writes, replay);
-    if (this.#graph === this.#original && this.#writes.size === 0) return;
-    if (await isExecutionScopeStable(this.#scope(target).inputs, replay))
-      return;
+    if (this.#graph === this.#original) {
+      // Strict success proves both checks only while they refer to the same
+      // scope. A managed change must still pass the original baseline guard.
+      if (this.#writes.size === 0) {
+        await baseline.assertStable(undefined, replay);
+        return;
+      }
+      if (await isExecutionScopeStable(baseline, replay)) return;
+      await baseline.assertStable(this.#writes, replay);
+    } else {
+      await baseline.assertStable(this.#writes, replay);
+      if (await isExecutionScopeStable(this.#scope(target).inputs, replay))
+        return;
+    }
     await this.#handoff(target, baseline);
   }
   async #handoff(
@@ -250,31 +265,47 @@ export class ExecutionInputCoordinator {
       if (await this.#waitForReservation(target, outputs)) return;
     }
   }
-  #recordWrites(outputs: ReadonlySet<string>): void {
-    const roots = protectedInputPaths(this.#original);
-    const receipts = EpochInputs.managedOutputs(outputs.difference(roots));
-    for (const [file, observation] of receipts) {
-      this.#writes.add(file);
-      this.#outputObservations.set(file, observation);
-      this.#preflight.recordManagedOutput(this.#snapshot, file, observation);
+  #recordWrites(
+    outputs: ReadonlySet<string>,
+    aliases: ReturnType<typeof captureOutputReadAliases>,
+  ): void {
+    const trace = currentIncrementalTrace();
+    const started = trace?.now();
+    let registered = 0;
+    let outcome: 'completed' | 'failed' = 'failed';
+    try {
+      const roots = protectedInputPaths(this.#original);
+      const observed = outputs.difference(roots);
+      includeStableReadAliases(observed, aliases);
+      const receipts = EpochInputs.managedOutputs(observed);
+      for (const [file, observation] of receipts) {
+        this.#writes.add(file);
+        this.#outputObservations.set(file, observation);
+        this.#preflight.recordManagedOutput(this.#snapshot, file, observation);
+        if (trace) registered++;
+      }
+      if (outputs.size > 0) {
+        this.#writeBatch += 1;
+        this.#validation.invalidate();
+      }
+      outcome = 'completed';
+    } finally {
+      trace?.emit({
+        kind: 'managed-writes',
+        outputs: outputs.size,
+        registered,
+        outcome,
+        durationUs: trace.elapsed(started),
+      });
     }
-    if (outputs.size === 0) return;
-    this.#writeBatch += 1;
-    this.#validation.invalidate();
-  }
-  #completeWrites(outputs: ReadonlySet<string>, hasWritten: boolean): void {
-    if (hasWritten) this.#recordWrites(outputs);
   }
   async #validateWithReplay(
     target: TypecheckTarget,
     replay: ReturnType<ExecutionInputValidation['read']>,
   ): Promise<ExecutionReferenceClosure> {
-    if (this.#graph === this.#original && this.#writes.size === 0) {
-      const { closure, inputs } = this.#scope(target, this.#graph);
-      await inputs.assertStable(undefined, replay);
-      return closure;
-    }
-    await this.#baseline(target).assertStable(this.#writes, replay);
+    // Before a graph refresh the strict current scope is also the baseline.
+    if (this.#graph !== this.#original)
+      await this.#baseline(target).assertStable(this.#writes, replay);
     const { closure, inputs } = this.#scope(target, this.#graph);
     await inputs.assertStable(undefined, replay);
     return closure;
@@ -309,13 +340,20 @@ export class ExecutionInputCoordinator {
     action: (
       recordWrites: () => void,
       releaseAtLaunch: () => void,
+      inputs: ReadonlySet<string>,
     ) => Promise<T>,
   ): Promise<T> {
     await this.#reserve(target, outputs);
-    const reservedOutputs = this.#active.get(target.id)!.writes;
+    const reserved = this.#active.get(target.id)!;
     let hasWritten = false;
+    let aliases: ReturnType<typeof captureOutputReadAliases> = [];
     try {
-      return await this.#reservation.run(this.#active.get(target.id)!, () =>
+      if (this.#graph.artifactPlan.scope)
+        aliases = captureOutputReadAliases(
+          reserved.reads.paths,
+          reserved.writes,
+        );
+      return await this.#reservation.run(reserved, () =>
         action(
           () => {
             hasWritten = true;
@@ -324,12 +362,16 @@ export class ExecutionInputCoordinator {
             this.#active.delete(target.id);
             this.#notify();
           },
+          reserved.reads.paths,
         ),
       );
     } finally {
       this.#active.delete(target.id);
-      this.#completeWrites(reservedOutputs, hasWritten);
-      this.#notify();
+      try {
+        if (hasWritten) this.#recordWrites(reserved.writes, aliases);
+      } finally {
+        this.#notify();
+      }
     }
   }
 }

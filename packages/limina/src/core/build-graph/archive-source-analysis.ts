@@ -1,3 +1,4 @@
+import { isInsideNodeModules } from '#utils/path';
 import { workflowMode } from '#utils/workflow-mode';
 import type { DeclarationContextDecision } from '../../domain/analysis/declaration-context';
 import { nativeCollectionStatus } from '../../domain/analysis/native-collection';
@@ -15,7 +16,6 @@ import {
   declarationDecisionInputs,
 } from '../project-dependencies/reference-purpose-index';
 import { projectDependencyFactsKey } from '../project-dependencies/semantic-facts';
-import { isNodeModulesPath } from '../workspace/lookup/shared';
 import {
   expandOwnership,
   lockedOwnershipFacts,
@@ -60,7 +60,7 @@ export function archiveLockedSource(
     currentEvidenceSpool() &&
     collection.declarationEvidence?.authority.adapter ===
       'typescript-declarations-v1'
-      ? declarations.filter((row) => !isNodeModulesPath(row.file.lexicalPath))
+      ? declarations.filter((row) => !isInsideNodeModules(row.file.lexicalPath))
       : declarations;
   for (const { file, requestIds } of eligible) aliases.push(file, requestIds);
   const archive = archiveNativeProjectContext(request, snapshot, aliases);

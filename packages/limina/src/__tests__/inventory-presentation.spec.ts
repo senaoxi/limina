@@ -16,6 +16,7 @@ import {
 } from '../check-reporting/inventory-presentation';
 import {
   CHECK_ISSUE_SNAPSHOT_VERSION,
+  type CheckIssueSnapshot,
   formatCheckIssueSnapshotInventory,
   type LiminaCheckIssue,
   type LiminaCheckTaskName,
@@ -441,5 +442,132 @@ describe('check issue inventory presentation', () => {
     expect(powershell).toContain('--format json');
     expect(powershell).not.toContain('--limit');
     expect(powershell).not.toContain('--verbose');
+  });
+
+  it('expands --task checker:check to match checker build and typecheck issues', () => {
+    const buildIssue = createIssue({
+      code: LIMINA_CHECK_ISSUE_CODES.checkerBuildFailed,
+      filePath: '/repo/packages/a/src/index.ts',
+      packageName: '@example/a',
+      task: 'checker:build',
+      title: 'Checker build error',
+    });
+    const typecheckIssue = createIssue({
+      code: LIMINA_CHECK_ISSUE_CODES.checkerTypecheckFailed,
+      filePath: '/repo/packages/b/src/App.vue',
+      packageName: '@example/b',
+      task: 'checker:typecheck',
+      title: 'Checker typecheck error',
+    });
+    const sourceIssue = createIssue({
+      code: LIMINA_CHECK_ISSUE_CODES.sourceCheckFailed,
+      filePath: '/repo/packages/c/src/index.ts',
+      packageName: '@example/c',
+      task: 'source:check',
+      title: 'Source error',
+    });
+    const snapshot: CheckIssueSnapshot = {
+      command: 'limina check',
+      createdAt: '2026-07-17T00:00:00.000Z',
+      issues: [buildIssue, typecheckIssue, sourceIssue],
+      status: 'completed',
+      version: CHECK_ISSUE_SNAPSHOT_VERSION,
+    };
+
+    const presentation = {
+      maxIssues: 20,
+      maxPrimaryBlockers: DEFAULT_PRIMARY_BLOCKER_LIMIT,
+      view: 'compact' as const,
+    };
+
+    const human = stripAnsi(
+      formatCheckIssueSnapshotInventory({
+        color: false,
+        format: 'human',
+        presentation,
+        queryContext: createQueryContext({
+          filters: { tasks: ['checker:check'] },
+        }),
+        snapshot,
+      }),
+    );
+    expect(human).toContain('Matched: 2 / 3 issues');
+    expect(human).toContain('task: checker:check');
+    expect(human).not.toContain('Filter diagnostics:');
+
+    const json = JSON.parse(
+      formatCheckIssueSnapshotInventory({
+        filters: { tasks: ['checker:check'] },
+        format: 'json',
+        snapshot,
+      }),
+    ) as {
+      issueCount: number;
+      issues: { task: string }[];
+    };
+    expect(json.issueCount).toBe(2);
+    expect(
+      json.issues
+        .map((issue) => issue.task)
+        .toSorted((left, right) => left.localeCompare(right)),
+    ).toEqual(['checker:build', 'checker:typecheck']);
+
+    const unmatched = stripAnsi(
+      formatCheckIssueSnapshotInventory({
+        color: false,
+        format: 'human',
+        presentation,
+        queryContext: createQueryContext({
+          filters: { tasks: ['checker:check'] },
+        }),
+        snapshot: { ...snapshot, issues: [sourceIssue] },
+      }),
+    );
+    expect(unmatched).toContain('Matched: 0 / 1 issues');
+    expect(unmatched).toContain('Filter diagnostics:');
+    expect(unmatched).toContain(
+      'task "checker:check" has no issues in the last snapshot.',
+    );
+  });
+
+  it('preserves exact canonical ordering across skewed root causes, escaped titles, and multi-digit line numbers', () => {
+    const heavyIssues = Array.from({ length: 6 }, (_, index) =>
+      createLiminaCheckIssue({
+        code: LIMINA_CHECK_ISSUE_CODES.sourceCheckFailed,
+        locations: [
+          {
+            filePath: `packages/pkg-${index % 2}/src/index.ts`,
+            label: 'src',
+            line: index === 0 ? 10 : index === 1 ? 2 : index + 1,
+          },
+        ],
+        packageName: `@example/pkg-${index % 2}`,
+        reason: 'heavy failure',
+        rootDir: '/repo',
+        task: 'source:check',
+        title: 'Heavy "quoted" \\ root',
+      }),
+    );
+    const singleIssue = createIssue({
+      code: LIMINA_CHECK_ISSUE_CODES.sourceOwnerInvalid,
+      filePath: '/repo/packages/other/src/a.ts',
+      packageName: '@example/other',
+      title: 'Small root',
+    });
+
+    const forward = selectInventoryIssues([...heavyIssues, singleIssue], null);
+    const reversed = selectInventoryIssues(
+      [...heavyIssues, singleIssue].toReversed(),
+      null,
+    );
+
+    expect(forward.map((issue) => issue.id)).toEqual(
+      reversed.map((issue) => issue.id),
+    );
+    expect(forward).toHaveLength(7);
+    expect(forward[0]!.code).toBe(LIMINA_CHECK_ISSUE_CODES.sourceCheckFailed);
+    expect(forward[1]!.code).toBe(LIMINA_CHECK_ISSUE_CODES.sourceOwnerInvalid);
+    // In JSON canonical location-key order, line 10 ("10") precedes line 2 ("2").
+    expect(forward[0]!.locations?.[0]?.line).toBe(10);
   });
 });

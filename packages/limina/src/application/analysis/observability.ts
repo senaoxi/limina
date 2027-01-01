@@ -2,6 +2,10 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import {
+  currentIncrementalTrace,
+  type IncrementalReport,
+} from './incremental-trace';
+import {
   ProfileInventory,
   type ProviderRecord,
 } from './observability-inventory';
@@ -71,6 +75,7 @@ interface RuntimeFields {
   rssSampleIntervalMs?: number;
 }
 export interface AnalysisProfile {
+  incremental?: IncrementalReport;
   schemaVersion: 2;
   metricRevision: 3;
   invocation: {
@@ -340,6 +345,23 @@ export class AnalysisObserver extends ProfileInventory {
   ): string {
     const id = this.id('decision');
     const isQuery = queryLayers.has(layer);
+    // Query-level receipts and actual resolver calls have their own events.
+    if (
+      !isQuery ||
+      layer === 'source-config-authority' ||
+      layer.startsWith('resolved-config')
+    )
+      currentIncrementalTrace()?.emit({
+        kind: 'cache-decision',
+        layer,
+        subject,
+        stage: fact.stage,
+        outcome: fact.outcome,
+        origin: fact.origin,
+        causes: fact.causes?.flatMap((cause) =>
+          cause.code ? [cause.code] : [],
+        ),
+      });
     if (isQuery) {
       const metric = `cache.${layer}.${fact.stage}.${fact.outcome}`;
       this.metric(metric, this.currentScope, 'calls', 1);

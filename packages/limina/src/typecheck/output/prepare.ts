@@ -18,12 +18,53 @@ import type {
 } from './types';
 
 interface PrepareState {
+  addedDirectoryTargets: Map<string, Set<MutationAuthority>>;
+  authoritiesByOutDir: Map<string, Promise<MutationAuthority>>;
   boundaryTargets: MutationBoundaryTarget[];
   preparedByTarget: Map<string, PreparedDeclarationEntry>;
   problems: OutputDeclarationCopyProblem[];
 }
 
+const outputIoConcurrency = 16;
+
+async function mapBounded<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  if (items.length === 1) return [await worker(items[0]!, 0)];
+  const results = Array.from<R>({ length: items.length });
+  const concurrency = Math.max(1, Math.min(limit, items.length));
+  let nextIndex = 0;
+  let failure: { error: unknown; index: number } | undefined;
+  const recordFailure = (error: unknown, index: number) => {
+    if (failure === undefined || index < failure.index) {
+      failure = { error, index };
+    }
+  };
+
+  async function runWorker(): Promise<void> {
+    while (nextIndex < items.length) {
+      if (failure !== undefined) return;
+      const index = nextIndex;
+      nextIndex += 1;
+      try {
+        results[index] = await worker(items[index]!, index);
+      } catch (error) {
+        recordFailure(error, index);
+        return;
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: concurrency }, runWorker));
+  if (failure !== undefined) throw failure.error;
+  return results;
+}
+
 async function resolveEntryAuthority(options: {
+  authoritiesByOutDir: Map<string, Promise<MutationAuthority>>;
   entry: OutputDeclarationCopyPlanEntry;
   projectRootDir: string;
   requireAuthenticatedAuthorities: boolean;
@@ -34,11 +75,15 @@ async function resolveEntryAuthority(options: {
       `Missing validated declaration output authority for ${options.entry.outDir}.`,
     );
   }
-  return createExplicitMutationAuthority({
+  const existing = options.authoritiesByOutDir.get(options.entry.outDir);
+  if (existing !== undefined) return existing;
+  const pending = createExplicitMutationAuthority({
     logicalMutationRoot: options.entry.outDir,
     scope: 'directory',
     trustedBasePath: options.projectRootDir,
   });
+  options.authoritiesByOutDir.set(options.entry.outDir, pending);
+  return pending;
 }
 
 function createConflictProblem(
@@ -59,19 +104,25 @@ function addBoundaryTargets(
   entry: OutputDeclarationCopyPlanEntry,
   authority: MutationAuthority,
 ): void {
-  state.boundaryTargets.push(
-    {
+  let seenAuthorities = state.addedDirectoryTargets.get(entry.outDir);
+  if (seenAuthorities === undefined) {
+    seenAuthorities = new Set();
+    state.addedDirectoryTargets.set(entry.outDir, seenAuthorities);
+  }
+  if (!seenAuthorities.has(authority)) {
+    seenAuthorities.add(authority);
+    state.boundaryTargets.push({
       authority,
       kind: 'directory',
       path: entry.outDir,
       recursive: true,
-    },
-    {
-      authority,
-      kind: 'file',
-      path: entry.targetPath,
-    },
-  );
+    });
+  }
+  state.boundaryTargets.push({
+    authority,
+    kind: 'file',
+    path: entry.targetPath,
+  });
 }
 
 function hasContentConflict(
@@ -127,15 +178,14 @@ function addTargetConflictIfNeeded(options: {
   options.state.problems.push(createConflictProblem(options.entry));
 }
 
-async function prepareEntry(options: {
+function recordPreparedEntry(options: {
+  authority: MutationAuthority;
   entry: OutputDeclarationCopyPlanEntry;
-  projectRootDir: string;
-  requireAuthenticatedAuthorities: boolean;
+  sourceState: RegularFileState;
   state: PrepareState;
-}): Promise<void> {
-  const authority = await resolveEntryAuthority(options);
-  addBoundaryTargets(options.state, options.entry, authority);
-  const sourceState = await readRegularFileState(options.entry.sourcePath);
+  targetStateByPath: ReadonlyMap<string, RegularFileState | undefined>;
+}): void {
+  addBoundaryTargets(options.state, options.entry, options.authority);
   const duplicate = options.state.preparedByTarget.get(
     options.entry.targetPath,
   );
@@ -143,26 +193,24 @@ async function prepareEntry(options: {
     handleDuplicate({
       duplicate,
       entry: options.entry,
-      sourceState,
+      sourceState: options.sourceState,
       state: options.state,
     });
     return;
   }
-  const targetState = await readRegularFileStateIfPresent(
-    options.entry.targetPath,
-  );
+  const targetState = options.targetStateByPath.get(options.entry.targetPath);
   addTargetConflictIfNeeded({
     entry: options.entry,
-    sourceState,
+    sourceState: options.sourceState,
     state: options.state,
     targetState,
   });
   options.state.preparedByTarget.set(
     options.entry.targetPath,
     createPreparedEntry({
-      authority,
+      authority: options.authority,
       entry: options.entry,
-      sourceState,
+      sourceState: options.sourceState,
       targetState,
     }),
   );
@@ -181,12 +229,49 @@ export async function prepareDeclarationEntries(options: {
   requireAuthenticatedAuthorities: boolean;
 }): Promise<PreparedDeclarationCollection> {
   const state: PrepareState = {
+    addedDirectoryTargets: new Map(),
+    authoritiesByOutDir: new Map(),
     boundaryTargets: [],
     preparedByTarget: new Map(),
     problems: [],
   };
-  for (const entry of options.entries) {
-    await prepareEntry({ ...options, entry, state });
+  const authorities = await mapBounded(
+    options.entries,
+    outputIoConcurrency,
+    (entry) =>
+      resolveEntryAuthority({
+        authoritiesByOutDir: state.authoritiesByOutDir,
+        entry,
+        projectRootDir: options.projectRootDir,
+        requireAuthenticatedAuthorities:
+          options.requireAuthenticatedAuthorities,
+      }),
+  );
+  const uniqueTargetPaths = [
+    ...new Set(options.entries.map((entry) => entry.targetPath)),
+  ];
+  const [sourceStates, targetStates] = await Promise.all([
+    mapBounded(options.entries, outputIoConcurrency, (entry) =>
+      readRegularFileState(entry.sourcePath),
+    ),
+    mapBounded(uniqueTargetPaths, outputIoConcurrency, (targetPath) =>
+      readRegularFileStateIfPresent(targetPath),
+    ),
+  ]);
+  const targetStateByPath = new Map<string, RegularFileState | undefined>(
+    uniqueTargetPaths.map((targetPath, index) => [
+      targetPath,
+      targetStates[index],
+    ]),
+  );
+  for (const [index, entry] of options.entries.entries()) {
+    recordPreparedEntry({
+      authority: authorities[index]!,
+      entry,
+      sourceState: sourceStates[index]!,
+      state,
+      targetStateByPath,
+    });
   }
   return {
     boundaryTargets: state.boundaryTargets,
@@ -250,16 +335,17 @@ function assertPreparedTargetCurrent(options: {
 async function assertPreparedEntryCurrent(
   prepared: PreparedDeclarationEntry,
 ): Promise<void> {
-  const currentSource = await readRegularFileState(prepared.entry.sourcePath);
+  const [currentSource, currentTarget] = await Promise.all([
+    readRegularFileState(prepared.entry.sourcePath),
+    readRegularFileStateIfPresent(prepared.entry.targetPath),
+  ]);
   assertSameIdentity({
     current: currentSource,
     expected: prepared.sourceState,
     message: `Declaration source drifted after transaction preflight: ${prepared.entry.sourcePath}.`,
   });
   assertPreparedTargetCurrent({
-    currentTarget: await readRegularFileStateIfPresent(
-      prepared.entry.targetPath,
-    ),
+    currentTarget,
     prepared,
   });
 }
@@ -267,7 +353,7 @@ async function assertPreparedEntryCurrent(
 export async function assertPreparedEntriesCurrent(
   entries: readonly PreparedDeclarationEntry[],
 ): Promise<void> {
-  for (const prepared of entries) {
-    await assertPreparedEntryCurrent(prepared);
-  }
+  await mapBounded(entries, outputIoConcurrency, (prepared) =>
+    assertPreparedEntryCurrent(prepared),
+  );
 }

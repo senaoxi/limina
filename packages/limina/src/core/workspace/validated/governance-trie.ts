@@ -1,3 +1,5 @@
+import { normalizedBaseName, normalizedParentDirectory } from '#utils/path';
+import { skippedDirectory } from '../../discovery-patterns';
 import type { WorkspaceRegionBoundary } from '../regions';
 import type {
   WorkspaceIndexMetricsRecorder,
@@ -10,6 +12,7 @@ export interface GovernanceTrieNode {
   children: GovernanceTrieNode | Map<string, GovernanceTrieNode> | undefined;
   owner: WorkspacePackageIdentity | null;
   boundary: WorkspaceRegionBoundary | null;
+  output?: WorkspacePathClassification['output'];
 }
 
 export interface GovernanceTrieEvent {
@@ -25,29 +28,36 @@ export function createGovernanceTrieNode(segment: string): GovernanceTrieNode {
   return { boundary: null, children: undefined, owner: null, segment };
 }
 
-function pathSegments(canonicalPath: string): string[] {
-  const withoutTrailingSeparator = canonicalPath.endsWith('/')
-    ? canonicalPath.slice(0, -1)
-    : canonicalPath;
-  // Keep '' for POSIX roots and the drive for Windows. The synthetic root is
-  // independent of config.rootDir, including for external activated packages.
-  return withoutTrailingSeparator.split('/');
+function pathEndWithoutTrailingSlash(canonicalPath: string): number {
+  const { length } = canonicalPath;
+  return length > 0 && canonicalPath.codePointAt(length - 1) === 47
+    ? length - 1
+    : length;
 }
 
-function findSingleChild(
-  child: GovernanceTrieNode | undefined,
-  segment: string,
+function findSingleChildSlice(
+  child: GovernanceTrieNode,
+  canonicalPath: string,
+  start: number,
+  segmentLength: number,
 ): GovernanceTrieNode | undefined {
-  return child?.segment === segment ? child : undefined;
+  return child.segment.length === segmentLength &&
+    canonicalPath.startsWith(child.segment, start)
+    ? child
+    : undefined;
 }
 
-function findChild(
+function findChildSlice(
   node: GovernanceTrieNode,
-  segment: string,
+  canonicalPath: string,
+  start: number,
+  segmentEnd: number,
 ): GovernanceTrieNode | undefined {
-  return node.children instanceof Map
-    ? node.children.get(segment)
-    : findSingleChild(node.children, segment);
+  const { children } = node;
+  if (children === undefined) return undefined;
+  return children instanceof Map
+    ? children.get(canonicalPath.slice(start, segmentEnd))
+    : findSingleChildSlice(children, canonicalPath, start, segmentEnd - start);
 }
 
 function attachChild(
@@ -65,13 +75,17 @@ function attachChild(
   }
 }
 
-function getOrCreateChild(
+function getOrCreateChildSlice(
   node: GovernanceTrieNode,
-  segment: string,
+  canonicalPath: string,
+  start: number,
+  segmentEnd: number,
 ): GovernanceTrieNode {
-  const existing = findChild(node, segment);
+  const existing = findChildSlice(node, canonicalPath, start, segmentEnd);
   if (existing !== undefined) return existing;
-  const child = createGovernanceTrieNode(segment);
+  const child = createGovernanceTrieNode(
+    canonicalPath.slice(start, segmentEnd),
+  );
   attachChild(node, child);
   return child;
 }
@@ -80,11 +94,19 @@ export function insertGovernancePath(
   root: GovernanceTrieNode,
   canonicalPath: string,
 ): GovernanceTrieNode {
+  // Keep '' for POSIX roots and the drive for Windows. The synthetic root is
+  // independent of config.rootDir, including for external activated packages.
+  const end = pathEndWithoutTrailingSlash(canonicalPath);
   let node = root;
-  for (const segment of pathSegments(canonicalPath)) {
-    node = getOrCreateChild(node, segment);
+  let start = 0;
+  for (;;) {
+    const slash = canonicalPath.indexOf('/', start);
+    const isLast = slash === -1 || slash >= end;
+    const segmentEnd = isLast ? end : slash;
+    node = getOrCreateChildSlice(node, canonicalPath, start, segmentEnd);
+    if (isLast) return node;
+    start = slash + 1;
   }
-  return node;
 }
 
 export function getGovernanceEvent(
@@ -140,7 +162,9 @@ function findActiveBoundary(
     : (activeCuts.get(identity.canonicalDirectory) ?? null);
 }
 
-function childNodes(node: GovernanceTrieNode): Iterable<GovernanceTrieNode> {
+export function childNodes(
+  node: GovernanceTrieNode,
+): Iterable<GovernanceTrieNode> {
   if (node.children instanceof Map) return node.children.values();
   return node.children === undefined ? [] : [node.children];
 }
@@ -171,6 +195,9 @@ function precomputeNode(
   node.boundary = findActiveBoundary(identity, state.activeCuts);
   assignOwner(node, identity);
   for (const child of childNodes(node)) {
+    // A package can re-enter after a scope cut, but never restore source
+    // ownership inside an output. Retain the closest declaration for errors.
+    if (node.output) child.output ??= node.output;
     precomputeNode(child, { ...state, identity });
   }
   restore?.();
@@ -202,30 +229,111 @@ function recordSegmentVisit(
   });
 }
 
-function findDeepestNode(options: {
-  canonicalPath: string;
-  metrics?: WorkspaceIndexMetricsRecorder;
-  root: GovernanceTrieNode;
-}): GovernanceTrieNode {
-  let node = options.root;
-  for (const segment of pathSegments(options.canonicalPath)) {
-    recordSegmentVisit(options.metrics);
-    const child = findChild(node, segment);
+function findDeepestNode(
+  root: GovernanceTrieNode,
+  canonicalPath: string,
+  metrics?: WorkspaceIndexMetricsRecorder,
+): GovernanceTrieNode {
+  const end = pathEndWithoutTrailingSlash(canonicalPath);
+  let node = root;
+  let start = 0;
+  for (;;) {
+    if (metrics !== undefined) recordSegmentVisit(metrics);
+    const { children } = node;
+    if (children === undefined) break;
+    const slash = canonicalPath.indexOf('/', start);
+    const isLast = slash === -1 || slash >= end;
+    const segmentEnd = isLast ? end : slash;
+    const child =
+      children instanceof Map
+        ? children.get(canonicalPath.slice(start, segmentEnd))
+        : findSingleChildSlice(
+            children,
+            canonicalPath,
+            start,
+            segmentEnd - start,
+          );
     if (child === undefined) break;
     node = child;
+    if (isLast) break;
+    start = slash + 1;
   }
   return node;
 }
 
+export function isActivationRoot(
+  root: GovernanceTrieNode,
+  directory: string,
+  projections: ReadonlyMap<string, string>,
+  metrics: WorkspaceIndexMetricsRecorder | undefined,
+): boolean {
+  const physical = projections.get(directory);
+  if (physical === undefined) return false;
+  const { owner } = findDeepestNode(root, physical, metrics);
+  return (
+    owner?.canonicalDirectory === directory ||
+    owner?.package.directory === directory
+  );
+}
+
+export function findCoveringRoot(
+  file: string,
+  ignored: RegExp,
+  isRoot: (directory: string) => boolean,
+): string | undefined {
+  for (let current = file; ; ) {
+    if (isRoot(current)) return current;
+    if (ignored.test(normalizedBaseName(current))) return undefined;
+    const parent = normalizedParentDirectory(current);
+    if (parent === current) return undefined;
+    current = parent;
+  }
+}
+
+export function isSkippedDiscoveryPath(
+  root: GovernanceTrieNode,
+  file: string,
+  knownOwnerRoot: string | undefined,
+  metrics: WorkspaceIndexMetricsRecorder | undefined,
+): boolean {
+  if (!skippedDirectory.test(file)) return false;
+  const ownerRoot =
+    knownOwnerRoot ??
+    findDeepestNode(root, file, metrics).owner?.canonicalDirectory;
+  return (
+    ownerRoot === undefined ||
+    skippedDirectory.test(file.slice(ownerRoot.length))
+  );
+}
+
 export function classifyGovernancePath(options: {
   canonicalPath: string;
+  compilerPath?: string;
   metrics?: WorkspaceIndexMetricsRecorder;
   root: GovernanceTrieNode;
 }): WorkspacePathClassification {
-  const node = findDeepestNode(options);
+  const node = findDeepestNode(
+    options.root,
+    options.canonicalPath,
+    options.metrics,
+  );
+  // A symlink may enter an output or point back out of one. Neither
+  // spelling is eligible as a direct input, even if both share a package.
+  let output = node.output;
+  if (
+    !output &&
+    options.compilerPath &&
+    options.compilerPath !== options.canonicalPath
+  )
+    output = findDeepestNode(
+      options.root,
+      options.compilerPath,
+      options.metrics,
+    ).output;
   return {
     boundary: node.boundary,
     canonicalPath: options.canonicalPath,
+    output,
     package: node.owner?.package ?? null,
   };
 }

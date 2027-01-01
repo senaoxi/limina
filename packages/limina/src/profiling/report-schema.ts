@@ -1,21 +1,27 @@
 import { z } from 'zod';
 import type { AnalysisProfile } from '../application/analysis/observability';
+import {
+  traceCount,
+  traceLabel,
+  tracePath,
+  traceRequest,
+} from './incremental-fields';
+import { incrementalReport } from './incremental-report';
+import { workTraceCounts } from './incremental-work';
 
-const nonnegativeInteger = z.int().nonnegative();
+const nonnegativeInteger = traceCount;
 const optionalInteger = nonnegativeInteger.optional();
 const nullableInteger = nonnegativeInteger.nullable();
-const label = z.string().regex(/^[\w.:-]+$/u);
+const label = traceLabel;
 const optionalLabel = label.optional();
 const labels = z.array(label);
 const version = z.string().regex(/^v?\d+\.\d+\.\d+(?:[-+][\w.+-]+)?$/u);
-// Relative paths are useful for joining project observations. External paths
-// reach this boundary as opaque aliases from the invocation inventory.
-const relativePathPattern = String.raw`^(?!/|[^/]*:|(?:.*/)?\.\.(?:/|$))[^\\\u0000-\u001F\u007F]+$`;
-const projectPath = z.string().regex(new RegExp(relativePathPattern, 'u'));
-const uuid = z.uuidv4();
+const projectPath = tracePath;
+const uuid = traceRequest;
 const interval = z.tuple([nonnegativeInteger, nonnegativeInteger]);
 const scope = z.union([
   z.tuple([z.literal('invocation')]),
+  z.tuple([z.literal('daemon-request'), z.uuidv4()]),
   z.tuple([z.enum(['project', 'context', 'graph', 'task']), label]),
 ]);
 const producer = z.union([
@@ -222,6 +228,8 @@ const invocation = z.object({
     'limina graph export',
     'limina source',
     'limina source check',
+    'limina proof',
+    'limina proof check',
   ]),
   result: z.enum(['passed', 'failed']),
   clock: z.literal('main'),
@@ -298,6 +306,7 @@ const link = z.object({
 const analysisProfileSchema = z.object({
   schemaVersion: z.literal(2),
   metricRevision: z.literal([2, 3]),
+  incremental: incrementalReport.optional(),
   invocation,
   runtime,
   coverage,
@@ -315,7 +324,17 @@ const analysisProfileSchema = z.object({
 });
 
 export function analysisProfileJsonSchema(): object {
-  return z.toJSONSchema(analysisProfileSchema, { reused: 'ref' });
+  return z.toJSONSchema(analysisProfileSchema, {
+    reused: 'ref',
+    override({ zodSchema, jsonSchema }) {
+      // Older v2 profiles omit admission counts. Input mode on the whole
+      // report would admit unknown fields on unrelated objects.
+      if (Object.is(zodSchema, workTraceCounts))
+        jsonSchema.required = z.toJSONSchema(workTraceCounts, {
+          io: 'input',
+        }).required;
+    },
+  });
 }
 
 export function encodeAnalysisProfile(profile: AnalysisProfile): string {

@@ -167,9 +167,11 @@ async function collectFileViolations(options: {
     sourceText: source,
     scriptKind: ts.ScriptKind.JS,
   });
-  for (const { specifier } of requires)
-    if (isRelativeSpecifier(specifier.replaceAll('\\', '/')))
+  for (const { specifier } of requires) {
+    if (isRelativeSpecifier(specifier.replaceAll('\\', '/'))) {
       requests.push({ specifier, commonJs: true });
+    }
+  }
   return requests.flatMap((request) => {
     const violation = createImportViolation({
       context: options.context,

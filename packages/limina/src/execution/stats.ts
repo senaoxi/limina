@@ -1,3 +1,4 @@
+import { currentProfile } from '../application/analysis/observability';
 import type {
   ExecutionPhaseItemSnapshot,
   LiminaCheckItemUnit,
@@ -5,7 +6,9 @@ import type {
   LiminaCheckRunPhaseStatus,
   ValidationCheckItemSnapshot,
 } from '../check-reporting/snapshot';
+import { CHECK_ITEM_CACHE_HIT } from '../check-reporting/snapshot/types';
 import {
+  type CheckItemTiming,
   startTaskProgressTiming,
   type TaskProgressItem,
   type TaskProgressReporter,
@@ -20,7 +23,7 @@ export interface CreateCheckItemStatsOptions {
   unit?: LiminaCheckItemUnit;
 }
 
-export interface RecordCheckItemOptions {
+export interface RecordCheckItemOptions extends CheckItemTiming {
   unit?: LiminaCheckItemUnit;
 }
 
@@ -52,6 +55,23 @@ export interface CheckItemAccumulator {
   recordPhase(phase: ExecutionPhaseItemSnapshot): void;
   skip(name: string, message?: string, options?: RecordCheckItemOptions): void;
   start(name: string): void;
+}
+
+export function recordGovernanceDurations(
+  domain: 'proof' | 'source',
+  checks: CheckItemAccumulator,
+): void {
+  const profile = currentProfile();
+  if (!profile) return;
+  for (const { name, durationMs } of checks.getItems()) {
+    if (durationMs === undefined) continue;
+    profile.metric(
+      `governance.${domain}.phase.${name.replaceAll(' ', '-')}`,
+      ['invocation'],
+      'us',
+      Math.round(durationMs * 1000),
+    );
+  }
 }
 
 export interface CheckItemAccumulatorOptions {
@@ -224,8 +244,9 @@ function finishProgressItem(
   activeItem: ActiveCheckItem,
   outcome: 'pass' | 'fail',
   elapsedTimeMs: number | undefined,
+  isCacheHit?: boolean,
 ): void {
-  activeItem.progressItem?.[outcome](undefined, { elapsedTimeMs });
+  activeItem.progressItem?.[outcome](undefined, { elapsedTimeMs, isCacheHit });
 }
 
 function finishItem(state: CheckItemAccumulatorState): void {
@@ -256,10 +277,9 @@ async function observeItem<T>(
   operation: () => Promise<T>,
 ): Promise<T> {
   const startedAt = performance.now();
-  const finish = startTaskProgressTiming(
-    state.plannedProgressItems.get(name),
-    startedAt,
-  );
+  const progressItem =
+    state.plannedProgressItems.get(name) ?? state.progress?.planItem(name);
+  const finish = startTaskProgressTiming(progressItem, startedAt);
   try {
     const result = await operation();
     const durationMs = performance.now() - startedAt;
@@ -288,19 +308,22 @@ function recordItem(
   const nextIssueCount = state.getIssueCount();
   const nextCheckCount = state.getCheckCount();
   const item = createCheckItemStats({
-    durationMs: now - state.previousRecordTime,
+    durationMs: options?.durationMs ?? now - state.previousRecordTime,
     issues: nextIssueCount - state.previousIssueCount,
     name,
     total: nextCheckCount - state.previousCheckCount,
     unit: options?.unit,
   });
 
+  if (options?.isCacheHit && item.status === 'passed')
+    item[CHECK_ITEM_CACHE_HIT] = true;
   state.items.push(item);
   finishItem(state);
   finishProgressItem(
     activeItem,
     item.status === 'passed' ? 'pass' : 'fail',
     item.durationMs,
+    item[CHECK_ITEM_CACHE_HIT],
   );
 }
 

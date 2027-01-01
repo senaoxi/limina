@@ -193,6 +193,67 @@ describe('mutation boundary', () => {
       await fixture.cleanup();
     }
   });
+
+  it('drains concurrent direct file targets before reporting a sibling error', async () => {
+    const fixture = await createFixture();
+    const directory = fixture.path('out');
+    const readable = fixture.path('out', 'a-readable.d.ts');
+    const denied = fixture.path('out', 'b-denied.d.ts');
+    const reading = Promise.withResolvers<void>();
+    const finishReading = Promise.withResolvers<void>();
+    const failed = Promise.withResolvers<void>();
+    const error = Object.assign(new Error('Cannot open sibling target'), {
+      code: 'EACCES',
+    });
+
+    try {
+      await mkdir(directory);
+      await writeFile(readable, 'export {};');
+      await writeFile(denied, 'export {};');
+      const authority = await createExplicitMutationAuthority({
+        logicalMutationRoot: directory,
+        scope: 'directory',
+        trustedBasePath: fixture.rootDir,
+      });
+      filesystem.beforeOpen = async (filePath) => {
+        const portablePath = toPortablePath(filePath);
+        if (portablePath === toPortablePath(readable)) {
+          reading.resolve();
+          await finishReading.promise;
+          return;
+        }
+        if (portablePath !== toPortablePath(denied)) return;
+        await reading.promise;
+        failed.resolve();
+        throw error;
+      };
+      const settled = (async () => {
+        try {
+          await preflightMutationBoundary([
+            { authority, kind: 'file', path: readable },
+            { authority, kind: 'file', path: denied },
+          ]);
+        } catch (error_) {
+          return error_;
+        }
+        return 'accepted';
+      })();
+
+      try {
+        await failed.promise;
+        await expect(
+          Promise.race([settled, setImmediate('pending')]),
+        ).resolves.toBe('pending');
+      } finally {
+        finishReading.resolve();
+        await settled;
+      }
+      expect(await settled).toBe(error);
+    } finally {
+      filesystem.beforeOpen = undefined;
+      await fixture.cleanup();
+    }
+  });
 });
 
 describe('mutation boundary file identity', () => {
@@ -329,6 +390,113 @@ describe('mutation boundary file identity', () => {
       await fixture.cleanup();
     }
   });
+
+  it('detects content drift and symlink replacement across a multi-file batch', async () => {
+    const fixture = await createFixture();
+    const outputDirectory = fixture.path('out');
+    const externalMarker = fixture.path('external-marker.txt');
+    await mkdir(outputDirectory, { recursive: true });
+    await writeFile(externalMarker, 'external\n');
+    const authority = await createExplicitMutationAuthority({
+      logicalMutationRoot: outputDirectory,
+      scope: 'directory',
+      trustedBasePath: fixture.rootDir,
+    });
+    const filePaths: string[] = [];
+    for (let index = 0; index < 40; index += 1) {
+      const filePath = fixture.path('out', `entry-${index}.d.ts`);
+      await writeFile(filePath, `export declare const v${index}: number;\n`);
+      filePaths.push(filePath);
+    }
+    const targets = filePaths.map((filePath) => ({
+      authority,
+      kind: 'file' as const,
+      path: filePath,
+    }));
+
+    try {
+      const snapshot = await preflightMutationBoundary(targets);
+      await expect(recheckMutationBoundary(snapshot)).resolves.toBeUndefined();
+
+      await writeFile(filePaths[25]!, 'export declare const v25: string;\n');
+      await expect(recheckMutationBoundary(snapshot)).rejects.toThrow(
+        'drifted after preflight',
+      );
+
+      await unlink(filePaths[12]!);
+      await symlink(externalMarker, filePaths[12]!);
+      await expect(preflightMutationBoundary(targets)).rejects.toThrow(
+        'symbolic link or junction',
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('captures disjoint and nested recursive directories concurrently while authenticating every authority', async () => {
+    const fixture = await createFixture();
+    const outA = fixture.path('out/pkg-a');
+    const outANested = fixture.path('out/pkg-a/nested');
+    const outB = fixture.path('out/pkg-b');
+    await mkdir(outANested, { recursive: true });
+    await mkdir(outB, { recursive: true });
+    await writeFile(path.join(outA, 'index.d.ts'), 'export const a = 1;\n');
+    await writeFile(
+      path.join(outANested, 'sub.d.ts'),
+      'export const sub = 1;\n',
+    );
+    await writeFile(path.join(outB, 'index.d.ts'), 'export const b = 1;\n');
+
+    const authA = await createExplicitMutationAuthority({
+      logicalMutationRoot: outA,
+      scope: 'directory',
+      trustedBasePath: fixture.rootDir,
+    });
+    const authANested = await createExplicitMutationAuthority({
+      logicalMutationRoot: outANested,
+      scope: 'directory',
+      trustedBasePath: fixture.rootDir,
+    });
+    const authB = await createExplicitMutationAuthority({
+      logicalMutationRoot: outB,
+      scope: 'directory',
+      trustedBasePath: fixture.rootDir,
+    });
+
+    try {
+      const snapshot = await preflightMutationBoundary([
+        { authority: authA, kind: 'directory', path: outA, recursive: true },
+        {
+          authority: authANested,
+          kind: 'directory',
+          path: outANested,
+          recursive: true,
+        },
+        { authority: authB, kind: 'directory', path: outB, recursive: true },
+      ]);
+      await expect(recheckMutationBoundary(snapshot)).resolves.toBeUndefined();
+
+      // A forged authority sharing the same trusted base must still be rejected.
+      const forged = { ...authB };
+      await expect(
+        preflightMutationBoundary([
+          { authority: authA, kind: 'directory', path: outA, recursive: true },
+          { authority: forged, kind: 'directory', path: outB, recursive: true },
+        ]),
+      ).rejects.toThrow('Unauthenticated filesystem mutation authority');
+
+      // Modifying a file inside a nested recursive directory must trigger drift.
+      await writeFile(
+        path.join(outANested, 'sub.d.ts'),
+        'export const sub = 2;\n',
+      );
+      await expect(recheckMutationBoundary(snapshot)).rejects.toThrow(
+        'drifted after preflight',
+      );
+    } finally {
+      await fixture.cleanup();
+    }
+  });
 });
 
 describe('mutation boundary mechanical anchors', () => {
@@ -382,4 +550,59 @@ describe('mutation boundary mechanical anchors', () => {
       }
     },
   );
+
+  it('produces identical snapshots for duplicate and nested recursive targets under one authority without re-walking', async () => {
+    const fixture = await createFixture();
+    const outDirectory = fixture.path('out');
+    const nestedDirectory = fixture.path('out', 'nested');
+    const fileA = fixture.path('out', 'a.d.ts');
+    const fileB = fixture.path('out', 'nested', 'b.d.ts');
+    await mkdir(nestedDirectory, { recursive: true });
+    await writeFile(fileA, 'export declare const a: 1;\n');
+    await writeFile(fileB, 'export declare const b: 2;\n');
+    const authority = await createExplicitMutationAuthority({
+      logicalMutationRoot: outDirectory,
+      scope: 'directory',
+      trustedBasePath: fixture.rootDir,
+    });
+    const otherAuthority = await createExplicitMutationAuthority({
+      logicalMutationRoot: nestedDirectory,
+      scope: 'directory',
+      trustedBasePath: fixture.rootDir,
+    });
+    try {
+      const single = await preflightMutationBoundary([
+        { authority, kind: 'directory', path: outDirectory, recursive: true },
+      ]);
+      const duplicated = await preflightMutationBoundary([
+        { authority, kind: 'directory', path: outDirectory, recursive: true },
+        { authority, kind: 'directory', path: outDirectory, recursive: true },
+        {
+          authority,
+          kind: 'directory',
+          path: nestedDirectory,
+          recursive: true,
+        },
+        { authority, kind: 'file', path: fileA },
+        { authority, kind: 'file', path: fileB },
+      ]);
+      expect(duplicated.entries).toEqual(single.entries);
+      expect(duplicated.fingerprint).toBe(single.fingerprint);
+
+      // A nested target with a distinct authority still records both authorities.
+      const mixed = await preflightMutationBoundary([
+        { authority, kind: 'directory', path: outDirectory, recursive: true },
+        {
+          authority: otherAuthority,
+          kind: 'directory',
+          path: nestedDirectory,
+          recursive: true,
+        },
+      ]);
+      expect(mixed.authorityFingerprints).toHaveLength(2);
+      expect(mixed.entries).toEqual(single.entries);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
 });

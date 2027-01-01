@@ -241,7 +241,7 @@ describe('check attempt freshness', () => {
       const secondSnapshot = createSnapshot('second');
       await completeAttempt(namespace, second, secondSnapshot);
       const oldWriter = vi.fn(writeCheckIssueSnapshotOnly);
-      await completeCheckAttempt({
+      const publication = await completeCheckAttempt({
         attempt: first,
         namespace,
         snapshot: createSnapshot('first'),
@@ -249,6 +249,7 @@ describe('check attempt freshness', () => {
         writeSnapshot: oldWriter,
       });
 
+      expect(publication).toBe('superseded');
       expect(oldWriter).not.toHaveBeenCalled();
       await expect(
         queryLatestCheckAttempt(rootDirectory),
@@ -336,7 +337,7 @@ describe('check attempt freshness', () => {
           warn,
           writeSnapshot: writeCheckIssueSnapshotOnly,
         }),
-      ).resolves.toBeUndefined();
+      ).resolves.toBe('published');
       expect(warn).toHaveBeenCalledWith(
         expect.stringContaining('cleanup unavailable'),
       );
@@ -422,6 +423,96 @@ describe('check attempt freshness', () => {
           ),
         ).rejects.toMatchObject({ code: 'ENOENT' });
       }
+    });
+  });
+
+  it('preserves expired attempts with corrupt metadata and fails closed on corrupt hashed last-run.json', async () => {
+    await withTemporaryRoot(async (rootDirectory) => {
+      const namespace = namespaceFor(rootDirectory);
+      const paths = getCheckAttemptPaths(rootDirectory);
+      const oldStartedAt = new Date(
+        Date.now() - 40 * 24 * 60 * 60 * 1000,
+      ).toISOString();
+
+      for (let sequence = 1; sequence <= 36; sequence += 1) {
+        const attemptId = `attempt-${sequence}`;
+        const attemptDirectory = path.join(paths.attemptsDir, attemptId);
+        await mkdir(attemptDirectory, { recursive: true });
+        if (sequence === 1) {
+          await writeFile(
+            path.join(attemptDirectory, 'started.json'),
+            '{corrupt\n',
+          );
+          continue;
+        }
+        await writeJson(path.join(attemptDirectory, 'started.json'), {
+          version: 1,
+          attemptId,
+          command: 'limina check',
+          owner: {
+            hostname: hostname(),
+            pid: 2_147_483_647,
+            startedAt: oldStartedAt,
+            token: `token-${sequence}`,
+          },
+          sequence,
+          startedAt: oldStartedAt,
+        });
+        if (sequence === 2) {
+          await writeFile(
+            path.join(attemptDirectory, 'status.json'),
+            '{corrupt\n',
+          );
+        } else {
+          await writeJson(path.join(attemptDirectory, 'status.json'), {
+            version: 1,
+            attemptId,
+            finishedAt: oldStartedAt,
+            inventoryPublished: true,
+            sequence,
+            status: 'completed',
+          });
+        }
+      }
+
+      await cleanupAttemptRetention(namespace);
+
+      await expect(
+        readFile(
+          path.join(paths.attemptsDir, 'attempt-1', 'started.json'),
+          'utf8',
+        ),
+      ).resolves.toBe('{corrupt\n');
+      await expect(
+        readFile(
+          path.join(paths.attemptsDir, 'attempt-2', 'status.json'),
+          'utf8',
+        ),
+      ).resolves.toBe('{corrupt\n');
+      await expect(
+        readFile(
+          path.join(paths.attemptsDir, 'attempt-3', 'started.json'),
+          'utf8',
+        ),
+      ).rejects.toMatchObject({ code: 'ENOENT' });
+
+      const attempt = await startAttempt(namespace, 'limina check corrupt');
+      await completeAttempt(namespace, attempt, createSnapshot('corrupt'));
+      const pointer = JSON.parse(
+        await readFile(paths.latestCompleted, 'utf8'),
+      ) as Record<string, unknown>;
+      const invalidJson = '{corrupt-snapshot';
+      await writeFile(paths.lastRun, invalidJson);
+      await writeJson(paths.latestCompleted, {
+        ...pointer,
+        snapshotHash: createHash('sha256').update(invalidJson).digest('hex'),
+      });
+      await expect(
+        queryLatestCheckAttempt(rootDirectory),
+      ).resolves.toMatchObject({
+        snapshot: null,
+        state: 'completed-inconsistent',
+      });
     });
   });
 

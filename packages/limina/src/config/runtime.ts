@@ -51,8 +51,4 @@ export function getActiveCheckers(
   return getResolvedCheckers(config);
 }
 
-export function normalizeConfig(value: unknown): LiminaConfig {
-  const config = value as LiminaConfig;
-  validateLiminaConfig(config);
-  return config;
-}
+export { normalizeConfig } from './schema';

@@ -1,5 +1,3 @@
-import type { ResolvedLiminaInputs } from '#config/runner';
-import { readJsonConfig } from '#core/tsconfig/actions';
 import { normalizeAbsolutePath } from '#utils/path';
 import { isPlainRecord } from '#utils/values';
 import path from 'pathe';
@@ -10,7 +8,7 @@ import {
 } from '../types';
 
 type NormalizedOutDirectory =
-  | { kind: 'invalid'; reason: string }
+  | { kind: 'invalid'; reason: string; missingPath?: true }
   | { kind: 'value'; value: string };
 
 function resolveDefaultOutputRoot(configPath: string): string {
@@ -26,6 +24,7 @@ function normalizeStringOutDirectory(
   if (value.length === 0) {
     return {
       kind: 'invalid',
+      missingPath: true,
       reason: 'liminaOptions.outputs.outDir must be a non-empty relative path.',
     };
   }
@@ -44,6 +43,7 @@ function normalizeOutDirectory(outDirectory: unknown): NormalizedOutDirectory {
     return normalizeStringOutDirectory(outDirectory);
   return {
     kind: 'invalid',
+    missingPath: true,
     reason: 'liminaOptions.outputs.outDir must be a non-empty relative path.',
   };
 }
@@ -62,17 +62,6 @@ function resolveExplicitOutputRoot(options: {
   };
 }
 
-function tryReadConfig(
-  config: ResolvedLiminaInputs,
-  configPath: string,
-): Record<string, unknown> | null {
-  try {
-    return readJsonConfig(config, configPath);
-  } catch {
-    return null;
-  }
-}
-
 function readOutputsRecord(
   configObject: Record<string, unknown>,
 ): Record<string, unknown> | null {
@@ -80,14 +69,6 @@ function readOutputsRecord(
   return !isPlainRecord(liminaOptions) || !isPlainRecord(liminaOptions.outputs)
     ? null
     : liminaOptions.outputs;
-}
-
-function readCandidateOutputs(options: {
-  candidate: ReadableWorkspaceTsconfigCandidate;
-  config: ResolvedLiminaInputs;
-}): Record<string, unknown> | null {
-  const configObject = tryReadConfig(options.config, options.candidate.path);
-  return configObject === null ? null : readOutputsRecord(configObject);
 }
 
 function resolveOutputsRecord(
@@ -107,13 +88,13 @@ function resolveOutputsRecord(
 }
 
 export function readWorkspaceTsconfigOutputRoot(
-  config: ResolvedLiminaInputs,
+  configObject: Record<string, unknown>,
   candidate: ReadableWorkspaceTsconfigCandidate,
 ): WorkspaceTsconfigOutputRootRead {
   if (!isReadableTsconfigCandidate(candidate)) {
     throw new Error('Untrusted workspace tsconfig candidate.');
   }
-  const outputs = readCandidateOutputs({ candidate, config });
+  const outputs = readOutputsRecord(configObject);
   return outputs === null
     ? { kind: 'absent' }
     : resolveOutputsRecord(candidate.path, outputs);

@@ -19,7 +19,7 @@
 
 - **Discovery guard**：`governance-root.spec.ts` 挑战配置选择、最近 manifest fail-fast、祖先独立性、共享根 manifest 内容、workspace manager 必需与 single manager 可选。`workspace-discovery.spec.ts` 保留同根 descriptor 优先级、显式 manager 优先、所消费声明投影、manager-specific selection 和 lexical alias。`single-package-knip.spec.ts` 将 validated canonical identity 贯通无名称 dependency/owner 匹配，并拒绝重复物理根。即使 manager identity 缺失或开启 nameless-scope extension，嵌套 workspace 声明仍是 hard cut。兼容边界见[发现 authority](./system-model.md#工作区发现-authority)。
 
-**Migration 输入守卫**：精确 `tsconfig` 排除在 outputs 声明读取前生效，不改变 package 激活。可选 outputs 试加入复用完整 reader，保护入口、managed source 与每个 solution 的可达集合；仅 descriptor 数量不能授予接受资格。[Migration 拓扑测试](../../../packages/migrate/src/__tests__/migration-topology.spec.ts)与[新进程 CLI 覆盖](../../../packages/migrate/integration/tests/migration.spec.ts)覆盖自隐藏、稳定隐藏正常成员、缺源码保留、空输入隔离、域外目标内容／路径探测规避及 solution 声明展开。输入消费只验证声明可读与激活范围，checker mapping 留给正常语义分析。完整行为归[迁移生命周期](./lifecycle.md#migration-是另一种事务)所有。
+**Migration 输入守卫**。只有其他入口和必要引用都不依赖某个不可读的自动入口时，才能用精确的 `regions.checkers.auto.exclude` 隔离它。[迁移拓扑测试](../../../packages/migrate/src/__tests__/migration-topology.spec.ts)和[新进程 CLI 用例](../../../packages/migrate/integration/tests/migration.spec.ts)覆盖输入读取。隔离和试加可选输出声明时，都要保住其余入口、受管源码项目和每个解决方案的成员可达性。只比较候选配置数量会漏掉丢失的成员。详见[迁移生命周期](./lifecycle.md#migration-是另一种事务)。
 
 ## I02 — semantic authority 不随 final checker owner 改写
 
@@ -77,20 +77,20 @@
 
 **Compiler-request 守卫**：[生成图用例](../../../packages/limina/src/__tests__/generated-graph.spec.ts)区分 SFC 合成请求、JS service 输入资格及 augmentation-only 声明消费。[Vue 矩阵](../../../packages/limina/fixtures/vue-semantic-matrix/cross-project.mjs)覆盖跨配置 module/path 通道；[缓存测试](../../../packages/limina/src/__tests__/vue-analysis-cache.spec.ts)保护重放中的请求身份。
 
-## I05 — TypeEvidence 不控制依赖存在性或引用投影
+## I05 — 编译边需要独立的义务证明
 
-- **Statement / Applies when**：TypeEvidence 仅证明类型供给。Native 与 Vue 编译边需要合格 locked 事实中的独立义务存在性证明；解析、owner、加载和 Symbol 都不能单独代替。
+- **Statement / Applies when**：Native 与 Vue 编译边需要合格 locked 事实中的独立义务存在性证明；解析、owner、加载和 Symbol 都不能单独代替。
 - **Problem**：类型供给或 owner 命中被误用为编译关系，或者普通建图被迫创建 TypeChecker。
 - **Root cause**：类型可用性、runtime-use、project-use 与编译义务不是同一命题。
 - **Enforcement / Why it works**：[义务合同](../../../packages/limina/src/domain/analysis/native-obligation.ts)保留存在性、结构满足、产物可用性三维；[资格检查](../../../packages/limina/src/core/typescript-semantic/native-fact-qualification.ts)限定 locked 消费；Native 投影不用旧 source-semantic owner 推导。
 - **Concrete example**：无 composite 的源码选项、noResolve 或 augmentation 可以解析到同一实现，却不能据此产生 required。已有 reference 且输出缺失可同时是 already-satisfied 与 missing；最终 Checker 决定真实编译诊断。
 - **Protected property**：义务证明与类型供给分离，普通分析不查询 Symbol。
-- **Evidence / Strength / Confidence**：[领域合同](../../../packages/limina/src/__tests__/native-evidence-contract.spec.ts)、[Native provider](../../../packages/limina/src/__tests__/native-provider-evidence.spec.ts)、[reference 修复](../../../packages/limina/src/__tests__/native-reference-repair.spec.ts)和[TypeEvidence](../../../packages/limina/src/__tests__/type-evidence.spec.ts)覆盖独立消费者。
+- **Evidence / Strength / Confidence**：[领域合同](../../../packages/limina/src/__tests__/native-evidence-contract.spec.ts)、[Native 导入准入](../../../packages/limina/src/__tests__/native-import-admission.spec.ts)、[reference 修复](../../../packages/limina/src/__tests__/native-reference-repair.spec.ts)和[运行时导入](../../../packages/limina/src/__tests__/import-runtime.spec.ts)覆盖独立消费者。
 - **Boundaries**：unknown 不伪装成 not-required 或完整空图，也不自动等于违规/构建失败。框架映射与能力由各自适配器负责。
 
 ## I06 — 声明、调度与 artifact attribution 不互相升级
 
-- **Statement / Applies when**：declaration-provider 可产生 generated TypeScript references；framework-schedule 只表达 source execution dependency；生成声明产物与真实原始 reference redirect 保留消费边界。受管源码声明使用独立上下文政策，不通过 TypeEvidence 推断生产者。
+- **Statement / Applies when**：declaration-provider 可产生 generated TypeScript references；framework-schedule 只表达 source execution dependency；生成声明产物与真实原始 reference redirect 保留消费边界。受管源码声明使用独立的上下文策略确定生产者。
 - **Problem**：把所有“依赖”画成一种边，会给 Astro/Svelte 制造不存在的 declaration project，或把已经产出的 `.d.ts` 重新连回 source 形成伪依赖。
 - **Root cause**：类型供给、源码编译需求、执行先后和输出归属需要不同消费者。
 - **Enforcement / Why it works**：[reference-recording](../../../packages/limina/src/core/build-graph/reference-recording.ts) 要求 normalized compiler/semantic requirement；declaration-context-references 提供单独标记的政策贡献；[framework inference](../../../packages/limina/src/core/build-graph/framework-reference-inference.ts) 仅接受符合条件的 source implementation；[framework edge](../../../packages/limina/src/core/build-graph/framework-dependency-edge.ts) 拒绝 declaration path。各 edge type 拥有不同字段和投影。
@@ -120,14 +120,15 @@
 
 ## I08 — source ownership 与 checker coverage 分别证明
 
-- **Statement / Applies when**：proof 在配置的 source boundary 内，将 expected source 与 checker 实际覆盖分别收集后比较；一个文件有 package/config owner，不足以证明它被所选 checker 覆盖。
-- **Problem**：显式选择只理解 Astro 的 checker 后，邻接 Svelte 文件仍可能属于包，却没有进入该 checker 的有效 roots。
+- **Statement / Applies when**。Proof 在激活区域内独立清点必须覆盖的文件，再与检查器入口可达项目的直接根文件比较。传递导入、包归属和类型解析均不能证明直接覆盖。
+- **Problem**。如果只从编译器程序推导清单，就会遗漏所有 `include` 都没选中的目录。
 - **Root cause**：治理想覆盖的 source 与 checker observation capability 不同。
-- **Enforcement / Why it works**：[expected-source-files](../../../packages/limina/src/core/workspace/expected-source-files.ts) 收集 expected source；[coverage](../../../packages/limina/src/proof/coverage-collection.ts)、[source coverage findings](../../../packages/limina/src/proof/source-coverage-findings.ts) 与 framework coverage 比较差集和冲突。前置 route/config 阶段失败时不伪造后续完整证明。
-- **Concrete example**：显式 Astro scope 中出现未被 checker roots 覆盖的邻接 framework 文件，不仅凭“文件存在”拒绝 graph，而由适用的 proof source boundary 检查 coverage 缺口。
-- **Protected property**：治理覆盖声明不超出实际 checker 能力。
-- **Evidence / Strength / Confidence**：[proof tests](../../../packages/limina/src/__tests__/proof.spec.ts)、[generated graph tests](../../../packages/limina/src/__tests__/generated-graph.spec.ts)；**Strongly executable / Confirmed**。
-- **Boundaries**：配置 include/exclude/allowlist 决定证明范围；source、graph、proof 通过不证明每个外部工具、package output 或 release 检查均通过。
+- **Enforcement / Why it works**。[清单](../../../packages/limina/src/core/workspace/expected-source-files.ts)使用 TypeScript 后缀和显式或推断启用的框架主后缀，进入已准入的点目录，跳过依赖树、VitePress 缓存及构建目录和已验证的输出根。[直接成员生产者](../../../packages/limina/src/core/build-graph/direct-members.ts)和图准备共享已冻结的检查器、声明及归属约束。[覆盖索引](../../../packages/limina/src/governance/proof-membership.ts)按项目成员及入口可达性的增减调整计数。共享声明只有在最后一条覆盖路径消失时才出现缺口。
+- **输出边界**。Proof 跳过已校验输出根下的所有文件，包括未被选中的手写文件。如果 Source Config 直接选中其中的文件，必须在过滤成员前[校验归属](../../../packages/limina/src/core/build-graph/source-package-scope.ts)，否则同一次过滤可能让两项检查同时漏掉错误输入。Proof 例外无法放行这类冲突。
+- **Concrete example**：显式 Astro scope 中出现未被 checker roots 覆盖的邻接 framework 文件，不仅凭“文件存在”拒绝 graph，而由适用的 proof source boundary 检查 coverage 缺口；冻结 `semanticAuthority` 仍为 `typescript`、仅因构建染色使 `finalOwner` 为 `vue-tsc` 的纯 TS 项目不会激活默认 `.vue` 纳入。
+- **Protected property**：治理覆盖声明不超出实际 checker 能力，且工作区治理边界独立于 `.gitignore` 保持确定性。
+- **Evidence / Strength / Confidence**：[proof tests](../../../packages/limina/src/__tests__/proof.spec.ts)、[proof plan tests](../../../packages/limina/src/__tests__/proof-plan.spec.ts)、[Knip tests](../../../packages/limina/src/__tests__/knip.spec.ts)、[source plan tests](../../../packages/limina/src/__tests__/source-plan.spec.ts)、[generated graph tests](../../../packages/limina/src/__tests__/generated-graph.spec.ts)；**Strongly executable / Confirmed**。
+- **Boundaries**。`allowlist` 仅过滤覆盖缺口。可选的入口祖先约束使用每份源码配置的全部直接根，包括 `allowJs` 纳入的文件。必须有同一个关联 `tsconfig.json` 能到达该配置，且入口目录包含公共目录或与之相等。空集合跳过。[Core](../../../packages/limina/src/core/build-graph/source-config-projects.ts) 在例外生效前拒绝实现文件重复归属。
 
 **Source Config Coverage**：全集在解析成功之前由激活规则确定。已证明的 solution 从源码全集移出。角色或成员枚举不可用的访问继续保留，并限制完整性证明。只有当前 Compiler Path Key 相等才能关联目标与配置的实际输入；物理证据只验证该关联，不能扩大它。同键绑定冲突阻断 local/root 快捷路径；异键物理别名不能制造共享输入 ambiguity。完整 uncovered 声明保留 consumer 分析，不完整证据不能产生成功委托。[Coverage 测试](../../../packages/limina/src/__tests__/native-evidence-contract.spec.ts)、[Checker 观测](../../../packages/limina/src/__tests__/native-program-observation.spec.ts)及[图回归](../../../packages/limina/src/__tests__/generated-graph.spec.ts)分别保护这些责任，包括不同 key、同 inode 的两个请求。
 
@@ -141,6 +142,12 @@
 - **Protected property**：同次分析一致、异步结果不串代、资源回收可归责。
 - **Evidence / Strength / Confidence**：[preflight tests](../../../packages/limina/src/__tests__/preflight.spec.ts)、[context tests](../../../packages/limina/src/__tests__/typescript-semantic-context.spec.ts)、[Svelte 类型检查回归](../../../packages/limina/src/__tests__/typecheck.spec.ts)。**Partially executable / Confirmed**。
 - **Boundaries**：外部复用 caches 必须尊重 lifecycle；key 没有普遍 file-content digest；manager ensure-after-dispose 没有统一 guard；Vue active slot 的共享模式另见生命周期页。
+
+**请求隔离**。[备用线程](../../../packages/limina/src/mcp/worker-pool.ts)只有在首次配置求值前才能跨请求保留。[stdio 回归测试](../../../packages/limina/integration/tests/mcp.spec.ts)保持配置入口不变，改写导入目标，检查已撤销的 Proof 豁免立即失效。
+
+**跨请求有效性**。只有已脱离请求的证据可以跨请求保留。下次使用前要重新核对配置、订阅、项目边界和物理输入。每份[事实清单](../../../packages/limina/src/daemon/fact-manifest.ts)只属于一个连接、活跃快照和治理域。项目签名可以缩小采集和传输范围。客户端核对磁盘裁决并决定是否启动工具。只有全部依赖版本与已发布的成功记录一致，且统计摘要足以还原结果时，Daemon 才能跳过该治理点对指定目标的检查。[发布校验](./lifecycle.md#工作区-daemon)阻止旧写入方覆盖较新的裁决。
+
+**批次原子提交**。[Daemon 解析](./lifecycle.md#工作区-daemon)仅在整批项目结果和订阅均通过复核后推进已提交的事件版本。准备期间有新编辑时整批放弃候选结果，失败时保留全部未提交变更。命令执行后沿用原有的中止与发布规则。内存提交不授予磁盘发布权限，也不能证明 Checker 检查通过。
 
 **持久化分析有效性**：native importer 复用绑定事实版本、query coverage 和共享环境证据。完整 clean DTO 还在创建 Program 前校验当前 roots／admission、importer scope／mode 输入、lock 信任、本地 typeRoots 、namespace 级有效 `configVersion` 门及完整的逐文件 `configModules` 门；独立 CLI 进程之间，已知配置模块、原始解析边、绑定和已观测 loader 输出摘要必须匹配，mtime 相等信任旧 hash，mtime 不同按单文件 hash fallback。实际模块和显式声明文件共用同一证据门。未执行的动态导入不使配置失去资格；真实 incomplete 证据总触发冷分析，包括原因移除后的首次 complete 调用。严格调用内漂移仍终止执行，不重放命令。Preflight 访问策略可以关闭持久化恢复及发布，但不能关闭调用内有效性保护；调用者的读写／只读权限和 force 均不能覆盖公开配置的禁用策略。冷／dirty 分析建立当前有资格的支撑闭包；失效的 Native context 创建新的物理 Bounded Program。其他事实仍有效且取得资格时可缩小观察入口，完整有效的 context 可直接恢复。每次准备依据本轮输入事实、Checker 选择和经过校验的暂存引用建立图及产物权限。仅分析 epoch 的重试不能重放已完成命令。见[持久化缓存生命周期](./lifecycle.md#原生持久化分析缓存)及其回归证据。
 
@@ -199,10 +206,10 @@
 | I02       | authority state / freeze assertions / coloring tests                    | TS semantic + Vue final owner、依赖顺序与冲突                                   | 直接声明的框架意图锁定检查器。继承设置和源码成员关系不参与选择。                                                                   |
 | I03       | effective roots / inclusion ledger / native compiler differential tests | relative types、external closure、source excluded 但可 resolution               | built/unbuilt reference 的 provider identity 与原 source admission                                                                 |
 | I04       | occurrence identity / locked dispatch / prepared consistency assertions | import/require condition、mapping ambiguity、kind mismatch、query/fragment      | 完整 specifier 到达 checker；query 与 fragment 不被拆分，也不经 Oxc 救回                                                           |
-| I05       | 结构依赖事实与独立显式 proof 测试                                       | Ambient 实现、redirect、augmentation、完整 query source                         | 显式 Program/Symbol proof、结构 redirect、ambient 实现候选、完整 miss                                                              |
+| I05       | 结构依赖事实与编译义务测试                                              | Ambient 实现、redirect、augmentation、请求身份                                  | 编译器请求、结构 redirect、ambient 实现候选、完整 miss                                                                             |
 | I06       | edge union / reference-recording requirement / declaration guards       | concrete managed output、framework-only schedule、implicit ref、带 query 的组件 | 物理 declaration companion 阻止 bootstrap；missing source 保留真实 schedule edge；已证明 requirement 不被 resource 样 runtime 取消 |
 | I07       | equality coloring / final graph guard / SCC declaration guard           | exact checker conflict、pure schedule cycle                                     | 无：局部 helper 与终态 guard 的差异应解释，不误改 helper                                                                           |
-| I08       | proof phase、expected vs coverage set comparisons                       | 不可观察的邻接扩展、uncovered/duplicate source                                  | 无：配置边界必须由人审，不增 blanket exclusion                                                                                     |
+| I08       | 直接成员、独立文件清单、入口祖先                                        | 未覆盖的文件、未启用的框架、分处不同目录的入口                                  | 无：配置边界必须由人审，不增 blanket exclusion                                                                                     |
 | I09       | scheduler generation、provider replacement、slot identity、dispose      | stale promise、replan 不推进 task gen、外部 stale cache                         | snapshot 一致性、Program/query 数量、释放及 alias 变化后的新 owner 索引                                                            |
 | I10       | namespace/plan auth、physical mutation guard                            | forged/cross-token plan、symlink escape、binding drift                          | 无：已有异常与 filesystem tests                                                                                                    |
 | I11       | writer lease、revision、marker、verify、recovery tests                  | 中途写失败、并行 revision drift、stale ownership ledger                         | 无：现有 semantic recovery guard 更稳                                                                                              |

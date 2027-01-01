@@ -97,17 +97,18 @@ function projectTypeScriptOutputs(options: {
 }
 
 function isAdapterExtraInput(options: {
-  adapterExtensions: readonly string[];
+  lowerAdapterExtensions: readonly string[];
   fileName: string;
 }): boolean {
   const lowerFileName = options.fileName.toLowerCase();
-  return options.adapterExtensions.some((extension) =>
-    lowerFileName.endsWith(extension.toLowerCase()),
-  );
+  for (const extension of options.lowerAdapterExtensions) {
+    if (lowerFileName.endsWith(extension)) return true;
+  }
+  return false;
 }
 
 function isBoundedVueInput(options: {
-  adapterExtensions: readonly string[];
+  lowerAdapterExtensions: readonly string[];
   emitProjection: string | undefined;
   fileName: string;
 }): boolean {
@@ -150,7 +151,7 @@ function addProjectedOutputs(
 }
 
 function projectInput(options: {
-  adapterExtensions: readonly string[];
+  lowerAdapterExtensions: readonly string[];
   commandLine: ts.ParsedCommandLine;
   configPath: string;
   emitProjection: string | undefined;
@@ -161,7 +162,7 @@ function projectInput(options: {
   const fileName = normalizeAbsolutePath(options.fileNameValue);
   if (
     isBoundedVueInput({
-      adapterExtensions: options.adapterExtensions,
+      lowerAdapterExtensions: options.lowerAdapterExtensions,
       emitProjection: options.emitProjection,
       fileName,
     })
@@ -205,9 +206,12 @@ export function collectProjectedOutputs(options: {
   };
   const commandLine = createOutputProjectionCommandLine(options);
   const rootDirectory = getCompilerRootDirectory(options.compilerOptions);
+  const lowerAdapterExtensions = options.adapterExtensions.map((extension) =>
+    extension.toLowerCase(),
+  );
   for (const fileNameValue of options.fileNames) {
     projectInput({
-      adapterExtensions: options.adapterExtensions,
+      lowerAdapterExtensions,
       commandLine,
       configPath: options.configPath,
       emitProjection: options.emitProjection,

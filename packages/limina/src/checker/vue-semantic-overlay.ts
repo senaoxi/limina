@@ -1,5 +1,10 @@
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
+import {
+  hasCallerEnvironmentTracker,
+  missingCallerEnvironment,
+  requireCallerEnvironment,
+} from '#utils/request-signal';
 import { readSourceConfigText } from '#utils/source-config-text';
 import { createHash } from 'node:crypto';
 import type ts from 'typescript';
@@ -147,11 +152,35 @@ export function mergeVueVirtualFiles(
   );
 }
 
+// One generated file map feeds several projects. The map is mutable, so only
+// identical normalized entries can share the cost of encoding their text.
+const fingerprints = new WeakMap<
+  ReadonlyMap<string, string>,
+  { entries: [string, string][]; fingerprint: string }
+>();
+
 export function createVueOverlayFingerprint(
   virtualFiles: ReadonlyMap<string, string>,
+  source: ReadonlyMap<string, string> | undefined,
 ): string {
-  if (!hasVirtualFileDigest(virtualFiles))
-    return hashText(JSON.stringify([...virtualFiles]));
+  if (!hasVirtualFileDigest(virtualFiles)) {
+    const entries = [...virtualFiles];
+    if (!source || entries.length === 0 || hasVirtualFileOverlay(virtualFiles))
+      return hashText(JSON.stringify(entries));
+    const previous = fingerprints.get(source);
+    if (
+      previous?.entries.length === entries.length &&
+      entries.every(
+        ([path, text], index) =>
+          previous.entries[index]![0] === path &&
+          previous.entries[index]![1] === text,
+      )
+    )
+      return previous.fingerprint;
+    const fingerprint = hashText(JSON.stringify(entries));
+    fingerprints.set(source, { entries, fingerprint });
+    return fingerprint;
+  }
   const entries: [string, string | { digest: string }][] = [];
   for (const fileName of virtualFiles.keys()) {
     const digest = readVirtualFileDigest(virtualFiles, fileName);
@@ -235,6 +264,25 @@ export function createVueOverlaySystem(options: {
               normalized,
               virtualFiles: options.virtualFiles,
             });
+      if (
+        content !== undefined &&
+        options.observeConfigReads &&
+        (missingCallerEnvironment.getStore() !== undefined ||
+          hasCallerEnvironmentTracker())
+      ) {
+        // language-core requires plugins while parsing the config and its extends.
+        const parsed = options.tsModule.parseConfigFileTextToJson(
+          normalized,
+          content,
+        );
+        const plugins = parsed.config?.vueCompilerOptions?.plugins;
+        if (
+          parsed.error ||
+          (plugins !== undefined &&
+            (!Array.isArray(plugins) || plugins.length > 0))
+        )
+          requireCallerEnvironment();
+      }
       recordRead({ content, fileName: normalized, recorder: options.recorder });
       return content;
     },

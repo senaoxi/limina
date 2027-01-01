@@ -78,11 +78,15 @@ describe('project references public CLI integration', () => {
     await writeFile(
       fixture.configPath,
       `export default ${JSON.stringify({
-        scope: {
-          source: { include: ['packages/**/*.ts'] },
+        regions: {
           checkers: { tsc: { include: ['tsconfig.json'] } },
         },
         source: { knip: false },
+        proof: {
+          allowlist: [
+            { file: 'limina.config.mts', reason: 'Test harness configuration' },
+          ],
+        },
       })};`,
     );
     await writeFile(

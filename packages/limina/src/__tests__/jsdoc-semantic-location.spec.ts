@@ -5,7 +5,6 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { observeFrameworkTypeEvidence } from '../core/framework-semantic/provider-observation';
 import { collectTypeScriptSourceFileImports } from '../core/import-analysis/typescript-imports';
 import {
   findImportRecordLiteral,
@@ -17,7 +16,7 @@ import { nativeProgramSource } from '../core/typescript-semantic/native-program-
 import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
 import { VueSemanticContextManager } from '../core/vue-semantic/context';
 import { collectSemanticDependencyEvidence } from '../core/vue-semantic/dependency';
-import { observeVueDependency } from '../core/vue-semantic/dependency-observation';
+import { observeVueGraphDependency } from '../core/vue-semantic/dependency-observation';
 import { readFixtureSourceCoverage } from './helpers/native-coverage';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
@@ -152,7 +151,7 @@ describe('JSDoc occurrence location and actual Program observation', () => {
     expect(batch.values().toArray()).toEqual([null, null]);
   });
 
-  it('round 1: locates the original node:test sample and observes its actual ambient symbol', async () => {
+  it('round 1: binds the node:test JSDoc occurrence to its compiler request', async () => {
     const f = await vueFixture(
       { 'entry.mjs': original },
       { noLib: false, types: ['node'] },
@@ -180,12 +179,12 @@ describe('JSDoc occurrence location and actual Program observation', () => {
     });
     expect(evidence.kind).toBe('supported');
     expect(
-      observeVueDependency({
+      observeVueGraphDependency({
         context: f.context,
         importRecord: record,
         target: null,
-      }).typeEvidence,
-    ).toMatchObject({ kind: 'ambient', modulePattern: 'node:test' });
+      }).compilationObligation?.requests,
+    ).toMatchObject([{ specifier: 'node:test', target: null }]);
   });
 
   it('round 1: retains repeated UTF-16 ranges, @import tags and ordinary imports as separate occurrences', async () => {
@@ -236,15 +235,14 @@ describe('JSDoc occurrence location and actual Program observation', () => {
         text.slice(record.locator.sourceStart, record.locator.sourceEnd),
       ).toBe("'./types.js'");
       expect(
-        observeVueDependency({
+        observeVueGraphDependency({
           context: f.context,
           importRecord: record,
           target: null,
-        }).typeEvidence,
-      ).toMatchObject({
-        kind: 'concrete-declaration',
-        filePath: f.path('types.d.ts'),
-      });
+        }).compilationObligation?.requests,
+      ).toMatchObject([
+        { specifier: './types.js', target: f.path('types.d.ts') },
+      ]);
     }
     expect(
       new Set(records.map((record) => record.locator.sourceStart)).size,
@@ -326,7 +324,7 @@ describe('JSDoc occurrence location and actual Program observation', () => {
     },
   );
 
-  it('round 3: keeps documentation, mismatched locations and missing Program inventory unavailable without losing independent evidence', async () => {
+  it('round 3: rejects documentation and mismatched locations without losing independent compiler requests', async () => {
     const f = await vueFixture({
       'entry.mjs': [
         "// documentation import('./decoy.js')",
@@ -366,33 +364,22 @@ describe('JSDoc occurrence location and actual Program observation', () => {
     const candidate = collected.candidates[0]!;
     const programSource = f.context.program.getSourceFile(f.path('entry.mjs'))!;
     expect(candidate.containingSourceFile).not.toBe(programSource);
-    const compilerSource = nativeProgramSource(programSource);
-    const saved = compilerSource.imports;
-    const checker = vi.spyOn(f.context.program, 'getTypeChecker');
-    try {
-      Reflect.deleteProperty(compilerSource, 'imports');
-      expect(
-        observeFrameworkTypeEvidence({
-          candidate,
-          program: f.context.program,
-          checkerName: 'vue-tsc',
-          tsModule: ts,
-        }).kind,
-      ).toBe('unsupported-checker');
-      expect(checker).not.toHaveBeenCalled();
-    } finally {
-      compilerSource.imports = saved;
-    }
     expect(
-      observeVueDependency({
+      observeVueGraphDependency({
+        context: f.context,
+        importRecord: shifted,
+        target: null,
+      }).compilationObligation,
+    ).toMatchObject({ state: 'unknown', requests: [] });
+    expect(
+      observeVueGraphDependency({
         context: f.context,
         importRecord: f.records('healthy.mjs')[0]!,
         target: null,
-      }).typeEvidence,
-    ).toMatchObject({
-      kind: 'concrete-declaration',
-      filePath: f.path('types.d.ts'),
-    });
+      }).compilationObligation?.requests,
+    ).toMatchObject([
+      { specifier: './types.js', target: f.path('types.d.ts') },
+    ]);
   });
   it.each(['entry.ts', 'entry.d.ts'])(
     'round 3: does not promote ignored JSDoc in %s into Program evidence',
@@ -410,12 +397,12 @@ describe('JSDoc occurrence location and actual Program observation', () => {
       const source = f.context.program.getSourceFile(f.path(file))!;
       expect(nativeProgramSource(source).imports).toEqual([]);
       expect(
-        observeVueDependency({
+        observeVueGraphDependency({
           context: f.context,
           importRecord: record,
           target: null,
-        }).typeEvidence.kind,
-      ).toBe('unsupported-checker');
+        }).compilationObligation,
+      ).toMatchObject({ state: 'unknown', requests: [] });
     },
   );
 
@@ -432,11 +419,11 @@ describe('JSDoc occurrence location and actual Program observation', () => {
       }).kind,
     ).toBe('supported');
     expect(
-      observeVueDependency({
+      observeVueGraphDependency({
         context: f.context,
         importRecord: record,
         target: null,
-      }).typeEvidence,
-    ).toEqual({ kind: 'missing' });
+      }).compilationObligation?.requests,
+    ).toMatchObject([{ specifier: './missing.js', target: null }]);
   });
 });

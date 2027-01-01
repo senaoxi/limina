@@ -9,6 +9,41 @@ import type {
 } from './action-types';
 import { readJsonConfigFile, resolveReferencePath } from './config-paths';
 
+// Direct validation and independent graph preparation can encounter the same
+// missing member in different orders. Keep the actionable diagnostic identical.
+export const invalidSolutionTarget = {
+  title: 'Invalid solution membership target',
+  missing: 'Solution membership target is missing or is not an ordinary config',
+  fix: 'Point each solution reference to an existing ordinary tsconfig*.json inside activated regions.',
+} as const;
+
+export function describeInvalidSolutionTarget(
+  rootDirectory: string,
+  reference: {
+    configPath: string;
+    rawPath: string;
+    targetPath: string;
+    isLiminaArtifact: boolean;
+  },
+): TsconfigGraphRouteDiagnostic & { fix: string } {
+  const reason = reference.isLiminaArtifact
+    ? 'Solution membership target must not point into Limina-managed .limina artifacts.'
+    : `${invalidSolutionTarget.missing}.`;
+  const title = `${invalidSolutionTarget.title} ${toRelativePath(rootDirectory, reference.targetPath)}`;
+  return {
+    title,
+    reason,
+    fix: invalidSolutionTarget.fix,
+    detailLines: [
+      title,
+      `  config: ${toRelativePath(rootDirectory, reference.configPath)}`,
+      '  field: references',
+      `  reference: ${reference.rawPath}`,
+      `  reason: ${reason}`,
+    ],
+  };
+}
+
 interface ReferenceCollectionState {
   diagnostics: TsconfigGraphRouteDiagnostic[];
   problems: string[];

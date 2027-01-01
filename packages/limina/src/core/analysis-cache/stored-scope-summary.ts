@@ -1,3 +1,4 @@
+import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import type { AnalysisSnapshot, InputDependency } from './contracts';
 import type {
   AnalysisBlockReference,
@@ -14,17 +15,21 @@ export interface StoredSourceScopeSummary {
   >;
   readonly members: readonly string[];
   readonly referencedInputs: readonly string[];
+  readonly vueMembers: readonly string[];
+  readonly vueReferencedInputs: readonly string[];
   readonly shardInputs: ReadonlySet<string>;
   readonly shardFiles: ReadonlySet<string>;
   readonly sourceConfigIds: readonly string[];
   readonly vueContextIds: readonly string[];
   readonly astroContextIds: readonly string[];
+  readonly coverageIndexes?: readonly SourceConfigCoverageIndex[];
   readonly block?: AnalysisBlockReference;
 }
 
 export interface StoredSnapshotSummaries {
   readonly scopes: ReadonlyMap<string, StoredSourceScopeSummary>;
   readonly readBlockBytes: (digest: string) => Buffer | undefined;
+  readonly sharedCoverageDigests?: ReadonlySet<string>;
 }
 
 const storedSummaries = new WeakMap<
@@ -36,9 +41,14 @@ export function registerStoredSourceScopeSummaries(
   snapshot: AnalysisSnapshot,
   summaries: ReadonlyMap<string, StoredSourceScopeSummary>,
   readBlockBytes: (digest: string) => Buffer | undefined,
+  sharedCoverageDigests?: ReadonlySet<string>,
 ): void {
-  if (summaries.size > 0)
-    storedSummaries.set(snapshot, { scopes: summaries, readBlockBytes });
+  if (summaries.size > 0 || (sharedCoverageDigests?.size ?? 0) > 0)
+    storedSummaries.set(snapshot, {
+      scopes: summaries,
+      readBlockBytes,
+      sharedCoverageDigests,
+    });
 }
 
 export function storedSourceScopeSummaries(
@@ -75,6 +85,7 @@ export function summarizeStoredSourceScope(
   const usedQueryIds = new Set<string>();
   const members = new Set<string>();
   const referencedInputs = new Set<string>();
+  const coverageIndexes = new Set<SourceConfigCoverageIndex>();
 
   for (const [id, context] of Object.entries(rows.contexts)) {
     if (context.project.configPath !== scope) return undefined;
@@ -83,11 +94,28 @@ export function summarizeStoredSourceScope(
     addIds(usedQueryIds, context.queryIds);
     addIds(usedQueryIds, context.sharedEnvironment.queryIds);
     addIds(members, context.native?.inventory.members ?? []);
+    const nativeCoverage = context.native?.snapshot.coverageIndexes;
+    if (nativeCoverage !== undefined) {
+      for (const index of nativeCoverage) coverageIndexes.add(index);
+    }
     addInputs(referencedInputs, context.dependencies);
     addInputs(referencedInputs, context.environment.dependencies);
     addInputs(referencedInputs, context.sharedEnvironment.dependencies);
   }
-  if (contextIds.size === 0) return undefined;
+  const vueContextIds: string[] = [];
+  const vueMembers = new Set<string>();
+  const vueReferencedInputs = new Set<string>();
+  for (const [id, vue] of Object.entries(rows.vueContexts)) {
+    if (vue.project.configPath !== scope) return undefined;
+    vueContextIds.push(id);
+    addInputs(vueReferencedInputs, vue.dependencies);
+    addInputs(vueReferencedInputs, vue.environment.dependencies);
+    addIds(vueMembers, vue.members);
+    for (const resolution of Object.values(vue.moduleResolutions)) {
+      addInputs(vueReferencedInputs, resolution.dependencies);
+    }
+  }
+  if (contextIds.size === 0 && vueContextIds.length === 0) return undefined;
 
   const projectIds = new Set<string>();
   for (const [id, project] of Object.entries(rows.projects)) {
@@ -127,11 +155,16 @@ export function summarizeStoredSourceScope(
     },
     members: [...members],
     referencedInputs: [...referencedInputs],
+    vueMembers: [...vueMembers],
+    vueReferencedInputs: [...vueReferencedInputs],
     shardInputs: new Set(Object.keys(rows.inputs)),
     shardFiles: new Set(Object.keys(rows.files)),
     sourceConfigIds: Object.keys(rows.sourceConfigs),
-    vueContextIds: Object.keys(rows.vueContexts),
+    vueContextIds,
     astroContextIds: Object.keys(rows.astroContexts),
+    ...(coverageIndexes.size > 0 && {
+      coverageIndexes: [...coverageIndexes],
+    }),
     block,
   };
 }

@@ -1,4 +1,4 @@
-import pkg from 'limina/package.json';
+import pkg from 'limina/package.json' with { type: 'json' };
 import type { DefaultTheme, LocaleSpecificConfig } from 'vitepress';
 import { resolveCommitId } from '../.vitepress/build-metadata';
 
@@ -92,7 +92,7 @@ const sidebar: DefaultTheme.SidebarItem[] = [
         link: '/config/regions',
       },
       {
-        text: 'Select expected files',
+        text: 'Required checker coverage',
         link: '/config/source-boundary',
       },
       {
@@ -104,7 +104,7 @@ const sidebar: DefaultTheme.SidebarItem[] = [
         link: '/config/graph-rules',
       },
       {
-        text: 'Coverage exceptions',
+        text: 'Exceptions and ancestor entries',
         link: '/config/proof-allowlist',
       },
       {

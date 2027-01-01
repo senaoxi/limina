@@ -217,6 +217,8 @@ export function createDirectDependencyEvidence(options: {
   nativeFact?: NativeDependencyFact;
   resolutionMode: string;
 }): ProjectDependencyEvidence {
+  const work = options.request.runtimeWork;
+  if (work) work.directEvidence++;
   return publishEvidence({
     context: createContext(options.request),
     occurrence: cloneAndFreeze(options.importRecord) as Immutable<ImportRecord>,

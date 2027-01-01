@@ -43,22 +43,14 @@ function isResolvedInsidePackageScope(options: {
   return target?.packageJsonPath === options.packageScope.packageJsonPath;
 }
 
-function escapedRelativeTarget(
-  context: ValidatedPackageImport,
-): string | undefined {
-  const scope = context.packageScope;
-  const isInside = (file: string) =>
-    isResolvedInsidePackageScope({
-      packageScope: scope,
-      resolvedFilePath: file,
-      workspaceLookup: context.workspaceLookup,
-    });
-  const targets = expandPackageImportTargets(
-    context.match.value,
-    context.match.key,
-    context.importRecord.specifier,
-  );
+export function packageImportTargets(
+  scope: NearestPackageInfo,
+  match: ValidatedPackageImport['match'],
+  specifier: string,
+): { files: string[]; names: Set<string> } {
+  const targets = expandPackageImportTargets(match.value, match.key, specifier);
   const names = new Set<string>();
+  const files: string[] = [];
   for (const target of targets) {
     if (typeof target !== 'string') continue;
     if (isBarePackageSpecifier(target))
@@ -73,6 +65,27 @@ function escapedRelativeTarget(
       // The compiler cannot resolve an invalid file URL as a manifest-relative input.
       continue;
     }
+    files.push(file);
+  }
+  return { files, names };
+}
+
+function escapedRelativeTarget(
+  context: ValidatedPackageImport,
+): string | undefined {
+  const scope = context.packageScope;
+  const isInside = (file: string) =>
+    isResolvedInsidePackageScope({
+      packageScope: scope,
+      resolvedFilePath: file,
+      workspaceLookup: context.workspaceLookup,
+    });
+  const { files, names } = packageImportTargets(
+    scope,
+    context.match,
+    context.importRecord.specifier,
+  );
+  for (const file of files) {
     if (!isInside(file)) return file;
   }
   if (isInside(context.resolvedFilePath)) return undefined;

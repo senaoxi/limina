@@ -152,7 +152,7 @@ export function createReferenceInference(options: {
         {
           membership: fileOwnerLookup,
           isWorkspaceFile: (file) =>
-            options.activatedRegions.findPackageForPath(file) !== null,
+            options.activatedRegions.isInsideActivatedRegion(file),
         },
         caches.sourceConfigCoverage,
       ),

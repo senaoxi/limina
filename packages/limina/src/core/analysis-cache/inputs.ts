@@ -29,6 +29,7 @@ import {
   isAbsentMissingChildVersion,
   resolveNegativeProbe,
 } from './negative-probe';
+import { requiresPriorBinding } from './physical-entry';
 import { analysisRecordEntries } from './record-iteration';
 
 function retainedInput(
@@ -61,6 +62,7 @@ const contentInputKinds: ReadonlySet<InputKind> = new Set([
 export class AnalysisInputs {
   #nativeConsumed = false;
   readonly #baseline: { baselineTime: number; generation: string } | undefined;
+  readonly #contentCutoff: number | undefined;
   readonly #liveConfigTimes: ReadonlyMap<string, number> | undefined;
   readonly #sourceStamps = new Map<string, string>();
   readonly #bytesStamps = new Map<string, string>();
@@ -76,6 +78,7 @@ export class AnalysisInputs {
   readonly records: Record<string, AnalysisInput> = {};
   toolchainChanged = false;
   needsCheckpoint = false;
+  readonly changedPaths: Set<string> = new Set();
   readonly configInputs: Set<string> = new Set<string>();
   readonly previous: Record<string, AnalysisInput>;
   readonly metrics: AnalysisCacheMetrics;
@@ -84,9 +87,11 @@ export class AnalysisInputs {
     metrics: AnalysisCacheMetrics,
     baseline?: { baselineTime: number; generation: string },
     liveConfigTimes?: ReadonlyMap<string, number>,
+    residentContentCutoff?: number,
   ) {
     this.#liveConfigTimes = liveConfigTimes;
     this.#baseline = baseline;
+    this.#contentCutoff = baseline?.baselineTime ?? residentContentCutoff;
     this.previous = previous;
     this.metrics = metrics;
   }
@@ -96,8 +101,7 @@ export class AnalysisInputs {
     kind: InputKind,
     previous: AnalysisInput | undefined,
   ): AnalysisInput | undefined {
-    if (!['content', 'bytes', 'config-mtime', 'affecting-mtime'].includes(kind))
-      return previous;
+    if (!requiresPriorBinding(kind)) return previous;
     const binding = this.observe(path, 'binding');
     return readAnalysisRecord(this.previous, binding.inputId)?.version ===
       binding.expectedVersion
@@ -110,12 +114,16 @@ export class AnalysisInputs {
     kind: InputKind,
     previous?: AnalysisInput,
   ): AnalysisInput {
-    const stamp =
-      kind === 'content' || kind === 'bytes'
-        ? configFileStamp(path)
-        : undefined;
+    const isPhysical = kind === 'content' || kind === 'bytes';
+    const stamp = isPhysical ? configFileStamp(path) : undefined;
     const bound = this.#boundPrevious(path, kind, previous);
-    const input = this.#readInput(path, kind, bound);
+    // A backdated copy can precede the publication cutoff. Never certify
+    // the previous bytes with a different (or unavailable) physical stamp.
+    const candidate =
+      isPhysical && (stamp === undefined || stamp !== bound?.contentStamp)
+        ? undefined
+        : bound;
+    const input = this.#readInput(path, kind, candidate);
     if (stamp !== undefined) {
       if (kind === 'content') {
         this.#recordSourceStamp(path, stamp);
@@ -125,7 +133,6 @@ export class AnalysisInputs {
         if (input !== bound) input.contentStamp = stamp;
       }
     }
-    this.#checkBytes(previous, input);
     return retainedInput(previous, input);
   }
 
@@ -141,6 +148,7 @@ export class AnalysisInputs {
         previous,
         metrics: this.metrics,
         baseline: this.#baseline,
+        contentCutoff: this.#contentCutoff,
         captureTextVersions: kind === 'content',
         observeMtime: (file, mtime) => this.#observeMtime(file, mtime),
       });
@@ -229,6 +237,15 @@ export class AnalysisInputs {
     const current = inputStat(input.path);
     const observed = isRegularFile(current) ? current.mtimeMs : undefined;
     if (observed !== this.#mtimes.get(input.path))
+      throw new AnalysisInputDriftError(input.path);
+    if (input.kind !== 'content' && input.kind !== 'bytes') return;
+    // An unavailable stamp cannot certify bytes, even when mtime matches.
+    const currentInput = readInput({
+      path: input.path,
+      kind: input.kind,
+      metrics: this.metrics,
+    });
+    if (currentInput.version !== input.version)
       throw new AnalysisInputDriftError(input.path);
   }
 
@@ -405,7 +422,10 @@ export class AnalysisInputs {
 
   observe(filePath: string, kind: InputKind): InputDependency {
     const inputId = this.#observeInput(filePath, kind);
-    return this.#dependency(inputId, this.records[inputId].version);
+    const input = this.records[inputId];
+    if (kind === 'bytes')
+      this.#checkBytes(readAnalysisRecord(this.previous, inputId), input);
+    return this.#dependency(inputId, input.version);
   }
 
   observeAbsent(filePath: string): InputDependency | undefined {
@@ -459,8 +479,8 @@ export class AnalysisInputs {
     const version =
       beforeStamp !== undefined &&
       previous?.contentStamp === beforeStamp &&
-      this.#baseline !== undefined &&
-      beforeMtime <= this.#baseline.baselineTime
+      this.#contentCutoff !== undefined &&
+      beforeMtime <= this.#contentCutoff
         ? previous.version
         : this.#observeFile(
             { bytes: options.read(), beforeMtime },
@@ -569,12 +589,35 @@ export class AnalysisInputs {
     );
   }
 
-  validatePrevious(): void {
+  observedContent(file: string): string | undefined {
+    const id = this.#observedIds.get('content')?.get(file);
+    return id === undefined ? undefined : this.records[id]?.version;
+  }
+
+  validatePrevious(): ReadonlySet<string> {
+    const changed = new Set<string>();
     const run = () => {
-      for (const [, input] of analysisRecordEntries(this.previous))
-        if (workflowMode() === 'active')
-          this.#observeInput(input.path, input.kind);
-        else this.observe(input.path, input.kind);
+      const entries: [string, AnalysisInput][] = [];
+      const bindingPaths: string[] = [];
+      for (const [id, input] of analysisRecordEntries(this.previous)) {
+        entries.push([id, input]);
+        if (input.kind === 'binding') bindingPaths.push(input.path);
+      }
+      if (bindingPaths.length > 0) preparePhysicalPathBatch(bindingPaths);
+      for (const [id, input] of entries) {
+        // Refresh byte evidence for a later handoff. Only a selected tool
+        // can invalidate the active toolchain, even in the ordinary workflow.
+        const current =
+          input.kind === 'bytes' || workflowMode() === 'active'
+            ? this.#observeInput(input.path, input.kind)
+            : this.observe(input.path, input.kind).inputId;
+        if (current === id && this.records[current].version === input.version) {
+          continue;
+        }
+
+        changed.add(id);
+        this.changedPaths.add(input.path);
+      }
     };
     const inBindings = () =>
       hasActivePathBindingReplay(true)
@@ -585,6 +628,7 @@ export class AnalysisInputs {
           }).run(run);
     if (hasActiveDirectoryChildrenReplay()) inBindings();
     else new DirectoryChildrenReplay().run(inBindings);
+    return changed;
   }
 
   assertStable(managedOutputs?: ReadonlySet<string>): void {

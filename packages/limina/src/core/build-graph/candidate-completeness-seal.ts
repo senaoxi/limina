@@ -58,9 +58,59 @@ type PageInventory = Omit<
   'activity' | 'requestOwners'
 >;
 
+export interface ExecutionCompilationObservations {
+  readonly conflicts: readonly string[];
+  readonly missing: readonly string[];
+}
+
+// A verified closure can still contain conflicts or lack prerequisites.
+export type ExecutionEvidence =
+  | {
+      readonly verified: boolean;
+      readonly observations: ExecutionCompilationObservations;
+    }
+  | { readonly verified: false; readonly observations?: undefined };
+
+export interface RemoteExecutionCompletenessVerifier {
+  readonly desiredRevision: string;
+  verifyExecution(
+    closure: {
+      readonly configs: readonly string[];
+      readonly executedConfigs: readonly string[];
+      readonly inputs: readonly string[];
+      readonly projects?: readonly object[];
+      readonly references: readonly object[];
+    },
+    invocation: {
+      readonly checkerFamily?: string;
+      readonly checkerName?: string;
+      readonly configPath: string;
+      readonly sourceConfigPath?: string;
+    },
+  ): Promise<ExecutionEvidence>;
+}
+
 const candidates = new WeakMap<CandidateBuildPlan, CandidateCompletenessSeal>();
 const graphs = new WeakMap<PreparedTsconfigGraph, DependencyAnalysisResult>();
 const graphPlans = new WeakMap<ArtifactPlan, PreparedTsconfigGraph>();
+const remoteVerifiers = new WeakMap<
+  PreparedTsconfigGraph,
+  RemoteExecutionCompletenessVerifier
+>();
+const remotePlanRevisions = new WeakMap<ArtifactPlan, string>();
+
+export function registerRemoteCompletenessVerifier(
+  graph: PreparedTsconfigGraph,
+  verifier: RemoteExecutionCompletenessVerifier,
+): void {
+  remoteVerifiers.set(graph, verifier);
+  remotePlanRevisions.set(graph.artifactPlan, verifier.desiredRevision);
+  const auxiliaryArtifacts = graph.auxiliaryArtifacts ?? [];
+  for (const auxiliary of auxiliaryArtifacts) {
+    remotePlanRevisions.set(auxiliary.plan, auxiliary.plan.desiredRevision);
+  }
+}
+
 const preparations = new WeakMap<
   GeneratedGraphPreparationState,
   CandidateBuildPlan
@@ -305,6 +355,11 @@ export function hasMaterializationCompleteness(
   initial: ArtifactPlan,
   selected: ArtifactPlan,
 ): boolean {
+  const remoteRevision =
+    remotePlanRevisions.get(selected) ?? remotePlanRevisions.get(initial);
+  if (remoteRevision !== undefined) {
+    return selected.desiredRevision === remoteRevision;
+  }
   const graph = graphPlans.get(selected) ?? graphPlans.get(initial);
   if (graph === undefined) return true;
   if (
@@ -388,9 +443,36 @@ export async function isExecutionComplete(
   graph: PreparedTsconfigGraph,
   closure: ExecutionClosure,
   invocation: Invocation,
-  onVerified?: () => undefined,
+  onEvidence?: (remote?: ExecutionEvidence) => undefined,
 ): Promise<boolean> {
   executionProofs.delete(closure);
+  const remote = remoteVerifiers.get(graph);
+  if (remote !== undefined) {
+    const reply = await remote.verifyExecution(
+      {
+        configs: [...closure.configs],
+        executedConfigs: [...closure.executedConfigs],
+        inputs: [...closure.inputs],
+        projects: closure.projects,
+        references: closure.references,
+      },
+      invocation,
+    );
+    const observations = reply.observations;
+    if (
+      typeof reply.verified !== 'boolean' ||
+      (observations === undefined
+        ? reply.verified
+        : [observations.conflicts, observations.missing].some(
+            (rows) =>
+              !Array.isArray(rows) ||
+              rows.some((row) => typeof row !== 'string'),
+          ))
+    )
+      throw new Error('Invalid execution evidence.');
+    onEvidence?.(reply);
+    return reply.verified;
+  }
   const analysis = graphs.get(graph);
   if (
     analysis === undefined ||
@@ -447,7 +529,7 @@ export async function isExecutionComplete(
           }),
         );
       }
-      onVerified?.();
+      onEvidence?.();
       return true;
     });
   } catch {

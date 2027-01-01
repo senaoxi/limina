@@ -92,11 +92,24 @@ function collectImporterDirectories(options: {
   ]);
 }
 
+function collectPackageManifests(
+  packages: readonly WorkspacePackage[],
+): Map<string, PackageManifest> {
+  const manifests = new Map<string, PackageManifest>();
+  for (const workspacePackage of packages) {
+    if (!manifests.has(workspacePackage.directory)) {
+      manifests.set(workspacePackage.directory, workspacePackage.manifest);
+    }
+  }
+  return manifests;
+}
+
 export function collectImporters(
   config: ResolvedLiminaInputs,
   packages: WorkspacePackage[],
 ): ImporterInfo[] {
   const workspacePackageNames = collectWorkspacePackageNames(packages);
+  const manifestsByDirectory = collectPackageManifests(packages);
   const importers: ImporterInfo[] = [];
 
   const directories = collectImporterDirectories({ config, packages });
@@ -104,7 +117,9 @@ export function collectImporters(
     const importer = createImporter({
       directory,
       workspacePackageNames,
-      manifest: getRootManifest(config, directory),
+      manifest:
+        getRootManifest(config, directory) ??
+        manifestsByDirectory.get(directory),
     });
 
     if (importer !== null) {

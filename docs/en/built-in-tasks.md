@@ -1,28 +1,31 @@
 # Read a check report
 
-After running `pnpm exec limina check`, you may see both `passed` and `4 / 5`. Did you miss a check? Here are three lines from the plain TypeScript project in [Getting started](./getting-started.md), with the border and timings omitted.
+Run `pnpm exec limina check` and look under `Checks` in the summary. The [Getting started](./getting-started.md) TypeScript project shows these four rows, with timings and substeps omitted here.
 
 ```text
-Executed tasks: 4 / 5 (1 disabled)
-Open issues: 0
-◇ checker:typecheck (no framework targets)  disabled
+✓ graph:check
+✓ source:check
+✓ proof:check
+✓ checker check
 ```
 
-For ordinary TypeScript, `checker:build` checks the types. The fifth task handles Astro and Svelte. With no such targets, four tasks can run and the check can pass. If you expected a Svelte check, the very same result is a reason to [check your setup](./config/checkers.md#components).
+The summary shows `Open issues` only when the check finds at least one issue. For example, `Open issues: 2` means the check found two issues. Look for a ✕ next to a failed task.
+
+The `checker check` row combines `checker:build` and `checker:typecheck`. For ordinary TypeScript, `checker:build` checks the types. Without Astro or Svelte targets, `checker:typecheck` is disabled. If you expected a framework check, run `pnpm exec limina checker typecheck` and [review your setup](./config/checkers.md#components).
 
 ## Which line tells me what to fix? {#understand-the-default-check-first}
 
-The default check schedules five built-in tasks. Find the one marked `failed`. The last column lets you rerun that task alone from the project root.
+The default check schedules five built-in tasks in report order (`graph:check`, `source:check`, `proof:check`, `checker:build`, and `checker:typecheck`). Find the one marked `failed`. The last column lets you rerun that task alone from the project root; use `pnpm exec limina checker check` to rerun both `checker:build` and `checker:typecheck` together.
 
 | Task                | A common problem                                                                                                                                    | Rerun                                |
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| `graph:check`       | [An imported entry fails to resolve](./import-resolution-to-declaration-build-graph.md), a project reference is wrong or a dependency breaks a rule | `pnpm exec limina graph check`       |
+| `source:check`      | An app imports a package missing from [its own manifest](./monorepo-constraints.md)                                                                 | `pnpm exec limina source check`      |
 | `proof:check`       | No [`tsconfig` selects a new script](./troubleshooting.md#uncovered)                                                                                | `pnpm exec limina proof check`       |
 | `checker:build`     | A [TypeScript or Vue error](./troubleshooting.md#checker-build-diagnostics) prevents an internal declaration build                                  | `pnpm exec limina checker build`     |
 | `checker:typecheck` | A problem with an Astro or Svelte component, [framework dependency or generated type](./config/checkers.md#framework-prerequisites)                 | `pnpm exec limina checker typecheck` |
-| `source:check`      | An app imports a package missing from [its own manifest](./monorepo-constraints.md)                                                                 | `pnpm exec limina source check`      |
-| `graph:check`       | [An imported entry fails to resolve](./import-resolution-to-declaration-build-graph.md), a project reference is wrong or a dependency breaks a rule | `pnpm exec limina graph check`       |
 
-For instance, `proof:check` tells you whether a script has the required coverage. Even when that passes, `checker:build` can find a type error in the very same script. Rerun the default check after your fix to catch any remaining issues.
+For instance, `proof:check` tells you whether a script has the required coverage. Even when that passes, `checker:build` can find a type error in the very same script. When querying saved issues, `--task checker:check` matches findings from both `checker:build` and `checker:typecheck`. Rerun the default check after your fix to catch any remaining issues.
 
 ## Open a failure record and locate the file {#issues}
 

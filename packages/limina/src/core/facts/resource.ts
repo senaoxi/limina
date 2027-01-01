@@ -1,11 +1,12 @@
 import { getCheckerSemanticFamily } from '../build-graph/checker-semantic-authority';
+import { classifyImportRuntime } from '../import-analysis/runtime-evidence';
+import type { ImportAnalysisContext } from '../import-analysis/types';
 import type { ProjectInfo } from '../import-graph/context';
 import type {
   ProjectDependency,
   ProjectDependencyCollection,
   ProjectDependencyObservation,
 } from '../project-dependencies/contracts';
-import type { TypeEvidenceCore } from '../type-evidence';
 import type { WorkspaceLookupIndex } from '../workspace/lookup';
 import {
   type PhysicalResourceEvidence,
@@ -30,7 +31,7 @@ export interface ResourceProjectFactRequest {
   readonly checkerNames: readonly string[];
   readonly collection: ProjectDependencyCollection;
   readonly project: ProjectInfo;
-  readonly typeEvidence: TypeEvidenceCore;
+  readonly resolveCheckerImportEvidence: ImportAnalysisContext['resolveCheckerImportEvidence'];
 }
 
 export class ResourceFactCollector {
@@ -48,9 +49,10 @@ export class ResourceFactCollector {
   #collectImport(
     request: ResourceProjectFactRequest,
     dependency: ResourceProjectImport,
+    esmPaths: Map<string, string>,
   ): readonly ResourceImportFact[] | undefined {
     let facts: ResourceImportFact[] | undefined;
-    const { project, typeEvidence } = request;
+    const { project, resolveCheckerImportEvidence } = request;
     const { evidence, importRecord, resolutionMode } = dependency;
     const [checkerPreset] = project.checkerPresets;
     const evidenceChecker =
@@ -61,14 +63,20 @@ export class ResourceFactCollector {
         ? checkerPreset
         : undefined;
     for (const checkerName of request.checkerNames) {
+      // A tsgo execution can carry the tsc preset. Both use the same host
+      // Compiler API occurrence, including its import/require resolution mode.
+      const canReuse =
+        evidenceChecker !== undefined &&
+        (checkerName === evidenceChecker ||
+          (evidence.context.authority.family === 'typescript' &&
+            (checkerName === 'tsc' || checkerName === 'tsgo')));
       const runtimeEvidence =
-        (checkerName === evidenceChecker ? evidence.runtime : undefined) ??
-        typeEvidence.classifyImportRuntime({
-          checkerName,
+        (canReuse ? evidence.runtime : undefined) ??
+        classifyImportRuntime(
+          resolveCheckerImportEvidence,
           importRecord,
           project,
-          resolutionMode: 'checker-only',
-        });
+        );
       if (
         runtimeEvidence.classification !== 'resource' ||
         runtimeEvidence.runtime.kind === 'asserted-virtual' ||
@@ -79,11 +87,10 @@ export class ResourceFactCollector {
       (facts ??= []).push(
         Object.freeze({
           checkerName,
-          physical: this.#resolver.resolve({
-            importRecord,
-            options: project.options,
-            resolutionMode,
-          }),
+          physical: this.#resolver.resolve(
+            { importRecord, options: project.options, resolutionMode },
+            esmPaths,
+          ),
         }),
       );
     }
@@ -97,6 +104,7 @@ export class ResourceFactCollector {
     >();
     if (request.checkerNames.length === 0) return facts;
     const { dependencies, observations } = request.collection;
+    const esmPaths = new Map<string, string>();
     for (const imports of [dependencies, observations]) {
       for (const dependency of imports) {
         if (
@@ -107,7 +115,7 @@ export class ResourceFactCollector {
         ) {
           continue;
         }
-        const resources = this.#collectImport(request, dependency);
+        const resources = this.#collectImport(request, dependency, esmPaths);
         if (resources !== undefined) facts.set(dependency, resources);
       }
     }

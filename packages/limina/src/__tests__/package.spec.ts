@@ -1429,6 +1429,81 @@ describe('auditPublishedPackageBoundaries', () => {
     );
   });
 
+  it('audits createRequire aliases, escaped require syntax, comments, and regex/template prefixes soundly', async () => {
+    await withOutputPackage(
+      {
+        'node/chunks/alias-comment.mjs': [
+          "import { createRequire as makeReq } from 'node:module';",
+          'const local = /* comment */ makeReq(import.meta.url);',
+          "local('../../../escaped-alias.cjs');",
+          "function shadowed() { const local = () => null; local('../../../shadowed-alias.cjs'); }",
+          'void shadowed;',
+        ].join('\n'),
+        'node/chunks/alias-resolve.mjs': [
+          "import { createRequire as makeReq } from 'node:module';",
+          'const local = makeReq(import.meta.url,);',
+          "local /* c */ . /* c */ resolve('../../../escaped-alias-resolve.cjs');",
+        ].join('\n'),
+        'node/chunks/escaped-ident.mjs':
+          "requir\\u0065('../../../escaped-ident.cjs');\n",
+        'node/chunks/escaped-name.mjs': [
+          'import { "create\\x52equire" as make } from "node:module";',
+          'const load = make(import.meta.url);',
+          "load('../../../escaped-name.cjs');",
+        ].join('\n'),
+        'node/chunks/escaped-spec.mjs':
+          "require('\\u002e\\u002e/\\u002e\\u002e/\\u002e\\u002e/escaped-spec.cjs');\n",
+        'node/chunks/leading-bom.cjs': "\u{FEFF}require('../../../bom.cjs');",
+        'node/chunks/regex-and-template.mjs': [
+          "const regexWithQuote = /'/;",
+          "const templateWithQuote = `${1}'`;",
+          'void [regexWithQuote, templateWithQuote];',
+          "require('../../../after-regex-and-template.cjs');",
+        ].join('\n'),
+        'node/chunks/thin-space.cjs': "require\u{2009}('../../../space.cjs');",
+      },
+      async (package_) => {
+        const issues = await auditPublishedPackageBoundaries({
+          outDir: package_.outDir,
+        });
+        expect(issues.map(({ specifier }) => specifier)).toEqual([
+          '../../../escaped-alias.cjs',
+          '../../../escaped-alias-resolve.cjs',
+          '../../../escaped-ident.cjs',
+          '../../../escaped-name.cjs',
+          '../../../escaped-spec.cjs',
+          '../../../bom.cjs',
+          '../../../after-regex-and-template.cjs',
+          '../../../space.cjs',
+        ]);
+      },
+    );
+  });
+
+  it('checks escaped strings, calls and shadowed aliases in deep bundles', async () => {
+    const deep = `${'1+'.repeat(10_000)}1;`;
+    await withOutputPackage(
+      {
+        'node/text.cjs': `${deep} "marker\\n";`,
+        'node/direct.cjs': `${deep} require\u{2009}('../../direct.cjs');`,
+        'node/alias.mjs': [
+          'import { "create\\x52equire" as make } from "node:module";',
+          'const load = make(import.meta.url);',
+          deep,
+          "load.resolve('../../alias.cjs');",
+          "function local(load) { load('../../shadow.cjs'); }",
+        ].join('\n'),
+      },
+      async ({ outDir }) => {
+        const issues = await auditPublishedPackageBoundaries({ outDir });
+        expect(issues.map(({ specifier }) => specifier)).toEqual([
+          '../../alias.cjs',
+          '../../direct.cjs',
+        ]);
+      },
+    );
+  });
+
   it('audits literal dynamic imports and reexports without treating template globs as packages', async () => {
     await withOutputPackage(
       {
@@ -3115,7 +3190,7 @@ describe('runPackageCheck and runReleaseCheck', () => {
       const config = createConfig(rootDirectory, [
         { name: '@example/a', outDir: outDirectory },
       ]);
-      (config.scope ??= {}).regions = {
+      (config.regions ??= {}).scope = {
         exclude: [
           {
             include: ['packages/a'],
@@ -3582,6 +3657,56 @@ describe('runPackageCheck and runReleaseCheck', () => {
       });
     },
   );
+
+  it('preserves deterministic publint -> attw -> boundary issue ordering when checks complete out of order', async () => {
+    await withOutputPackage(
+      { 'index.js': "import 'node:fs';\n" },
+      async (package_) => {
+        const issues: LiminaCheckIssue[] = [];
+        packageCheckMocks.publintMessages = [
+          { code: 'PUBLINT_SLOW_RULE', type: 'error' },
+        ];
+        packageCheckMocks.attwProblems = [
+          {
+            implementationFileName: 'index.js',
+            kind: 'FalseCJS',
+            typesFileName: 'index.d.ts',
+          },
+        ];
+        const { publint } = await import('publint');
+        const { checkPackage } = await import('@arethetypeswrong/core');
+        const originalPublint = vi.mocked(publint).getMockImplementation()!;
+        const originalAttw = vi.mocked(checkPackage).getMockImplementation()!;
+        vi.mocked(publint).mockImplementationOnce(async (options) => {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          return originalPublint(options);
+        });
+        vi.mocked(checkPackage).mockImplementationOnce(
+          async (package__, options) => {
+            await new Promise((resolve) => setTimeout(resolve, 15));
+            return originalAttw(package__, options);
+          },
+        );
+
+        await expect(
+          runPackageCheck({
+            config: createConfig(package_.rootDir, [
+              { name: '@example/pkg', outDir: package_.outDir },
+            ]),
+            deferSnapshot: true,
+            issues,
+            report: { defer: true },
+          }),
+        ).resolves.toBe(false);
+
+        expect(issues.map((issue) => issue.code)).toEqual([
+          'LIMINA_PACKAGE_PUBLINT',
+          'LIMINA_PACKAGE_ATTW',
+          'LIMINA_PACKAGE_BOUNDARY',
+        ]);
+      },
+    );
+  });
 
   it('passes publint object config to publint', async () => {
     await withOutputPackage(

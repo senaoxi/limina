@@ -4,6 +4,9 @@ import type {
 } from '#config/runner';
 import {
   collectReferencePathInfosFromConfigObject,
+  describeInvalidSolutionTarget,
+  invalidSolutionTarget,
+  isLiminaArtifactPath,
   isLiminaSolutionConfig,
   isOrdinaryTypecheckConfigPath,
   type JsonObject,
@@ -22,13 +25,16 @@ import {
   createSolutionBuildModule,
 } from './build-modules';
 import {
-  addSourceReferenceConfigProblems,
-  readOutputOptions,
-} from './generated/config-readers';
+  type BuildOutputDiagnostics,
+  collectOutputDeclaration,
+  recordBuildOutputProblems,
+} from './build-output-diagnostics';
+import { addSourceReferenceConfigProblems } from './generated/config-readers';
 import { createGeneratedGraphStructuredError } from './problems';
 import type { CheckerSourceConfigCollection } from './types';
 
 interface CollectionContext {
+  buildOutputDiagnostics?: BuildOutputDiagnostics;
   onInputError?: (configPath: string, error: Error) => void;
   onInvalidReference?: (configPath: string, error: Error) => void;
   activatedRegions: WorkspaceRegionPathIndex;
@@ -62,6 +68,7 @@ interface SourceConfigAnalysis {
 }
 
 interface CollectCheckerSourceConfigsOptions {
+  buildOutputDiagnostics?: BuildOutputDiagnostics;
   sourceConfigParser: CollectionContext['sourceConfigParser'];
   onInputError?: (configPath: string, error: Error) => void;
   onProblems?: (problems: string[]) => void;
@@ -197,6 +204,7 @@ function collectOwnedSolutionReference(options: {
 function collectSolutionReference(options: {
   context: CollectionContext;
   fromConfigPath: string;
+  rawPath: string;
   referencePath: string;
   referenceSourceConfigPaths: string[];
 }): void {
@@ -209,22 +217,24 @@ function collectSolutionReference(options: {
     const { collection, config, onInvalidReference, problems } =
       options.context;
     collection.incompleteTopology = true;
-    const reason =
-      'Solution membership target is missing or is not an ordinary config';
     if (onInvalidReference) {
       onInvalidReference(
         options.fromConfigPath,
-        new TsconfigInputError(`${reason}: ${options.referencePath}`),
+        new TsconfigInputError(
+          `${invalidSolutionTarget.missing}: ${options.referencePath}`,
+        ),
       );
     } else {
-      problems.push(
-        [
-          `Invalid solution membership target ${toRelativePath(config.rootDir, options.referencePath)}`,
-          `  config: ${toRelativePath(config.rootDir, options.fromConfigPath)}`,
-          '  field: references',
-          `  reason: ${reason}.`,
-        ].join('\n'),
-      );
+      const diagnostic = describeInvalidSolutionTarget(config.rootDir, {
+        configPath: options.fromConfigPath,
+        rawPath: options.rawPath,
+        targetPath: options.referencePath,
+        isLiminaArtifact: isLiminaArtifactPath(
+          options.referencePath,
+          config.rootDir,
+        ),
+      });
+      problems.push(diagnostic.detailLines.join('\n'));
     }
     return;
   }
@@ -248,6 +258,7 @@ function collectSolutionReferences(
     collectSolutionReference({
       context: options,
       fromConfigPath: options.sourceConfigPath,
+      rawPath: reference.rawPath,
       referencePath: reference.resolvedPath,
       referenceSourceConfigPaths: sourceConfigPaths,
     });
@@ -260,15 +271,6 @@ function collectSolutionConfig(
   packageRootDirectory: string,
   analysis: SourceConfigAnalysis,
 ): void {
-  const outputOptions = readOutputOptions(
-    options.config,
-    options.sourceConfigPath,
-    analysis.configObject,
-  );
-  options.problems.push(...outputOptions.problems);
-  if (outputOptions.outputs) {
-    options.problems.push(getInvalidSolutionOutputProblem(options));
-  }
   options.collection.solutionConfigPaths.add(options.sourceConfigPath);
   options.collection.buildModulesBySourcePath.set(
     options.sourceConfigPath,
@@ -314,21 +316,17 @@ function collectValidConfig(options: {
   packageRootDir: string;
   visit: ConfigVisit;
 }): void {
-  if (options.analysis.isSolution) {
-    collectSolutionConfig(
-      options.visit,
-      options.packageRootDir,
-      options.analysis,
-    );
+  const { visit, analysis, packageRootDir } = options;
+  const { outputs } = collectOutputDeclaration(visit, analysis.configObject);
+  if (analysis.isSolution) {
+    if (outputs !== null)
+      recordBuildOutputProblems(visit, [
+        getInvalidSolutionOutputProblem(visit),
+      ]);
+    collectSolutionConfig(visit, packageRootDir, analysis);
     return;
   }
-  const outputOptions = readOutputOptions(
-    options.visit.config,
-    options.visit.sourceConfigPath,
-    options.analysis.configObject,
-  );
-  options.visit.problems.push(...outputOptions.problems);
-  collectLeafConfig(options.visit, options.packageRootDir, options.analysis);
+  collectLeafConfig(visit, packageRootDir, analysis);
 }
 
 export function collectCheckerSourceConfigModules(options: ConfigVisit): void {
@@ -515,7 +513,7 @@ function addInheritedOwnerConflict(options: {
       `  first checker: ${options.inheritedOwner}`,
       `  conflicting checker: ${options.context.checkerName}`,
       `  referenced from: ${toRelativePath(options.context.config.rootDir, options.fromConfigPath)}`,
-      '  fix: assign this config directly to one build checker with scope.checkers.<checker>.include.',
+      '  fix: assign this config directly to one build checker with regions.checkers.<checker>.include.',
     ].join('\n'),
   );
 }

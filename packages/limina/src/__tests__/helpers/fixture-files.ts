@@ -16,6 +16,19 @@ export async function createTemporaryDirectory(
   return realpath(temporary);
 }
 
+// A stopped daemon may still hold the working directory on Windows until
+// its final socket and watchers close. Surface persistent cleanup failures.
+export async function removeTemporaryDirectory(
+  directory: string,
+): Promise<void> {
+  await rm(directory, {
+    force: true,
+    maxRetries: 5,
+    recursive: true,
+    retryDelay: 100,
+  });
+}
+
 export async function withTemporaryDirectory<T>(
   prefix: string,
   run: (rootDirectory: string) => Promise<T>,
@@ -24,7 +37,7 @@ export async function withTemporaryDirectory<T>(
   try {
     return await run(rootDirectory);
   } finally {
-    await rm(rootDirectory, { force: true, recursive: true });
+    await removeTemporaryDirectory(rootDirectory);
   }
 }
 

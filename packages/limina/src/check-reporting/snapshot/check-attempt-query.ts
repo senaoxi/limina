@@ -242,6 +242,7 @@ async function readTerminalAttemptQuery(options: {
       'check',
       'latest-completed.json',
     ),
+    namespace: options.namespace,
     rootDir: options.rootDir,
   });
 }
@@ -269,12 +270,9 @@ async function readPublishedAttemptQuery(options: {
 }
 
 async function readAttemptQueryUnderLease(
+  namespace: LiminaArtifactNamespace,
   rootDirectory: string,
 ): Promise<CheckAttemptQueryResult> {
-  const namespace = createLiminaArtifactNamespace({
-    generation: 0,
-    rootDir: rootDirectory,
-  });
   const latest = await readLatestAttempt(namespace, rootDirectory);
   if (latest.status === 'result') return latest.result;
   return readPublishedAttemptQuery({
@@ -296,7 +294,7 @@ export async function queryLatestCheckAttempt(
     CHECK_INDEX_LEASE,
   );
   try {
-    return await readAttemptQueryUnderLease(rootDirectory);
+    return await readAttemptQueryUnderLease(namespace, rootDirectory);
   } finally {
     await lease.release();
   }

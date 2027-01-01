@@ -54,7 +54,7 @@ async function createWorkspace(isEmpty = false) {
     rootDir: fixture.root,
     configPath: fixture.path('limina.config.mjs'),
     cache: false,
-    scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+    regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
   });
   return { fixture, preflight: new LiminaPreflightManager({ config }) };
 }
@@ -317,9 +317,9 @@ it('requires locked source receipts before ownership can finish', async () => {
     .spyOn(sourceSeals, 'recordSourceWork')
     .mockImplementation(() => {});
   try {
-    await expect(preflight.ensureOwnershipProjection()).rejects.toThrow(
-      /source completeness/iu,
-    );
+    await expect(
+      preflight.providers.ownership.getOwnershipProjection(),
+    ).rejects.toThrow(/source completeness/iu);
     expect(drop).toHaveBeenCalled();
   } finally {
     drop.mockRestore();

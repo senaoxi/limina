@@ -23,7 +23,7 @@ export type TypeScriptSemanticAdmissionMode =
   | 'coverage-bounded';
 
 export interface TypeScriptSemanticProject {
-  loadingCeiling?: (file: string) => boolean;
+  loadingCeiling?: (file: string, localImporter?: string) => boolean;
   coverageConfigPath?: string;
   sourceConfigPath?: string;
   /**
@@ -100,5 +100,4 @@ export interface TypeScriptSemanticContext
   getCollectedDependencyFacts?(): ReadonlyMap<string, NativeDependencyFact>;
   dispose(): void;
   getSourceFile(fileName: string): ts.SourceFile | undefined;
-  getSymbolAtImportRecord(importRecord: ImportRecord): ts.Symbol | undefined;
 }

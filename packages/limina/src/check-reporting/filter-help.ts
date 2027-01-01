@@ -251,7 +251,15 @@ function countSnapshotEntries(
   helpKind: Exclude<CheckIssueFilterHelpKind, 'rule'>,
 ): CountEntry[] {
   if (helpKind === 'task') {
-    return countBy(snapshot.issues, (issue) => issue.task);
+    const entries = countBy(snapshot.issues, (issue) => issue.task);
+    const checkerCount = snapshot.issues.filter(
+      (issue) =>
+        issue.task === 'checker:build' || issue.task === 'checker:typecheck',
+    ).length;
+    if (checkerCount > 0) {
+      entries.push({ count: checkerCount, name: 'checker:check' });
+    }
+    return entries;
   }
 
   return countBy(

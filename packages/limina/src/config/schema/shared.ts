@@ -1,5 +1,5 @@
 import path from 'pathe';
-import type { z } from 'zod';
+import { z } from 'zod';
 
 export interface ConfigValidationContext {
   addIssue(issue: {
@@ -33,6 +33,53 @@ export function isPlainConfigRecord(
 
 export function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
+}
+
+export function exactFileDependenciesSchema(
+  field: string,
+): z.ZodArray<z.ZodString> {
+  return z.array(
+    z
+      .string()
+      .refine(
+        (value) =>
+          value.trim().length > 0 &&
+          !/[\0*?[\]{}]/u.test(value) &&
+          !/^[a-z][a-z\d+.-]+:/iu.test(value),
+        `${field} must contain exact file paths, without globs or URLs.`,
+      ),
+  );
+}
+
+const cacheConfigKeys = new Set<PropertyKey>(['dependencies']);
+
+function validateCacheFields(
+  value: object,
+  context: ConfigValidationContext,
+): void {
+  // Validate original keys; Zod object copies omit hidden and symbol fields.
+  for (const key of Reflect.ownKeys(value)) {
+    if (cacheConfigKeys.has(key)) continue;
+    addConfigIssue(context, [String(key)], 'unknown cache config field.');
+  }
+}
+
+export function createCacheConfigShapeSchema(
+  dependenciesField: string,
+): z.ZodType {
+  const optionsShape = z.looseObject({
+    dependencies: exactFileDependenciesSchema(dependenciesField),
+  });
+  return z.unknown().superRefine((value, context) => {
+    if (typeof value === 'boolean') return;
+    const result = optionsShape.safeParse(value);
+    if (result.success) {
+      validateCacheFields(value as object, context);
+      return;
+    }
+    for (const issue of result.error.issues)
+      addConfigIssue(context, issue.path, issue.message);
+  });
 }
 
 export function isAbsolutePublicSelector(value: string): boolean {
@@ -128,7 +175,7 @@ export function addUnknownFieldIssues(options: {
   path: PropertyKey[];
   value: Record<string, unknown>;
 }): void {
-  for (const key of Object.keys(options.value)) {
+  for (const key of Object.getOwnPropertyNames(options.value)) {
     if (options.allowed.has(key)) continue;
     addConfigIssue(options.ctx, [...options.path, key], options.message);
   }

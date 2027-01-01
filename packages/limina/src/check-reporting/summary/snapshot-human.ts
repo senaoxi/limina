@@ -24,12 +24,6 @@ function getIssueCount(
   return configuredCount ?? issues.length;
 }
 
-function getSnapshotCommand(
-  options: CheckIssueSnapshotSummaryHumanOptions,
-): string {
-  return options.snapshot.run?.command ?? options.snapshot.command;
-}
-
 function createSnapshotSummaryLines(options: {
   filteredIssueCount: number;
   nextCommands: ReturnType<typeof createIssueSnapshotNextCommands>;
@@ -40,7 +34,6 @@ function createSnapshotSummaryLines(options: {
 }): string[] {
   return [
     `Snapshot: ${formatSnapshotTimestamp(options.request.snapshot)}`,
-    `Command: ${getSnapshotCommand(options.request)}`,
     `Status: ${options.request.snapshot.status}`,
     `Matched: ${options.filteredIssueCount} / ${options.totalIssueCount} issues`,
     ...formatFilters(options.request.filters),
@@ -55,7 +48,10 @@ function createSnapshotSummaryLines(options: {
     'Top rules:',
     ...formatRankedCounts(options.overview.rules, 5),
     'Primary blockers:',
-    ...formatHumanPrimaryBlockerLines(options.primaryBlockers, false),
+    ...formatHumanPrimaryBlockerLines(options.primaryBlockers, {
+      includeReason: true,
+      verbose: false,
+    }),
     'Next commands:',
     ...formatNextCommandEntries(options.nextCommands),
   ];

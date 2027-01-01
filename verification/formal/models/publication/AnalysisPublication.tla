@@ -1,18 +1,20 @@
 ---- MODULE AnalysisPublication ----
 EXTENDS Naturals
 CONSTANTS Policy, ConfigKnown, SavedQualified, MaxDrifts, RespectCAS, RespectFinalValidation,
-          GuardWriter, RetryEffects, Scoped, IgnoreReadFilter
+          GuardWriter, RetryEffects, Scoped, IgnoreReadFilter, ReceiptFault
 VARIABLES phase, input, observed, epoch, capturedEpoch, retries, provider,
           configStable, externalIndex, baseline, index, restored, commands,
-          published, badPublish, rejected, storageFailure, writerCurrent
-vars == <<phase,input,observed,epoch,capturedEpoch,retries,provider,configStable,
+          published, badPublish, rejected, storageFailure, writerCurrent, acknowledgement
+publication == <<phase,input,observed,epoch,capturedEpoch,retries,provider,configStable,
           externalIndex,baseline,index,restored,commands,published,badPublish,rejected,storageFailure,writerCurrent>>
+vars == <<publication,acknowledgement>>
 Enabled == Policy # "disabled"
 MayPublish == Policy \in {"write","force"} /\ ConfigKnown
 Init == /\ phase="before-command" /\ input=0 /\ observed=0 /\ epoch=0 /\ capturedEpoch=0
         /\ retries=0 /\ provider=0 /\ configStable=TRUE /\ externalIndex=FALSE
         /\ baseline=0 /\ index=0 /\ commands=0 /\ published=FALSE /\ badPublish=FALSE
         /\ rejected=FALSE /\ storageFailure=FALSE /\ writerCurrent=TRUE
+        /\ acknowledgement="pending"
         /\ restored=(Enabled /\ Policy # "force" /\ ConfigKnown /\ SavedQualified)
 ExecuteCommand == /\ phase="before-command" /\ commands'=1 /\ phase'="ready"
                   /\ UNCHANGED <<input,observed,epoch,capturedEpoch,retries,provider,configStable,externalIndex,baseline,index,restored,published,badPublish,rejected,storageFailure,writerCurrent>>
@@ -24,7 +26,9 @@ InputDrift == /\ phase \in {"analyzing","checked","lease","blocks"} /\ input < M
 ConfigurationDrift == /\ phase \in {"analyzing","checked","lease","blocks"} /\ configStable
                       /\ configStable'=FALSE
                       /\ UNCHANGED <<phase,input,observed,epoch,capturedEpoch,retries,provider,externalIndex,baseline,index,restored,commands,published,badPublish,rejected,storageFailure,writerCurrent>>
-OtherIndexWrite == /\ phase \in {"ready","analyzing","checked","lease","blocks","replace-index"} /\ ~externalIndex
+OtherIndexWrite == /\ phase \in {"ready","analyzing","checked","lease","blocks","replace-index"}
+                         \/ (published /\ acknowledgement="pending")
+                   /\ ~externalIndex
                    /\ index'=1 /\ externalIndex'=TRUE
                    /\ UNCHANGED <<phase,input,observed,epoch,capturedEpoch,retries,provider,configStable,baseline,restored,commands,published,badPublish,rejected,storageFailure,writerCurrent>>
 RetryAnalysis == /\ phase="analyzing" /\ Enabled /\ configStable /\ observed#input /\ retries=0
@@ -70,16 +74,28 @@ CommitIndex == /\ phase="replace-index"
 StorageFailure == /\ phase="blocks" /\ phase'="skipped" /\ storageFailure'=TRUE
                   /\ UNCHANGED <<input,observed,epoch,capturedEpoch,retries,provider,configStable,externalIndex,baseline,index,restored,commands,published,badPublish,rejected,writerCurrent>>
 Stay == phase \in {"closed","aborted","skipped"} /\ UNCHANGED vars
-Next == ExecuteCommand \/ BeginAnalysis \/ InputDrift \/ ConfigurationDrift \/ OtherIndexWrite
+\* A successful rename authorizes the disk result. A later optional cache
+\* acknowledgement cannot authorize a different revision or rerun effects.
+ConfirmRevision == /\ published /\ acknowledgement="pending"
+                   /\ acknowledgement'=IF index=2 \/ ReceiptFault="stale" THEN "retained" ELSE "discarded"
+                   /\ UNCHANGED publication
+LoseAcknowledgement == /\ published /\ acknowledgement="pending" /\ acknowledgement'="lost"
+                       /\ commands'=IF ReceiptFault="retry" THEN commands+1 ELSE commands
+                       /\ UNCHANGED <<phase,input,observed,epoch,capturedEpoch,retries,provider,configStable,
+                                      externalIndex,baseline,index,restored,published,badPublish,rejected,storageFailure,writerCurrent>>
+WriteStep == ExecuteCommand \/ BeginAnalysis \/ InputDrift \/ ConfigurationDrift \/ OtherIndexWrite
         \/ RetryAnalysis \/ AcceptAnalysis \/ AbortAnalysis \/ EnterPublication
         \/ WriteBlocks \/ ValidateFinal \/ RetireWriter \/ CommitIndex \/ StorageFailure \/ Stay
+Next == (WriteStep /\ UNCHANGED acknowledgement) \/ ConfirmRevision \/ LoseAcknowledgement
 Spec == Init /\ [][Next]_vars
 TypeOK == /\ phase \in {"before-command","ready","analyzing","checked","lease","blocks","replace-index","closed","aborted","skipped"}
           /\ input \in 0..MaxDrifts /\ observed \in 0..MaxDrifts /\ retries \in 0..1 /\ epoch=retries /\ provider=retries
           /\ index \in 0..2 /\ commands \in 0..2 /\ writerCurrent \in BOOLEAN
+          /\ acknowledgement \in {"pending","retained","discarded","lost"}
 NoEffectReplay == commands<=1
 RestorePolicy == restored => (Enabled /\ Policy#"force" /\ ConfigKnown /\ SavedQualified)
 PublishPolicy == published => (MayPublish /\ ~Scoped)
 NoStalePublication == ~badPublish
 CurrentWriterPublication == published => writerCurrent
+CurrentAcknowledgement == acknowledgement="retained" => published /\ index=2
 ====

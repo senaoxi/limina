@@ -1,3 +1,4 @@
+import type { DaemonGovernanceReportView } from '../application/analysis/daemon-governance-profile';
 import type { AnalysisProfile } from '../application/analysis/observability';
 import { ownedContextCacheDecisions } from '../application/analysis/observability-summary';
 import type { LiminaArtifactNamespace } from '../domain/artifacts/namespace';
@@ -8,9 +9,16 @@ import {
   indentMessage,
 } from '../flow/render-model';
 import { isSupportsInteractiveTerminal } from '../terminal-environment';
+import { isResolveColorEnabled } from '../utils/reporting';
+import { daemonProfileLines, incrementalTraceLines } from './report-daemon';
 import { describeFailedStages, failedStages } from './report-failures';
 import { encodeAnalysisProfile } from './report-schema';
 import { writeAnalysisProfile } from './report-storage';
+import {
+  formatProfileFooter,
+  formatProfileHeader,
+  styleProfileLine,
+} from './report-style';
 
 type Graph = AnalysisProfile['graphs'][number];
 type Decision = AnalysisProfile['decisions'][number];
@@ -26,9 +34,11 @@ function info(message: string, depth = 0): ProfileLine {
 }
 
 function formatLine(
-  { status, message, depth }: ProfileLine,
+  line: ProfileLine,
   isInteractive: boolean,
+  isColor = false,
 ): string {
+  const { status, message, depth } = styleProfileLine(line, isColor);
   return isInteractive
     ? formatInteractiveLine(status, message, depth, 0)
     : indentMessage(`[${status}] ${message}`, depth);
@@ -264,6 +274,7 @@ function profileLines(
       depth: 0,
     },
     info(`Analysis cache: ${cacheState(profile)}`, 1),
+    ...incrementalTraceLines(profile),
   ];
   for (const failure of describeFailedStages(
     profile,
@@ -325,15 +336,38 @@ export async function emitAnalysisProfile(options: {
   outputDirectory: string | undefined;
   profile: AnalysisProfile;
   stderr: 'silent' | 'summary' | 'verbose';
+  daemonGovernance?: DaemonGovernanceReportView;
   failureDetail?: (work: string) => unknown;
 }): Promise<void> {
-  const { profile, stderr } = options;
+  const { stderr } = options;
+  let { profile } = options;
   const isInteractive =
     stderr !== 'silent' &&
     isSupportsInteractiveTerminal(process.env, process.stderr);
+  const isColor =
+    isInteractive &&
+    isResolveColorEnabled({
+      env: process.env,
+      isTTY: process.stderr.isTTY,
+    });
   let content: string;
   try {
-    content = encodeAnalysisProfile(profile);
+    try {
+      content = encodeAnalysisProfile(profile);
+    } catch (error) {
+      // A different Daemon build can return an incompatible stream. Keep
+      // the CLI profile and make the evidence gap explicit.
+      if (!profile.incremental?.daemon) throw error;
+      profile = {
+        ...profile,
+        incremental: {
+          version: 1,
+          local: profile.incremental.local,
+          daemonStatus: 'missing',
+        },
+      };
+      content = encodeAnalysisProfile(profile);
+    }
   } catch {
     if (stderr !== 'silent')
       await writeStderr([
@@ -365,23 +399,42 @@ export async function emitAnalysisProfile(options: {
     // Report storage is best effort and reported alongside the profile.
   }
   if (stderr === 'silent') return;
-  const rows = profileLines(
-    profile,
-    stderr === 'verbose',
-    options.failureDetail,
-  );
+  const { daemonGovernance } = options;
+  const isDaemonView =
+    daemonGovernance !== undefined &&
+    (daemonGovernance.daemonProfileStatus === 'received' ||
+      daemonGovernance.daemonProfileStatus === 'missing');
+  const rows = isDaemonView
+    ? daemonProfileLines(
+        profile,
+        daemonGovernance,
+        stderr === 'verbose',
+        options.failureDetail,
+      )
+    : profileLines(profile, stderr === 'verbose', options.failureDetail);
+  if (
+    !isDaemonView &&
+    daemonGovernance?.daemonProfileStatus === 'fallback' &&
+    daemonGovernance.fallback !== undefined
+  ) {
+    const { stage, code, startupPhase } = daemonGovernance.fallback;
+    const detail =
+      stderr === 'verbose' && startupPhase ? ` [${startupPhase}]` : '';
+    rows.splice(1, 0, {
+      status: 'warn',
+      depth: 1,
+      message: `Daemon fallback (${stage}: ${code}${detail}; ran locally)`,
+    });
+  }
   if (destination === undefined)
     rows.push({
       status: 'warn',
       depth: 0,
       message: 'Limina could not write the analysis profile.',
     });
-  const title = `Limina Analysis Profile ${profile.invocation.id}`;
-  const outro =
-    destination === undefined ? 'End of profile' : `Report ${destination}`;
   await writeStderr([
-    isInteractive ? `┌  ${title}` : `[start] ${title}`,
-    ...rows.map((row) => formatLine(row, isInteractive)),
-    isInteractive ? `└  ${outro}` : `[done] ${outro}`,
+    formatProfileHeader(profile.invocation.id, isInteractive, isColor),
+    ...rows.map((row) => formatLine(row, isInteractive, isColor)),
+    formatProfileFooter(destination, isInteractive, isColor),
   ]);
 }

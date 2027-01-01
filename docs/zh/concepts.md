@@ -78,7 +78,7 @@ pnpm exec limina checker build
 
 两个文件都有配置负责，所以第一条通过。第二条会在脚本里报告找不到 `document`。这就是拆分的好处，脚本误用了浏览器的功能，在执行前就能发现。删掉脚本里刚加的那一行，再跑 `pnpm exec limina check`。
 
-这也解释了为什么不该只运行 `tsc -p tsconfig.json`。现在入口自己没有源码。要单独看脚本，可以运行 `pnpm exec tsc --noEmit -p tsconfig.scripts.json`。要同时检查两组文件和它们之间的关系，运行 `pnpm exec limina check`。
+聚合配置本身不选源码。要单独检查脚本项目，可以运行 `pnpm exec limina checker build tsconfig.scripts.json`。这条命令会在 `.limina` 下生成内部声明。要同时检查两组文件和它们之间的关系，运行 `pnpm exec limina check`。
 
 ## 拆分后还有遗漏或重复怎么办？
 

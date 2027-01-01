@@ -52,6 +52,14 @@ export interface ShardDecodeContext {
   decodeQueryIds(value: unknown): unknown;
 }
 
+export interface SharedCoverageIndexWriter {
+  intern(index: SourceConfigCoverageIndex): string;
+}
+
+export interface SharedCoverageIndexReader {
+  resolve(digest: string): SourceConfigCoverageIndex;
+}
+
 export interface NativeContextReference {
   readonly requests: readonly NativeRequest[];
   readonly resolutionById: ReadonlyMap<string, NativeResolution>;
@@ -420,7 +428,18 @@ function decodeContextProof(
   }) as NativeEvidenceContext;
 }
 
-function encodeCoverageIndex(
+function isEncodableCoverageIndex(
+  value: unknown,
+): value is SourceConfigCoverageIndex {
+  return (
+    isPlainRecord(value) &&
+    typeof value.inputVersion === 'string' &&
+    isPlainRecord(value.universe) &&
+    Array.isArray(value.configurations)
+  );
+}
+
+export function encodeCoverageIndex(
   index: SourceConfigCoverageIndex,
   tables: NativeTableWriter,
   context: ShardCodecContext,
@@ -453,7 +472,7 @@ function encodeCoverageIndex(
   };
 }
 
-function decodeCoverageIndex(
+export function decodeCoverageIndex(
   value: unknown,
   tables: NativeTableReader,
   context: ShardDecodeContext,
@@ -576,6 +595,7 @@ function encodeNativeSnapshot(
   snapshot: NativeEvidenceSnapshot,
   tables: NativeTableWriter,
   context: ShardCodecContext,
+  coverageWriter?: SharedCoverageIndexWriter,
 ): { encoded: unknown; ref: EncodedNativeContextReference } {
   const primary =
     snapshot.contexts.length === 1 ? snapshot.contexts[0] : undefined;
@@ -606,7 +626,9 @@ function encodeNativeSnapshot(
       encodeContextProof(item, context),
     ),
     coverageIndexes: snapshot.coverageIndexes.map((index) =>
-      encodeCoverageIndex(index, tables, context),
+      coverageWriter !== undefined && isEncodableCoverageIndex(index)
+        ? coverageWriter.intern(index)
+        : encodeCoverageIndex(index, tables, context),
     ),
     coverage: snapshot.coverage.map((entry) =>
       encodeCoverage(entry, tables, context),
@@ -806,6 +828,7 @@ function decodeNativeSnapshot(
   value: unknown,
   tables: NativeTableReader,
   context: ShardDecodeContext,
+  coverageReader?: SharedCoverageIndexReader,
 ): { snapshot: NativeEvidenceSnapshot; ref: NativeContextReference } {
   if (!isPlainRecord(value))
     throw new Error('Invalid encoded native snapshot.');
@@ -828,9 +851,14 @@ function decodeNativeSnapshot(
     throw new Error('Invalid native context reference.');
   };
 
-  const coverageIndexes = (value.coverageIndexes as unknown[]).map((index) =>
-    decodeCoverageIndex(index, tables, context),
-  );
+  const coverageIndexes = (value.coverageIndexes as unknown[]).map((index) => {
+    if (typeof index === 'string') {
+      if (coverageReader === undefined)
+        throw new Error('Missing shared coverage index table.');
+      return coverageReader.resolve(index);
+    }
+    return decodeCoverageIndex(index, tables, context);
+  });
   const coverage = (value.coverage as unknown[]).map((entry) =>
     decodeCoverage(entry, tables, context),
   );
@@ -1266,6 +1294,7 @@ export function encodeNativeContextRecord(
   record: unknown,
   tables: NativeTableWriter,
   context_: ShardCodecContext,
+  coverageWriter?: SharedCoverageIndexWriter,
 ): { encoded: unknown; ref?: EncodedNativeContextReference } {
   if (
     !isPlainRecord(record) ||
@@ -1287,6 +1316,7 @@ export function encodeNativeContextRecord(
       context.native.snapshot,
       tables,
       context_,
+      coverageWriter,
     );
     reference = packedSnapshot.ref;
     encodedNative = {
@@ -1377,6 +1407,7 @@ export function decodeNativeContextRecord(
   value: unknown,
   tables: NativeTableReader,
   context: ShardDecodeContext,
+  coverageReader?: SharedCoverageIndexReader,
 ): { record: unknown; ref?: NativeContextReference } {
   if (
     !isPlainRecord(value) ||
@@ -1394,6 +1425,7 @@ export function decodeNativeContextRecord(
       value.native.snapshot,
       tables,
       context,
+      coverageReader,
     );
     reference = unpackedSnapshot.ref;
     const rawStaged = value.native.stagedOutput;

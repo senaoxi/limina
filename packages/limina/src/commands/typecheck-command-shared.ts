@@ -1,4 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { requestSignal } from '#utils/request-signal';
 import { createElapsedTimer } from 'logaria/helper';
 import { LiminaStructuredError } from '../check-reporting/errors';
 import type { LiminaCheckIssue } from '../check-reporting/snapshot';
@@ -52,7 +53,6 @@ interface TypecheckCommandSpec<
   options: TOptions;
   reportCommand: string;
   reportTitle: string;
-  suppressForProgress: boolean;
 }
 
 interface TypecheckCommandRuntime<TOptions extends TypecheckCommandOptions> {
@@ -128,15 +128,12 @@ export async function runTypecheckLifecycleCommand<
     elapsed: createElapsedTimer(),
     options: spec.options,
     preflight: resolvePreflight(spec.options.config, spec.options),
-    task: createCommandFlowTask(
-      spec.options,
-      spec.label,
-      spec.suppressForProgress,
-    ),
+    task: createCommandFlowTask(spec.options, spec.label),
   };
 
   try {
     const result = await spec.execute(spec.options, runtime.preflight);
+    requestSignal()?.throwIfAborted();
     if (result.disabled) {
       runtime.task?.skip?.('disabled: no framework targets');
       return result;
@@ -150,6 +147,7 @@ export async function runTypecheckLifecycleCommand<
     failCommandTask(runtime.task, `${spec.label} finished with failures`);
     return result;
   } catch (error) {
+    requestSignal()?.throwIfAborted();
     const issues =
       error instanceof LiminaStructuredError
         ? error.issues

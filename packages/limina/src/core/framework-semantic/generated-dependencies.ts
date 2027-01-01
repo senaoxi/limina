@@ -13,6 +13,37 @@ export interface GeneratedSemanticDependency {
   sourceFile: ts.SourceFile;
 }
 
+interface GeneratedImportSource {
+  filePath: string;
+  sourceFile: ts.SourceFile;
+  tsModule: typeof ts;
+  getLineStarts?: () => readonly number[];
+}
+
+export type GeneratedImportCollector = (
+  input: GeneratedImportSource,
+) => readonly ImportRecord[];
+
+export function createGeneratedImportCollector(
+  includeRuntimeOnly: boolean | undefined,
+): GeneratedImportCollector {
+  if (!includeRuntimeOnly) return collectTypeScriptSourceFileImports;
+  let previous:
+    | (GeneratedImportSource & { records: readonly ImportRecord[] })
+    | undefined;
+  return (input) => {
+    if (
+      previous?.sourceFile === input.sourceFile &&
+      previous.filePath === input.filePath &&
+      previous.tsModule === input.tsModule
+    )
+      return previous.records;
+    const records = collectTypeScriptSourceFileImports(input);
+    previous = { ...input, records };
+    return records;
+  };
+}
+
 export function rangeIdentity(start: number, end: number): string {
   return JSON.stringify([start, end]);
 }
@@ -54,19 +85,23 @@ function indexStringLiteralsByRange(
 }
 
 export function enumerateGeneratedSemanticDependencies(options: {
+  collectImports?: GeneratedImportCollector;
   generatedFilePath: string;
   sourceFile: ts.SourceFile;
   tsModule: typeof ts;
 }): GeneratedSemanticDependency[] {
-  const records = collectTypeScriptSourceFileImports({
+  const collectImports =
+    options.collectImports ?? collectTypeScriptSourceFileImports;
+  const imports = collectImports({
     filePath: options.generatedFilePath,
     sourceFile: options.sourceFile,
     tsModule: options.tsModule,
   });
-  if (options.tsModule.isExternalModule(options.sourceFile))
-    records.push(
-      ...potentialAugmentations(options.sourceFile, options.tsModule),
-    );
+  const augmentations = options.tsModule.isExternalModule(options.sourceFile)
+    ? potentialAugmentations(options.sourceFile, options.tsModule)
+    : [];
+  const records =
+    augmentations.length === 0 ? imports : [...imports, ...augmentations];
   if (records.length === 0) return [];
   const literalsByRange = indexStringLiteralsByRange(
     options.sourceFile,

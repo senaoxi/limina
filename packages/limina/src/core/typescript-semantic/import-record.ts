@@ -89,27 +89,15 @@ export function nativeOccurrenceSpanKeys(
   ];
 }
 
-function isMatchesRange(
+function isRecordLiteral(
   node: ts.StringLiteralLike,
   sourceFile: ts.SourceFile,
   importRecord: ImportRecord,
 ): boolean {
   return (
+    node.text === importRecord.specifier &&
     node.getStart(sourceFile) === importRecord.locator.sourceStart &&
     node.getEnd() === importRecord.locator.sourceEnd
-  );
-}
-
-function isMatchesNode(options: {
-  importRecord: ImportRecord;
-  node: ts.Node;
-  sourceFile: ts.SourceFile;
-  tsModule: typeof ts;
-}): options is typeof options & { node: ts.StringLiteralLike } {
-  return (
-    options.tsModule.isStringLiteralLike(options.node) &&
-    options.node.text === options.importRecord.specifier &&
-    isMatchesRange(options.node, options.sourceFile, options.importRecord)
   );
 }
 
@@ -120,7 +108,8 @@ export function findImportRecordLiteral(options: {
 }): ts.StringLiteralLike | null {
   const literals = findSourceFileLiterals({
     ...options,
-    matches: (node) => isMatchesNode({ ...options, node }),
+    matches: (node) =>
+      isRecordLiteral(node, options.sourceFile, options.importRecord),
   });
   return literals.length === 1 ? literals[0]! : null;
 }
@@ -134,29 +123,20 @@ export function findImportRecordLiterals(options: {
   tsModule: typeof ts;
 }): Map<ImportRecord, ts.StringLiteralLike | null> {
   if (options.records.length === 0) return new Map();
-  const indexed = new Map<string, ts.StringLiteralLike | null>();
-  const literals = findSourceFileLiterals({ ...options, matches: () => true });
-  for (const literal of literals) {
-    const key = literalKey(
-      literal.text,
-      literal.getStart(options.sourceFile),
-      literal.end,
-    );
-    indexed.set(key, indexed.has(key) ? null : literal);
-  }
-  return new Map(
-    options.records.map((record) => [
-      record,
-      indexed.get(
-        literalKey(
-          record.specifier,
-          record.locator.sourceStart,
-          record.locator.sourceEnd,
-        ),
-      ) ?? null,
-    ]),
-  );
+  const lookup = indexImportRecordLiterals(options);
+  return new Map(options.records.map((record) => [record, lookup(record)]));
 }
-function literalKey(text: string, start: number, end: number): string {
-  return JSON.stringify([text, start, end]);
+
+export function indexImportRecordLiterals(options: {
+  sourceFile: ts.SourceFile;
+  tsModule: typeof ts;
+}): (record: ImportRecord) => ts.StringLiteralLike | null {
+  const literals = findSourceFileLiterals({ ...options, matches: () => true });
+  const byEnd = Map.groupBy(literals, (literal) => literal.end);
+  return (record) => {
+    const matches = byEnd
+      .get(record.locator.sourceEnd)
+      ?.filter((node) => isRecordLiteral(node, options.sourceFile, record));
+    return matches?.length === 1 ? matches[0]! : null;
+  };
 }

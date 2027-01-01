@@ -4,14 +4,14 @@
 
 ## 从报错找到要改的文件
 
-| 你看到的现象                                | 先打开                                                     | 为什么                                                                                               |
-| ------------------------------------------- | ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| 脚本报 `TS2322`                             | `scripts/tool.ts`                                          | 检查器已经读到了这行代码，先看赋值两边的类型。                                                       |
-| 脚本报 `LIMINA_PROOF_UNCOVERED_SOURCE_FILE` | 应该负责这个脚本的 `tsconfig`                              | 检查 `files`、`include` 和 `exclude`。有多份配置时，确认[入口能找到它](../concepts.md)。             |
-| 想检查的整个包都没有出现                    | 工作区声明和 [`scope.regions`](./regions.md)               | 先让包参与检查，之后才会选择里面的文件。                                                             |
-| 希望漏掉 `.vue` 文件时也能收到提醒          | [`scope.source`](./source-boundary.md) 和框架的 `tsconfig` | 前者列出应检查的文件，后者决定检查器读哪些文件。还要[安装能读组件的工具](./checkers.md#components)。 |
-| 代码导入 `@acme/ui`，却提示没有权限         | 导入方最近的 `package.json`                                | 通常先给使用它的包声明依赖。需要共享根依赖时再看[导入授权](./source-checks.md#importauthority)。     |
-| 检查通过了，安装后却找不到类型              | 打包目录里的 `package.json`                                | 看类型入口能否指向[实际交付的声明文件](../build-and-package.md)。                                    |
+| 你看到的现象                                | 先打开                                                              | 为什么                                                                                           |
+| ------------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
+| 脚本报 `TS2322`                             | `scripts/tool.ts`                                                   | 检查器已经读到了这行代码，先看赋值两边的类型。                                                   |
+| 脚本报 `LIMINA_PROOF_UNCOVERED_SOURCE_FILE` | 应该负责这个脚本的 `tsconfig`                                       | 检查 `files`、`include` 和 `exclude`。有多份配置时，确认[入口能找到它](../concepts.md)。         |
+| 想检查的整个包都没有出现                    | 工作区声明和 [`regions.scope`](./regions.md)                        | 先让包参与检查，之后才会选择里面的文件。                                                         |
+| 发现漏检的 `.vue` 文件                      | 项目的 `tsconfig` 和 [`regions.checkers`](./checkers.md#components) | 启用 `vue-tsc` 后，`.vue` 会加入[必须覆盖的文件](./source-boundary.md)。还要安装相应的框架工具。 |
+| 代码导入 `@acme/ui`，却提示没有权限         | 导入方最近的 `package.json`                                         | 通常先给使用它的包声明依赖。需要共享根依赖时再看[导入授权](./source-checks.md#importauthority)。 |
+| 检查通过了，安装后却找不到类型              | 打包目录里的 `package.json`                                         | 看类型入口能否指向[实际交付的声明文件](../build-and-package.md)。                                |
 
 如果还不清楚报告指的是哪一种情况，先[展开这次检查的记录](../built-in-tasks.md#issues)。
 
@@ -22,14 +22,14 @@
 ### 改变检查的范围
 
 - 从其他目录运行、选用不同环境的规则或控制缓存，先看[配置文件、查找顺序和默认值](./config-file.md)。
-- 决定哪些包参与、哪些子目录单独处理，使用 [`scope.regions`](./regions.md)。
-- 决定哪些文件需要检查覆盖，使用 [`scope.source`](./source-boundary.md)。还需要决定由谁检查时，查看 [`scope.checkers`](./checkers.md)。
-- 一个具体文件有理由留在范围内但暂时不检查，使用 [`proof.allowlist`](./proof-allowlist.md)。
+- 决定哪些包参与、哪些子目录单独处理，使用 [`regions.scope`](./regions.md)。
+- 查看[必须覆盖的文件](./source-boundary.md)，选择[检查器入口](./checkers.md)。
+- 用 [`proof`](./proof-allowlist.md) 按文件或 glob 为缺口说明原因，也可以要求存在关联的祖先入口 `tsconfig.json`。
 
 ### 让团队约定在每次检查中生效
 
-- 控制跨包相对导入、共享依赖或查找未使用的文件，查看 [`source`](./source-checks.md)。
-- 限制浏览器代码能导入哪些包，或规定哪些项目不能相互引用，查看 [`graph.rules`](./graph-rules.md)。定义规则后，还要在负责源码的 `tsconfig` 上使用对应标签。
+- 控制跨包相对导入、共享依赖、禁止导入特定包或 Node 内置模块（`source.rules`）或查找未使用的文件，查看 [`source`](./source-checks.md)。
+- 规定哪些源码 `tsconfig` 不能相互引用，查看 [`graph.rules`](./graph-rules.md)。每条规则在 Limina 配置中通过 `from` glob 集中匹配对应的源码 `tsconfig`，无需修改各个 `tsconfig`。
 
 ### 安排检查步骤和交付文件
 
@@ -38,6 +38,4 @@
 
 ## 在 tsconfig 里看到 liminaOptions 是怎么回事？
 
-有些设置属于某一个 TypeScript 项目。比如脚本可以用 Node.js 内置模块，浏览器应用不能。可以在 `limina.config.mjs` 定义一次规则，再在浏览器的 `tsconfig` 里用 `liminaOptions.graphRules` 选中它。
-
-同样，只有涉及某个项目时才需要指定[共用声明由谁检查](../concepts.md#选择声明的配置上下文)、[生成代码需要的引用](../import-resolution-to-declaration-build-graph.md#implicit)或[生成库文件的目录](../build-and-package.md#outputs)。这些设置写进你维护的源码配置。运行 `pnpm exec limina check` 后，Limina 会重新准备 `.limina/` 中需要的文件。
+有些设置属于某一个 TypeScript 项目，而不是集中声明的工作区规则，例如[共用声明由谁检查](../concepts.md#选择声明的配置上下文)、[生成代码需要的引用](../import-resolution-to-declaration-build-graph.md#implicit)或[生成库文件的目录](../build-and-package.md#outputs)。这些设置写进你维护的源码配置。运行 `pnpm exec limina check` 后，Limina 会重新准备 `.limina/` 中需要的文件。

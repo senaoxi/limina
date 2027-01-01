@@ -5,6 +5,7 @@ import type {
   CommandEvidence,
   DockerVerifier,
 } from '../../runner/docker-verifier.ts';
+import { typescriptProject } from '../typescript.ts';
 
 const cli = '/opt/limina-evals/runtime/node_modules/limina/bin/limina.js';
 export async function gradePublicEntry(
@@ -35,13 +36,9 @@ export async function gradePublicEntry(
       '-e',
       String.raw`const fs=require('fs');fs.mkdirSync('/tmp/eval-public-api/node_modules/@eval',{recursive:true});fs.symlinkSync('/workspace/packages/app','/tmp/eval-public-api/node_modules/@eval/app');fs.writeFileSync('/tmp/eval-public-api/package.json','{"type":"module"}');fs.writeFileSync('/tmp/eval-public-api/tsconfig.json',JSON.stringify({compilerOptions:{target:'ES2023',module:'NodeNext',moduleResolution:'NodeNext',strict:true,noEmit:true,allowImportingTsExtensions:true,types:[]},files:['client.ts']}));fs.writeFileSync('/tmp/eval-public-api/client.ts',"import {total} from '@eval/app';\ndeclare const a:number,b:number;export const result:number=total(a,b);\n");`,
     ]);
-    const typeArguments = [
-      '/opt/limina-evals/runtime/node_modules/typescript/bin/tsc',
-      '-p',
+    const typeArguments = typescriptProject(
       '/tmp/eval-public-api/tsconfig.json',
-      '--pretty',
-      'false',
-    ];
+    );
     const types = await run(typeArguments);
     assertions.push({
       id: 'public-type-consumption',

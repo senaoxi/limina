@@ -1,8 +1,8 @@
 import type ts from 'typescript';
 import {
-  getBindingNames,
+  hasRegisteredCreateRequireDeclaration,
   registerBinding,
-  registerDeclaration,
+  visitBindingNames,
 } from './require-binding-declarations';
 
 export type BindingKind = 'create-require-import' | 'normal' | 'require-alias';
@@ -19,6 +19,7 @@ export interface LexicalScope {
 }
 
 export interface RequireScopeGraph {
+  hasCreateRequireImport: boolean;
   nodeScopes: Map<ts.Node, LexicalScope>;
   root: LexicalScope;
 }
@@ -35,142 +36,156 @@ function createScope(
   return { bindings: new Map(), parent, type };
 }
 
-function isCreatesBlockScope(node: ts.Node, tsModule: typeof ts): boolean {
-  const blockScopePredicates: readonly ((value: ts.Node) => boolean)[] = [
-    tsModule.isBlock,
-    tsModule.isCaseBlock,
-    tsModule.isClassLike,
-    tsModule.isForStatement,
-    tsModule.isForInStatement,
-    tsModule.isForOfStatement,
-    tsModule.isModuleBlock,
-  ];
-  return blockScopePredicates.some((predicate) => predicate(node));
-}
-
-function registerFunctionName(
-  node: ts.SignatureDeclaration,
-  scope: LexicalScope,
-  tsModule: typeof ts,
-): void {
-  if (!tsModule.isFunctionExpression(node) || node.name === undefined) return;
-  registerBinding(scope, node.name);
-}
-
 function registerFunctionParameters(
   node: ts.SignatureDeclaration,
   scope: LexicalScope,
   tsModule: typeof ts,
+  targetName?: string,
 ): void {
   for (const parameter of node.parameters) {
-    for (const identifier of getBindingNames(parameter.name, tsModule)) {
-      registerBinding(scope, identifier);
-    }
+    visitBindingNames(parameter.name, tsModule, (identifier) => {
+      registerBinding(scope, identifier, 'normal', targetName);
+    });
   }
-}
-
-function createFunctionScope(
-  node: ts.Node,
-  parent: LexicalScope,
-  tsModule: typeof ts,
-): LexicalScope | null {
-  if (!tsModule.isFunctionLike(node)) return null;
-  const scope = createScope('function', parent);
-  registerFunctionName(node, scope, tsModule);
-  registerFunctionParameters(node, scope, tsModule);
-  return scope;
-}
-
-function createStaticBlockScope(
-  node: ts.Node,
-  parent: LexicalScope,
-  tsModule: typeof ts,
-): LexicalScope | null {
-  return tsModule.isClassStaticBlockDeclaration(node)
-    ? createScope('static-block', parent)
-    : null;
-}
-
-function createCatchScope(
-  node: ts.Node,
-  parent: LexicalScope,
-  tsModule: typeof ts,
-): LexicalScope | null {
-  if (!tsModule.isCatchClause(node)) return null;
-  const scope = createScope('block', parent);
-  registerCatchVariable(node.variableDeclaration, scope, tsModule);
-  return scope;
-}
-
-function registerCatchVariable(
-  declaration: ts.VariableDeclaration | undefined,
-  scope: LexicalScope,
-  tsModule: typeof ts,
-): void {
-  if (declaration === undefined) return;
-  for (const identifier of getBindingNames(declaration.name, tsModule)) {
-    registerBinding(scope, identifier);
-  }
-}
-
-function registerClassExpressionName(
-  node: ts.Node,
-  scope: LexicalScope,
-  tsModule: typeof ts,
-): void {
-  if (!tsModule.isClassExpression(node)) return;
-  if (node.name !== undefined) registerBinding(scope, node.name);
-}
-
-interface ScopeBuildContext {
-  sourceFile: ts.SourceFile;
-  tsModule: typeof ts;
-}
-
-function createBlockScope(
-  node: ts.Node,
-  parent: LexicalScope,
-  context: ScopeBuildContext,
-): LexicalScope | null {
-  if (
-    node === context.sourceFile ||
-    !isCreatesBlockScope(node, context.tsModule)
-  )
-    return null;
-  const scope = createScope('block', parent);
-  registerClassExpressionName(node, scope, context.tsModule);
-  return scope;
 }
 
 function selectNodeScope(
   node: ts.Node,
   incoming: LexicalScope,
-  context: ScopeBuildContext,
+  sourceFile: ts.SourceFile,
+  tsModule: typeof ts,
+  targetName?: string,
 ): LexicalScope {
-  const candidates = [
-    createFunctionScope(node, incoming, context.tsModule),
-    createStaticBlockScope(node, incoming, context.tsModule),
-    createCatchScope(node, incoming, context.tsModule),
-    createBlockScope(node, incoming, context),
+  const { SyntaxKind } = tsModule;
+  switch (node.kind) {
+    case SyntaxKind.FunctionExpression: {
+      const scope = createScope('function', incoming);
+      const functionNode = node as ts.FunctionExpression;
+      if (functionNode.name !== undefined) {
+        registerBinding(scope, functionNode.name, 'normal', targetName);
+      }
+      registerFunctionParameters(functionNode, scope, tsModule, targetName);
+      return scope;
+    }
+    case SyntaxKind.FunctionDeclaration:
+    case SyntaxKind.ArrowFunction:
+    case SyntaxKind.MethodDeclaration:
+    case SyntaxKind.Constructor:
+    case SyntaxKind.GetAccessor:
+    case SyntaxKind.SetAccessor:
+    case SyntaxKind.CallSignature:
+    case SyntaxKind.ConstructSignature:
+    case SyntaxKind.MethodSignature:
+    case SyntaxKind.IndexSignature:
+    case SyntaxKind.FunctionType:
+    case SyntaxKind.ConstructorType:
+    case SyntaxKind.JSDocFunctionType:
+    case SyntaxKind.JSDocSignature: {
+      const scope = createScope('function', incoming);
+      registerFunctionParameters(
+        node as ts.SignatureDeclaration,
+        scope,
+        tsModule,
+        targetName,
+      );
+      return scope;
+    }
+    case SyntaxKind.ClassStaticBlockDeclaration: {
+      return createScope('static-block', incoming);
+    }
+    case SyntaxKind.CatchClause: {
+      const scope = createScope('block', incoming);
+      const declaration = (node as ts.CatchClause).variableDeclaration;
+      if (declaration !== undefined) {
+        visitBindingNames(declaration.name, tsModule, (identifier) => {
+          registerBinding(scope, identifier, 'normal', targetName);
+        });
+      }
+      return scope;
+    }
+    case SyntaxKind.ClassExpression: {
+      const scope = createScope('block', incoming);
+      const name = (node as ts.ClassExpression).name;
+      if (name !== undefined) {
+        registerBinding(scope, name, 'normal', targetName);
+      }
+      return scope;
+    }
+    case SyntaxKind.Block:
+    case SyntaxKind.CaseBlock:
+    case SyntaxKind.ClassDeclaration:
+    case SyntaxKind.ForStatement:
+    case SyntaxKind.ForInStatement:
+    case SyntaxKind.ForOfStatement:
+    case SyntaxKind.ModuleBlock: {
+      return node === sourceFile ? incoming : createScope('block', incoming);
+    }
+    default: {
+      return incoming;
+    }
+  }
+}
+
+export function walkRequireNodes<Context>(
+  sourceFile: ts.SourceFile,
+  tsModule: typeof ts,
+  initial: Context,
+  visit: (node: ts.Node, context: Context) => Context,
+): void {
+  const { LastToken, Identifier } = tsModule.SyntaxKind;
+  const pending: { node: ts.Node; context: Context }[] = [
+    { node: sourceFile, context: initial },
   ];
-  return candidates.find((candidate) => candidate !== null) ?? incoming;
+  const children: ts.Node[] = [];
+  const collectChild = (child: ts.Node): void => {
+    if (child.kind > LastToken || child.kind === Identifier)
+      children.push(child);
+  };
+  while (pending.length > 0) {
+    const { node, context } = pending.pop()!;
+    const active = visit(node, context);
+    if (node.kind <= LastToken) continue;
+    tsModule.forEachChild(node, collectChild);
+    while (children.length > 0) {
+      pending.push({ node: children.pop()!, context: active });
+    }
+  }
 }
 
 function buildScopeGraph(
   sourceFile: ts.SourceFile,
   tsModule: typeof ts,
+  targetName?: string,
 ): RequireScopeGraph {
   const root = createScope('root');
-  const context = { sourceFile, tsModule };
   const nodeScopes = new Map<ts.Node, LexicalScope>();
-  const visit = (node: ts.Node, incoming: LexicalScope): void => {
-    registerDeclaration(node, incoming, tsModule);
-    const active = selectNodeScope(node, incoming, context);
-    nodeScopes.set(node, active);
-    tsModule.forEachChild(node, (child) => visit(child, active));
-  };
-  visit(sourceFile, root);
-  return { nodeScopes, root };
+  const { SyntaxKind } = tsModule;
+  const identifierKind = SyntaxKind.Identifier;
+  let hasCreateRequireImport = false;
+  walkRequireNodes(sourceFile, tsModule, root, (node, incoming) => {
+    const kind = node.kind;
+    if (kind === identifierKind) {
+      if (
+        targetName === undefined ||
+        (node as ts.Identifier).text === targetName
+      ) {
+        nodeScopes.set(node, incoming);
+      }
+      return incoming;
+    }
+    if (
+      hasRegisteredCreateRequireDeclaration(
+        node,
+        incoming,
+        tsModule,
+        targetName,
+      )
+    ) {
+      hasCreateRequireImport = true;
+    }
+    return selectNodeScope(node, incoming, sourceFile, tsModule, targetName);
+  });
+  return { hasCreateRequireImport, nodeScopes, root };
 }
 
 export function resolveRequireBinding(
@@ -190,6 +205,7 @@ export function resolveRequireBinding(
 export function createRequireScopeGraph(
   sourceFile: ts.SourceFile,
   tsModule: typeof ts,
+  targetName?: string,
 ): RequireScopeGraph {
-  return buildScopeGraph(sourceFile, tsModule);
+  return buildScopeGraph(sourceFile, tsModule, targetName);
 }

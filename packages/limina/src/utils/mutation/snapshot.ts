@@ -1,13 +1,15 @@
 import { createHash } from 'node:crypto';
 import { compareCodeUnits } from '../collections';
-import { normalizeAbsolutePath, normalizedParentDirectory } from '../path';
 import {
-  assertMutationAuthority,
-  authorityFingerprint,
-} from './authority-base';
+  isPathInsideDirectory,
+  normalizeAbsolutePath,
+  normalizedParentDirectory,
+} from '../path';
+import { assertMutationAuthority } from './authority-base';
 import {
   assertLogicalChainSafe,
   assertLogicalTargetContained,
+  getCachedAuthorityFingerprint,
   type LogicalChainMemo,
 } from './authority-chain';
 import { stableJson } from './boundary-shared';
@@ -100,22 +102,27 @@ function shouldWalkTarget(
 async function captureTarget(
   target: MutationBoundaryTarget,
   state: SnapshotState,
+  entryConcurrency?: number,
 ): Promise<void> {
   assertMutationAuthority(target.authority);
-  const fingerprint = authorityFingerprint(target.authority);
+  const fingerprint = getCachedAuthorityFingerprint(target.authority);
   state.authorityFingerprints.add(fingerprint);
   if (
-    target.kind === 'file' &&
-    hasWalkedAncestor(target.path, fingerprint, state.walkedDirectories)
+    (target.kind === 'file' || target.kind === 'directory') &&
+    (state.walkedDirectories.get(target.path) === fingerprint ||
+      hasWalkedAncestor(target.path, fingerprint, state.walkedDirectories))
   ) {
     const existing = state.entries.get(target.path);
     if (existing !== undefined) {
       assertLogicalTargetContained(target.authority, target.path);
       assertTargetIdentityKind(target, existing);
+      if (shouldWalkTarget(target, existing)) {
+        state.walkedDirectories.set(target.path, fingerprint);
+      }
       return;
     }
   }
-  await assertLogicalChainSafe({
+  const observedStats = await assertLogicalChainSafe({
     authority: target.authority,
     memo: state.chainMemo,
     targetKind: target.kind,
@@ -123,6 +130,7 @@ async function captureTarget(
   });
   const identity = await captureNodeIdentity({
     authority: target.authority,
+    observedStats,
     path: target.path,
   });
   assertTargetIdentityKind(target, identity);
@@ -131,6 +139,7 @@ async function captureTarget(
   if (!shouldWalkTarget(target, identity)) return;
   await walkDirectorySubtree({
     authority: target.authority,
+    ...(entryConcurrency !== undefined && { concurrency: entryConcurrency }),
     entries: state.entries,
     rootPath: target.path,
     verifiedDirectories: state.chainMemo.verifiedDirectories,
@@ -184,6 +193,60 @@ function createSnapshotFingerprint(options: {
     .digest('hex');
 }
 
+const snapshotTargetConcurrency = 16;
+const recursiveTargetConcurrency = 4;
+const sharedRecursiveEntryConcurrency = 8;
+
+async function captureTargetsBounded(
+  targets: readonly MutationBoundaryTarget[],
+  state: SnapshotState,
+  options?: {
+    readonly concurrency?: number;
+    readonly entryConcurrency?: number;
+  },
+): Promise<void> {
+  if (targets.length === 0) return;
+  if (targets.length === 1) {
+    await captureTarget(targets[0]!, state, options?.entryConcurrency);
+    return;
+  }
+
+  const concurrency = options?.concurrency ?? snapshotTargetConcurrency;
+  const completed = Promise.withResolvers<void>();
+  let nextIndex = 0;
+  let active = 0;
+  let failure: { error: unknown } | undefined;
+
+  async function runOne(target: MutationBoundaryTarget): Promise<void> {
+    try {
+      await captureTarget(target, state, options?.entryConcurrency);
+    } catch (error) {
+      failure ??= { error };
+    } finally {
+      active -= 1;
+      schedule();
+    }
+  }
+
+  function schedule(): void {
+    if (failure === undefined) {
+      while (active < concurrency) {
+        const target = targets[nextIndex];
+        if (target === undefined) break;
+        nextIndex += 1;
+        active += 1;
+        runOne(target);
+      }
+    }
+    if (active > 0) return;
+    if (failure === undefined) completed.resolve();
+    else completed.reject(failure.error);
+  }
+
+  schedule();
+  await completed.promise;
+}
+
 async function captureBoundarySnapshot(
   targets: readonly MutationBoundaryTarget[],
 ): Promise<MutationBoundarySnapshot> {
@@ -191,6 +254,8 @@ async function captureBoundarySnapshot(
   const state: SnapshotState = {
     authorityFingerprints: new Set(),
     chainMemo: {
+      pendingAuthorities: new Map(),
+      pendingDirectories: new Map(),
       verifiedAuthorities: new Set(),
       verifiedDirectories: new Map(),
     },
@@ -198,9 +263,41 @@ async function captureBoundarySnapshot(
     walkedDirectories: new Map(),
   };
 
+  const recursiveTargets: MutationBoundaryTarget[] = [];
+  const directTargets: MutationBoundaryTarget[] = [];
   for (const target of normalizedTargets) {
+    if (target.kind === 'directory' && target.recursive === true) {
+      recursiveTargets.push(target);
+    } else {
+      directTargets.push(target);
+    }
+  }
+
+  const topLevelRecursiveTargets: MutationBoundaryTarget[] = [];
+  const nestedRecursiveTargets: MutationBoundaryTarget[] = [];
+  for (const target of recursiveTargets) {
+    if (
+      topLevelRecursiveTargets.some((parent) =>
+        isPathInsideDirectory(target.path, parent.path),
+      )
+    ) {
+      nestedRecursiveTargets.push(target);
+    } else {
+      topLevelRecursiveTargets.push(target);
+    }
+  }
+
+  await captureTargetsBounded(topLevelRecursiveTargets, state, {
+    concurrency: recursiveTargetConcurrency,
+    entryConcurrency:
+      topLevelRecursiveTargets.length > 1
+        ? sharedRecursiveEntryConcurrency
+        : undefined,
+  });
+  for (const target of nestedRecursiveTargets) {
     await captureTarget(target, state);
   }
+  await captureTargetsBounded(directTargets, state);
 
   const entries = createOrderedEntries(state.entries);
   const authorityFingerprints = [...state.authorityFingerprints].sort(

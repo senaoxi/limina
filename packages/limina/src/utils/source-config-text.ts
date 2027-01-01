@@ -8,6 +8,7 @@ import {
   withAdditionalAnalysisReads,
 } from './analysis-input';
 import { normalizeAbsolutePath } from './path';
+import { residentAnalysis } from './resident-analysis';
 
 interface SourceConfigTextScope {
   disk: Map<string, { input: AnalysisRead; text: string | undefined }>;
@@ -17,21 +18,33 @@ interface SourceConfigTextScope {
   >;
 }
 
+interface RawConfig {
+  text: string;
+  config: unknown;
+}
+
 interface SourceConfigScope {
-  raw: Map<string, { text: string; config: unknown }>;
+  raw: Map<string, RawConfig>;
+  previous?: ReadonlyMap<string, RawConfig> | undefined;
   snapshot?: SourceConfigTextScope;
 }
 
 const scopes = new AsyncLocalStorage<SourceConfigScope>();
 
+export function captureRawSourceConfigs(): Map<string, RawConfig> {
+  return new Map(scopes.getStore()?.raw);
+}
+
 export async function withRawSourceConfigCache<T>(
   operation: () => Promise<T>,
+  previous?: Map<string, RawConfig>,
 ): Promise<T> {
   const raw: SourceConfigScope['raw'] = new Map();
   try {
-    return await scopes.run({ raw }, operation);
+    return await scopes.run({ raw, previous }, operation);
   } finally {
     raw.clear();
+    previous?.clear();
   }
 }
 
@@ -41,6 +54,7 @@ export function withSourceConfigTextScope<T>(operation: () => T): T {
   return scopes.run(
     {
       raw: scope?.raw ?? new Map(),
+      previous: scope?.previous,
       snapshot: { disk: new Map(), overlays: new WeakMap() },
     },
     operation,
@@ -119,12 +133,27 @@ export function readRawSourceConfig(
   // preserve inherited values that structuredClone would discard.
   if (scope.snapshot === undefined && /__proto__|\\/u.test(text))
     return parse();
-  let cached = scope.raw.get(configPath);
+  // A staged config belongs to this read scope. Watching its future disk
+  // path would invalidate the very snapshot that installs it.
+  const resident = virtualFiles?.has(normalizeAbsolutePath(configPath))
+    ? undefined
+    : residentAnalysis();
+  const key = `tsconfig:${configPath}`;
+  let cached =
+    scope.raw.get(configPath) ??
+    resident?.get<{ text: string; config: unknown }>(key);
   if (cached === undefined || cached.text !== text) {
-    const result = parse();
-    if (result.error !== undefined) return result;
-    cached = { text, config: result.config };
-    scope.raw.set(configPath, cached);
+    const previous = scope.previous?.get(configPath);
+    if (previous?.text === text) cached = previous;
+    else {
+      const result = parse();
+      if (result.error !== undefined) return result;
+      cached = { text, config: result.config };
+    }
+    if (resident && !/__proto__|\\/u.test(text)) {
+      resident.retain(key, cached, text.length * 10, [configPath]);
+    }
   }
+  scope.raw.set(configPath, cached);
   return { config: structuredClone(cached.config) };
 }

@@ -10,8 +10,8 @@ import type { NativeContextInventory } from '../typescript-semantic/native-conte
 import type { TypeEnvironmentRecord } from './type-environment';
 import type { VueContextRecord } from './vue-contracts';
 
-export const ANALYSIS_ADAPTER = 'analysis-facts-v4';
-export const ANALYSIS_SCHEMA = 23;
+export const ANALYSIS_ADAPTER = 'analysis-facts-v6';
+export const ANALYSIS_SCHEMA = 24;
 
 export interface InputDependency {
   inputId: string;
@@ -171,6 +171,13 @@ export interface SourceConfigRecord {
   projections: Record<string, SourceConfigProjectionRecord>;
 }
 
+// Standalone Proof retains only replayable compiler reads. It never creates
+// a semantic snapshot, publishes a Program or grants a graph cache hit.
+export interface SourceConfigHistory {
+  readonly packageScopes: PackageScopeSnapshot;
+  readonly sourceConfigs: Record<string, SourceConfigRecord>;
+}
+
 export interface ConfigModuleFile {
   path: string;
   logicalPath?: string;
@@ -261,6 +268,7 @@ export type ImporterSourceVersion = readonly [
 ];
 
 export interface StoredSnapshotStartup {
+  readonly residentContentCutoff?: number;
   readonly snapshot: AnalysisSnapshot;
   readonly vueToolCandidates: ReadonlySet<string>;
   readonly importerVersions: Iterable<ImporterSourceVersion>;

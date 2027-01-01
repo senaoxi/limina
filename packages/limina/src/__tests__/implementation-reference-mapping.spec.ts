@@ -60,7 +60,7 @@ async function fixture(checker: 'tsc' | 'vue-tsc', isAlias: boolean) {
     config: withFixtureGovernanceRoot({
       rootDir: f.root,
       configPath: f.path('limina.config.mjs'),
-      scope: {
+      regions: {
         checkers: {
           [checker]: { include: ['a/tsconfig.json', 'b/tsconfig.json'] },
         },
@@ -112,7 +112,7 @@ describe('required implementation reference mappings', () => {
           withFixtureGovernanceRoot({
             rootDir: f.root,
             configPath: f.path('limina.config.mjs'),
-            scope: {
+            regions: {
               checkers: {
                 tsc: {
                   include: [
@@ -171,11 +171,11 @@ describe('required implementation reference mappings', () => {
             ],
           }),
         );
-        f.config.scope!.checkers![checker] = {
+        f.config.regions!.checkers![checker] = {
           include: ['a/tsconfig.json', 'b/tsconfig.json', 'c/tsconfig.json'],
         };
         if (automatic) {
-          f.config.scope!.checkers = { auto: {} };
+          f.config.regions!.checkers = { auto: {} };
           await writeFile(
             f.path('a/index.ts'),
             "import Child from '../alias/Child.vue'; export const Component = Child;",

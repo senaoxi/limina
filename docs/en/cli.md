@@ -13,24 +13,24 @@ The default check writes generated configs, internal declarations, and caches un
 
 ## Find a command by task
 
-| Goal                                           | Recommended command                        | Basis for choosing it                                                        |
-| ---------------------------------------------- | ------------------------------------------ | ---------------------------------------------------------------------------- |
-| Check your changes                             | `limina check`                             | Find missed files, disallowed imports, reference issues, and type errors     |
-| Read saved results                             | `limina check --issues`                    | Add `--task proof:check` to narrow the list to coverage findings             |
-| Run custom steps                               | `limina check <name>`                      | Uses the order in the named `pipelines` entry                                |
-| See whether a new file is checked              | `limina proof check`                       | Compare expected source files with actual checker coverage                   |
-| See whether a package can import a dependency  | `limina source check`                      | Inspect dependency declarations, path boundaries, and optional Knip findings |
-| Check dependency direction                     | `limina graph check`                       | Inspect workspace imports, references, package dependencies, and graph rules |
-| Send package dependencies to another tool      | `limina graph export`                      | Get JSON for source or artifact dependencies, or both                        |
-| Refresh checker configs separately             | `limina graph prepare`                     | Writes under `.limina`. Checks normally handle this for you                  |
-| Check types and generate internal declarations | `limina checker build [config]`            | Optionally select a managed source config or aggregator                      |
-| Check Astro or Svelte                          | `limina checker typecheck`                 | Shows `disabled` when no project qualifies                                   |
-| Emit files for consumers                       | `limina build <config>`                    | Builds projects with `liminaOptions.outputs`                                 |
-| Use your own build config directly             | `limina build <config> --raw --preset tsc` | Uses the specified compiler and original `tsconfig`                          |
-| Inspect package entries and types              | `limina package check`                     | Build the outputs in `package.entries` first                                 |
-| Check packed contents before release           | `limina release check`                     | Check required files, dependency ranges, and applicable registry baselines   |
-| Generate a starter config                      | `limina init`                              | Edits project files and clears `.limina`. Save records first                 |
-| Preview changes to existing `tsconfig` files   | `limina-migrate --dry-run --yes`           | Install the separate migration tool. Preview runs the config module          |
+| Goal                                            | Recommended command              | Basis for choosing it                                                        |
+| ----------------------------------------------- | -------------------------------- | ---------------------------------------------------------------------------- |
+| Check your changes                              | `limina check`                   | Find missed files, disallowed imports, reference issues, and type errors     |
+| Read saved results                              | `limina check --issues`          | Add `--task proof:check` to narrow the list to coverage findings             |
+| Run custom steps                                | `limina check <name>`            | Uses the order in the named `pipelines` entry                                |
+| See whether a new file is checked               | `limina proof check`             | Compare expected source files with actual checker coverage                   |
+| See whether a package can import a dependency   | `limina source check`            | Inspect dependency declarations, path boundaries, and optional Knip findings |
+| Check dependency direction                      | `limina graph check`             | Inspect workspace imports, references, package dependencies, and graph rules |
+| Send package dependencies to another tool       | `limina graph export`            | Get JSON for source or artifact dependencies, or both                        |
+| Refresh checker configs separately              | `limina graph prepare`           | Writes under `.limina`. Checks normally handle this for you                  |
+| Run declaration builds and framework typechecks | `limina checker check`           | Runs `checker:build` followed by `checker:typecheck`                         |
+| Check types and generate internal declarations  | `limina checker build [config]`  | Optionally select a managed source config or aggregator                      |
+| Check Astro or Svelte                           | `limina checker typecheck`       | Shows `disabled` when no project qualifies                                   |
+| Emit files for consumers                        | `limina build [target]`          | Builds projects with `liminaOptions.outputs`                                 |
+| Inspect package entries and types               | `limina package check`           | Build the outputs in `package.entries` first                                 |
+| Check packed contents before release            | `limina release check`           | Check required files, dependency ranges, and applicable registry baselines   |
+| Generate a starter config                       | `limina init`                    | Edits project files and clears `.limina`. Save records first                 |
+| Preview changes to existing `tsconfig` files    | `limina-migrate --dry-run --yes` | Install the separate migration tool. Preview runs the config module          |
 
 ## Command Entry and Global Options
 
@@ -49,6 +49,116 @@ A command can have two config paths. In `pnpm exec limina --config ./limina.conf
 | `--mode <mode>`            | string           | `process.env.NODE_ENV`, otherwise `default`                 | `env.mode` passed to functional configs | `limina --mode ci check`                    | Only passes the mode to the config function; differences are implemented by the config file                |
 
 The config file can export an object, a `Promise`, or a function that receives `{ command, mode }`. `command` indicates the current command family, such as `check`, `graph`, `source`, `package`, or `release`; the type remains open for other current command values such as `build` and `migration`.
+
+## Reuse a workspace daemon
+
+The first eligible local command starts a workspace daemon, even in a non-interactive terminal. The daemon tracks edits, supplies read-only facts and checks whether it can reuse earlier successes from memory. Your command evaluates the configuration, validates cached results on disk, runs rules and Checkers, displays progress and publishes files, caches and issue records.
+
+```sh
+pnpm exec limina check
+pnpm exec limina graph check
+pnpm exec limina daemon status
+pnpm exec limina daemon status --json
+pnpm exec limina daemon restart
+pnpm exec limina daemon stop
+```
+
+With `LIMINA_DAEMON` unset or set to `auto`, commands run independently when `CI` or `CODEX_CI` is `1` or `true` (case-insensitive). Set `LIMINA_DAEMON=true` to opt in even in CI. Set `LIMINA_DAEMON=false` to run independently even if a service is running. For MCP, set the preference when launching `limina mcp`. Starting MCP, listing tools and reading `limina_issues` leave a stopped daemon alone.
+
+Even when explicitly enabled, automatic startup requires a compatible Node.js runtime. Plug’n’Play, preloads, custom loaders and debugger flags prevent automatic startup. Configuration errors still reach the caller.
+
+The daemon starts analysis when an eligible client first supplies a reusable configuration. It groups edits after 100 ms of quiet or 500 ms from the first change, whichever comes first. This limit applies to collecting changes. Analysis can take longer. Saving the same contents to the same ordinary source file does not trigger a new batch when its identity and role are unchanged.
+
+A foreground analysis request ends the wait immediately and joins compatible work in progress. If another edit arrives, the daemon discards the unfinished batch at a project boundary, combines all pending changes and tries again. The command waits for the batch that covers the changes found at the start of the check. If analysis fails without a newer edit, the command reports the error and exits. Fix the input or rerun the command to retry the pending changes.
+
+**Checking immediately after a save.** Run `limina check`, `limina graph check`, `limina source check` or `limina proof check` as soon as you save. Before reusing an analysis, the daemon checks recorded inputs and directory membership for changes that the watcher may still have in its queue. For example, if you break an import and then fix it, each check uses the saved version. A further edit during a check can interrupt it. Save the remaining changes and rerun the command.
+
+Run `pnpm exec limina check --force` to rebuild the analysis and rediscover workspace packages. The output, exit status and `check --issues` describe the same run. The default check still runs the selected Checkers, and a Checker or write failure still fails the command. Checkers manage their own incremental build state.
+
+The daemon watches source directories, including empty ones, inside active `regions.scope` packages. Excluding `.` leaves the root available to locate `knip.json` and the configuration. Local `extends` files and recorded resolution candidates can also invalidate analysis. Each check discovers added and removed workspace members even when the change triggers no idle preparation. The daemon skips `node_modules`. To signal installation changes, declare a lockfile or workspace manifest in [`cache.dependencies`](./config/config-file.md#cache-dependencies).
+
+Set `LIMINA_DAEMON_PREWARM=false` to disable the background timer. The daemon still records edits and runs analysis on the first eligible binding and on foreground requests. `LIMINA_DAEMON_PREWARM_DEBOUNCE_MS` sets the quiet interval in milliseconds. A finite nonnegative value is valid, including `0`. The 500 ms limit still applies. Only the client evaluates the Limina configuration. The foreground runs Checkers and Knip and publishes files.
+
+Each CLI invocation uses its own terminal settings. In an interactive terminal, `limina check`, `limina graph check`, `limina source check`, and `limina proof check` show a live task tree. If you redirect stdout, run in CI or set `TERM=dumb`, progress appears as plain text even when the same daemon handles both requests.
+
+You can parse `graph export`, `check --issues --format json`, `check --issues --format ndjson` and `daemon status --json` directly from stdout on an interactive terminal. These commands skip screen clearing. A graph export with `--output` writes the graph only to that file. Keep stderr separate for diagnostics and profiles. MCP reserves stdout for protocol messages.
+
+`daemon restart` hands an idle service’s valid configuration to a new process. Finish active commands first. If the configuration or runtime changed, run a normal command such as `limina check` to reload it. When the daemon is stopped, `status`, `stop` and `restart` leave it stopped and explain how to start it. If the client has disabled automatic startup, the guidance includes the reason. The next eligible local command can start a new process.
+
+A status query leaves the idle timer alone. If a management command fails, `--json` writes the failure stage, reason code, fallback flag and suggested action to stderr and exits with a nonzero status. For `probe-owner` with `process-exited`, run an eligible command to recover. Limina preserves an unreadable or damaged owner record and a potentially live service with an unreachable address. Check the reported cause before retrying.
+
+A new daemon that has never admitted a command exits after 20 seconds or the configured idle timeout, whichever is shorter. It waits for open connections to close and stays available if a command gains admission. Status queries do not reset the deadline.
+
+After the first admission, the daemon exits after three idle hours by default. Limina sets no fixed byte limit on process RSS or retained analysis data. The cache releases entries as newer analyses stop using them. Larger workspaces can use more memory. High RSS alone never interrupts prewarming, causes an exit or delays the next start. Use `limina daemon stop` to release the process sooner.
+
+If the daemon detects a relevant change in an active source region or a tracked external input after command execution starts and before approving its results for publication, the command reports the changed path and exits with a nonzero status. Run it again after saving your changes. For a full check, `limina check --issues --format json` reports `aborted` instead of showing an older result. Edits detected after approval apply to the next command.
+
+After a command publishes its results, a later command can reuse individual Graph, Source and Proof checks that passed, even if another check failed. Caching must be enabled and all inputs to that check must still match. For example, if only one project's imports violate a rule, the next run checks those imports again and can reuse other projects' results. Enabled Knip checks reuse successful packages whose inputs remain traceable and unchanged. An aborted command adds no new successes. If your configuration changed while the command was queued, rerun it to load the new configuration.
+
+Compare `pid` and `requests` in `daemon status --json` across commands to see which process handled a request. A request count alone cannot confirm admission or reuse. Check the command result and profile for work the daemon reused. The service admits one command at a time per workspace. `active` includes foreground Checker execution and publication, and `queued` counts waiting commands. `rss` measures resident memory in bytes. `cache.bytes` estimates retained analysis data. `cache.evictions` counts entries retired after their last use.
+
+`watch.degraded` means the daemon has detected a gap in coverage. `watch.missingRoots` counts active package directories waiting to reappear. If `watch.limited` is true, a required watch could not be registered. Restore access to the directory or free system watcher resources, then run `pnpm exec limina check --force`.
+
+`graph export` can run on its own without starting a reusable analysis. In that case, `status --json` omits `lastBatch` until the first analysis attempt finishes.
+
+`journal.version` advances with observed changes. `prewarm.completed` counts committed batches, including work requested by a foreground command. `lastBatch` reports the latest attempt’s status, version, file count and elapsed time. A committed batch also reports how many Source Configs required full analysis (`full`), incremental work (`incremental`), reuse (`reused`) or removal (`removed`). `programs` counts actual Program creations, including additional compiler passes. `prewarm.preemptions` counts interruptions by newer edits. `governance.adopted` tracks projects that consumed precomputed facts.
+
+When a file changes, the daemon starts with its owners and direct consumers. For Graph and Source, changes to the subscribed dependency facts or resolved targets can bring in more consumers. Stable facts stop further propagation. If a change cannot be attributed safely, Limina checks the full subscribed scope.
+
+The service handles default `check`, `graph prepare`, `graph check`, `graph export`, `source check`, `proof check`, `build`, and non-watch `checker check` and `checker build`. A full check evaluates the configuration again, runs the selected Checkers and publishes its result on completion. Both daemon and standalone commands can reuse clean governance checks under `.limina/cache/governance-v1/` after validating their inputs. Changing a function body can leave reference and import checks reusable. Changing an import reopens the affected project and the files whose import facts changed. A notification for an import target or physical resource can trigger a recheck even when the importer is unchanged. For example, deleting an imported stylesheet can cause the next check to fail. Damaged cache files trigger recomputation. `check --issues` reads published records directly. A named pipeline invoked with `limina check <name>` can also reuse the daemon’s project graph when its entire definition is `['checker:build']` and Limina can safely transfer the configuration. The pipeline name has no effect on eligibility. Other named pipelines run independently.
+
+- `check --force` skips memory, disk analysis, and governance verdict restoration. `cache: false` disables cross-request analysis and verdict reuse. Neither clears Checker state such as `.tsbuildinfo`.
+- The service accepts local connections only. Changing the terminal or invocation ID can reuse the service. A graph export with an absolute `--config` can also run from another directory in the workspace if tool resolution matches. When a caller needs different tools or executable framework settings, preparation can stay local. Changes to the runtime or installation can require a new process.
+- If the daemon is unavailable during read-only preparation, the foreground can prepare locally. In a two-stage Svelte build, the foreground runs the producer build and writes declaration mirrors. The daemon checks the build receipt and mirrors before analyzing consumers. A lost connection at this handoff allows local consumer analysis without repeating the build. Conflicting inputs or receipts fail the handoff.
+
+Use `--profile` to inspect configuration evaluation (`daemon.config`), service connection (`daemon.connect`) and waiting for command admission (`daemon.queue`). Compare `daemon.memory-restore` with the disk read counters `snapshot.read-bytes.elapsed-sum` and `snapshot.read-block.elapsed-sum`. Input validation appears under `preflight.input-validation`. Phase timings can overlap. Measure the whole client process for end-to-end latency.
+
+For IPC timings, use rows scoped to `invocation` for totals or `daemon-request` for individual calls. Adding both counts each request twice. The round trip includes service work and serialization. The CLI counts request and main reply bytes, including failed replies. It excludes auxiliary timing frames. Use `daemon.ipc.<kind>.reply.work` for the service time reported on the main reply. The later `server.work` measurement overlaps it. `daemon.fallback.<stage>.<reason>` records a local fallback. A successful fallback still runs the selected checks.
+
+To diagnose startup failures, run a check with `--profile --verbose`, for example `limina graph check --profile --verbose`. For example, `startup: permission-denied [listen-async]` means the system denied the listener after the start request. The phase can also identify directory setup, a synchronous listen failure or owner publication. Only this invocation’s detailed terminal report includes that phase. A later `daemon status` describes the state it can observe.
+
+Run `pnpm exec limina check --profile` twice without edits. A `daemon.prepare.reused` count of 1 means the daemon served a previously prepared graph. After writing a complete graph to a single artifact directory, the daemon can reuse that graph on the next command if the inputs and installed files still match. The two-stage Svelte build checks its producer and consumer separately. Look for `daemon.consumer.prepared` or `daemon.consumer.fallback` to distinguish the consumer paths.
+
+When Limina prepares the graph again, compare queued projects (`graph.locked-projects.pending`), actual preparations (`graph.locked-projects.prepared`) and validated projects served from memory (`daemon.locked-projects.reused`). These counts can all be zero on a whole-graph hit. If the queue is empty, `graph.locked-projects.elapsed` can still include input validation and graph assembly. For analysis cache reads, `daemon.restored-blocks` counts blocks borrowed from memory and `daemon.decoded-blocks` counts blocks decoded on a miss. `snapshot.verify-digest` measures digest verification. `snapshot.reused-structure` counts reused structural checks. `snapshot.session-candidate` indicates that a request opened an in-memory change against a checked disk baseline.
+
+Next, change one import and repeat the command. Compare `daemon.ipc.request-governance-task.success` with `daemon.ipc.governance-task-skip.frames` to see how many requests the daemon handled and how many it skipped. One project can have several checks. For example, `governance.source.import-authority.hit` counts import checks that reused a success. `governance.source.ipc-projects` counts projects whose import facts reached the client. See `governance.source.dirty-projects` and `governance.source.dirty-import-files` for the projects and files checked again. `governance.proof.hit` reports coverage reuse.
+
+In `governance.source.facts`, `visited` counts projects considered, `collected` counts projects whose facts were collected, `adopted` counts projects using background facts and `reused` counts matching fact signatures. A fresh collection can produce the same signature, so the counts overlap. Even when every rule hits, a full check still validates build inputs and runs the selected Checkers. Compare `daemon.ipc.prepared.bytes` with `daemon.ipc.governance-data.bytes` to distinguish the prepared graph response from separate data reads.
+
+After it validates the new build receipt and declaration mirrors, the daemon can reuse a Svelte consumer group whose physical inputs and virtual lookups still match. Track these hits with `daemon.svelte-consumer.reused`.
+
+### Connect an MCP client
+
+Install the optional server SDK next to Limina, then start the client in the project directory. For example, use the following server entry in your client's configuration.
+
+```sh
+pnpm add -D @modelcontextprotocol/server@^2.5.0
+```
+
+```json
+{
+  "mcpServers": {
+    "limina": {
+      "command": "pnpm",
+      "args": ["exec", "limina", "mcp"]
+    }
+  }
+}
+```
+
+Use `--config` and `--mode` on the server command to bind a particular configuration and mode. Restart the adapter to change them. Standard output carries only protocol messages. A tool cannot supply shell commands, pipelines, environment overrides or export paths.
+
+| Tool                   | Result and effects                                                                            |
+| ---------------------- | --------------------------------------------------------------------------------------------- |
+| `limina_check`         | Runs the Checker and publishes managed files and issues. Accepts an optional `force` boolean. |
+| `limina_graph_prepare` | Writes managed references and eligible analysis data.                                         |
+| `limina_graph_check`   | Checks the graph and records failures.                                                        |
+| `limina_graph_export`  | Returns graph data for `view` set to `all`, `source` or `artifact`.                           |
+| `limina_source_check`  | Checks source boundaries and updates source issue records.                                    |
+| `limina_proof_check`   | Checks coverage and records failures.                                                         |
+| `limina_issues`        | Reads the latest check or a standalone failure selected by `invocation` UUID.                 |
+
+Read `structuredContent.status` before using the summary. A governance failure returns `failed`. When the daemon stops governance because inputs changed, the tool returns `aborted` with `passed: false` and an empty issue list. Inspect `aborted.reason` (`workspace-changed` or `configuration-changed`) and `aborted.files` before retrying. An execution error sets `isError`. Incomplete or unavailable inventories do not establish success. Results include at most 50 issue details. Use the issue count and any returned invocation ID for follow-up queries.
 
 ## Check and inspect issues
 
@@ -72,9 +182,19 @@ pnpm exec limina check --package @scope/pkg
 
 The default run schedules `graph:check`, `source:check`, `proof:check`, `checker:build`, and `checker:typecheck`. Omitting `graph`, `source`, or `proof` keeps the corresponding base checks active. `source.knip` controls only the extra unused-code analysis. Package and release checks run separately.
 
-**Find the failed row first.** `Preparation` lists shared work such as reading the workspace and generating configs. If that fails, checks that need it show `blocked`. `Checks` lists the results. A `disabled` state for `checker:typecheck` is normal without Astro or Svelte targets. With caching enabled, `Finalize` also shows the step that saves the analysis cache.
+**Find the failed row first.** `Preparation` lists shared work such as reading the workspace and generating configs (when a workspace daemon handles healthy preparation and cache publication, non-verbose summaries omit healthy `Preparation` and `Finalize` sections and show them again on failure or with `--verbose`). If preparation fails, checks that need it show `blocked`. `Checks` lists the results, grouping paired `checker:build` and `checker:typecheck` runs under `checker check`. Use `--task checker:check` with `--issues` to query findings from both checker tasks. With caching enabled in local or verbose runs, `Finalize` also shows the step that saves the analysis cache.
 
-Default checks can run concurrently once ready, so adding the rows can overstate the elapsed time. Use `--verbose` to expand timings for preparation, reuse, and checker commands. `<1ms` means less than one millisecond. `outside reported phases` accounts for time beyond the listed phases.
+For default checks, named pipelines and standalone Graph, Source and Proof checks, `Duration` measures elapsed time from command dispatch through cleanup. It includes configuration, time spent waiting for the daemon to start or update the workspace, and result publication. It excludes Node.js and CLI startup, background work completed before dispatch, and printing the summary.
+
+By default, the check summary lists a task’s internal phases only if they fail. Use `limina check --verbose` to see individual timings for steps such as preparing inputs and verifying builds. Use `limina check --profile --verbose` to also generate a performance report.
+
+The time on the right of `Checks` runs from the start of the first check to the end of the last. It includes gaps between checks and counts overlapping time once. If no check starts, the heading has no time.
+
+Default checks can run concurrently once ready, so adding the rows can overstate the elapsed time. When a check uses the workspace daemon, the summary header also shows a single `Daemon:` overview line covering startup (when spawned), analysis mode and duration (`init`, `incremental`, `prewarm hit`, or `warm hit` with affected project/file counts), queue wait when noticeable, and non-overlapping IPC overhead (calls and bytes). Use `--verbose` to expand timings for preparation, reuse, checker commands, daemon `lifecycle:`/`transport:` details, and per-task `· daemon:` work, IPC/codec, call, payload, and rule-cache counts (merged under `checker check` for paired checker tasks). The same `run.daemon` and per-task `daemon` telemetry is saved in `.limina/check/last-run.json` and exposed through `limina check --issues --format json`. For a governance check that took less than one millisecond, `cached` means the entire check reused cached results. Other timings under one millisecond appear as `<1ms`. `outside reported phases` accounts for time beyond the listed phases.
+
+In `prewarm hit (bg 4.4s, 1/15 projects, 1 file)`, `bg` means the daemon spent 4.4 seconds on the completed background batch. It updated one project, reused 14 and recorded one changed file. It can still check shared inputs across the workspace. Use `--verbose` to see how long the current command spent in `bind`. The IPC counts include requests for cached rule decisions and shared data.
+
+Use `--verbose` with `check`, `graph check`, `source check` or `proof check` to see reuse in the task tree without enabling `--profile`. Graph counts projects and Source counts files whose imports it checked or reused. Proof shows `Coverage reused` or `Coverage checked`. With a daemon, Graph and Source also show how many projects needed fact collection and, when applicable, how many used background facts. These details leave the check totals unchanged.
 
 Word order matters. `limina graph check` checks the graph directly. `limina check graph` looks for your own `pipelines.graph`. A named pipeline runs only the steps you declared and the preparation they need, in order. It rejects extra positional arguments, unknown options, and `--` passthrough. Supply external command arguments through `args` in [Pipelines](./config/pipelines.md).
 
@@ -147,23 +267,62 @@ Task help can list supported task names even before the first check. A count of 
 
 #### Profile analysis
 
-Use `--profile` with `check [pipeline]`, `graph check`, `graph prepare`, `graph export`, or `source check`. Limina prints a summary to stderr and writes one JSON report per invocation. Issue queries do not run analysis and reject these options.
+Use `--profile` with `check [pipeline]`, `graph check`, `graph prepare`, `graph export`, `source check`, or `proof check`. Limina prints a summary to stderr and writes one JSON report per invocation. Issue queries do not run analysis and reject these options.
 
 ```sh
 pnpm exec limina check --profile
 pnpm exec limina check --profile --verbose
 pnpm exec limina graph prepare --profile-output ../profiles
+pnpm exec limina proof check --profile
 ```
 
 By default, the report goes to `.limina/profiles/<invocation-id>.json` under the governance root. A successful default write removes recognized reports older than seven days from that directory. `--profile-output <dir>` enables profiling and resolves the directory from the current working directory. Choose the dedicated `.limina/profiles` directory or a location outside the governance root. To keep reports longer, choose a separate directory.
 
 Start with the slow task in the terminal, then look at its timings in the JSON report. The report distinguishes deriving project relationships from finishing the first complete set of generated checker files. Timestamps and durations are in microseconds. Avoid double-counting overlapping work. A missing milestone or `null` duration means it was not measured. Use an external timer to include process startup and exit.
 
-The installed package includes the machine-readable schema at `limina/schemas/analysis-profile.schema.json`. The report uses project-relative paths and opaque aliases for external paths. The stderr report includes project rows. Add `--verbose` for context work, recorded operations and cache classification causes. A report write failure leaves the check result intact. If configuration loading fails before the governance root is known, use a safe explicit directory outside the invocation's working directory to capture the failure.
+The installed package includes the machine-readable schema at `limina/schemas/analysis-profile.schema.json`. The report uses project-relative paths and opaque aliases for external paths. Report output always goes to stderr so command stdout (including `graph export --profile`) stays unchanged. A report write failure leaves the check result intact. If configuration loading fails before the governance root is known, use a safe explicit directory outside the invocation's working directory to capture the failure.
 
-Set `LIMINA_PROFILE=1` to write a performance report for `check [pipeline]` without printing the summary.
+In daemon mode, the stderr panel summarizes the command's daemon lease, non-overlapping CLI phases, scheduled tasks, and five diagnostic sections:
+
+1. **Subscribed data structures** — Core facts resolved by the command's subscription plan and the governance data kinds requested per domain.
+2. **Processed changed files** — Foreground batches and any prior background prewarm kept separate. Background prewarm committed before profiling is reported as `unobserved` (use continuous `--trace-incremental` to capture full background history). Commands that do not request batch analysis (such as standalone `proof check`) state that explicitly instead of reporting zero workspace changes.
+3. **Source config parsing & semantic work** — Live `parseConfig` parses, per-project batch/unbatched semantic work (deduplicated with interval unions), multi-project shared `source-checkpoint` deltas reported on their own line, and Proof membership projections.
+4. **Governance data structures** — Access status (`reused`, `initial`, `unchanged`, `updated`, `rebuilt`, or `failed`), duration, slice key-set diffs (`added`, `removed`, `modified`), retired memos, directory version advances, and Knip package selection.
+5. **Client governance breakdown** — Per-domain and per-rule RPC wall time, server work, `est. IPC/overhead` (wall minus server work, covering encoding, queuing, transport, and event-loop wait), bytes, call counts (including `report-governance-task` receipts), cache outcome (`daemon hit`, `local verdict hit`, `miss`, or `partial`), client evaluation time, and a dedicated `source:knip` line. Domain totals reconcile with `task.daemon`, while the top `all-command RPC` line covers the whole run including preparation, materialization, and checker verification.
+
+Long lists in the daemon panel cap capture at 256 items per list, show the top 10 by default (top 5 slowest for live config parses), and expand retained items with `--verbose` while reporting any omitted count. File dependency preparations retain exact per-config counts and always display only the slowest 5 entries descending followed by the total prepared count, while interactive terminals highlight stages, misses, and slow durations with ANSI color. When the daemon is disabled or falls back locally, stderr shows the local project inventory and `--verbose` adds context work, recorded operations, and cache classification causes.
+
+Set `LIMINA_PROFILE=1` to write a schema v2 performance report for `check [pipeline]` without printing the stderr panel or requesting the daemon closing profile summary.
+
+#### Trace an incremental check
+
+Use `--trace-incremental` with `check [pipeline]`, `graph check`, `source check` or `proof check`. It enables profiling and adds an `incremental` section to the same report. Tracing is off by default. Issue queries, graph preparation and graph export reject this flag.
+
+For example, run the following command from the project root, edit the body of one function, then run the same command again. Keep both reports. The first can contain the work that produced a result reused by the second.
+
+```sh
+pnpm exec limina source check --trace-incremental --profile-output ../profiles
+```
+
+1. Find the file in `/incremental/daemon/events`. A `journal` event records the notification and how Limina classified it. If `viaExtends` is present, that parent triggered an update to a dependent configuration. Match `batch-consumed.producer` to the row's `batch` number in the same stream. A background batch can precede command admission. Each row stores the event fields under `event`.
+2. A `source-checkpoint` lists the affected projects when Source can update its own facts directly. A `source-expansion` records work abandoned before a full pass. For a graph pass, compare `project-plan` with `project-result`. A reused snapshot can point back to an earlier producer. Check `program-create`, `resolution-callback` and `native-module-resolution` separately. A compiler callback can reuse a receipt with zero resolver calls. `project-edges` records relation changes when a comparable graph exists.
+3. Match `memo` to `client-request`, `client-delivery` and `client-callback` in `/incremental/local/events` by `request`. A rule can execute and still reuse local file results. Check `memo-report` and `memo-publication` to see which results became reusable. When a receipt is rejected for stale inputs, find the matching `governance-validation` to see which input check failed. When a project disappears, `governance-retirement` identifies removed Memo entries.
+4. When Knip is enabled, check `knip-package` separately. For file invalidations, `input.path` identifies the file and `input.via` shows how the Daemon found the change. A `stamp` comparison can move from `missing` (a lookup failed) to `untracked` (the entry left the set). This can invalidate a package even without a file deletion. Match pending packages to `client-knip-package` by directory and check `knip-publication` for results saved for reuse.
+5. To read the IPC line in the terminal, find the local `client-summary`. Its call count, bytes and timings come from the same snapshot. Full profile metrics also include the later `end-command` exchange that carries the trace back. When dispatch falls back to the local process, `daemon-fallback` records the stage and code. A fallback can happen before the client requests a trace from the daemon.
+
+For example, changing a package preset can move an untouched file out of a project. `project-probes.ownership` shows its previous and current owners. Form the probe list from `batch-start.files` (empty for `contentOnly`), then append ownership changes in order, skipping duplicates. When the compiler folds input paths together, `project-probes.inputIndices` identifies the first occurrence of each distinct input by its zero-based position. Within that discovery, `project-plan.lookup.checked` counts probes through the first hit or the end of the list. A hit in `project-plan.evidence` preserves the first input spelling.
+
+To see what a reused project still cost, look for `runtime-collection` under its `config`. A hit returns stored dependencies. A fresh collection records the file slots entered, preparation hits and misses, and direct evidence examined. For `epoch-validation` and `checkpoint-validation`, compare `visited` with the available entries or stamps. A whole-epoch hit visits zero entries. A failed check can stop after the first stale input. Each stream's `workCounts` also counts workspace discovery and managed output registration.
+
+`usage.command` records elapsed, user CPU and system CPU time in microseconds for the traced part of the process. Daemon reports separate background batches from other time between commands (`ambient`). CPU covers process threads and excludes child tools. `usage.end` samples memory in bytes at the end of the interval. It cannot tell you the peak. `residentCacheBytes` measures the cache's own accounting within the Daemon. Do not add it to RSS. Older profiles or failed resource samples may omit these fields.
+
+The CLI and daemon have separate clocks. `lookupUs` is part of the daemon's `durationUs`. The client's `rpcUs` includes waiting for the reply. A skipped callback has no measured duration. These intervals can overlap. Tracing itself adds work and IPC bytes.
+
+Keep tracing enabled across consecutive checks to capture idle preparation. A daemon restart or an intervening untraced check starts a new history. With the daemon disabled, inspect the local events and cache decisions. A missing producer, `daemonStatus: "missing"` or a positive `omitted` count marks a gap in the evidence. If a result predates tracing, run `limina daemon stop` when no other task uses that daemon. Capture every check from the first one in a new, empty output directory. For truncated traces, reduce the reproduction first. When a `workspace-members` event is present, compare `selected`, `present`, `active` and `configs` to see which packages and projects entered the check.
 
 ## Check source and references
+
+Each standalone check shows the steps for one task. For example, `limina graph check` ends with `Limina graph check summary`, which lists the elapsed time and results for each graph check. The summary shows `Open issues` only when the check finds issues. Use `--verbose` to keep completed steps expanded. These commands leave the latest `limina check` record intact. If a check fails, use the printed `--invocation` command to inspect that failure.
 
 ### limina graph \<action\>
 
@@ -176,7 +335,9 @@ pnpm exec limina graph export
 pnpm exec limina graph export --view source --output graph.json
 ```
 
-`graph prepare` validates inputs and generates the project graph and checker entries under `.limina`. It uses compiler evidence to derive references and leaves the full `graph check` and checker builds to their own commands. Managed builds and typechecks automatically materialize the files they need. Run `graph prepare` separately to inspect or refresh files on disk. `graph check`, `source check`, and `proof check` calculate the graph in memory without materializing checker configs.
+`graph prepare` validates inputs and generates the project graph and checker entries under `.limina`. It uses compiler evidence to derive references and leaves the full `graph check` and checker builds to their own commands. Managed builds and typechecks automatically materialize the files they need. Run `graph prepare` separately to inspect or refresh files on disk. `graph check` computes the graph in memory. Standalone `source check` checks source files, package boundaries and reference bindings in memory. It leaves build outputs and declaration validation to the commands that need them. Standalone `proof check` uses direct membership without requesting the full graph. These commands leave managed checker configs untouched.
+
+When caching is enabled, repeated local `source check` runs can reuse unchanged compiler contexts across processes. They keep their own cache under `.limina/cache/source-analysis-v1` and leave the build cache intact. The daemon can reuse the same facts in memory.
 
 With analysis caching enabled, a successful `graph prepare` can save validated analysis facts for later invocations. `graph check` and `graph export` can read those facts. Each invocation constructs its graph from current project configurations and qualified dependency facts.
 
@@ -213,17 +374,17 @@ pnpm exec limina proof check
 pnpm exec limina proof check --verbose
 ```
 
-Consider `scripts/tool.ts`. If [`scope.source`](./config/source-boundary.md) includes it but no checker covers it, look at the `tsconfig` responsible for scripts. The reverse can also produce a mismatch when a checker directly includes it but your source scope excludes it.
+If `scripts/tool.ts` lacks coverage, inspect the selected checker entry and the source `tsconfig` that should include the script. Proof inventories [required files](./config/source-boundary.md) even if no project includes them.
 
-This step also checks project ownership, aggregators, checker targets, declaration relationships, and [`proof.allowlist`](./config/proof-allowlist.md). It does not compile the script. Even when this passes, `const n: number = 'wrong'` can still fail in `limina checker build`.
+[`proof.allowlist`](./config/proof-allowlist.md) can excuse an intentional gap. Enable [`proof.requireAncestorEntry`](./config/proof-allowlist.md#ancestor-entry) to check entry placement across all direct members. The standalone command can run without building the entire reference graph. Run the checker separately for type diagnostics.
 
 ## Build and check types
 
-### limina build \<config\>
+### limina build [target] {#limina-build-target}
 
-Use `build` to emit JavaScript and declarations into a directory such as `dist`. The default managed mode requires `liminaOptions.outputs` on the selected source config or on at least one source config reachable through the selected aggregator. For compiler diagnostics and internal declarations, see `checker build` below.
+Run `build` once to emit JavaScript and declarations for one managed target. Without a target, Limina uses only `tsconfig.json` in the current directory. It does not search parent directories or choose a named config. A directory selects its `tsconfig.json`. You can also pass a managed config file, including a named source config reached through an aggregator.
 
-For example, in a project that directly includes `src/index.ts`, merge this field into `tsconfig.json`. Keep your compiler options and any other `liminaOptions` fields. Run `pnpm exec limina build tsconfig.json` and look for the outputs under `dist/src`.
+For example, in a project that directly includes `src/index.ts`, merge this field into `tsconfig.json`. Keep your compiler options and any other `liminaOptions` fields. Run `pnpm exec limina build` and look for the outputs under `dist/src`.
 
 ```jsonc
 {
@@ -233,20 +394,38 @@ For example, in a project that directly includes `src/index.ts`, merge this fiel
 }
 ```
 
-Here are variations for different targets and compilers.
+From the workspace root, choose one of these forms. The last example assumes that the app's aggregator references `tsconfig.lib.json`.
 
 ```sh
+pnpm exec limina build packages/app
 pnpm exec limina build packages/app/tsconfig.json
-pnpm exec limina build packages/app/tsconfig.json --preset tsc
-pnpm exec limina build packages/app/tsconfig.json --watch
-pnpm exec limina build packages/app/tsconfig.raw.json --raw --preset vue-tsc
+pnpm exec limina build packages/app/tsconfig.lib.json
 ```
 
-Managed mode generates and runs output build configs under `.limina/tsconfig/checkers/<checker>/outputs/`. A selected target can also add build-capable output providers reachable through the generated dependency edges, including providers owned by another checker. This closure depends on available output-build mappings; it does not build every workspace dependency. When multiple build-capable checkers match the selected target, pass `--preset`. `--watch` uses the selected checker adapter's watch support and fails explicitly when unsupported.
+A source target must declare `liminaOptions.outputs`. An aggregator selects the source projects under it that declare outputs. At least one must qualify. Limina then follows the declaration references those projects need, including indirect dependencies. Each required managed project must declare outputs too.
 
-After a successful non-watch managed build, Limina supplements TypeScript emit by copying local declaration inputs (`.d.ts`, `.d.cts`, `.d.mts`) that are under the configured output `rootDir` into `outDir` with the same relative path. Declaration inputs outside `rootDir` or from dependencies are not copied; move them under `rootDir`, widen `liminaOptions.outputs.rootDir`, or add an explicit copy step when needed.
+All selected projects must use the same build checker, such as `tsc`, `tsgo`, or `vue-tsc`. Limina rejects a mixed selection before starting the compiler. Build independent projects separately or [align the checker settings](./config/checkers.md) for projects that depend on each other. An invalid output option or a missing output dependency in an unrelated project does not block this build. Limina still checks workspace ownership and rejects unsafe or conflicting output paths across the workspace.
 
-`--raw` directly runs `tsc`, `tsgo`, or `vue-tsc` against a user-maintained `tsconfig`. Raw mode requires `--preset`, does not prepare the generated graph, does not read `liminaOptions.outputs`, does not use Limina-inferred references, and rejects generated configs under `.limina`.
+The task tree shows graph preparation, build prerequisites, input verification, the checker command and declaration publication as they run. `Limina build summary` reports the selected entry, checker, result and elapsed time for each phase that ran, including phases shorter than 100 ms. Use `--verbose` to keep completed steps expanded and see full issue details. If compilation fails, the terminal preserves the compiler diagnostics and prints a command to query this invocation.
+
+By default, local builds use the [workspace daemon](#reuse-a-workspace-daemon) to maintain the reference graph. With the daemon disabled, the command prepares the graph locally. Limina generates only the build configs needed by this target under `.limina` and runs the checker in the foreground. The daemon does not cache emitted files. To rebuild on edits, use an external watcher to rerun `limina build [target]`.
+
+Managed builds coordinate writes to shared output directories and build-info files on the same machine for the same user. A second build can wait for an earlier build. If Limina reports `A Checker writer is still using` a path, stop the previous watch or wait for its compiler to exit, then retry the same command. This also applies when the previous CLI was killed or `LIMINA_CHECKER_HOST=off` is set. The first retry can rebuild affected projects even when all outputs exist. Coordinate independently launched compilers yourself.
+
+After the checker succeeds, Limina supplements TypeScript emit by copying local declaration inputs (`.d.ts`, `.d.cts`, `.d.mts`) that are under the configured output `rootDir` into `outDir` with the same relative path. Declaration inputs outside `rootDir` or from dependencies are not copied; move them under `rootDir`, widen `liminaOptions.outputs.rootDir`, or add an explicit copy step when needed.
+
+To build an unmanaged config, invoke your compiler directly, for example `pnpm exec tsc -b tsconfig.lib.json`. To generate internal declarations for type checking, use `limina checker build`.
+
+### limina checker check
+
+`checker check` runs `checker:build` globally and, if it passes, runs `checker:typecheck` for any applicable Astro or Svelte targets.
+
+```sh
+pnpm exec limina checker check
+pnpm exec limina checker check --verbose
+```
+
+This command accepts no config path, `--preset`, or `--watch`. Use `limina checker build <config> --watch` to watch a single config.
 
 ### limina checker build [config]
 
@@ -261,7 +440,7 @@ pnpm exec limina checker build packages/app/tsconfig.json --preset vue-tsc --wat
 
 Without a path this builds all applicable internal declaration entries. A path narrows the target to a source config or aggregator managed by Limina. You can use this command without declaring `liminaOptions.outputs`. Even with output settings, it produces internal declarations and leaves consumer output such as `dist` untouched.
 
-`--watch` is allowed only with a config path. `--preset` also requires a config path.
+Both `--watch` and `--preset` require a config path. In watch mode, the checker handles ordinary edits incrementally. Limina also watches the workspace for changes to project membership, source configs and imports. When the generated file list or project references change, Limina restarts the checker with the updated configs. For example, a new file matching `include` can produce a diagnostic before anything imports it. If an imported declaration in a workspace output directory changes, Limina restarts the checker even when the file list and references stay the same. Rewriting identical content does not trigger a restart. If you see `Managed watch paused`, fix the reported input and save it to trigger another attempt. Restart the command after changing `limina.config.*` or installed dependencies.
 
 This command still depends on the corresponding checker packages. Missing `peer dependency` packages are reported with the package that needs to be installed, such as `typescript`, `vue-tsc`, or `@typescript/native-preview`.
 
@@ -363,25 +542,29 @@ A complete, readable plan with source to process returns `0`. Planning failures,
 
 ::: details When a Limina config is absent or a project config is unreadable
 
-With no config, migration uses in-memory defaults. It does not run `init`, add dependencies or scripts, or create an empty config. Only when isolation requires saving `scope.regions.exclude` does it plan to create `limina.config.mjs` at the root. The new file contains only essential static fields without importing `limina`. The unreadable `tsconfig` stays in place.
+With no Limina config, migration uses in-memory defaults. It creates a minimal static `limina.config.mjs` beside the root manifest only when it needs to save an exact `regions.checkers.auto.exclude` rule. The file has no imports. Migration skips `init` and leaves dependencies and scripts unchanged.
 
-If the target exists, another process creates it first, or related changes cannot be applied together, the tool cannot report successful adoption. Rollback preserves files that another writer has changed. `scope.checkers.auto.exclude` only controls automatic checker discovery. Source in active packages can still participate in migration.
+If another process creates the target first, migration leaves it in place and reports incomplete adoption. Rollback preserves files that another writer has changed.
 
 :::
 
 #### Configuration and relationships
 
-Read the plan starting at your project's `tsconfig.json`. Migration starts from these entries in active regions and follows in-region `references` and `liminaOptions.implicitRefs`. A `tsconfig.base.json` used only for `extends` and unreachable through these relationships stays untouched. Out-of-scope references are recorded without reading or migrating their targets.
+Start with the `tsconfig.json` entries selected by automatic discovery or a named checker. Migration follows `references` and `liminaOptions.implicitRefs` inside active regions. Skipping automatic discovery for a config leaves these other routes open. Migration leaves unreachable configs alone, including a `tsconfig.base.json` used only by `extends`. It records out-of-scope references without reading or migrating their targets.
 
 A common change splits a `tsconfig.json` that both selects source files and references other in-scope configs in the same directory or a subdirectory. The original file stays as an aggregator. Source settings move to a sibling `tsconfig.source.json`. If that name is taken, the tool tries `tsconfig.source1.json`, `tsconfig.source2.json`, and so on. Check that the original entry still reaches the same source files, then review which declaration dependencies were preserved.
 
 A pure named solution wrapper can be expanded into every parent when its rewritten references contain only `path` and it has no substantive Limina declarations. Paths are rebased for each parent; the wrapper file remains. Attributed references require manual conversion. Named-wrapper back edges are cut during expansion. Default solution cycles are pruned with compensating source memberships; both rewrites preserve each retained solution's reachable sources. Empty solutions retain their solution role and an explicit `references: []`.
 
-Limina compares native in-region source relations with independently inferred source relations. Inferred relations do not need duplicate `implicitRefs`. Native source references targeting solution configs are removed directly and recorded without synthesizing `implicitRefs`, while the referenced solution itself remains governed through entry discovery. Checker mapping and declaration-project legality are left to core analysis. Remaining native declarations to source configs become explicit implicit references; existing user reasons are preserved. An incomplete or failed semantic analysis is reported as unavailable comparison, never as an empty inferred graph. Missing or not-yet-generated source files do not make their readable configuration an isolation target.
+Limina compares native in-region source relations with independently inferred source relations. Inferred relations do not need duplicate `implicitRefs`. Native source references targeting solution configs are removed directly and recorded without synthesizing `implicitRefs`, and the target solution stays governed only if an entry still reaches it. Checker mapping and declaration-project legality are left to core analysis. Remaining native declarations to source configs become explicit implicit references; existing user reasons are preserved. An incomplete or failed semantic analysis is reported as unavailable comparison, never as an empty inferred graph. Missing or not-yet-generated source files do not make their readable configuration an isolation target.
 
-Unreadable configs, including empty or malformed JSONC inputs, are preserved on disk. Where safe, migration writes exact `scope.regions.exclude` entries of kind `tsconfig` and removes incoming memberships or implicit references. This keeps the package activated. `extends` paths are not removed. A single implicit-reference object can be wrapped in an array; a missing or blank reason receives a factual migration explanation. Illegal shapes that cannot be normalized are isolated or reported as incomplete.
+Migration leaves unreadable configs on disk, including empty or malformed JSONC files. Suppose only automatic discovery selects a broken `tools/tsconfig.json`. Migration can add that exact path to [`regions.checkers.auto.exclude`](./config/checkers.md#skip-auto-entry) if other entries and required relationships stay intact and at least one governed source project remains. The package stays active, so Proof can still report uncovered source files. After fixing the config, remove the exclusion to restore automatic discovery.
 
-Automatic exclusion editing supports direct exported objects, imported `defineConfig` object calls, and uniquely used immutable `const` objects with statically editable regions/exclusion arrays. Functions, promises, spreads and dynamic composition are preserved. If required exclusions cannot be written, adoption remains incomplete. Existing output visibility cycles without a safe input baseline also require correction; migration does not exclude healthy sources to manufacture success.
+If a named checker or a required reference still selects the file, migration reports incomplete adoption. It keeps the relationship and leaves `extends` paths intact. Repair the file or the selection and run the preview again.
+
+Migration can wrap a single implicit-reference object in an array and supply a factual explanation for a missing or blank `reason`. Invalid shapes that cannot be normalized require safe isolation or manual repair.
+
+Automatic editing supports directly exported objects, object arguments to an imported `defineConfig`, and immutable `const` objects with a single use. The path to `regions.checkers.auto.exclude` must be statically editable. An existing list must contain literal strings. Migration leaves functions, promises, spreads and dynamic composition intact. If a rule could match other projects, cannot be written safely or would hide all source projects, migration reports incomplete adoption. Correct any output visibility cycle that prevents a safe starting point.
 
 #### Optional output adoption
 
@@ -403,11 +586,11 @@ Every write target must belong to a Git worktree. All patches and input snapshot
 
 JSONC edits preserve unrelated text, comments and line endings. Ambiguous governed keys leave that target unchanged and are reported while independent targets continue. Filesystem preflight checks canonical scope, regular files, write access, physical aliases and identity drift. Single-link files use atomic replacement. Hard-linked files require one explicit choice: rewrite through the existing inode, skip the affected consistency group, or cancel. In-place writes preserve aliases but are not atomic; all aliases observe the change.
 
-Some edits belong together. For example, when one config splits into two, writing only one file could leave an entry pointing to a missing file. The tool treats the pair as a group. Edits to the same reference cycle or sharing a required exclusion are also grouped. A recoverable failure rolls back the affected group while other groups continue. An uncertain file state stops migration and preserves recovery information. Once writes start, migration does not replan. Avoid concurrent migrations or edits to the same configs.
+Some edits belong together. For example, when one config splits into two, writing only one file could leave an entry pointing to a missing file. The tool treats the pair as a group. Edits to the same solution reference cycle are also grouped. A recoverable failure rolls back the affected group while other groups continue. An uncertain file state stops migration and preserves recovery information. Once writes start, migration does not replan. Avoid concurrent migrations or edits to the same configs.
 
-After writing, fresh processes reread the files using the `check` and `graph` input readers embedded in the migration tool. If no config was created, they use defaults. **An ordinary `limina check` still needs a Limina config.** If you have none, create one as shown in [the existing project guide](./existing-project.md) before running that check.
+After writing, fresh processes reread the files using the `check` and `graph` input readers embedded in the migration tool. They use defaults only if no config existed and none was created. **An ordinary `limina check` still needs a Limina config.** If you have none, create one as shown in [the existing project guide](./existing-project.md) before running that check.
 
-Successful adoption requires all necessary writes to succeed, the files to be readable again, the original source to remain reachable, and some source to check. Required write failures, unresolved structural problems, or an unsuccessful reread return a nonzero status. Rejecting an optional output alone need not fail migration.
+Successful adoption requires all necessary writes to succeed, the files to be readable again, the original source to remain reachable, isolated targets to stay out of the selected projects, and some source to check. Required write failures, unresolved structural problems, or an unsuccessful reread return a nonzero status. Rejecting an optional output alone need not fail migration.
 
 Finally, compare `git diff` with `.limina/migration/latest.json`. The report lists affected files, isolated configs, removed references, dependency comparison completeness, output choices, write results, and timings. Failure to save the report produces a warning without undoing edits. Later runs read the project again independently of this report.
 
@@ -424,7 +607,6 @@ Start with [Troubleshooting](./troubleshooting.md#identify-the-failing-task) if 
 | `Invalid package.json object` / `Unable to read root package.json`                      | The nearest manifest is invalid                                                                             | Fix that file; an ancestor manifest cannot replace it                                                                         |
 | `checker build --preset requires a config argument`                                     | `--preset` can only choose the build checker for a specific config                                          | Use `limina checker build <config> --preset tsc`                                                                              |
 | `checker build --watch requires a config argument`                                      | Watch mode only supports a specified config                                                                 | Use `limina checker build <config> --watch`                                                                                   |
-| `limina build --raw requires --preset`                                                  | Raw mode did not specify a checker preset                                                                   | Use `limina build <config> --raw --preset tsc`                                                                                |
 | `checker typecheck does not accept --preset` or `--watch`                               | Typecheck runs the complete framework leaf target set; per-target framework watch is unsupported            | Rerun `checker typecheck` after source config, parser package, generated type, or framework source changes                    |
 | `No package checks are enabled`                                                         | The selected package entries do not enable any package checks                                               | Check `package.entries[].checks`, or remove the unneeded package check task                                                   |
 | `outDir package.json not found`                                                         | Package artifacts have not been built, or `outDir` is incorrect                                             | Run the project build first, then check `package.entries[].outDir`                                                            |

@@ -19,7 +19,7 @@
     "verification/formal/toolchain.json",
     ".github/*.json",
     ".vscode/*.json",
-    "limina.config.mts",
+    "limina.config.ts",
     "eslint.config.mjs",
     "commitlint.config.mjs",
     ".pnpmfile.cjs",

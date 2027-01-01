@@ -131,3 +131,8 @@ export function recordCacheMiss(
     subject,
   );
 }
+
+export function profileSnapshot<T>(key: string, run: () => T): T {
+  const profile = currentProfile();
+  return profile ? profile.sumElapsed(key, ['invocation'], run) : run();
+}

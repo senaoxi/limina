@@ -234,6 +234,14 @@ function resolveProbes(
     [],
     { observeStaged: true },
   );
+  // Scope the module resolution cache strictly to this single synchronous
+  // EpochInputs run. Preserve exact path case so distinct-case staged overlay
+  // keys never collide, and bypass caching for non-normalized paths.
+  const cache = ts.createModuleResolutionCache(
+    normalizeAbsolutePath(host.getCurrentDirectory!()),
+    (file) => file,
+    input.parsed.options,
+  );
   const resolutions = reads.run(() =>
     probes.map(({ file, specifier, mode }) => {
       const resolved = ts.resolveModuleName(
@@ -241,7 +249,7 @@ function resolveProbes(
         file,
         input.parsed.options,
         host,
-        undefined,
+        normalizeAbsolutePath(file) === file ? cache : undefined,
         undefined,
         mode,
       ).resolvedModule;

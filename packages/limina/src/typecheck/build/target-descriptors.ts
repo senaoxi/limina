@@ -1,11 +1,9 @@
-import { getCheckerExtensions } from '#checkers';
-import type { BuildCheckerPreset, ResolvedCheckerConfig } from '#config/runner';
+import type { ResolvedCheckerConfig } from '#config/runner';
 import type {
   GeneratedBuildModule,
   GeneratedOutputDeclarationCopyContext,
   PreparedTsconfigGraph,
 } from '#core/build-graph/runner';
-import { isOrdinaryTypecheckConfigPath } from '#core/tsconfig/actions';
 
 export interface BuildTargetDescriptor {
   buildModule: GeneratedBuildModule;
@@ -15,22 +13,6 @@ export interface BuildTargetDescriptor {
 }
 
 export type ManagedDeclarationBuildTarget = BuildTargetDescriptor;
-
-export function createRawBuildChecker(options: {
-  preset: BuildCheckerPreset;
-  projectRootDir: string;
-}): ResolvedCheckerConfig {
-  return {
-    exclude: [],
-    extensions: getCheckerExtensions(
-      options.preset,
-      { include: [] },
-      { projectRootDir: options.projectRootDir },
-    ),
-    include: [],
-    name: options.preset,
-  };
-}
 
 export function collectManagedDeclarationBuildTargets(options: {
   allCheckers: readonly ResolvedCheckerConfig[];
@@ -87,7 +69,7 @@ export function getOutputDeclarationCopyContexts(options: {
   );
 }
 
-function collectManagedOutputBuildTargets(options: {
+export function collectManagedOutputBuildTargets(options: {
   allCheckers: readonly ResolvedCheckerConfig[];
   generatedGraph: PreparedTsconfigGraph;
   sourceConfigPath: string;
@@ -110,21 +92,4 @@ function collectManagedOutputBuildTargets(options: {
       },
     ];
   });
-}
-
-export function getManagedBuildTargets(options: {
-  allCheckers: readonly ResolvedCheckerConfig[];
-  generatedGraph: PreparedTsconfigGraph;
-  sourceConfigPath: string;
-}): {
-  declarationTargets: BuildTargetDescriptor[];
-  outputTargets: BuildTargetDescriptor[];
-} {
-  if (!isOrdinaryTypecheckConfigPath(options.sourceConfigPath)) {
-    return { declarationTargets: [], outputTargets: [] };
-  }
-  return {
-    declarationTargets: collectManagedDeclarationBuildTargets(options),
-    outputTargets: collectManagedOutputBuildTargets(options),
-  };
 }

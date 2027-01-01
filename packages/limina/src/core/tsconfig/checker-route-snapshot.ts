@@ -4,7 +4,7 @@ import {
   type ResolvedCheckerConfig,
   type ResolvedLiminaInputs,
 } from '#config/runner';
-import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
+import type { SourceCheckGraph } from '#core/build-graph/runner';
 import { normalizeAbsolutePath } from '#utils/path';
 import { existsSync } from 'node:fs';
 import type {
@@ -18,7 +18,7 @@ import { collectGraphProjectRouteFromRoot } from './graph-route-traversal';
 
 interface SnapshotBuildContext {
   config: ResolvedLiminaInputs;
-  generatedGraph: GeneratedTsconfigGraphResult | undefined;
+  generatedGraph: SourceCheckGraph | undefined;
   metrics: CheckerRouteMetricsRecorder | undefined;
   snapshots: CheckerRouteSnapshot[];
   traversals: Map<string, CheckerRouteTraversalSnapshot>;
@@ -51,7 +51,7 @@ function createCheckerRouteSnapshot(options: {
 
 function getCheckerRootConfigPath(
   checker: ResolvedCheckerConfig,
-  generatedGraph: GeneratedTsconfigGraphResult | undefined,
+  generatedGraph: SourceCheckGraph | undefined,
 ): string | undefined {
   return generatedGraph?.checkerEntries.get(checker.name);
 }
@@ -59,7 +59,7 @@ function getCheckerRootConfigPath(
 function isAvailableRootConfig(
   rootConfigPath: string,
   normalizedRootConfigPath: string,
-  generatedGraph: GeneratedTsconfigGraphResult | undefined,
+  generatedGraph: SourceCheckGraph | undefined,
 ): boolean {
   return (
     existsSync(rootConfigPath) ||
@@ -216,7 +216,7 @@ function recordProjectionMetrics(context: SnapshotBuildContext): void {
 
 function resolveSnapshotCheckers(
   config: ResolvedLiminaInputs,
-  generatedGraph: GeneratedTsconfigGraphResult | undefined,
+  generatedGraph: SourceCheckGraph | undefined,
 ): readonly ResolvedCheckerConfig[] {
   return generatedGraph === undefined
     ? getActiveCheckers(config)
@@ -224,7 +224,7 @@ function resolveSnapshotCheckers(
 }
 
 function getGeneratedFiles(
-  generatedGraph: GeneratedTsconfigGraphResult | undefined,
+  generatedGraph: SourceCheckGraph | undefined,
 ): ReadonlyMap<string, string> | undefined {
   return generatedGraph === undefined
     ? undefined
@@ -233,7 +233,7 @@ function getGeneratedFiles(
 
 export function collectCheckerRouteSnapshot(
   config: ResolvedLiminaInputs,
-  generatedGraph?: GeneratedTsconfigGraphResult,
+  generatedGraph?: SourceCheckGraph,
   metrics?: CheckerRouteMetricsRecorder,
 ): CheckerRouteSnapshotCollection {
   const context: SnapshotBuildContext = {

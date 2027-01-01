@@ -12,6 +12,7 @@ import { createProjectDependencyCaches } from '../project-dependencies/runner';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 import { CandidateAdmissionUnavailable } from './analysis-admission';
 import { assertCollectedExecution } from './analysis-failure';
+import type { BuildOutputDiagnostics } from './build-output-diagnostics';
 import { colorBuildCheckerComponents } from './checker-build-coloring';
 import {
   collectCheckerDependencyFacts,
@@ -137,7 +138,7 @@ function finalizeOwnership(options: {
   config: ResolvedLiminaInputs;
   discovery: CheckerOwnershipDiscovery;
 }): void {
-  const { plan, autoChecker, activeEntryPaths } = options.discovery;
+  const { plan, autoChecker } = options.discovery;
   const observer = currentProfile();
   for (const state of plan.typeConfigs.values()) {
     state.finalOwner =
@@ -152,18 +153,11 @@ function finalizeOwnership(options: {
       role: 'source',
       seenVia: 'checker-ownership',
     });
-  for (const entry of activeEntryPaths) {
-    const sources =
-      plan.solutions.get(entry)?.sourceConfigPaths ??
-      (plan.typeConfigs.has(entry) ? [entry] : undefined);
-    if (sources === undefined)
-      throw new Error(`Missing source entry: ${entry}`);
-    plan.sourceConfigPathsByEntry.set(entry, [...sources]);
-  }
 }
 
 interface CheckerOwnershipOptions {
   activatedRegions: WorkspaceRegionPathIndex;
+  buildOutputDiagnostics?: BuildOutputDiagnostics;
   config: ResolvedLiminaInputs;
   importAnalysisContext: ImportAnalysisContext;
   onPhase?: CoreAnalysisPhaseObserver;
@@ -265,7 +259,12 @@ async function resolveCheckerOwnership(
     ]);
   withSyncPhase(options.onPhase, 'ownership-finalization', () =>
     observeWork(observer, 'checker-ownership-finalization', () =>
-      finalizeLockedOwnership({ config: options.config, discovery }),
+      finalizeLockedOwnership({
+        buildOutputDiagnostics: options.buildOutputDiagnostics,
+        config: options.config,
+        discovery,
+        analysis: options.projectDependencyCaches?.analysisCache,
+      }),
     ),
   );
   return {
@@ -279,6 +278,8 @@ async function resolveCheckerOwnership(
 }
 
 export function finalizeLockedOwnership(options: {
+  analysis?: ProjectDependencyCaches['analysisCache'];
+  buildOutputDiagnostics?: BuildOutputDiagnostics;
   config: ResolvedLiminaInputs;
   discovery: CheckerOwnershipDiscovery;
 }): void {
@@ -288,18 +289,27 @@ export function finalizeLockedOwnership(options: {
     seeds: structuredClone(discovery.plan.typeConfigs),
   };
   if (workflowMode() === 'active') {
-    promoteFrameworkOwners(options);
+    promoteFrameworkOwners({
+      analysis: options.analysis,
+      config: options.config,
+      discovery,
+    });
     assertOwnershipPhase({
       config: options.config,
       fallback:
         'Failed to retain references after framework checker promotion.',
-      problems: validateFrameworkPromotionReferences(options),
+      problems: validateFrameworkPromotionReferences({
+        buildOutputDiagnostics: options.buildOutputDiagnostics,
+        config: options.config,
+        discovery,
+      }),
     });
   } else runVuePromotion({ config: options.config, discovery });
   assertOwnershipPhase({
     config: options.config,
     fallback: 'Failed to color build checker declaration components.',
     problems: colorBuildCheckerComponents({
+      analysis: options.analysis,
       config: options.config,
       discovery,
     }),

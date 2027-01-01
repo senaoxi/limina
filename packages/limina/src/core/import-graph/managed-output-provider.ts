@@ -1,10 +1,10 @@
-import { normalizeAbsolutePath } from '#utils/path';
+import { normalizeAbsolutePath, normalizedParentDirectory } from '#utils/path';
 import { encodeData } from '../analysis-cache/data-codec';
 import { analysisHash } from '../analysis-cache/identity';
 import {
   getDeclarationSuffix,
   normalizeManagedOutputContext,
-  resolveManagedOutputContextMatch,
+  resolveManagedOutputContextMatchInside,
 } from './managed-output-matching';
 import type {
   ManagedOutputDeclarationLookup,
@@ -21,22 +21,56 @@ export type {
 } from './managed-output-types';
 
 const lookupIdentities = new WeakMap<ManagedOutputDeclarationLookup, string>();
+const lookupContexts = new WeakMap<
+  ManagedOutputDeclarationLookup,
+  readonly NormalizedManagedOutputProjectContext[]
+>();
 export function managedOutputLookupIdentity(
   lookup: ManagedOutputDeclarationLookup | undefined,
 ): string | undefined {
-  return lookup === undefined
-    ? 'no-managed-output-lookup'
-    : lookupIdentities.get(lookup);
+  if (lookup === undefined) {
+    return 'no-managed-output-lookup';
+  }
+  let identity = lookupIdentities.get(lookup);
+  if (identity !== undefined) {
+    return identity;
+  }
+  const normalizedContexts = lookupContexts.get(lookup);
+  if (normalizedContexts === undefined) {
+    return undefined;
+  }
+  identity = analysisHash(encodeData(normalizedContexts));
+  lookupIdentities.set(lookup, identity);
+  lookupContexts.delete(lookup);
+  return identity;
 }
 
-function createSourceIdentity(match: ManagedOutputMatch): string {
-  return JSON.stringify([match.sourceConfigPath, match.mappedSourceFilePath]);
+function indexContextsByOutDirectory(
+  contexts: readonly NormalizedManagedOutputProjectContext[],
+): Map<string, NormalizedManagedOutputProjectContext[]> {
+  const contextsByOutDirectory = new Map<
+    string,
+    NormalizedManagedOutputProjectContext[]
+  >();
+  for (const context of contexts) {
+    const outDirectory = context.outputOptions.outDir;
+    const bucket = contextsByOutDirectory.get(outDirectory);
+    if (bucket === undefined) {
+      contextsByOutDirectory.set(outDirectory, [context]);
+    } else {
+      bucket.push(context);
+    }
+  }
+  return contextsByOutDirectory;
 }
 
 function sortCheckerNames(
   checkerNames: readonly string[],
   preferredCheckerName?: string,
 ): string[] {
+  if (checkerNames.length <= 1) {
+    return [...checkerNames];
+  }
   return [...checkerNames].sort((left, right) => {
     if (left === preferredCheckerName) {
       return -1;
@@ -46,72 +80,70 @@ function sortCheckerNames(
   });
 }
 
-function appendMatch(
-  matchesByIdentity: Map<string, ManagedOutputMatch[]>,
-  match: ManagedOutputMatch | null,
-): void {
-  if (match === null) {
-    return;
-  }
-
-  const identity = createSourceIdentity(match);
-  const matches = matchesByIdentity.get(identity) ?? [];
-  matchesByIdentity.set(identity, [...matches, match]);
-}
-
 function collectContextMatches(options: {
-  contexts: readonly NormalizedManagedOutputProjectContext[];
+  contextsByOutDirectory: ReadonlyMap<
+    string,
+    readonly NormalizedManagedOutputProjectContext[]
+  >;
   declarationFilePath: string;
   declarationSuffix: string;
-}): Map<string, ManagedOutputMatch[]> | null {
-  const matchesByIdentity = new Map<string, ManagedOutputMatch[]>();
+}): ManagedOutputMatch[] | null {
+  let matchedSourceConfigPath: string | undefined;
+  let matchedSourceFilePath: string | undefined;
+  let matches: ManagedOutputMatch[] | undefined;
 
-  for (const context of options.contexts) {
-    const match = resolveManagedOutputContextMatch(
-      context,
-      options.declarationFilePath,
-      options.declarationSuffix,
-    );
-
-    if (match === 'ambiguous') {
-      return null;
+  let currentDirectory = options.declarationFilePath;
+  while (true) {
+    const bucket = options.contextsByOutDirectory.get(currentDirectory);
+    if (bucket !== undefined) {
+      for (const context of bucket) {
+        const match = resolveManagedOutputContextMatchInside(
+          context,
+          options.declarationFilePath,
+          options.declarationSuffix,
+        );
+        if (match === 'ambiguous') {
+          return null;
+        }
+        if (match === null) {
+          continue;
+        }
+        if (matches === undefined) {
+          matchedSourceConfigPath = match.sourceConfigPath;
+          matchedSourceFilePath = match.mappedSourceFilePath;
+          matches = [match];
+        } else if (
+          match.sourceConfigPath === matchedSourceConfigPath &&
+          match.mappedSourceFilePath === matchedSourceFilePath
+        ) {
+          matches.push(match);
+        } else {
+          return null;
+        }
+      }
     }
-
-    appendMatch(matchesByIdentity, match);
+    const parentDirectory = normalizedParentDirectory(currentDirectory);
+    if (parentDirectory === currentDirectory) {
+      break;
+    }
+    currentDirectory = parentDirectory;
   }
 
-  return matchesByIdentity;
-}
-
-function createProvider(options: {
-  declarationFilePath: string;
-  matchesByIdentity: ReadonlyMap<string, ManagedOutputMatch[]> | null;
-  preferredCheckerName: string | undefined;
-}): ManagedOutputDeclarationProvider | null {
-  if (options.matchesByIdentity?.size !== 1) {
-    return null;
-  }
-
-  const matches = options.matchesByIdentity.values().toArray()[0]!;
-  const firstMatch = matches[0]!;
-
-  return {
-    checkerNames: sortCheckerNames(
-      matches.map((match) => match.checkerName),
-      options.preferredCheckerName,
-    ),
-    declarationFilePath: options.declarationFilePath,
-    mappedSourceFilePath: firstMatch.mappedSourceFilePath,
-    reason: 'owned-source',
-    sourceConfigPath: firstMatch.sourceConfigPath,
-  };
+  return matches ?? null;
 }
 
 function resolveManagedOutputDeclaration(options: {
-  contexts: readonly NormalizedManagedOutputProjectContext[];
+  contextsByOutDirectory: ReadonlyMap<
+    string,
+    readonly NormalizedManagedOutputProjectContext[]
+  >;
   declarationFilePath: string;
   preferredCheckerName: string | undefined;
 }): ManagedOutputDeclarationProvider | null {
+  if (options.contextsByOutDirectory.size === 0) {
+    return null;
+  }
+
   const normalizedDeclarationFilePath = normalizeAbsolutePath(
     options.declarationFilePath,
   );
@@ -121,23 +153,35 @@ function resolveManagedOutputDeclaration(options: {
     return null;
   }
 
-  const matchesByIdentity = collectContextMatches({
-    contexts: options.contexts,
+  const matches = collectContextMatches({
+    contextsByOutDirectory: options.contextsByOutDirectory,
     declarationFilePath: normalizedDeclarationFilePath,
     declarationSuffix,
   });
 
-  return createProvider({
+  if (matches === null || matches.length === 0) {
+    return null;
+  }
+
+  const firstMatch = matches[0]!;
+  return {
+    checkerNames: sortCheckerNames(
+      matches.map((match) => match.checkerName),
+      options.preferredCheckerName,
+    ),
     declarationFilePath: normalizedDeclarationFilePath,
-    matchesByIdentity,
-    preferredCheckerName: options.preferredCheckerName,
-  });
+    mappedSourceFilePath: firstMatch.mappedSourceFilePath,
+    reason: 'owned-source',
+    sourceConfigPath: firstMatch.sourceConfigPath,
+  };
 }
 
 export function createManagedOutputDeclarationLookup(
   contexts: readonly ManagedOutputProjectContext[],
 ): ManagedOutputDeclarationLookup {
   const normalizedContexts = contexts.map(normalizeManagedOutputContext);
+  const contextsByOutDirectory =
+    indexContextsByOutDirectory(normalizedContexts);
 
   const lookup: ManagedOutputDeclarationLookup = {
     resolve(
@@ -145,12 +189,12 @@ export function createManagedOutputDeclarationLookup(
       preferredCheckerName?: string,
     ): ManagedOutputDeclarationProvider | null {
       return resolveManagedOutputDeclaration({
-        contexts: normalizedContexts,
+        contextsByOutDirectory,
         declarationFilePath,
         preferredCheckerName,
       });
     },
   };
-  lookupIdentities.set(lookup, analysisHash(encodeData(normalizedContexts)));
+  lookupContexts.set(lookup, normalizedContexts);
   return lookup;
 }

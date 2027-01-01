@@ -1,10 +1,14 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { PackageArtifactProvider } from '#core';
 import type { NamedWorkspacePackage } from '#core/workspace/actions';
+import { normalizeAbsolutePath } from '#utils/path';
 import { formatErrorMessage } from '../../../logger';
 import { packOutputTarball } from '../../runner';
+import type { ReleaseCheckSharedCache } from '../consistency/shared-cache';
 import type {
+  ContentHashDiff,
   ContentHashIgnoreRule,
+  PackedArtifactContent,
   RegistryTarballFailure,
   RegistryTarballIntegrityResult,
   WorkspacePackageOutputComparison,
@@ -24,57 +28,136 @@ import {
   readPackedArtifactContent,
 } from './diff';
 
-export async function compareLocalWorkspacePackageOutputToBaseline(options: {
+export interface WorkspacePackageRawDiffComparison {
+  readonly localOutputDirectory: string;
+  readonly localVersion: string | null;
+  readonly rawDiffs: readonly ContentHashDiff[];
+}
+
+export interface LoadWorkspacePackageBaselineDiffsOptions {
   authority: EffectiveRegistryAuthority;
   baselineVersion: string;
+  concurrencyLimit?: number;
   config: ResolvedLiminaConfig;
   dependencyName: string;
   expectedShasum?: string;
-  ignoreRules: readonly ContentHashIgnoreRule[];
   integrity: string;
   packageArtifacts?: PackageArtifactProvider;
+  sharedCache?: ReleaseCheckSharedCache;
   tarballUrl: string;
   workspacePackage: NamedWorkspacePackage;
-}): Promise<WorkspacePackageOutputComparison> {
+}
+
+export async function loadWorkspacePackageBaselineDiffs(
+  options: LoadWorkspacePackageBaselineDiffsOptions,
+): Promise<WorkspacePackageRawDiffComparison> {
   const localOutDirectory = resolveWorkspacePackageOutputDirectory(
     options.config,
     options.workspacePackage,
   );
-  const publishedTarball = await fetchRegistryTarball(
+  const remoteArtifactKey = JSON.stringify([
     options.tarballUrl,
-    options.authority,
-  );
-  verifyRegistryTarballIntegrity({
-    expectedShasum: options.expectedShasum,
-    integrity: options.integrity,
-    packageName: options.dependencyName,
-    tarball: publishedTarball,
-    tarballUrl: options.tarballUrl,
-    version: options.baselineVersion,
-  });
-  const localPackedTarball = await packOutputTarball(
-    localOutDirectory,
-    options.packageArtifacts,
-  );
-  try {
-    const [remoteArtifact, localArtifact] = await Promise.all([
-      readPackedArtifactContent(publishedTarball),
-      readPackedArtifactContent(localPackedTarball.tarball),
-    ]);
-    const partition = partitionContentHashDiffs({
-      diffs: createContentHashDiffs({ localArtifact, remoteArtifact }),
-      ignoreRules: options.ignoreRules,
+    options.integrity,
+    options.expectedShasum ?? '',
+  ]);
+  const localArtifactKey = normalizeAbsolutePath(localOutDirectory);
+
+  const loadRemote = async (): Promise<PackedArtifactContent> => {
+    const publishedTarball = await fetchRegistryTarball(
+      options.tarballUrl,
+      options.authority,
+    );
+    verifyRegistryTarballIntegrity({
+      expectedShasum: options.expectedShasum,
+      integrity: options.integrity,
+      packageName: options.dependencyName,
+      tarball: publishedTarball,
+      tarballUrl: options.tarballUrl,
+      version: options.baselineVersion,
     });
-    return {
-      ignoredDiffGroups: partition.ignoredDiffGroups,
-      localOutputDirectory: localOutDirectory,
-      localVersion: localArtifact.packageVersion,
-      matchesBaseline: !hasContentHashDiffs(partition.releaseRelevantDiffs),
-      releaseRelevantDiffs: partition.releaseRelevantDiffs,
-    };
-  } finally {
-    await localPackedTarball.cleanup();
-  }
+    return readPackedArtifactContent(publishedTarball);
+  };
+
+  const loadLocal = async (): Promise<PackedArtifactContent> => {
+    const localPackedTarball = await packOutputTarball(
+      localOutDirectory,
+      options.packageArtifacts,
+    );
+    try {
+      return await readPackedArtifactContent(localPackedTarball.tarball);
+    } finally {
+      await localPackedTarball.cleanup();
+    }
+  };
+
+  const remotePromise =
+    options.sharedCache === undefined
+      ? loadRemote()
+      : options.sharedCache.getOrLoadRemoteArtifact(
+          remoteArtifactKey,
+          loadRemote,
+          options.concurrencyLimit,
+        );
+  const localPromise =
+    options.sharedCache === undefined
+      ? loadLocal()
+      : options.sharedCache.getOrLoadLocalArtifact(
+          localArtifactKey,
+          loadLocal,
+          options.concurrencyLimit,
+        );
+
+  const [remoteSettled, localSettled] = await Promise.allSettled([
+    remotePromise,
+    localPromise,
+  ]);
+  if (remoteSettled.status === 'rejected') throw remoteSettled.reason;
+  if (localSettled.status === 'rejected') throw localSettled.reason;
+
+  const remoteArtifact = remoteSettled.value;
+  const localArtifact = localSettled.value;
+  const rawDiffs =
+    options.sharedCache === undefined
+      ? createContentHashDiffs({ localArtifact, remoteArtifact })
+      : options.sharedCache.getOrComputeRawDiffs(
+          `${remoteArtifactKey}\0${localArtifactKey}`,
+          () => createContentHashDiffs({ localArtifact, remoteArtifact }),
+        );
+
+  return {
+    localOutputDirectory: localOutDirectory,
+    localVersion: localArtifact.packageVersion,
+    rawDiffs,
+  };
+}
+
+export function buildWorkspacePackageOutputComparison(options: {
+  ignoreRules: readonly ContentHashIgnoreRule[];
+  rawComparison: WorkspacePackageRawDiffComparison;
+}): WorkspacePackageOutputComparison {
+  const partition = partitionContentHashDiffs({
+    diffs: options.rawComparison.rawDiffs,
+    ignoreRules: options.ignoreRules,
+  });
+  return {
+    ignoredDiffGroups: partition.ignoredDiffGroups,
+    localOutputDirectory: options.rawComparison.localOutputDirectory,
+    localVersion: options.rawComparison.localVersion,
+    matchesBaseline: !hasContentHashDiffs(partition.releaseRelevantDiffs),
+    releaseRelevantDiffs: partition.releaseRelevantDiffs,
+  };
+}
+
+export async function compareLocalWorkspacePackageOutputToBaseline(
+  options: LoadWorkspacePackageBaselineDiffsOptions & {
+    ignoreRules: readonly ContentHashIgnoreRule[];
+  },
+): Promise<WorkspacePackageOutputComparison> {
+  const rawComparison = await loadWorkspacePackageBaselineDiffs(options);
+  return buildWorkspacePackageOutputComparison({
+    ignoreRules: options.ignoreRules,
+    rawComparison,
+  });
 }
 
 function getRegistryTarballFailure(

@@ -23,7 +23,7 @@ export default defineConfig({
 | `concurrency.tasks`            | `'auto'` | 默认检查同时运行多少个顶层任务。命名流水线仍按步骤顺序执行。 |
 | `concurrency.checkerBuild`     | `'auto'` | `checker:build` 同时运行多少个构建型检查器任务。             |
 | `concurrency.checkerTypecheck` | `2`      | `checker:typecheck` 同时运行多少个非构建型检查器任务。       |
-| `concurrency.packageEntries`   | `'auto'` | `package:check` 同时检查多少个包输出条目。                   |
+| `concurrency.packageEntries`   | `'auto'` | 限制包产物检查及 Knip 包级并发。Knip 最多同时运行四个包。    |
 | `concurrency.releaseEntries`   | `2`      | `release:check` 同时检查多少个发布条目。                     |
 
 ::: details auto 如何决定并发数？

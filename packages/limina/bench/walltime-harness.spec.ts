@@ -1,16 +1,20 @@
+import { projects } from '@limina/ecosystem-ci';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import {
+  linkSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { parse as parseYaml } from 'yaml';
+import { replayFile } from './daemon-replay';
 import { measurePairs, type WalltimeRun } from './paired-walltime';
 import {
   observeCheckSnapshot,
@@ -18,32 +22,39 @@ import {
   readAnalysisCacheIndexState,
 } from './walltime-harness';
 
-interface CodSpeedWorkflow {
-  jobs: Record<
-    string,
-    {
-      'continue-on-error'?: boolean;
-      if?: string;
-      permissions?: Record<string, string>;
-      steps?: {
-        'continue-on-error'?: boolean;
-        name?: string;
-        run?: string;
-        uses?: string;
-        with?: Record<string, string>;
-      }[];
-    }
-  >;
-}
-
-function readCodSpeedWorkflow(): CodSpeedWorkflow {
-  return parseYaml(
-    readFileSync(
-      new URL('../../../.github/workflows/codspeed.yml', import.meta.url),
-      'utf8',
-    ),
-  ) as CodSpeedWorkflow;
-}
+test('daemon replay confines edits to regular files in a disposable workspace', (t) => {
+  const temporary = mkdtempSync(path.join(tmpdir(), 'limina-replay-'));
+  t.after(() => rmSync(temporary, { recursive: true, force: true }));
+  const root = path.join(temporary, 'copy');
+  mkdirSync(root);
+  mkdirSync(path.join(root, 'src'));
+  writeFileSync(path.join(root, 'file.ts'), '');
+  const shared = path.join(temporary, 'outside.ts');
+  writeFileSync(shared, '');
+  linkSync(shared, path.join(root, 'shared.ts'));
+  symlinkSync(temporary, path.join(root, 'link'), 'junction');
+  for (const file of [
+    '../outside.ts',
+    'dir/../../outside.ts',
+    '/root.ts',
+    'link/outside.ts',
+    'shared.ts',
+    'src',
+    'file.ts/child.ts',
+    'nested/node_modules/a.ts',
+    '.git/config',
+    '.limina/cache/file',
+  ])
+    assert.throws(() => replayFile(root, file), {
+      code: 'ERR_ASSERTION',
+      message: file,
+    });
+  assert.equal(replayFile(root, 'file.ts'), path.join(root, 'file.ts'));
+  assert.equal(
+    replayFile(root, 'src/new.ts'),
+    path.join(root, 'src', 'new.ts'),
+  );
+});
 
 function writeAnalysisCacheIndex(
   fixtureRoot: string,
@@ -103,7 +114,7 @@ function writeCheckSnapshot(
         ],
       },
       status: overrides.status ?? 'completed',
-      version: 11,
+      version: 12,
     }),
   );
 }
@@ -264,106 +275,71 @@ test('paired CLI runs default to the Limina 0.6.0 release and accept only full c
   );
 });
 
-test('each CLI suite preserves the same-runner comparison before recording an independent HEAD trend', () => {
-  const { jobs } = readCodSpeedWorkflow();
-  const simulation = jobs.simulation.steps?.find((step) =>
-    step.uses?.startsWith('CodSpeedHQ/action@'),
-  );
-  assert.equal(simulation?.with?.mode, 'simulation');
-  for (const suite of ['vue', 'typescript', 'astro', 'xyflow', 'pnpm']) {
-    const job =
-      jobs[suite === 'astro' ? 'astro-check-walltime' : `${suite}-walltime`];
-    assert.ok(
-      job.if?.includes(
-        'github.event.pull_request.head.repo.full_name == github.repository',
-      ),
-    );
-    assert.ok(job.if?.includes("github.event_name == 'workflow_dispatch'"));
-    assert.equal(job['continue-on-error'], undefined);
-    assert.equal(job.permissions?.['id-token'], 'write');
-    const steps = job.steps!;
-    if (suite !== 'vue') {
-      const checkout = steps.find(
-        (step) =>
-          step.uses?.startsWith('actions/checkout@') && step.with?.repository,
-      )?.with;
-      const repo = suite === 'typescript' ? 'TypeScript' : suite;
-      assert.equal(checkout?.repository, `senaoxi/${repo}`);
-      assert.match(checkout.ref, /^[0-9a-f]{40}$/u);
-      const help = execFileSync(
-        process.execPath,
-        [
-          '--import',
-          'tsx',
-          path.join(import.meta.dirname, suite, 'run.ts'),
-          '--help',
-        ],
-        { encoding: 'utf8' },
-      );
-      assert.ok(help.includes(`${checkout.repository}@${checkout.ref}`));
-    }
-    const paired = steps.find(
-      (step) => step.uses === './.github/actions/paired-walltime',
-    );
-    assert.ok(paired);
-    assert.equal(paired.with?.suite, suite);
-    assert.equal(paired['continue-on-error'], undefined);
-    const upload = steps.find((step) =>
-      step.uses?.startsWith('actions/upload-artifact@'),
-    );
-    assert.ok(upload && steps.indexOf(upload) > steps.indexOf(paired));
-    const trends = steps.filter(
-      (step) => step.uses === './.github/actions/walltime-trend',
-    );
-    assert.equal(trends.length, 1);
-    const [trend] = trends;
-    assert.ok(steps.indexOf(trend) > steps.indexOf(upload));
-    assert.equal(trend['continue-on-error'], true);
-    const driver = suite === 'vue' ? 'vue-incremental' : suite;
-    const fixture =
-      suite === 'vue'
-        ? ''
-        : ` --suite ${suite === 'astro' ? 'check' : 'all'} --fixture "$RUNNER_TEMP/${suite}-fixture"`;
-    assert.equal(
-      trend.with?.run,
-      `pnpm run bench:${driver} --walltime${fixture}`,
-    );
-    for (const artifact of [
-      'comparison.json',
-      'summary.json',
-      'last-run.json',
-      'checker-build-diagnostic.log',
-    ]) {
-      assert.ok(
-        upload?.with?.path?.includes(artifact),
-        `${suite} must retain ${artifact}`,
-      );
-    }
-  }
-});
-
-test('CodSpeed records unprofiled HEAD walltime outside the paired samples', () => {
-  const action = parseYaml(
+function workflow(name: string) {
+  return parseYaml(
     readFileSync(
-      new URL(
-        '../../../.github/actions/walltime-trend/action.yml',
-        import.meta.url,
-      ),
+      new URL(`../../../.github/workflows/${name}.yml`, import.meta.url),
       'utf8',
     ),
   );
-  const [record] = action.runs.steps;
-  assert.match(record.uses, /^CodSpeedHQ\/action@/u);
-  assert.equal(record.env.CODSPEED_PROFILER_ENABLED, 'false');
-  assert.equal(record.with.mode, 'walltime');
-  assert.equal(
-    record.with.run,
-    '${{ inputs.run }} --output "$RUNNER_TEMP/$GITHUB_JOB/trend"',
+}
+
+test('CodSpeed measures CPU only, with compatibility and manual timings in separate workflows', () => {
+  const cpu = workflow('codspeed');
+  assert.deepEqual(Object.keys(cpu.jobs), ['simulation']);
+  const record = cpu.jobs.simulation.steps.find((step: { uses?: string }) =>
+    step.uses?.startsWith('CodSpeedHQ/action@'),
   );
+  assert.equal(record.with.mode, 'simulation');
+  assert.equal(record.with.run, 'pnpm run bench');
+  const downstream = Object.keys(projects);
+  const manual = workflow('performance');
+  assert.deepEqual(manual.on.workflow_dispatch.inputs.suite.options, [
+    'all',
+    'vue',
+    ...downstream,
+  ]);
+  assert.deepEqual(Object.keys(manual.on), ['workflow_dispatch']);
+  assert.ok(
+    manual.jobs.compare.steps.some(
+      (step: { uses?: string }) =>
+        step.uses === './.github/actions/paired-walltime',
+    ),
+  );
+  const ecosystem = workflow('ecosystem-ci');
+  assert.deepEqual(ecosystem.on.workflow_dispatch.inputs.project.options, [
+    'all',
+    ...downstream,
+  ]);
+  assert.deepEqual(
+    new Set(Object.keys(ecosystem.on)),
+    new Set(['push', 'schedule', 'workflow_dispatch', 'workflow_call']),
+  );
+  const trigger = workflow('ecosystem-ci-trigger');
+  assert.deepEqual(trigger.on, { issue_comment: { types: ['created'] } });
+  assert.deepEqual(trigger.permissions, {});
+  assert.equal(trigger.jobs.run.uses, './.github/workflows/ecosystem-ci.yml');
+  assert.deepEqual(trigger.jobs.run.permissions, { contents: 'read' });
+  assert.equal(trigger.jobs.run.secrets, undefined);
+  for (const job of [trigger.jobs.request, trigger.jobs.report]) {
+    assert.ok(job.steps.every((step: { uses?: string }) => !step.uses));
+  }
+  const checkout = ecosystem.jobs.test.steps.find((step: { uses?: string }) =>
+    step.uses?.startsWith('actions/checkout@'),
+  );
+  assert.equal(checkout.with['persist-credentials'], false);
+  assert.equal(checkout.with.ref, '${{ inputs.candidate || github.sha }}');
+  assert.equal(ecosystem.jobs.test.strategy['fail-fast'], false);
+  for (const flow of [ecosystem, manual]) {
+    assert.deepEqual(flow.permissions, { contents: 'read' });
+    assert.doesNotMatch(
+      JSON.stringify(flow),
+      /CodSpeedHQ|--walltime|exec-harness/iu,
+    );
+  }
 });
 
-test('Vue can also run unprofiled under exec-harness with PATH isolation', (t) => {
-  // Dry-run vue-incremental --walltime to verify unprofiled exec-harness with PATH isolation and Layer 2 cases.
+test('manual Vue timings invoke all six unprofiled cases directly', (t) => {
   const repoRoot = path.resolve(import.meta.dirname, '../../..');
   const outputDirectory = mkdtempSync(
     path.join(tmpdir(), 'limina-vue-walltime-dry-'),
@@ -376,7 +352,7 @@ test('Vue can also run unprofiled under exec-harness with PATH isolation', (t) =
       '--import',
       'tsx',
       path.join(repoRoot, 'packages/limina/bench/vue-incremental/run.ts'),
-      '--walltime',
+      '--local-walltime',
       '--dry-run',
       '--output',
       outputDirectory,
@@ -404,9 +380,9 @@ test('Vue can also run unprofiled under exec-harness with PATH isolation', (t) =
   );
   for (const line of dryRunLines) {
     assert.ok(
-      line.includes('codspeed exec-harness') &&
-        line.includes('/usr/bin/env PATH='),
-      `walltime command must use createBenchmarkCliEntry PATH isolation: ${line}`,
+      line.includes(process.execPath) &&
+        line.includes(path.join('bin', 'limina.js')),
+      `expected the direct CLI: ${line}`,
     );
     assert.equal(
       line.includes('--profile'),
@@ -458,11 +434,11 @@ test('paired walltime rejects incomplete, incomparable and zero-duration observa
     () =>
       run({
         ...sample,
-        environment: { ...sample.environment, instrument: 'codspeed-walltime' },
+        environment: { ...sample.environment, instrument: 'profiled' },
       }),
     {
       code: 'ERR_ASSERTION',
-      actual: 'codspeed-walltime',
+      actual: 'profiled',
       expected: 'local-walltime',
     },
   );

@@ -1,15 +1,13 @@
-import type { CheckerProjectParseContext } from '#checkers';
 import type { PackageOwner } from '#core/workspace/actions';
 
-export interface GovernanceUnit {
-  configPaths: string[];
-  owner: PackageOwner;
+export interface TsconfigScopeFacts {
+  readonly configPath: string;
+  // A reference-only solution has no owner requirement. A missing owner on
+  // an ordinary config is an observed null and must still be diagnosed.
+  readonly owner?: Pick<PackageOwner, 'name' | 'packageJsonPath'> | null;
+  readonly files: readonly (readonly [string, string | null])[];
 }
 
-export type GovernanceUnitsByFile = Map<string, Map<string, GovernanceUnit>>;
-
 export interface TsconfigGovernanceCollection {
-  context: CheckerProjectParseContext;
-  governanceUnitsByFile: GovernanceUnitsByFile;
-  projectFileSetsByConfigPath: Map<string, Set<string>>;
+  scopes: TsconfigScopeFacts[];
 }

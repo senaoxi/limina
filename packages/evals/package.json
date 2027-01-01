@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test src/core/*.spec.ts src/controller/*.spec.ts",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck": "limina build",
     "eval:prepare": "node src/cli.ts prepare",
     "eval:preflight": "node src/cli.ts preflight",
     "eval:smoke": "node src/cli.ts smoke",

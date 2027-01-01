@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import ts from 'typescript';
 import { nativeCollectionStatus } from '../../domain/analysis/native-collection';
 import type { NativeEvidenceContext } from '../../domain/analysis/native-context';
 import type {
@@ -174,18 +175,19 @@ function hasMatchingProjectInputs(
   context: NativeEvidenceContext,
 ): boolean {
   const { project } = record;
-  const expected = {
-    config: project.configPath,
-    roots: nativeFingerprint(project.fileNames),
-    options: nativeFingerprint(effectiveCompilerOptions(project.options)),
-    rawReferences: nativeFingerprint(project.projectReferences ?? []),
-    compilationScope: project.compilationObligationScope ?? 'source-options',
-    coverage: nativeFingerprint(record.native!.snapshot.coverageIndexes[0]),
-    hostContract: nativeHostContract(),
-    typescriptVersion: '6.0.3',
-  };
-  return Object.entries(expected).every(
-    ([key, value]) => context.inputs[key as keyof typeof expected] === value,
+  const { inputs } = context;
+  return (
+    inputs.config === project.configPath &&
+    inputs.compilationScope ===
+      (project.compilationObligationScope ?? 'source-options') &&
+    inputs.typescriptVersion === ts.version &&
+    inputs.hostContract === nativeHostContract() &&
+    inputs.coverage ===
+      nativeFingerprint(record.native!.snapshot.coverageIndexes[0]) &&
+    inputs.roots === nativeFingerprint(project.fileNames) &&
+    inputs.options ===
+      nativeFingerprint(effectiveCompilerOptions(project.options)) &&
+    inputs.rawReferences === nativeFingerprint(project.projectReferences ?? [])
   );
 }
 

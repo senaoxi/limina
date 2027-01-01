@@ -15,6 +15,7 @@ import { currentProfile } from '../application/analysis/observability';
 import type {
   CheckerHostSpawnMeasurement,
   CheckerHostSpawnSpec,
+  CheckerOutput,
 } from './host-protocol';
 import {
   type PreparedCheckerHost,
@@ -213,6 +214,7 @@ function createRunnerResult(options: {
 export function createDefaultRunner(
   options: {
     onDegraded?: (reason: string) => void;
+    onOutput?: CheckerOutput;
     prepared?: PreparedCheckerHost;
     stdio?: CheckerProcessStdio;
   } = {},
@@ -228,6 +230,7 @@ export function createDefaultRunner(
       target,
       {
         args: target.args,
+        beforeDispatch: runOptions?.beforeDispatch,
         command: target.command,
         cwd: executionRootDirectory,
         env: createCheckerProcessEnvironment(target),
@@ -236,6 +239,8 @@ export function createDefaultRunner(
       },
       {
         onDegraded: options.onDegraded,
+        onOutput: options.onOutput,
+        onWatchReady: runOptions?.onWatchReady,
         prepared: options.prepared,
         signal: runOptions?.signal,
       },

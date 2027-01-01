@@ -19,6 +19,7 @@ interface FileDigest {
 }
 
 type DigestTable = Map<string, { stamp: string; content: FileDigest }>;
+const MAX_STANDALONE_DIGESTS = 4096;
 const checkDigests = new AsyncLocalStorage<DigestTable>();
 const standaloneDigests: DigestTable = new Map();
 const nodeExecutable = process.execPath;
@@ -64,16 +65,34 @@ export function digestFile(file: string): FileDigest {
 }
 
 // A content digest starts with a fresh read. Only later reads in this check can reuse it.
-export function digestAnalysisTool(file: string): FileDigest {
+export function digestCheckInput(file: string): FileDigest {
   return readDigest(file, checkDigests.getStore());
+}
+
+// Source may share bytes read in this check, never a standalone tool entry.
+// A replay round can hold an earlier path stat. Confirm the live binding too.
+export function verifiedCheckFileDigest(
+  file: string,
+  stamp: string,
+): string | undefined {
+  const cached = checkDigests.getStore()?.get(file);
+  return cached?.stamp === stamp && liveConfigFileStamp(file) === stamp
+    ? cached.content.hash
+    : undefined;
 }
 
 export function stampedDigestFile(file: string): FileDigest {
   const digests = checkDigests.getStore() ?? standaloneDigests;
-  const cached = digests.get(file);
-  return cached !== undefined && cached.stamp === liveConfigFileStamp(file)
-    ? cached.content
-    : readDigest(file, digests);
+  const key = normalizeAbsolutePath(file);
+  const cached = digests.get(key);
+  if (cached !== undefined && cached.stamp === liveConfigFileStamp(file)) {
+    if (digests === standaloneDigests) {
+      digests.delete(key);
+      digests.set(key, cached);
+    }
+    return cached.content;
+  }
+  return readDigest(file, digests);
 }
 
 // Synchronous hashing never re-enters, so one reusable buffer avoids per-file allocations.
@@ -107,8 +126,24 @@ function readDigest(file: string, digests?: DigestTable): FileDigest {
       );
     }
     const content = { hash: hash.digest('hex'), length };
-    if (before !== undefined && before === liveConfigFileStamp(descriptor))
-      digests?.set(normalizeAbsolutePath(file), { stamp: before, content });
+    if (
+      digests !== undefined &&
+      before !== undefined &&
+      before === liveConfigFileStamp(descriptor)
+    ) {
+      const key = normalizeAbsolutePath(file);
+      if (digests === standaloneDigests) {
+        digests.delete(key);
+        if (digests.size >= MAX_STANDALONE_DIGESTS) {
+          const oldest = digests.keys().next().value;
+          if (oldest !== undefined) digests.delete(oldest);
+        }
+      }
+      digests.set(key, {
+        stamp: before,
+        content: Object.freeze(content),
+      });
+    }
     return content;
   } finally {
     closeSync(descriptor);

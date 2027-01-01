@@ -3,10 +3,13 @@ import path from 'node:path';
 import type { ArtifactSource } from './artifacts.ts';
 import {
   createArtifact,
+  ownUpload,
   restoreArtifact,
   selectArtifact,
+  waitForNativeBuild,
+  waitForOwnUpload,
 } from './artifacts.ts';
-import { admitPlan, files, fullPlan, nativeJob, selected } from './contract.ts';
+import { admitPlan, files, fixedNode, fullPlan, selected } from './contract.ts';
 import { assertHead, contractHash } from './git.ts';
 import { GitHub } from './github.ts';
 import {
@@ -100,11 +103,6 @@ async function main(): Promise<void> {
         'Plan admission failed',
       );
       const steps = selected(plan, job, tuple, shard);
-      if (
-        plan.nativeTuples.some((item) => item.key === tuple) &&
-        job === nativeJob(tuple)
-      )
-        steps.push('native_build');
       outputs({
         ...Object.fromEntries(steps.map((step) => ['run_' + step, 'true'])),
       });
@@ -112,25 +110,38 @@ async function main(): Promise<void> {
       break;
     }
     case 'artifact-create': {
-      invariant(
-        arguments_[0] === 'bootstrap' || arguments_[0] === 'native',
-        'Unknown artifact kind',
-      );
+      invariant(arguments_[0] === 'native', 'Unknown artifact kind');
       createArtifact(plan, arguments_[0], job, tuple, attempt);
 
       break;
     }
-    case 'artifact-select': {
-      invariant(
-        arguments_[0] === 'bootstrap' || arguments_[0] === 'native',
-        'Unknown artifact kind',
-      );
-      await selectArtifact(
-        new GitHub(plan.repository),
+    case 'artifact-select-upload': {
+      const name = requiredEnvironment('CI_UPLOADED_NAME');
+      const source = ownUpload(
         plan,
-        arguments_[0],
+        job,
         tuple,
+        attempt,
+        requiredEnvironment('CI_UPLOADED_ID'),
+        name,
       );
+      // Use a fresh client for each read to avoid replaying a cached list.
+      await waitForOwnUpload(source.id, name, () =>
+        GitHub.forPlan(plan).artifacts(plan.runId),
+      );
+      writeJson('.reports/ci/artifact-source.json', source);
+      outputs({ artifact_id: String(source.id) });
+
+      break;
+    }
+    case 'artifact-select': {
+      invariant(arguments_[0] === 'native', 'Unknown artifact kind');
+      // Each GitHub client memoizes its Jobs API responses.
+      if (job === 'validation' && tuple === 'darwin-' + fixedNode)
+        await waitForNativeBuild(tuple, () =>
+          GitHub.forPlan(plan).jobs(plan.runId, attempt),
+        );
+      await selectArtifact(GitHub.forPlan(plan), plan, arguments_[0], tuple);
 
       break;
     }

@@ -4,6 +4,8 @@ import {
 } from '#utils/resolved-config-cache';
 import { withSourceConfigTextScope } from '#utils/source-config-text';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { currentDaemonGovernanceCollector } from '../../application/analysis/daemon-governance-profile';
+import { currentIncrementalTrace } from '../../application/analysis/incremental-trace';
 import type { ResolvedConfigProjection } from '../../checker/resolved-config';
 import type { AnalysisCacheMetrics } from './contracts';
 import { EpochInputReplay, EpochInputs } from './epoch-inputs';
@@ -54,21 +56,35 @@ export class InvocationConfigReads {
         layer: 'resolved-config-live-parse' | 'resolved-config-projection';
       }
     >();
+    const replayHolder: { strict?: EpochInputReplay } = {};
+    const strictReplay = () =>
+      (replayHolder.strict ??= new EpochInputReplay({
+        strictConfigContents: true,
+      }));
     const runParser = () =>
       withLiveConfigParser((parse, key, request) => {
         const current = key === undefined ? undefined : parsed.get(key);
         if (current !== undefined) {
           current.reads.publish();
+          if (request)
+            currentDaemonGovernanceCollector()?.recordConfigHit(
+              request.configPath,
+              'memory',
+            );
           current.hasCapturedProjection ||= this.#capture(
             request,
             current.value,
             current.reads,
           );
-          recordCacheHit(current.layer, 'invocation-memory');
+          recordCacheHit(
+            current.layer,
+            'invocation-memory',
+            currentIncrementalTrace() ? request?.configPath : undefined,
+          );
           return current.value as ReturnType<typeof parse>;
         }
         if (request !== undefined && key !== undefined) {
-          const restored = this.#projections?.restore(request);
+          const restored = this.#projections?.restore(request, strictReplay());
           if (restored !== undefined) {
             restored.reads.publish();
             parsed.set(key, {
@@ -77,6 +93,10 @@ export class InvocationConfigReads {
               layer: 'resolved-config-projection',
             });
             this.#metrics.resolvedConfigProjectionHits++;
+            currentDaemonGovernanceCollector()?.recordConfigHit(
+              request.configPath,
+              'projection',
+            );
             return restored.value as ReturnType<typeof parse>;
           }
         }

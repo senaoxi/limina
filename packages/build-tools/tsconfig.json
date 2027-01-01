@@ -1,6 +1,8 @@
 {
   "extends": "../../tsconfig.base.json",
+  "liminaOptions": { "outputs": { "rootDir": "src", "outDir": "dist" } },
   "compilerOptions": {
+    "customConditions": ["source"],
     "types": ["node"],
     "isolatedDeclarations": false,
     "rewriteRelativeImportExtensions": true,

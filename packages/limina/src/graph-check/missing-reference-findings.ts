@@ -41,10 +41,39 @@ function formatImportRecordLines(
 }
 
 interface DependencyEdgeIdentity {
-  fromChecker: string;
-  fromConfigPath: string;
-  toChecker: string;
-  toConfigPath: string;
+  readonly fromChecker: string;
+  readonly fromConfigPath: string;
+  readonly toChecker: string;
+  readonly toConfigPath: string;
+}
+
+function createDeclarationEdgeKey(
+  fromChecker: string,
+  fromConfigPath: string,
+  toChecker: string,
+  toConfigPath: string,
+): string {
+  return `${fromChecker}\0${fromConfigPath}\0${toChecker}\0${toConfigPath}`;
+}
+
+export function createDeclarationDependencyEdgeIndex(
+  generatedGraph: GeneratedTsconfigGraphResult,
+): ReadonlySet<string> {
+  const keys = new Set<string>();
+  for (const edge of generatedGraph.dependencyEdges) {
+    if (edge.kind !== 'declaration-provider') {
+      continue;
+    }
+    keys.add(
+      createDeclarationEdgeKey(
+        edge.fromChecker,
+        edge.fromConfigPath,
+        edge.toChecker,
+        edge.toConfigPath,
+      ),
+    );
+  }
+  return keys;
 }
 
 function createDependencyEdgeIdentity(options: {
@@ -52,54 +81,45 @@ function createDependencyEdgeIdentity(options: {
   fromProjectPath: string;
   generatedGraph: GeneratedTsconfigGraphResult;
 }): DependencyEdgeIdentity | null {
-  const identity = {
-    fromChecker: getGeneratedCheckerNamespace(options.fromProjectPath),
-    fromConfigPath: getGeneratedSourceConfigPath(
-      options.generatedGraph,
-      options.fromProjectPath,
-    ),
-    toChecker: getGeneratedCheckerNamespace(
-      options.expectation.targetProjectPath,
-    ),
-    toConfigPath: getGeneratedSourceConfigPath(
-      options.generatedGraph,
-      options.expectation.targetProjectPath,
-    ),
+  const fromChecker = getGeneratedCheckerNamespace(options.fromProjectPath);
+  if (!fromChecker) return null;
+  const fromConfigPath = getGeneratedSourceConfigPath(
+    options.generatedGraph,
+    options.fromProjectPath,
+  );
+  if (!fromConfigPath) return null;
+  const toChecker = getGeneratedCheckerNamespace(
+    options.expectation.targetProjectPath,
+  );
+  if (!toChecker) return null;
+  const toConfigPath = getGeneratedSourceConfigPath(
+    options.generatedGraph,
+    options.expectation.targetProjectPath,
+  );
+  if (!toConfigPath) return null;
+  return {
+    fromChecker,
+    fromConfigPath,
+    toChecker,
+    toConfigPath,
   };
-
-  return Object.values(identity).some((value) => !value)
-    ? null
-    : (identity as DependencyEdgeIdentity);
 }
 
 function isMatchesDependencyEdge(
   edge: GeneratedTsconfigGraphResult['dependencyEdges'][number],
   identity: DependencyEdgeIdentity,
 ): boolean {
-  return [
-    edge.kind === 'declaration-provider',
-    edge.fromChecker === identity.fromChecker,
-    edge.toChecker === identity.toChecker,
-    edge.fromConfigPath === identity.fromConfigPath,
-    edge.toConfigPath === identity.toConfigPath,
-  ].every(Boolean);
-}
-
-function hasDependencyEdgeForReferenceExpectation(options: {
-  expectation: ReferenceExpectation;
-  fromProjectPath: string;
-  generatedGraph: GeneratedTsconfigGraphResult;
-}): boolean {
-  const identity = createDependencyEdgeIdentity(options);
   return (
-    identity !== null &&
-    options.generatedGraph.dependencyEdges.some((edge) =>
-      isMatchesDependencyEdge(edge, identity),
-    )
+    edge.kind === 'declaration-provider' &&
+    edge.fromChecker === identity.fromChecker &&
+    edge.fromConfigPath === identity.fromConfigPath &&
+    edge.toChecker === identity.toChecker &&
+    edge.toConfigPath === identity.toConfigPath
   );
 }
 
 function isExpectedReferenceSatisfied(options: {
+  declarationEdgeKeys: ReadonlySet<string> | undefined;
   expectation: ReferenceExpectation;
   generatedGraph: GeneratedTsconfigGraphResult;
   project: ProjectInfo;
@@ -108,11 +128,26 @@ function isExpectedReferenceSatisfied(options: {
     return true;
   }
 
-  return hasDependencyEdgeForReferenceExpectation({
+  const identity = createDependencyEdgeIdentity({
     expectation: options.expectation,
     fromProjectPath: options.project.configPath,
     generatedGraph: options.generatedGraph,
   });
+  if (identity === null) {
+    return false;
+  }
+  return options.declarationEdgeKeys === undefined
+    ? options.generatedGraph.dependencyEdges.some((edge) =>
+        isMatchesDependencyEdge(edge, identity),
+      )
+    : options.declarationEdgeKeys.has(
+        createDeclarationEdgeKey(
+          identity.fromChecker,
+          identity.fromConfigPath,
+          identity.toChecker,
+          identity.toConfigPath,
+        ),
+      );
 }
 
 function createMissingReferenceFinding(options: {
@@ -187,6 +222,7 @@ function createMissingReferenceFinding(options: {
 
 function checkMissingExpectation(options: {
   config: ResolvedLiminaConfig;
+  declarationEdgeKeys: ReadonlySet<string> | undefined;
   expectation: ReferenceExpectation;
   findings: GraphFinding[];
   generatedGraph: GeneratedTsconfigGraphResult;
@@ -203,6 +239,7 @@ function checkMissingExpectation(options: {
 export function addMissingReferencesForProject(options: {
   checks: CheckCounter;
   config: ResolvedLiminaConfig;
+  declarationEdgeKeys?: ReadonlySet<string>;
   expectedReferences: Map<string, ReferenceExpectation>;
   findings: GraphFinding[];
   generatedGraph: GeneratedTsconfigGraphResult;
@@ -215,9 +252,18 @@ export function addMissingReferencesForProject(options: {
     .sort((left, right) =>
       left.targetProjectPath.localeCompare(right.targetProjectPath),
     );
+  if (expectations.length === 0) {
+    return;
+  }
+  const declarationEdgeKeys =
+    options.declarationEdgeKeys ??
+    (expectations.length >= 16 &&
+    options.generatedGraph.dependencyEdges.length >= 64
+      ? createDeclarationDependencyEdgeIndex(options.generatedGraph)
+      : undefined);
 
   for (const expectation of expectations) {
     options.checks.add();
-    checkMissingExpectation({ ...options, expectation });
+    checkMissingExpectation({ ...options, declarationEdgeKeys, expectation });
   }
 }

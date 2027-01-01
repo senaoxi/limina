@@ -16,6 +16,7 @@ export function resolvePreflight(
     new LiminaPreflightManager({
       config,
       analysisCache: 'read-only',
+      outputBuildTarget: options.outputBuildTarget,
       generatedGraphProvider: options.generatedGraphProvider,
       providers: options.providers,
       subscriptionPlan:

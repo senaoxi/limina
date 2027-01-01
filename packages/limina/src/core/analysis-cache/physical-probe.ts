@@ -1,6 +1,7 @@
 import {
   type AnalysisRead,
   type AnalysisReadDescriptor,
+  hasActiveAnalysisReads,
   observeAnalysisRead,
 } from '#utils/analysis-input';
 import { BrandTarget } from '#utils/brand-target';
@@ -108,6 +109,7 @@ export function observePathRead<T>(
   precomputed?: { configStamp?: string; value: T },
 ): T {
   const value = precomputed === undefined ? read() : precomputed.value;
+  if (!hasActiveAnalysisReads()) return value;
   const input = pathRead(
     file,
     kind,

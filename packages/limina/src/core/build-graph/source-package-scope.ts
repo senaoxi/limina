@@ -1,6 +1,5 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
-import { toRelativePath } from '#utils/path';
-import { isNodeModulesPath } from '../workspace/lookup/shared';
+import { isInsideNodeModules, toRelativePath } from '#utils/path';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 
 export function sourcePackageScopeProblems(
@@ -26,7 +25,21 @@ export function sourcePackageScopeProblems(
       ].join('\n'),
     ];
   return ownedFiles.flatMap((file) => {
-    const target = isNodeModulesPath(regions.classifyPath(file).canonicalPath)
+    const { canonicalPath, output } = regions.classifyPath(file);
+    if (output)
+      return [
+        [
+          'Source project owns a file inside an output directory:',
+          `  config: ${relative(configPath)}`,
+          `  file: ${relative(file)}`,
+          `  output directory: ${relative(output.rootDir)}`,
+          ...output.declaredBy.map(
+            (source) => `  declared by: ${relative(source)}`,
+          ),
+          '  reason: source projects cannot directly own files in an output directory.',
+        ].join('\n'),
+      ];
+    const target = isInsideNodeModules(canonicalPath)
       ? undefined
       : regions.packageScopeForFile(file);
     const compilerTarget = regions.compilerPackageScopeForFile(file);

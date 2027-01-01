@@ -1,7 +1,11 @@
 import { compareCodeUnits } from '#utils/collections';
-import { normalizeAbsolutePath } from '#utils/path';
+import {
+  isNormalizedPosixAbsolutePath,
+  normalizeAbsolutePath,
+} from '#utils/path';
 import { isPlainRecord } from '#utils/values';
 import path from 'pathe';
+import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import type { FileDependencyFacts } from '../typescript-semantic/file-dependency-facts';
 import {
   type AnalysisInput,
@@ -24,9 +28,11 @@ import {
 } from './shard-data-codec';
 import {
   type CompactNativeTables,
+  decodeCoverageIndex,
   decodeDiscoveryList,
   decodeImporterRecord,
   decodeNativeContextRecord,
+  encodeCoverageIndex,
   encodeDiscoveryList,
   type EncodedNativeContextReference,
   encodeImporterRecord,
@@ -36,6 +42,8 @@ import {
   NativeTableWriter,
   type ShardCodecContext,
   type ShardDecodeContext,
+  type SharedCoverageIndexReader,
+  type SharedCoverageIndexWriter,
 } from './shard-native-codec';
 import type { VueContextRecord } from './vue-contracts';
 
@@ -124,7 +132,35 @@ function chooseBaseDirectory(
   return '';
 }
 
-function encodePathValue(base: string, rawPath: string): string {
+function encodePathValue(
+  base: string,
+  baseSegments: readonly string[] | undefined,
+  rawPath: string,
+): string {
+  // A drive-like suffix can make pathe resolve the relative path as absolute.
+  if (
+    baseSegments !== undefined &&
+    isNormalizedPosixAbsolutePath(rawPath) &&
+    !rawPath.includes(':') &&
+    !rawPath.includes('\0')
+  ) {
+    let start = 1;
+    let parents = baseSegments.length;
+    for (const segment of baseSegments) {
+      const end = start + segment.length;
+      if (
+        (end !== rawPath.length && rawPath[end] !== '/') ||
+        !rawPath.startsWith(segment, start)
+      )
+        break;
+      start = end + 1;
+      parents--;
+    }
+    const prefix = '../'.repeat(parents);
+    return start >= rawPath.length
+      ? prefix.slice(0, -1)
+      : prefix + rawPath.slice(start);
+  }
   if (base !== '' && isPortableAbsolutePath(rawPath)) {
     const relative = path.relative(base, rawPath);
     const restored =
@@ -237,11 +273,28 @@ export interface ShardPayloadV6 {
   ql: string[][];
   dn?: unknown[];
   nt?: CompactNativeTables;
+  ci?: Record<string, unknown>;
   g: Partial<Record<Exclude<GroupName, 'inputs'>, Record<string, unknown>>>;
+}
+
+export interface EncodeShardPayloadOptions {
+  readonly coverageWriter?: SharedCoverageIndexWriter;
+  readonly sharedCoverageIndexes?: ReadonlyMap<
+    string,
+    SourceConfigCoverageIndex
+  >;
+}
+
+export interface DecodeShardPayloadOptions {
+  readonly coverageReader?: SharedCoverageIndexReader;
+  readonly onSharedCoverageIndexes?: (
+    indexes: ReadonlyMap<string, SourceConfigCoverageIndex>,
+  ) => void;
 }
 
 class ShardEncoder implements ShardCodecContext, ShardPathInterner {
   readonly #base: string;
+  readonly #baseSegments: readonly string[] | undefined;
   readonly #pathMap = new Map<string, number>();
   readonly #stringMap = new Map<string, number>();
   readonly #depRunMap = new Map<string, number>();
@@ -257,6 +310,13 @@ class ShardEncoder implements ShardCodecContext, ShardPathInterner {
 
   constructor(base: string) {
     this.#base = base;
+    this.#baseSegments =
+      base !== '/' &&
+      process.platform !== 'win32' &&
+      isNormalizedPosixAbsolutePath(base) &&
+      !base.includes(':')
+        ? base.slice(1).split('/')
+        : undefined;
     this.dataNodes = new DataNodeTableWriter(this);
   }
 
@@ -273,7 +333,7 @@ class ShardEncoder implements ShardCodecContext, ShardPathInterner {
     const prior = this.#pathMap.get(absPath);
     if (prior !== undefined) return prior;
     const id = this.paths.length;
-    this.paths.push(encodePathValue(this.#base, absPath));
+    this.paths.push(encodePathValue(this.#base, this.#baseSegments, absPath));
     this.#pathMap.set(absPath, id);
     return id;
   }
@@ -782,6 +842,10 @@ function decodeFileFactsRecord(value: unknown, decoder: ShardDecoder): unknown {
   };
 }
 
+export function storedProjectReferences(references: unknown): unknown {
+  return canonicalizeValue(references, true);
+}
+
 function encodeProjectRecord(value: unknown, encoder: ShardEncoder): unknown {
   if (
     !isPlainRecord(value) ||
@@ -795,7 +859,7 @@ function encodeProjectRecord(value: unknown, encoder: ShardEncoder): unknown {
     roots: project.roots.map((file) => encoder.internPath(file)),
     members: project.members.map((file) => encoder.internPath(file)),
     environment: project.environment.map((file) => encoder.internPath(file)),
-    references: canonicalizeValue(project.references, true),
+    references: storedProjectReferences(project.references),
   };
 }
 
@@ -1342,6 +1406,7 @@ export function encodeShardPayload(
   scope: string | null,
   kind: AnalysisBlockKind,
   records: Record<string, Record<string, unknown>>,
+  options?: EncodeShardPayloadOptions,
 ): ShardPayloadV6 {
   const base = chooseBaseDirectory(scope, records);
   const encoder = new ShardEncoder(base);
@@ -1355,7 +1420,12 @@ export function encodeShardPayload(
   if (contextsEntries.length > 0) {
     const encoded: Record<string, unknown> = {};
     for (const [id, row] of contextsEntries) {
-      const result = encodeNativeContextRecord(row, nativeTables, encoder);
+      const result = encodeNativeContextRecord(
+        row,
+        nativeTables,
+        encoder,
+        options?.coverageWriter,
+      );
       if (result.ref !== undefined) contextReferences.set(id, result.ref);
       setOwnProperty(encoded, id, result.encoded);
     }
@@ -1456,6 +1526,31 @@ export function encodeShardPayload(
     groups.declarationCandidates = encoded;
   }
 
+  let sharedCoverage: Record<string, unknown> | undefined;
+  const sharedCoverageIndexes = options?.sharedCoverageIndexes;
+  if (
+    kind === 'ledger' &&
+    sharedCoverageIndexes !== undefined &&
+    sharedCoverageIndexes.size > 0
+  ) {
+    sharedCoverage = {};
+    const digests = sharedCoverageIndexes
+      .keys()
+      .toArray()
+      .sort(compareCodeUnits);
+    for (const digest of digests) {
+      setOwnProperty(
+        sharedCoverage,
+        digest,
+        encodeCoverageIndex(
+          sharedCoverageIndexes.get(digest)!,
+          nativeTables,
+          encoder,
+        ),
+      );
+    }
+  }
+
   const nt = nativeTables.exportTables();
   const dn = encoder.dataNodes.entries;
   return {
@@ -1473,6 +1568,7 @@ export function encodeShardPayload(
     ql: encoder.queryRuns,
     ...(dn.length > 0 && { dn }),
     ...(nt !== undefined && { nt }),
+    ...(sharedCoverage !== undefined && { ci: sharedCoverage }),
     g: groups,
   };
 }
@@ -1480,6 +1576,7 @@ export function encodeShardPayload(
 export function decodeShardPayload(
   value: unknown,
   expected: { scope: string | null; kind: AnalysisBlockKind },
+  options?: DecodeShardPayloadOptions,
 ): Record<GroupName, Record<string, unknown>> {
   if (!isPlainRecord(value)) throw new Error('Invalid analysis shard payload.');
   if (value.v !== 6) throw new Error('Incompatible analysis shard version.');
@@ -1507,6 +1604,33 @@ export function decodeShardPayload(
   const decoder = new ShardDecoder(payload);
   const nativeTables = new NativeTableReader(payload.nt, decoder);
 
+  let ledgerSharedCoverage: Map<string, SourceConfigCoverageIndex> | undefined;
+  if (payload.ci !== undefined) {
+    if (expected.kind !== 'ledger' || !isPlainRecord(payload.ci))
+      throw new Error('Invalid shared coverage index table.');
+    ledgerSharedCoverage = new Map();
+    for (const [digest, rawIndex] of Object.entries(payload.ci)) {
+      ledgerSharedCoverage.set(
+        digest,
+        decodeCoverageIndex(rawIndex, nativeTables, decoder),
+      );
+    }
+    options?.onSharedCoverageIndexes?.(ledgerSharedCoverage);
+  }
+
+  const coverageReader: SharedCoverageIndexReader | undefined =
+    options?.coverageReader ??
+    (ledgerSharedCoverage === undefined
+      ? undefined
+      : {
+          resolve(digest: string): SourceConfigCoverageIndex {
+            const resolved = ledgerSharedCoverage.get(digest);
+            if (resolved === undefined)
+              throw new Error('Missing shared coverage index reference.');
+            return resolved;
+          },
+        });
+
   const result: Record<GroupName, Record<string, unknown>> = {
     inputs: decoder.inputs,
     files: {},
@@ -1527,7 +1651,12 @@ export function decodeShardPayload(
     if (!isPlainRecord(payload.g.contexts))
       throw new Error('Invalid contexts group.');
     for (const [id, raw] of Object.entries(payload.g.contexts)) {
-      const decoded = decodeNativeContextRecord(raw, nativeTables, decoder);
+      const decoded = decodeNativeContextRecord(
+        raw,
+        nativeTables,
+        decoder,
+        coverageReader,
+      );
       if (decoded.ref !== undefined) contextReferences.set(id, decoded.ref);
       setOwnProperty(result.contexts, id, decoded.record);
     }

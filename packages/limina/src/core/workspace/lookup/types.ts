@@ -12,7 +12,6 @@ export interface WorkspaceLookupIndexOptions {
   importers: ImporterInfo[];
   owners: PackageOwner[];
   packages: WorkspacePackage[];
-  rootDir: string;
   pathIndex: WorkspaceRegionPathIndex;
   metrics?: WorkspaceIndexMetricsRecorder;
 }

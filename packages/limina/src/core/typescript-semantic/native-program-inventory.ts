@@ -103,15 +103,7 @@ function collectPath(
 ) {
   // Path observations were pinned before loading. A bounded Program lookup can
   // return a lower-priority file that belongs to a different legitimate entry.
-  const isExists = options.requests.entries.some(({ request }) => {
-    if (request.entry.kind !== 'source') return false;
-    return [
-      request.channel === 'path-directive',
-      request.sourceFile?.lexicalPath === source.fileName,
-      request.entry.position === reference.pos,
-    ].every(Boolean);
-  });
-  if (!isExists)
+  if (!options.requests.hasPath(source.fileName, reference.pos))
     options.requests.record({
       source,
       position: reference.pos,

@@ -1,7 +1,7 @@
 import type { BigIntStats } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import path from 'pathe';
-import { normalizeAbsolutePath } from '../path';
+import { isPathInsideDirectory, normalizeAbsolutePath } from '../path';
 import type { MutationAuthority } from './boundary-types';
 
 export function stableJson(value: unknown): string {
@@ -18,20 +18,11 @@ export function isMissingError(error: unknown): boolean {
   return getErrorCode(error) === 'ENOENT';
 }
 
-function isRelativeInside(relativePath: string): boolean {
-  return (
-    relativePath !== '..' &&
-    !relativePath.startsWith(`..${path.sep}`) &&
-    !path.isAbsolute(relativePath)
-  );
-}
-
 export function isInsideOrEqual(
   parentPath: string,
   childPath: string,
 ): boolean {
-  const relative = path.relative(parentPath, childPath);
-  return relative === '' || isRelativeInside(relative);
+  return isPathInsideDirectory(childPath, parentPath);
 }
 
 export function statsIdentity(stats: BigIntStats): {
@@ -60,9 +51,11 @@ export function projectedCanonicalPath(
   targetPath: string,
 ): string {
   return normalizeAbsolutePath(
-    path.join(
-      authority.trustedBaseCanonicalPath,
-      path.relative(authority.trustedBaseLogicalPath, targetPath),
-    ),
+    authority.trustedBaseCanonicalPath === authority.trustedBaseLogicalPath
+      ? targetPath
+      : path.join(
+          authority.trustedBaseCanonicalPath,
+          path.relative(authority.trustedBaseLogicalPath, targetPath),
+        ),
   );
 }

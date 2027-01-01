@@ -103,7 +103,7 @@ describe('TypeScript inherited config identity', () => {
           config: withFixtureGovernanceRoot({
             rootDir: fixture.rootDir,
             configPath: fixture.path('limina.config.mts'),
-            scope: {},
+            regions: {},
           }),
         };
         const parsed = ts.getParsedCommandLineOfConfigFile(
@@ -160,7 +160,7 @@ describe('TypeScript inherited config identity', () => {
         config: withFixtureGovernanceRoot({
           rootDir: fixture.rootDir,
           configPath: fixture.path('limina.config.mts'),
-          scope: {},
+          regions: {},
         }),
       };
       expect(() => readExplicitSourceCompilerTarget(options)).toThrow();

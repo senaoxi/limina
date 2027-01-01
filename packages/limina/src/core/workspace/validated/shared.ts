@@ -120,15 +120,67 @@ export function canonicalProjectedPath(targetPath: string): Promise<string> {
   });
 }
 
+export const DEFAULT_WORKSPACE_IO_CONCURRENCY = 16;
+
+export function createConcurrencyLimiter(
+  limit: number,
+): <T>(operation: () => Promise<T>) => Promise<T> {
+  const maxConcurrent = Math.max(1, limit);
+  let active = 0;
+  const queue: (() => void)[] = [];
+
+  return async <T>(operation: () => Promise<T>): Promise<T> => {
+    if (active >= maxConcurrent) {
+      await new Promise<void>((resolve) => {
+        queue.push(resolve);
+      });
+    }
+    active += 1;
+    try {
+      return await operation();
+    } finally {
+      active -= 1;
+      const next = queue.shift();
+      if (next !== undefined) next();
+    }
+  };
+}
+
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results: R[] = Array.from({ length: items.length });
+  const workerCount = Math.min(Math.max(1, limit), items.length);
+  let nextIndex = 0;
+
+  async function runWorker(): Promise<void> {
+    while (nextIndex < items.length) {
+      const current = nextIndex;
+      nextIndex += 1;
+      results[current] = await worker(items[current]!, current);
+    }
+  }
+
+  await Promise.all(Array.from({ length: workerCount }, () => runWorker()));
+  return results;
+}
+
 export async function createDescriptorCandidate(options: {
+  canonicalPath?: string;
   config: ResolvedLiminaInputs;
   kind: WorkspaceDescriptorKind;
   ownerDirectory: string;
   path: string;
   rootDir: string;
 }): Promise<WorkspaceDescriptorCandidate> {
+  const canonicalPath = normalizeAbsolutePath(
+    options.canonicalPath ?? (await realpath(options.path)),
+  );
   return {
-    canonicalPath: normalizeAbsolutePath(await realpath(options.path)),
+    canonicalPath,
     displayPath: displayWorkspacePath(options.config.rootDir, options.path),
     kind: options.kind,
     ownerDirectory: options.ownerDirectory,

@@ -1,4 +1,5 @@
 import { readAnalysisInput } from '#utils/analysis-input';
+import { availableEvidenceMemoryBytes } from '#utils/evidence-budget';
 import { normalizeAbsolutePath } from '#utils/path';
 import { readFileSync } from 'node:fs';
 import {
@@ -11,11 +12,17 @@ import {
   priorProfileContextScope,
   profileContextScope,
 } from '../analysis-profile';
-import type { FrameworkCompilerRequest } from '../framework-semantic/compiler-requests';
 import type { FrameworkSemanticDependencyPreparation } from '../framework-semantic/contracts';
 import type { ImportRecord } from '../import-analysis/records';
 import type { ManagedOutputDeclarationLookup } from '../import-graph/managed-output-provider';
 import type { WorkspaceSourceBoundary } from '../typescript-semantic';
+import {
+  componentHistory,
+  type ComponentHistory,
+  type ComponentScope,
+  type PreparedFile,
+  type SvelteNativeImport,
+} from './component-history';
 import {
   createBoundedProgram,
   createGeneratedSemanticScript,
@@ -49,12 +56,6 @@ import type { SvelteSemanticProject } from './types';
 
 type SvelteDependencyPreparation = FrameworkSemanticDependencyPreparation;
 
-interface PreparedFile {
-  preparation: SvelteDependencyPreparation;
-  reads: EpochInputs;
-  sourceText: string;
-}
-
 interface SharedComponentEntry {
   generated: GeneratedSemanticScript;
   reads: EpochInputs;
@@ -68,7 +69,10 @@ interface SharedComponentProgram {
   supportSnapshot: SvelteSupportSnapshot;
 }
 
-function projectIdentity(project: SvelteSemanticProject): string {
+function projectIdentity(
+  project: SvelteSemanticProject,
+  purpose: 'source' | 'consumer' = 'source',
+): string {
   return JSON.stringify({
     adapterVersion: project.adapterVersion,
     configPath: project.configPath,
@@ -79,7 +83,11 @@ function projectIdentity(project: SvelteSemanticProject): string {
     generation: project.generation,
     packageRootDir: project.packageRootDir,
     resolverConfigPath: project.resolverConfigPath,
-    virtualFiles: svelteVirtualFilesIdentity(project.virtualFiles),
+    // Consumer history checks its exact overlay probes against the new view.
+    virtualFiles:
+      purpose === 'consumer'
+        ? undefined
+        : svelteVirtualFilesIdentity(project.virtualFiles),
     references: project.references,
     svelteOptions: project.svelteOptions,
   });
@@ -108,6 +116,8 @@ export class SvelteSemanticContext {
     Map<string, PreparedFile>
   >();
 
+  #history?: ComponentHistory;
+  #restoredConsumer = false;
   readonly #sharedComponents = new Map<string, SharedComponentEntry>();
 
   readonly #lastSingleBase: SvelteSingleBaseSlot = {};
@@ -142,6 +152,7 @@ export class SvelteSemanticContext {
     this.#sharedResolution ??= createSvelteSharedResolution(
       this.project,
       this.toolchain,
+      this.#history?.overlayReads,
     );
     return this.#sharedResolution;
   }
@@ -189,7 +200,10 @@ export class SvelteSemanticContext {
     return created;
   }
 
-  prewarmComponents(fileNames: readonly string[]): void {
+  prewarmComponents(
+    fileNames: readonly string[],
+    scope?: ComponentScope,
+  ): void {
     this.assertActive();
     const requested = [
       ...new Set(
@@ -198,7 +212,41 @@ export class SvelteSemanticContext {
           .map(normalizeAbsolutePath),
       ),
     ];
-    if (requested.length === 0) return;
+    if (
+      requested.length === 0 ||
+      (this.#restoredConsumer &&
+        requested.every((file) =>
+          this.#preparedByFileName.has(preparationKey(file)),
+        ))
+    )
+      return;
+    if (!this.#history?.overlayReads)
+      this.#history =
+        scope &&
+        !this.#sharedComponentProgram &&
+        this.#preparedByFileName.size === 0
+          ? componentHistory(
+              scope,
+              this.project,
+              this.toolchain,
+              projectIdentity(this.project),
+              requested.map((file) =>
+                preparationKey(file, scope.boundary, false),
+              ),
+            )
+          : undefined;
+    const restored =
+      scope &&
+      this.#history &&
+      observeWork(currentProfile(), 'svelte-component-replay', () =>
+        this.#history?.restore(),
+      );
+    if (restored) {
+      for (const [key, entry] of restored.files)
+        this.#preparedByFileName.set(key, entry);
+      this.#history = undefined;
+      return;
+    }
     const candidateTexts = new Map<
       string,
       { reads: EpochInputs; text: string }
@@ -270,6 +318,8 @@ export class SvelteSemanticContext {
     const bounded = programReads.run(() =>
       createBoundedProgram({
         generatedScripts: scripts,
+        onUntrackedRead: this.#history?.invalidate,
+        overlayReads: this.#history?.overlayReads,
         project: this.project,
         toolchain: this.toolchain,
       }),
@@ -297,7 +347,7 @@ export class SvelteSemanticContext {
     const cache = this.#getPreparationCache(managedOutputLookup);
     const key = preparationKey(
       normalized,
-      supportInputBoundary,
+      supportInputBoundary?.identity,
       shouldIncludeRuntimeOnly,
     );
     const cached = cache.get(key);
@@ -334,7 +384,12 @@ export class SvelteSemanticContext {
             this.profileScope(observer),
           ),
     );
-    cache.set(key, { preparation, reads, sourceText });
+    const entry = { preparation, reads, sourceText };
+    cache.set(key, entry);
+    if (!managedOutputLookup && !shouldIncludeRuntimeOnly && this.#history) {
+      if (preparedComponent) this.#history.capture(key, entry);
+      else this.#history.invalidate();
+    }
     return preparation;
   }
 
@@ -359,6 +414,8 @@ export class SvelteSemanticContext {
     const reads = new EpochInputs();
     this.#boundedProgram = reads.collect(() =>
       createBoundedProgram({
+        onUntrackedRead: this.#history?.invalidate,
+        overlayReads: this.#history?.overlayReads,
         project: this.project,
         toolchain: this.toolchain,
       }),
@@ -367,13 +424,56 @@ export class SvelteSemanticContext {
     return this.#boundedProgram;
   }
 
-  observeNativeComponentRequests(): FrameworkCompilerRequest[] {
+  observeNativeComponentRequests(scope?: ComponentScope): SvelteNativeImport[] {
     this.assertActive();
-    return observeSvelteNativeComponentRequests(
+    const collect = () =>
+      observeSvelteNativeComponentRequests(
+        this.project,
+        this.toolchain,
+        () => this.boundedProgram,
+      );
+    if (
+      !scope ||
+      this.#boundedProgram ||
+      this.#sharedResolution ||
+      this.#preparedByFileName.size > 0
+    )
+      return collect();
+
+    const keys = this.project.fileNames.flatMap((file) =>
+      file.toLowerCase().endsWith('.svelte')
+        ? [preparationKey(file, scope.boundary), preparationKey(file)]
+        : [],
+    );
+    const history = componentHistory(
+      scope,
       this.project,
       this.toolchain,
-      () => this.boundedProgram,
+      projectIdentity(this.project, 'consumer'),
+      keys,
+      'consumer',
     );
+    if (!history) return collect();
+    const restored = history.restore();
+    if (restored?.native) {
+      restored.reads.publish();
+      this.#restoredConsumer = true;
+      for (const [key, entry] of restored.files)
+        this.#preparedByFileName.set(key, entry);
+      const observer = currentProfile();
+      observer?.metric(
+        'daemon.svelte-consumer.reused',
+        ['project', observer.project(this.project.configPath)],
+        'calls',
+        1,
+      );
+      return restored.native;
+    }
+    this.#history = history;
+    const reads = new EpochInputs();
+    const native = reads.collect(collect);
+    history.captureNative(native, reads);
+    return native;
   }
 
   profileScope(
@@ -403,6 +503,7 @@ export class SvelteSemanticContext {
       'svelte-context-dispose',
       () => {
         this.#preparedByFileName.clear();
+        this.#history = undefined;
         this.#disposeSharedComponentProgram();
         this.#lastSingleBase.current?.bounded.compilerRequests.dispose();
         this.#lastSingleBase.current = undefined;
@@ -416,6 +517,13 @@ export class SvelteSemanticContext {
   }
 }
 
+function defaultMaxSvelteCachedContexts(): number {
+  const budgetSlots = Math.floor(
+    availableEvidenceMemoryBytes() / (128 * 1024 ** 2),
+  );
+  return Math.max(4, Math.min(24, budgetSlots));
+}
+
 export class SvelteSemanticContextManager {
   readonly #toolchainByRoot = new Map<string, SvelteSemanticToolchain>();
 
@@ -425,9 +533,19 @@ export class SvelteSemanticContextManager {
 
   readonly #contexts = new Map<string, SvelteSemanticContext>();
 
-  readonly #maxCachedContexts = 4;
+  readonly #configuredMaxCachedContexts: number | undefined;
 
   #disposed = false;
+
+  constructor(options: { maxCachedContexts?: number } = {}) {
+    this.#configuredMaxCachedContexts = options.maxCachedContexts;
+  }
+
+  #maxCachedContexts(): number {
+    return (
+      this.#configuredMaxCachedContexts ?? defaultMaxSvelteCachedContexts()
+    );
+  }
 
   private assertActive(): void {
     if (this.#disposed) {
@@ -463,10 +581,12 @@ export class SvelteSemanticContextManager {
     if (this.#transformGeneration !== project.generation) {
       for (const context of this.#contexts.values()) context.dispose();
       this.#contexts.clear();
-      this.#transforms.clear();
+      // transformSvelteComponent keys strictly on sourceText + compiler/version/options,
+      // so retaining #transforms across generation bumps avoids redundant svelte2tsx parses.
       this.#transformGeneration = project.generation;
     }
-    while (this.#contexts.size >= this.#maxCachedContexts) {
+    const maxContexts = this.#maxCachedContexts();
+    while (this.#contexts.size >= maxContexts) {
       const oldest = this.#contexts.keys().next().value;
       if (oldest === undefined) break;
       this.#contexts.get(oldest)?.dispose();
@@ -505,12 +625,12 @@ export class SvelteSemanticContextManager {
 
 function preparationKey(
   fileName: string,
-  boundary?: WorkspaceSourceBoundary,
+  boundary?: string,
   shouldIncludeRuntimeOnly?: boolean,
 ): string {
   return JSON.stringify([
     fileName,
-    boundary?.identity,
+    boundary,
     shouldIncludeRuntimeOnly ?? false,
   ]);
 }

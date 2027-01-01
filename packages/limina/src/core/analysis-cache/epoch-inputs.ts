@@ -9,13 +9,24 @@ import {
   withAnalysisReads,
 } from '#utils/analysis-input';
 import { compareCodeUnits } from '#utils/collections';
-import { configFileStamp, readStampedConfig } from '#utils/config-file-stamp';
+import {
+  configFileStamp,
+  liveConfigFileStamp,
+  readStampedConfig,
+} from '#utils/config-file-stamp';
 import { normalizeSlashes } from '#utils/path';
 import { pathLinkBindings } from '#utils/path-binding';
-import { readReplayStat } from '#utils/physical-file-identity';
+import {
+  hasMissingReplayStat,
+  preparePhysicalPathBatch,
+  readReplayStat,
+} from '#utils/physical-file-identity';
 import { readPhysicalTypeScriptContent } from '#utils/typescript-bom';
 import { workflowMode } from '#utils/workflow-mode';
 import ts from 'typescript';
+import { currentIncrementalTrace } from '../../application/analysis/incremental-trace';
+import type { WorkTraceEvent } from '../../profiling/incremental-work';
+import { currentBatchObservation } from './batch-observation';
 import { AnalysisInputDriftError, type DiscoveryRecord } from './contracts';
 import { pathBindingHash, PathBindingReplay } from './directory-fingerprint';
 import {
@@ -91,9 +102,13 @@ function canStampPhysicalContent(
 ): boolean {
   return (
     canStampRead(descriptor) ||
+    descriptor?.kind === 'content' ||
     (descriptor?.kind === 'typescript-content' &&
       ts.sys.readFile === defaultTypeScriptReadFile)
   );
+}
+function canStampSnapshotRead(descriptor: AnalysisRead['descriptor']): boolean {
+  return canStampRead(descriptor) || descriptor?.kind === 'typescript-content';
 }
 function hasSameConfigStamp(left: AnalysisRead, right: AnalysisRead): boolean {
   return (
@@ -115,10 +130,7 @@ function isSameVersion(
   before: { version: string; binding: string },
   after: { version: string; binding: string },
 ): boolean {
-  return [
-    before.version === after.version,
-    before.binding === after.binding,
-  ].every(Boolean);
+  return before.version === after.version && before.binding === after.binding;
 }
 
 function shareNativePhysicalProbe(
@@ -279,6 +291,16 @@ function readStampedObservation(
 ): Observation {
   const { key, path, descriptor } = record;
   const before = configFileStamp(path);
+  // The stamp probe already checked the physical target. Only the fixed
+  // physical reader maps a missing target to undefined unconditionally.
+  if (
+    before === undefined &&
+    options?.requireContents !== true &&
+    descriptor.kind === 'typescript-content' &&
+    descriptor.reader === 'physical' &&
+    hasMissingReplayStat(path)
+  )
+    return observation({ key, path, descriptor, read, value: undefined });
   if (
     options?.requireContents !== true &&
     (options?.hasCurrentMtimeProof === true ||
@@ -326,7 +348,7 @@ function synchronousReplayReader(
       : replaySynchronousDiscoveryRead(descriptor);
 }
 
-type ProbeKind = 'file' | 'directory' | 'typescript-content';
+type ProbeKind = 'file' | 'directory' | 'typescript-content' | 'file-binding';
 
 function readProbe(this: RestoredProbe): unknown {
   return replaySynchronousDiscoveryRead(this.descriptor);
@@ -367,7 +389,6 @@ class RestoredProbe implements Observation, AnalysisRead {
     this.read = isStrict && kind === 'file' ? isCompilerFile : readProbe;
     if (
       kind === 'typescript-content' &&
-      !isStrict &&
       ts.sys.readFile === defaultTypeScriptReadFile
     ) {
       const before = configFileStamp(this.path);
@@ -381,6 +402,7 @@ class RestoredProbe implements Observation, AnalysisRead {
     const binding = pathBindingHash(this.path, analysisHash);
     this.binding = physical?.binding === binding ? physical.binding : binding;
     this.#version = analysisHash(this.value);
+    if (kind === 'file-binding') Object.freeze(this.value);
     Object.freeze(this);
   }
 
@@ -526,10 +548,56 @@ function isPromiseLike<T>(value: T | Promise<T>): value is Promise<T> {
   );
 }
 
+// Count physical observations by reader and lexical path, not system calls.
+// Distinct receipt keys can request the same reading without being interchangeable.
+class ReplayReadProfile {
+  readonly #paths = new Map<string, Set<string>>();
+  readonly #observations = new WeakSet<Observation>();
+  unique = 0;
+  duplicate = 0;
+  reused = 0;
+
+  record(prior: Observation, current?: Observation): void {
+    const { descriptor, path, virtual, replayReader } = prior.input;
+    if (
+      virtual ||
+      replayReader !== undefined ||
+      !descriptor ||
+      !('path' in descriptor) ||
+      descriptor.path !== path
+    )
+      return;
+    if (current === undefined || this.#observations.has(current)) {
+      this.reused++;
+      return;
+    }
+    this.#observations.add(current);
+    const reader =
+      descriptor.kind === 'typescript-content' &&
+      descriptor.reader === 'physical'
+        ? 'physical-typescript-content'
+        : descriptor.kind;
+    let paths = this.#paths.get(reader);
+    if (!paths) {
+      paths = new Set();
+      this.#paths.set(reader, paths);
+    }
+    if (paths.has(path)) this.duplicate++;
+    else {
+      paths.add(path);
+      this.unique++;
+    }
+  }
+}
+
+type InputReadObserver = (file: string, canShareLstat: boolean) => void;
+const inputReadObservers = new WeakMap<EpochInputReplay, InputReadObserver>();
+
 /**
 One read-only validation round; never retain across mutation or launch.
 */
 export class EpochInputReplay {
+  #digests?: Map<string, { stamp: string; digest: string }>;
   readonly #reads = new Map<ReplayKey, Promise<Observation>>();
   readonly #observed = new Map<ReplayKey, Observation>();
   readonly #strictFiles = new Map<ReplayKey, Observation>();
@@ -550,11 +618,14 @@ export class EpochInputReplay {
   readonly #strictConfigContents: boolean;
   readonly #physicalInputs?: AnalysisInputs;
   #nextRecordId = 0;
+  readonly readProfile?: ReplayReadProfile;
 
   constructor(options?: {
     strictConfigContents?: boolean;
     physicalInputs?: AnalysisInputs;
+    profileReads?: boolean;
   }) {
+    if (options?.profileReads) this.readProfile = new ReplayReadProfile();
     this.#strictConfigContents = options?.strictConfigContents ?? false;
     this.#physicalInputs = options?.physicalInputs;
   }
@@ -659,6 +730,18 @@ export class EpochInputReplay {
     this.#stableEpochs.set(epoch, revision);
   }
 
+  async observeBeforeInputRead(
+    observe: InputReadObserver,
+    validate: () => Promise<void>,
+  ): Promise<void> {
+    inputReadObservers.set(this, observe);
+    try {
+      await validate();
+    } finally {
+      inputReadObservers.delete(this);
+    }
+  }
+
   runBindings<T>(operation: () => T): T {
     return this.#directories.isActive() && this.#bindings.isActive()
       ? operation()
@@ -676,6 +759,9 @@ export class EpochInputReplay {
       descriptor.reader === 'physical';
     if (
       inputs === undefined ||
+      // The same replay already saw the physical miss. Let the ordinary
+      // stamped reader verify its binding without looking for source text.
+      (isPhysicalTypeScript && isBound && hasMissingReplayStat(path)) ||
       (!isPhysicalTypeScript &&
         descriptor?.kind !== 'source-digest' &&
         descriptor?.kind !== 'content') ||
@@ -778,6 +864,7 @@ export class EpochInputReplay {
       !input.virtual &&
       input.replayReader === undefined &&
       (descriptor === undefined ||
+        (descriptor.kind === 'content' && descriptor.path === path) ||
         (descriptor.kind === 'typescript-content' &&
           descriptor.path === path &&
           ts.sys.readFile === defaultTypeScriptReadFile))
@@ -881,8 +968,51 @@ export class EpochInputReplay {
       typeof key === 'string' &&
       (kind === 'file' ||
         kind === 'directory' ||
+        kind === 'file-binding' ||
         (kind === 'typescript-content' && descriptor.reader === undefined))
     ) {
+      if (
+        kind === 'typescript-content' &&
+        !this.#strictConfigContents &&
+        record.configStamp !== undefined &&
+        descriptor.path === record.path &&
+        ts.sys.readFile === defaultTypeScriptReadFile
+      ) {
+        const read = synchronousReplayReader(descriptor, false);
+        const readCurrent = (): Observation => {
+          const before = configFileStamp(record.path);
+          if (before !== undefined && before === record.configStamp) {
+            return {
+              get version() {
+                return record.version;
+              },
+              binding: pathBindingHash(record.path, analysisHash),
+              input: {
+                path: record.path,
+                key: record.key,
+                descriptor,
+                configStamp: before,
+                read,
+                get value() {
+                  const value = read();
+                  if (analysisHash(value) !== record.version)
+                    throw new AnalysisInputDriftError(record.path);
+                  return value;
+                },
+              },
+            };
+          }
+          return new RestoredProbe(
+            record,
+            kind,
+            this.#strictConfigContents,
+            this.#physicalInputs,
+          );
+        };
+        const current = isBound ? readCurrent() : this.runBindings(readCurrent);
+        observations.set(key, current);
+        return current;
+      }
       const createProbe = () =>
         new RestoredProbe(
           record,
@@ -913,8 +1043,40 @@ export class EpochInputReplay {
             read,
           });
     const current = isBound ? readCurrent() : this.runBindings(readCurrent);
+    if (
+      this.#strictConfigContents &&
+      descriptor.kind === 'file-digest' &&
+      descriptor.path === record.path &&
+      current.input.configStamp !== undefined &&
+      typeof current.input.value === 'string'
+    ) {
+      this.#digests ??= new Map();
+      this.#digests.set(record.path, {
+        stamp: current.input.configStamp,
+        digest: current.input.value,
+      });
+    }
     this.#observed.set(key, current);
     return current;
+  }
+
+  // A strict replay already hashed the bytes. After the worker queue yields,
+  // check the live target outside the replay's stat table and bind the read
+  // independently for every subscriber of the current observation.
+  observeVerifiedDigest(path: string): string | undefined {
+    const verified = this.#digests?.get(path);
+    if (verified === undefined || liveConfigFileStamp(path) !== verified.stamp)
+      return undefined;
+    const descriptor = { kind: 'file-digest' as const, path };
+    observeAnalysisRead({
+      key: JSON.stringify([descriptor.kind, path]),
+      path,
+      descriptor,
+      configStamp: verified.stamp,
+      value: verified.digest,
+      read: synchronousReplayReader(descriptor, true),
+    });
+    return verified.digest;
   }
 }
 function hasDescendantDirectoryMatch(
@@ -931,12 +1093,19 @@ function hasDescendantDirectoryMatch(
 }
 
 interface OutputReadIndex {
+  stagedOnly?: Set<string>;
   paths: Set<string>;
   descendantDirs: Set<string>;
   membershipInputs: Map<string, AnalysisRead>;
 }
 
 function indexOutputRead(index: OutputReadIndex, input: AnalysisRead): void {
+  // A staged value can share its path with a real read in another view.
+  // Once a real read was observed, appending an overlay cannot hide it.
+  if (input.virtual && input.stagedFile) {
+    if (!index.paths.has(input.path))
+      (index.stagedOnly ??= new Set()).add(input.path);
+  } else index.stagedOnly?.delete(input.path);
   index.paths.add(input.path);
   if (input.membership !== undefined) {
     index.membershipInputs.set(input.key, input);
@@ -951,6 +1120,8 @@ function hasDifferentOutputIndexShape(
 ): boolean {
   return (
     before.path !== after.path ||
+    (before.virtual && before.stagedFile) !==
+      (after.virtual && after.stagedFile) ||
     (before.membership === undefined) !== (after.membership === undefined) ||
     isDescendantDirectoryRead(before) !== isDescendantDirectoryRead(after)
   );
@@ -959,6 +1130,39 @@ function hasDifferentOutputIndexShape(
 interface ReceiptSequence {
   readonly length: number;
   values(): Iterable<Observation>;
+}
+
+// Count checks where the replay actually answers them. In particular, a
+// failed read can leave a suffix unvisited, even for compacted receipts.
+function observeValidation(replay: EpochInputReplay) {
+  const counts = {
+    visited: 0,
+    hits: 0,
+    isVerifiedStable(prior: Observation): boolean {
+      counts.visited++;
+      const isStable = replay.isVerifiedStable(prior);
+      if (isStable) counts.hits++;
+      return isStable;
+    },
+  };
+  return counts;
+}
+
+// Count distinct file observations so failed resolution candidates do not
+// trigger large directory scans. Replay still checks each entry and binding.
+function* observedFiles(reads: Iterable<Observation>): Iterable<string> {
+  const paths = new Set<string>();
+  for (const { input } of reads) {
+    if (
+      input.virtual ||
+      (input.configStamp === undefined &&
+        input.descriptor?.kind !== 'file-binding') ||
+      paths.has(input.path)
+    )
+      continue;
+    paths.add(input.path);
+    yield input.path;
+  }
 }
 
 const receiptBlocks = new WeakMap<Observation, WeakRef<Observation[]>>();
@@ -1037,6 +1241,7 @@ export class EpochInputs {
   #revision = 0;
   #publishedBatches?: WeakMap<EpochInputs, number>;
   #outputIndex?: OutputReadIndex;
+  readonly #owner = currentBatchObservation();
   readonly #physicalInputs?: AnalysisInputs;
   constructor(inputs?: AnalysisInputs) {
     this.#physicalInputs = inputs;
@@ -1138,6 +1343,15 @@ export class EpochInputs {
       ),
     );
   }
+  // Keep live aliases within one run, but never append new compiler reads
+  // to a committed input set when restoring a context into a draft.
+  forCurrentBatch(): EpochInputs {
+    const current = currentBatchObservation();
+    if (!current || this.#owner === current) return this;
+    const copy = new EpochInputs(this.#physicalInputs);
+    copy.append(this);
+    return copy;
+  }
   bind(input: AnalysisRead, replay: EpochInputReplay): void {
     this.#recordObservation(replay.observe(input));
   }
@@ -1215,9 +1429,19 @@ export class EpochInputs {
   }
   select(paths: ReadonlySet<string>): EpochInputs {
     const selected = new EpochInputs(this.#physicalInputs);
-    for (const value of this.#reads.values())
-      if (value.input.workspaceTopology || paths.has(value.input.path))
-        selected.#setRead(value.input.key, value);
+    for (const value of this.#reads.values()) {
+      const { input } = value;
+      if (paths.size > 0 && typeof input.workspaceTopology === 'function') {
+        // Retain the original proof. Never share a narrower execution
+        // reader with a different target or a full publication replay.
+        const read = input.workspaceTopology(paths);
+        selected.#setRead(input.key, {
+          ...value,
+          input: { ...input, read, replayReader: read },
+        });
+      } else if (input.workspaceTopology || paths.has(input.path))
+        selected.#setRead(input.key, value);
+    }
     return selected;
   }
   selectRecords(records: readonly DiscoveryRecord[]): EpochInputs | undefined {
@@ -1260,10 +1484,61 @@ export class EpochInputs {
         yield { path, version: observation.version };
     }
   }
+  // A positive binding describes a regular path and its physical identity.
+  // Do not relax a second read that also depends on bytes, metadata or a
+  // different interpretation of that path.
+  bindingOnlyFiles(): ReadonlyMap<string, string> {
+    const eligible = new Map<string, string>();
+    const other = new Set<string>();
+    for (const { input } of this.#reads.values()) {
+      if (input.virtual) continue;
+      if (input.descriptor?.kind !== 'file-binding') {
+        other.add(input.path);
+        continue;
+      }
+      const receipt = input.value;
+      if (
+        receipt !== null &&
+        typeof receipt === 'object' &&
+        'state' in receipt &&
+        receipt.state === 'verified' &&
+        'canonicalPath' in receipt &&
+        receipt.canonicalPath === input.path &&
+        'canonicalId' in receipt &&
+        typeof receipt.canonicalId === 'string'
+      )
+        eligible.set(input.path, receipt.canonicalId);
+      else other.add(input.path);
+    }
+    for (const file of other) eligible.delete(file);
+    return eligible;
+  }
+  *contentPaths(): Iterable<string> {
+    for (const { input } of this.#reads.values()) {
+      if (input.virtual || input.pathOnly) continue;
+      switch (input.descriptor?.kind) {
+        case 'content':
+        case 'typescript-content':
+        case 'config-text':
+        case 'source-digest':
+        case 'file-digest':
+        case 'file-size':
+        case undefined: {
+          yield input.path;
+        }
+      }
+    }
+  }
+  get revision(): number {
+    return this.#revision;
+  }
   get hasReads(): boolean {
     return (
       (this.#reads instanceof Map ? this.#reads.size : this.#reads.length) > 0
     );
+  }
+  get stagedOnlyPaths(): ReadonlySet<string> | undefined {
+    return this.#outputIndexForReads().stagedOnly;
   }
   get paths(): ReadonlySet<string> {
     return this.#outputIndexForReads().paths;
@@ -1299,9 +1574,24 @@ export class EpochInputs {
     outputs?: ReadonlySet<string>,
     replay: EpochInputReplay = new EpochInputReplay(),
   ): Promise<void> {
+    const trace = currentIncrementalTrace();
+    const started = trace?.now();
     const revision = this.#revision;
-    if (replay.isStableEpoch(this, revision)) return;
-    await replay.runBindings(async () => {
+    const isReused = replay.isStableEpoch(this, revision);
+    if (isReused && !trace) return;
+    const entries = trace
+      ? this.#reads instanceof Map
+        ? this.#reads.size
+        : this.#reads.length
+      : 0;
+    const counts = trace && observeValidation(replay);
+    const checks = counts ?? replay;
+    let outcome: Extract<
+      WorkTraceEvent,
+      { kind: 'epoch-validation' }
+    >['outcome'] = isReused ? 'reused' : 'failed';
+    const validate = async () => {
+      preparePhysicalPathBatch(observedFiles(this.#reads.values()));
       let hasManagedException = false;
       let pending:
         | (
@@ -1313,8 +1603,24 @@ export class EpochInputs {
               }
           )[]
         | undefined;
+      const observe = inputReadObservers.get(replay);
       for (const prior of this.#reads.values()) {
-        if (replay.isVerifiedStable(prior)) continue;
+        if (observe) {
+          const { input } = prior;
+          observe(
+            input.path,
+            !input.virtual &&
+              input.replayReader === undefined &&
+              (prior.sourceReceipt === true ||
+                canStampPhysicalContent(input.descriptor) ||
+                isPhysicalProbe(input) ||
+                RestoredProbe.owns(input)),
+          );
+        }
+        if (checks.isVerifiedStable(prior)) {
+          replay.readProfile?.record(prior);
+          continue;
+        }
         const qualified = prior.sourceReceipt
           ? replay.source(prior.input, this.#physicalInputs, true)
           : undefined;
@@ -1330,6 +1636,7 @@ export class EpochInputs {
           continue;
         }
         if (pending === undefined) {
+          replay.readProfile?.record(prior, next);
           if (isSameObservation(prior, next)) {
             replay.markVerifiedStable(prior);
           } else {
@@ -1344,6 +1651,7 @@ export class EpochInputs {
             'isAsync' in entry
               ? unwrapObservation(await entry.next)
               : entry.next;
+          replay.readProfile?.record(entry.prior, current);
           if (isSameObservation(entry.prior, current)) {
             replay.markVerifiedStable(entry.prior);
           } else {
@@ -1355,7 +1663,24 @@ export class EpochInputs {
       if (!hasManagedException && this.#revision === revision) {
         replay.markStableEpoch(this, revision);
       }
-    });
+      outcome = hasManagedException ? 'managed' : 'stable';
+    };
+    try {
+      if (!isReused) await replay.runBindings(validate);
+    } finally {
+      if (trace && counts)
+        trace.emit({
+          kind: 'epoch-validation',
+          epoch: trace.workId(this),
+          replay: trace.workId(replay),
+          revision,
+          entries,
+          visited: counts.visited,
+          hits: counts.hits,
+          outcome,
+          durationUs: trace.elapsed(started),
+        });
+    }
   }
   stagedFiles(): string[] {
     const files = new Set<string>();
@@ -1366,10 +1691,16 @@ export class EpochInputs {
   snapshot(options?: {
     physicalOnly?: boolean;
     sharePhysicalRecords?: boolean;
+    coveredBy?: EpochInputs;
   }): DiscoveryRecord[] | undefined {
+    const covered = options?.coveredBy;
+    const coveredReads = covered && covered.#indexedReads();
     const result: DiscoveryRecord[] = [];
     for (const receipt of this.#reads.values()) {
       const { input, version, binding } = receipt;
+      // Only omit an identical observation recorded by the other subscriber.
+      // A matching path or even a matching key is not sufficient.
+      if (coveredReads?.get(input.key) === receipt) continue;
       if (options?.physicalOnly && input.virtual) continue;
       if (input.descriptor === undefined) return undefined;
       const isPhysical =
@@ -1392,7 +1723,9 @@ export class EpochInputs {
         descriptor: isShared ? Object.freeze(descriptor) : descriptor,
         version,
         binding,
-        ...(canStampRead(input.descriptor) &&
+        ...(!input.virtual &&
+          input.replayReader === undefined &&
+          canStampSnapshotRead(input.descriptor) &&
           input.configStamp !== undefined && {
             configStamp: input.configStamp,
           }),
@@ -1406,7 +1739,7 @@ export class EpochInputs {
     let updated: DiscoveryRecord[] | undefined;
     const reads = this.#indexedReads();
     for (const [index, record] of records.entries()) {
-      if (!canStampRead(record.descriptor)) continue;
+      if (!canStampSnapshotRead(record.descriptor)) continue;
       const validated = reads.get(record.key);
       if (
         validated?.input.descriptor?.kind !== record.descriptor.kind ||
@@ -1453,10 +1786,20 @@ export class EpochInputs {
     replay: EpochInputReplay = new EpochInputReplay(),
     currentConfigs?: ReadonlySet<string>,
   ): boolean {
-    return replay.runBindings(() =>
-      records.every((record) =>
+    return replay.runBindings(() => {
+      preparePhysicalPathBatch(
+        records
+          .values()
+          .filter(
+            (record) =>
+              record.configStamp !== undefined ||
+              record.descriptor.kind === 'file-binding',
+          )
+          .map((record) => record.path),
+      );
+      return records.every((record) =>
         this.#validateSynchronousRecord(record, replay, currentConfigs, true),
-      ),
-    );
+      );
+    });
   }
 }

@@ -1,14 +1,28 @@
+import { requestSignal } from '#utils/request-signal';
+import type { StandaloneSummaryDomain } from '../check-reporting/summary';
 import {
   createLiminaCheckFlowReporter,
   createLiminaFlowReporter,
   type LiminaFlowReporter,
 } from '../flow';
-
-const CLI_RESERVED_TOP_ROWS = 1;
+import { CLI_RESERVED_TOP_ROWS } from '../terminal-environment';
+import { currentInvocation } from './invocation';
 
 export interface CliFlowBoundary {
   close(): Promise<void>;
   outro(message: string): void;
+}
+
+export function standaloneFlow(
+  domain: string,
+  isCheckAction: boolean,
+): { domain: StandaloneSummaryDomain; label: string } | undefined {
+  if (domain === 'build') return { domain, label: 'build' };
+  if (!isCheckAction) return undefined;
+  const check = (['graph', 'source', 'proof'] as const).find(
+    (name) => name === domain,
+  );
+  return check ? { domain: check, label: `${check} check` } : undefined;
 }
 
 function throwFlowErrors(primary: unknown, cleanup: unknown): void {
@@ -31,7 +45,10 @@ export function createCliFlow(
     options.check === true
       ? createLiminaCheckFlowReporter
       : createLiminaFlowReporter;
-  return createReporter({ reservedTopRows: CLI_RESERVED_TOP_ROWS });
+  return createReporter({
+    reservedTopRows: CLI_RESERVED_TOP_ROWS,
+    renderer: currentInvocation()?.flowRenderer,
+  });
 }
 
 export async function closeCliFlow(
@@ -55,7 +72,12 @@ export async function closeCliFlow(
 
 export async function isRunCliFlowWithCleanup(
   flow: CliFlowBoundary,
-  messages: { failed: string; passed: string },
+  messages: {
+    aborted?: string;
+    failed: string;
+    getOutroMessage?: (isPassed: boolean) => string | null | undefined;
+    passed: string;
+  },
   isExecute: () => Promise<boolean>,
 ): Promise<boolean> {
   let isPassed = false;
@@ -66,7 +88,10 @@ export async function isRunCliFlowWithCleanup(
   } catch (error) {
     executionError = error;
   }
-  const message = isPassed ? messages.passed : messages.failed;
+  const message = requestSignal()?.aborted
+    ? (messages.aborted ?? messages.failed)
+    : (messages.getOutroMessage?.(isPassed) ??
+      (isPassed ? messages.passed : messages.failed));
   try {
     await closeCliFlow(flow, message);
   } catch (error) {
@@ -80,10 +105,16 @@ export function runCheckWithCliFlowCleanup(
   flow: CliFlowBoundary,
   command: string,
   isExecute: () => Promise<boolean>,
+  getOutroMessage?: (isPassed: boolean) => string | null | undefined,
 ): Promise<boolean> {
   return isRunCliFlowWithCleanup(
     flow,
-    { failed: `${command} failed`, passed: `${command} passed` },
+    {
+      aborted: `${command} aborted`,
+      failed: `${command} failed`,
+      getOutroMessage,
+      passed: `${command} passed`,
+    },
     isExecute,
   );
 }

@@ -26,14 +26,12 @@ function hasCode(error: unknown, code: string): boolean {
   return error instanceof Error && 'code' in error && error.code === code;
 }
 
-export async function isHolderExists(holderPath: string): Promise<boolean> {
-  return (await readPresentOwner(holderPath)) !== null;
-}
-
 interface HolderRecord {
   fileName: string;
   owner: CrossProcessLeaseOwner;
 }
+
+const OWNER_READ_RETRY_DELAYS_MS = [5, 25, 100] as const;
 
 function ownerFileName(owner: CrossProcessLeaseOwner): string {
   return `owner-${encodeURIComponent(owner.token)}.json`;
@@ -64,6 +62,19 @@ function throwOwnerReadError(error: unknown, holderPath: string): never {
   );
 }
 
+async function readOwnerText(file: string): Promise<string> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await readFile(file, 'utf8');
+    } catch (error) {
+      const delayMs = OWNER_READ_RETRY_DELAYS_MS[attempt];
+      if (delayMs === undefined || !isRetryableHolderAccessError(error))
+        throw error;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
 async function readOwner(holderPath: string): Promise<HolderRecord | null> {
   try {
     const names = await readdir(holderPath);
@@ -80,7 +91,7 @@ async function readOwnerRecord(
   if (names.length !== 1) throw new Error('ambiguous owner record');
   const fileName = names[0]!;
   const value: unknown = JSON.parse(
-    await readFile(path.join(holderPath, fileName), 'utf8'),
+    await readOwnerText(path.join(holderPath, fileName)),
   );
   if (!isOwner(value)) throw new Error('invalid owner shape');
   assertOwnerFileName(fileName, value);
@@ -104,9 +115,12 @@ function isLocalProcessSignalResult(error: unknown): boolean {
 }
 
 function isLocalProcessAlive(owner: CrossProcessLeaseOwner): boolean | null {
-  if (owner.hostname !== hostname()) return null;
+  return owner.hostname === hostname() ? isLocalPidAlive(owner.pid) : null;
+}
+
+export function isLocalPidAlive(pid: number): boolean {
   try {
-    process.kill(owner.pid, 0);
+    process.kill(pid, 0);
     return true;
   } catch (error) {
     return isLocalProcessSignalResult(error);
@@ -132,13 +146,13 @@ export async function isRemoveDeadHolder(holderPath: string): Promise<boolean> {
         isRemoveHolderRecord(holderPath, record.fileName);
 }
 
-const retryableHolderPublicationCodes = new Set(['EACCES', 'EBUSY', 'EPERM']);
+const retryableHolderAccessCodes = new Set(['EACCES', 'EBUSY', 'EPERM']);
 
-function isRetryableHolderPublicationError(error: unknown): boolean {
+function isRetryableHolderAccessError(error: unknown): boolean {
   return (
     error instanceof Error &&
     'code' in error &&
-    retryableHolderPublicationCodes.has(String(error.code))
+    retryableHolderAccessCodes.has(String(error.code))
   );
 }
 
@@ -149,14 +163,34 @@ function isDefiniteHolderCollision(error: unknown): boolean {
   return hasCode(error, 'EEXIST') || hasCode(error, 'ENOTEMPTY');
 }
 
-async function isHolderCollision(
-  error: unknown,
+async function isHolderSlotPresent(holderPath: string): Promise<boolean> {
+  try {
+    // An empty directory can still block rename during release on Windows.
+    await readOwner(holderPath);
+    return true;
+  } catch (error) {
+    if (hasCode(error, 'ENOENT')) return false;
+    throw error;
+  }
+}
+
+async function isPublishCandidate(
+  candidatePath: string,
   holderPath: string,
 ): Promise<boolean> {
-  return (
-    isDefiniteHolderCollision(error) ||
-    (isRetryableHolderPublicationError(error) && isHolderExists(holderPath))
-  );
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await rename(candidatePath, holderPath);
+      return true;
+    } catch (error) {
+      if (isDefiniteHolderCollision(error)) return false;
+      if (!isRetryableHolderAccessError(error)) throw error;
+      if (await isHolderSlotPresent(holderPath)) return false;
+      // A Windows contender can release before inspection. Probe once with
+      // the same intact candidate so a persistent permission error escapes.
+      if (attempt > 0) throw error;
+    }
+  }
 }
 
 export async function isPublishHolder(options: {
@@ -169,18 +203,17 @@ export async function isPublishHolder(options: {
     `.candidate-${options.owner.token}`,
   );
   await mkdir(candidatePath, { recursive: false });
+  let isPublished = false;
   try {
     await writeFile(
       path.join(candidatePath, ownerFileName(options.owner)),
       `${JSON.stringify(options.owner, null, 2)}\n`,
       { flag: 'wx' },
     );
-    await rename(candidatePath, options.holderPath);
-    return true;
-  } catch (error) {
-    await rm(candidatePath, { force: true, recursive: true });
-    if (await isHolderCollision(error, options.holderPath)) return false;
-    throw error;
+    isPublished = await isPublishCandidate(candidatePath, options.holderPath);
+    return isPublished;
+  } finally {
+    if (!isPublished) await rm(candidatePath, { force: true, recursive: true });
   }
 }
 

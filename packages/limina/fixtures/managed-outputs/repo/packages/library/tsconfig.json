@@ -5,6 +5,7 @@
     "noEmit": true,
     "strict": true,
     "target": "ES2023",
+    "lib": ["ES5"],
     "types": [],
   },
   "exclude": [],

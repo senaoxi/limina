@@ -1,8 +1,8 @@
 import type { LockedSemanticAuthority } from '../build-graph/checker-ownership-types';
 import { getCheckerSemanticFamily } from '../build-graph/checker-semantic-authority';
 import type {
-  GeneratedTsconfigGraphResult,
   GovernedSourceUnit,
+  SourceCheckGraph,
 } from '../build-graph/types';
 import type { ProjectInfo } from '../import-graph/project-types';
 
@@ -17,7 +17,7 @@ function getUnitProjectPaths(unit: GovernedSourceUnit): string[] {
 }
 
 export function createUnitByProjectPath(
-  generatedGraph: GeneratedTsconfigGraphResult,
+  generatedGraph: SourceCheckGraph,
 ): Map<string, GovernedSourceUnit> {
   const result = new Map<string, GovernedSourceUnit>();
   for (const units of generatedGraph.governedSources.values()) {
@@ -61,7 +61,7 @@ function alignWithoutGovernedUnit(project: ProjectInfo): ProjectInfo {
 }
 
 export function alignProjectWithFrozenSemanticAuthority(options: {
-  generatedGraph: GeneratedTsconfigGraphResult;
+  generatedGraph: SourceCheckGraph;
   project: ProjectInfo;
 }): ProjectInfo {
   const unit = createUnitByProjectPath(options.generatedGraph).get(
@@ -79,7 +79,7 @@ export function alignProjectWithFrozenSemanticAuthority(options: {
 
 function checkExecutionView(
   unit: GovernedSourceUnit,
-  graph: GeneratedTsconfigGraphResult,
+  graph: SourceCheckGraph,
 ): Partial<ProjectInfo> {
   const execution = unit.executionConfig;
   if (execution === undefined) return {};

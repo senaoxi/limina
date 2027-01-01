@@ -549,8 +549,17 @@ describe('createDefaultRunner duration measurement', () => {
         string,
         string,
       ];
-      const descendant = `process.on('SIGTERM',()=>{});require('node:fs').writeFileSync(${JSON.stringify(descendantMarker)},String(process.pid));setInterval(()=>{},1000);`;
-      const command = `const fs=require('node:fs');require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(descendant)}],{stdio:'ignore'});fs.writeFileSync(${JSON.stringify(groupMarker)},JSON.stringify({pid:process.pid,host:process.ppid}));setInterval(()=>{if(${JSON.stringify(mode)}==='after-result'&&fs.existsSync(${JSON.stringify(commandRelease)}))process.exit(0);},5);`;
+      // The driver blocks as soon as the descendant is ready. Publish the
+      // group before spawning it and make the PID visible only when complete.
+      const descendant = `
+        const fs = require('node:fs');
+        const marker = ${JSON.stringify(descendantMarker)};
+        process.on('SIGTERM', () => {});
+        fs.writeFileSync(marker + '.tmp', String(process.pid));
+        fs.renameSync(marker + '.tmp', marker);
+        setInterval(() => {}, 1000);
+      `;
+      const command = `const fs=require('node:fs');fs.writeFileSync(${JSON.stringify(groupMarker)},JSON.stringify({pid:process.pid,host:process.ppid}));require('node:child_process').spawn(process.execPath,['-e',${JSON.stringify(descendant)}],{stdio:'ignore'});setInterval(()=>{if(${JSON.stringify(mode)}==='after-result'&&fs.existsSync(${JSON.stringify(commandRelease)}))process.exit(0);},5);`;
       const driver = `const fs=await import('node:fs');const{setTimeout:delay}=await import('node:timers/promises');const { runCheckerSpawnMeasured } = await import(${JSON.stringify(processHostSourceUrl)});runCheckerSpawnMeasured({command:process.execPath,args:['-e',${JSON.stringify(command)}],cwd:process.cwd(),env:process.env,shell:false,stdio:'ignore'});while(!fs.existsSync(${JSON.stringify(descendantMarker)}))await delay(5);fs.writeFileSync(${JSON.stringify(blockedMarker)},'ready');while(!fs.existsSync(${JSON.stringify(exitRelease)}))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,20);${shutdown === 'exit' ? 'process.exit(0);' : 'setInterval(()=>{},1000);'}`;
       const { closed, parent, stopParent } = spawnTsxParent(driver, {
         ...process.env,

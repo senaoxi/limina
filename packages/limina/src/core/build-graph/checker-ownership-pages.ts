@@ -3,6 +3,7 @@ import type {
   CheckerDependencyFact,
   CheckerOwnershipPlan,
 } from './checker-ownership-types';
+import type { FileOwnerLookup } from './file-owner-lookup';
 import { publishDecoded, restoreArchivedFact } from './native-archive-facts';
 
 export interface ArchivedOwnershipFact {
@@ -87,4 +88,35 @@ export function publishOwnershipFacts(
     enumerable: true,
     get: () => (all ??= readFacts()),
   });
+}
+
+export interface ColoringInputs {
+  membership: FileOwnerLookup;
+  projects: Map<string, readonly CheckerDependencyFact[]>;
+}
+
+const byPlan = new WeakMap<CheckerOwnershipPlan, ColoringInputs>();
+
+// Preserve qualified project slices before the public plan flattens them.
+// The aggregate alone cannot identify a project that just lost its last edge.
+export function publishColoringInputs(
+  plan: CheckerOwnershipPlan,
+  configPath: string,
+  facts: readonly CheckerDependencyFact[],
+  membership: FileOwnerLookup,
+): void {
+  let entry = byPlan.get(plan);
+  if (!entry) {
+    entry = { membership, projects: new Map() };
+    byPlan.set(plan, entry);
+  }
+  entry.projects.set(configPath, facts);
+}
+
+export function takeColoringInputs(
+  plan: CheckerOwnershipPlan,
+): ColoringInputs | undefined {
+  const entry = byPlan.get(plan);
+  byPlan.delete(plan);
+  return entry?.projects.size === plan.typeConfigs.size ? entry : undefined;
 }

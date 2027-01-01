@@ -11,7 +11,7 @@ import {
   PNPM_BUILD_TARGET,
   resolveBaselinePath,
   verifyBuildOutputs,
-} from '../../bench/pnpm/baseline';
+} from '@limina/ecosystem-ci/pnpm';
 import { runLimina } from '../helpers/run-limina';
 
 const liveFixture = process.env.LIMINA_PNPM_FIXTURE;

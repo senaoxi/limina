@@ -70,28 +70,11 @@ function valueOrEmpty(value: string | undefined): string {
 }
 
 function jsonOrNull(value: unknown): string {
-  return JSON.stringify(value ?? null);
+  return value === undefined || value === null ? 'null' : JSON.stringify(value);
 }
 
 function getGroupKey(issue: LiminaCheckIssue): string {
-  const fields = [
-    issue.task,
-    issue.code,
-    issue.title,
-    valueOrEmpty(issue.summary),
-    valueOrEmpty(issue.packageName),
-    valueOrEmpty(issue.packageManifestPath),
-    valueOrEmpty(issue.checkerName),
-    valueOrEmpty(issue.tool),
-    valueOrEmpty(issue.domain),
-    valueOrEmpty(issue.detector),
-    jsonOrNull(issue.external),
-    issue.reason,
-    valueOrEmpty(issue.fix),
-    jsonOrNull(issue.fixSteps),
-    jsonOrNull(issue.verifyCommands),
-  ];
-  return fields.join('\0');
+  return `${issue.task}\0${issue.code}\0${issue.title}\0${valueOrEmpty(issue.summary)}\0${valueOrEmpty(issue.packageName)}\0${valueOrEmpty(issue.packageManifestPath)}\0${valueOrEmpty(issue.checkerName)}\0${valueOrEmpty(issue.tool)}\0${valueOrEmpty(issue.domain)}\0${valueOrEmpty(issue.detector)}\0${jsonOrNull(issue.external)}\0${issue.reason}\0${valueOrEmpty(issue.fix)}\0${jsonOrNull(issue.fixSteps)}\0${jsonOrNull(issue.verifyCommands)}`;
 }
 
 function createIssueGroup(issue: LiminaCheckIssue): IssueGroup {
@@ -117,23 +100,24 @@ function createIssueGroup(issue: LiminaCheckIssue): IssueGroup {
 }
 
 function compareGroupField(left: string, right: string): number {
-  return left.localeCompare(right);
+  return left === right ? 0 : left.localeCompare(right);
 }
 
 function compareGroups(left: IssueGroup, right: IssueGroup): number {
-  const fields: readonly [string, string][] = [
-    [left.task, right.task],
-    [left.code, right.code],
-    [valueOrEmpty(left.packageName), valueOrEmpty(right.packageName)],
-    [valueOrEmpty(left.checkerName), valueOrEmpty(right.checkerName)],
-    [valueOrEmpty(left.tool), valueOrEmpty(right.tool)],
-    [left.title, right.title],
-  ];
-  for (const [leftValue, rightValue] of fields) {
-    const order = compareGroupField(leftValue, rightValue);
-    if (order !== 0) return order;
-  }
-  return 0;
+  return (
+    compareGroupField(left.task, right.task) ||
+    compareGroupField(left.code, right.code) ||
+    compareGroupField(
+      valueOrEmpty(left.packageName),
+      valueOrEmpty(right.packageName),
+    ) ||
+    compareGroupField(
+      valueOrEmpty(left.checkerName),
+      valueOrEmpty(right.checkerName),
+    ) ||
+    compareGroupField(valueOrEmpty(left.tool), valueOrEmpty(right.tool)) ||
+    compareGroupField(left.title, right.title)
+  );
 }
 
 export function groupIssues(issues: readonly LiminaCheckIssue[]): IssueGroup[] {
@@ -235,10 +219,7 @@ function hasCheckerName(issue: LiminaCheckIssue): boolean {
 }
 
 export function getGroupLocationsHeading(group: IssueGroup): string {
-  const headings = [
-    { heading: 'files:', match: group.issues.some(hasDirectFilePath) },
-    { heading: 'locations:', match: group.issues.some(hasFileLocation) },
-    { heading: 'targets:', match: group.issues.some(hasCheckerName) },
-  ];
-  return headings.find((candidate) => candidate.match)?.heading ?? 'items:';
+  if (group.issues.some(hasDirectFilePath)) return 'files:';
+  if (group.issues.some(hasFileLocation)) return 'locations:';
+  return group.issues.some(hasCheckerName) ? 'targets:' : 'items:';
 }

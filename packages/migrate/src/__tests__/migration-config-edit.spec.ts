@@ -2,19 +2,13 @@ import type { LiminaConfig } from 'limina';
 import { expect, it } from 'vitest';
 import { addStaticConfigExclusions } from '../migration/config-edit';
 
-const additions = [
-  {
-    kind: 'tsconfig' as const,
-    include: ['packages/app/tsconfig.json'],
-    reason: 'Unreadable configuration',
-  },
-];
+const additions = ['packages/app/tsconfig.json'];
 
 it.each([
   'export default { /* keep root comment */ };',
   'import { defineConfig as define } from "limina"; export default define({ /* keep root comment */ });',
   'const config = { /* keep root comment */ }; export default config;',
-  'const rules = []; const config = {scope: {regions:{exclude:rules}}}; export default config;',
+  'const rules = []; const config = {regions: {checkers:{auto:{exclude:rules}}}}; export default config;',
 ])(
   'preserves module syntax while inserting one exact exclusion into %s',
   (original) => {
@@ -23,7 +17,6 @@ it.each([
       original,
       additions,
     );
-    expect(edited).toContain('"kind": "tsconfig"');
     expect(edited).toContain('"packages/app/tsconfig.json"');
     expect(edited.slice(0, edited.indexOf('\n'))).toBe(
       original.slice(0, edited.indexOf('\n')),
@@ -34,11 +27,13 @@ it.each([
 );
 
 it.each([
-  'export default { scope: { source: { include: ["src/**/*.ts"] } }, pipelines: { types: ["checker:build"] }, concurrency: { tasks: 1 } };',
-  'const boundary = { checkers: { tsc: { include: ["tsconfig.json"] } } }; export default { scope: boundary };',
-  'export default { scope: { regions: { extendNestedPackageScopes: true } } };',
+  'export default { regions: { checkers: { auto: {} } }, pipelines: { types: ["checker:build"] }, concurrency: { tasks: 1 } };',
+  'const boundary = { checkers: { tsc: { include: ["tsconfig.json"] } } }; export default { regions: boundary };',
+  'export default { regions: { scope: { extendNestedPackageScopes: true } } };',
+  String.raw`export default { regions: { checkers: { '\x61uto': { exclude: ['tools/**'] } } } };`,
+  'export default { regions: { checkers: { auto: { useTsgo: true, exclude: ["scratch/**", "!scratch/keep/tsconfig.json",] } } } };',
 ])(
-  'retains existing settings when adding scope exclusions: %s',
+  'retains existing settings when excluding automatic Checker entries: %s',
   async (original) => {
     const edited = addStaticConfigExclusions(
       'limina.config.mts',
@@ -53,9 +48,18 @@ it.each([
     ).default as LiminaConfig;
     expect(after).toEqual({
       ...before,
-      scope: {
-        ...before.scope,
-        regions: { ...before.scope?.regions, exclude: additions },
+      regions: {
+        ...before.regions,
+        checkers: {
+          ...before.regions?.checkers,
+          auto: {
+            ...before.regions?.checkers?.auto,
+            exclude: [
+              ...(before.regions?.checkers?.auto?.exclude ?? []),
+              ...additions,
+            ],
+          },
+        },
       },
     });
   },
@@ -64,8 +68,10 @@ it.each([
 it.each([
   'export default () => ({});',
   'export default Promise.resolve({});',
+  'export default {regions:{checkers:{auto:{exclude:[process.env.rule]}}}};',
+  'export default {regions:{checkers:{auto:{exclude:[...rules]}}}};',
   'const base = {}; export default {...base};',
-  'const config = {}; (config.scope ??= {}).regions = {}; export default config;',
+  'const config = {}; (config.regions ??= {}).scope = {}; export default config;',
 ])(
   'preserves unsupported module rather than serializing its evaluated value: %s',
   (original) => {

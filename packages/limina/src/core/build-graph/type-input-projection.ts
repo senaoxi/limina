@@ -82,8 +82,9 @@ export function projectTypeDirectiveNames(
   },
 ): string[] {
   const { overrides, cache } = projection;
-  const compiler = compilerFor(project);
   const source = sourceTypeInputs(project, cache);
+  if (source.length === 0) return [];
+  const compiler = compilerFor(project);
   // Explicit typeRoots already anchor compiler lookup, including a miss.
   // Otherwise preserve the source selection before probing the generated
   // configuration so materialization cannot invalidate its own lookup.

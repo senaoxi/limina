@@ -17,6 +17,7 @@ import {
   formatNextCommandEntries,
   getFailedTask,
 } from './commands';
+import { formatDaemonHeaderLines } from './daemon-format';
 import type { CheckRunSummaryHumanOptions } from './human-types';
 import { createHumanIssueOverview, formatRankedCounts } from './overview';
 import {
@@ -139,6 +140,7 @@ function formatVerbosePackageCounts(options: {
 }
 
 function formatIssueSections(options: {
+  includeReason: boolean;
   nextCommands: ReturnType<typeof createCheckRunNextCommands>;
   overview: ReturnType<typeof createHumanIssueOverview>;
   primaryBlockers: readonly HumanPrimaryBlocker[];
@@ -160,9 +162,13 @@ function formatIssueSections(options: {
       options.verbose ? options.overview.rules.length : 5,
     ),
     'Primary blockers:',
-    ...formatHumanPrimaryBlockerLines(options.primaryBlockers, options.verbose),
-    'Next commands:',
-    ...formatNextCommandEntries(options.nextCommands),
+    ...formatHumanPrimaryBlockerLines(options.primaryBlockers, {
+      includeReason: options.includeReason,
+      verbose: options.verbose,
+    }),
+    ...(options.nextCommands.length > 0
+      ? ['Next commands:', ...formatNextCommandEntries(options.nextCommands)]
+      : []),
   ];
 }
 
@@ -182,26 +188,37 @@ function createRunSummaryLines(options: {
   verbose: boolean;
 }): string[] {
   return [
-    `Command: ${options.request.run.command}`,
     `Config: ${formatConfigPath(options.request.run, options.request.rootDir)}`,
-    formatRunDurationLine(options.request.run.durationMs),
+    formatRunDurationLine(
+      options.request.commandDurationMs ?? options.request.run.durationMs,
+    ),
+    ...formatDaemonHeaderLines(options.request.run.daemon, options.verbose),
     ...formatRunExecutionLines({
-      issueCount: options.overview.issueCount,
+      issueCount: options.request.issues.length,
       run: options.request.run,
     }),
-    ...formatFailureMetadata({
-      failedTask: options.failedTask,
-      result: options.result,
-      rootDir: options.request.rootDir,
-      run: options.request.run,
-      verbose: options.verbose,
-    }),
+    ...(options.request.standalone === undefined
+      ? formatFailureMetadata({
+          failedTask: options.failedTask,
+          result: options.result,
+          rootDir: options.request.rootDir,
+          run: options.request.run,
+          verbose: options.verbose,
+        })
+      : []),
     ...formatTaskStatsLines({
+      daemonBacked: options.request.daemonBacked,
       issues: options.request.issues,
       run: options.request.run,
+      shouldShowAllPhases:
+        options.verbose || options.request.standalone?.domain === 'build',
       verbose: options.verbose,
     }),
+    ...(options.request.standalone?.matchedIssues === undefined
+      ? []
+      : [`Matched issues: ${options.overview.issueCount}`]),
     ...formatIssueSections({
+      includeReason: options.request.standalone?.domain !== 'graph',
       nextCommands: options.nextCommands,
       overview: options.overview,
       primaryBlockers: options.primaryBlockers,
@@ -215,18 +232,21 @@ export function formatCheckRunSummaryHuman(
   options: CheckRunSummaryHumanOptions,
 ): string {
   const isVerbose = isGetVerbose(options.verbose);
-  const overview = createHumanIssueOverview(options.issues);
+  const issues = options.standalone?.matchedIssues ?? options.issues;
+  const overview = createHumanIssueOverview(issues);
   const primaryBlockers = selectPrimaryBlockers({
-    issues: options.issues,
+    issues,
     verbose: isVerbose,
   });
   const failedTask = getFailedTask(options.run);
-  const queryContext = getQueryContext(options.queryContext);
-  const nextCommands = createCheckRunNextCommands({
-    failedTask,
-    queryContext,
-    topBlocker: primaryBlockers[0],
-  });
+  const nextCommands =
+    options.standalone === undefined
+      ? createCheckRunNextCommands({
+          failedTask,
+          queryContext: getQueryContext(options.queryContext),
+          topBlocker: primaryBlockers[0],
+        })
+      : [];
   return formatCheckSummaryBlock({
     borderColor: getCheckSummaryBorderColor({
       issues: options.issues,
@@ -243,6 +263,11 @@ export function formatCheckRunSummaryHuman(
       result: formatCheckRunResult(options.run),
       verbose: isVerbose,
     }),
-    title: 'Limina check summary',
+    title:
+      options.standalone === undefined
+        ? 'Limina check summary'
+        : options.standalone.domain === 'build'
+          ? 'Limina build summary'
+          : `Limina ${options.standalone.domain} check summary`,
   }).join('\n');
 }

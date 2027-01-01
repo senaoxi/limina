@@ -82,53 +82,58 @@ export function freezeOwnedImportRecord(record: ImportRecord): ImportRecord {
 export function finalizeImportRecords(
   records: CollectedImportRecord[],
 ): ImportRecord[] {
+  if (records.length === 0) return [];
   const occurrenceByIdentity = new Map<string, number>();
-
-  return records
-    .map((record, index) => ({ index, record }))
-    .sort(
-      (left, right) =>
-        left.record.pos - right.record.pos || left.index - right.index,
-    )
-    .map(({ record }) => {
-      const identity = JSON.stringify([record.kind, record.specifier]);
-      const occurrence = occurrenceByIdentity.get(identity) ?? 0;
-
-      occurrenceByIdentity.set(identity, occurrence + 1);
-
-      return {
-        domain: record.domain,
-        filePath: record.filePath,
-        kind: record.kind,
-        line: record.line,
-        locator: {
-          ...record.locator,
-          occurrence,
-        },
-        specifier: record.specifier,
-      };
+  // Array#sort is guaranteed stable since ES2019, preserving emission order on equal positions.
+  const sorted = [...records].sort((left, right) => left.pos - right.pos);
+  const finalized: ImportRecord[] = [];
+  for (const record of sorted) {
+    const identity = `${record.kind}\0${record.specifier}`;
+    const occurrence = occurrenceByIdentity.get(identity) ?? 0;
+    occurrenceByIdentity.set(identity, occurrence + 1);
+    finalized.push({
+      domain: record.domain,
+      filePath: record.filePath,
+      kind: record.kind,
+      line: record.line,
+      locator: {
+        ...record.locator,
+        occurrence,
+      },
+      specifier: record.specifier,
     });
-}
-
-function getLineTerminatorLength(sourceText: string, index: number): number {
-  const codePoint = sourceText.codePointAt(index);
-  if (codePoint === 10) return 1;
-  return codePoint === 13
-    ? 1 + Number(sourceText.codePointAt(index + 1) === 10)
-    : 0;
+  }
+  return finalized;
 }
 
 export function buildLineStarts(sourceText: string): number[] {
   const starts = [0];
-
-  for (let index = 0; index < sourceText.length; index += 1) {
-    const length = getLineTerminatorLength(sourceText, index);
-    if (length === 0) continue;
-    index += length - 1;
-    starts.push(index + 1);
+  if (!sourceText.includes('\r')) {
+    let index = sourceText.indexOf('\n');
+    while (index !== -1) {
+      starts.push(index + 1);
+      index = sourceText.indexOf('\n', index + 1);
+    }
+    return starts;
   }
-
+  const length = sourceText.length;
+  for (let index = 0; index < length; index += 1) {
+    const code = sourceText.codePointAt(index);
+    if (code === 10) {
+      starts.push(index + 1);
+    } else if (code === 13) {
+      if (sourceText.codePointAt(index + 1) === 10) index += 1;
+      starts.push(index + 1);
+    }
+  }
   return starts;
+}
+
+export function createLineStartsGetter(
+  sourceText: string,
+): () => readonly number[] {
+  let starts: number[] | undefined;
+  return () => (starts ??= buildLineStarts(sourceText));
 }
 
 export function getLine(lineStarts: readonly number[], pos: number): number {

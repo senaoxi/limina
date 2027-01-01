@@ -4,15 +4,6 @@ import type { TypeScriptSemanticProject } from '../typescript-semantic/contracts
 import { getEffectiveImporterRoots } from '../typescript-semantic/effective-roots';
 import type { NativeContextRecord, ProjectRecord } from './contracts';
 import { analysisHash } from './identity';
-export function isCurrentContextShape(
-  project: TypeScriptSemanticProject,
-  candidate: { record: NativeContextRecord; state: ProjectRecord },
-): boolean {
-  return (
-    isCurrentContextShapeWithoutCoverage(project, candidate) &&
-    hasCurrentCoverage(project, candidate.record)
-  );
-}
 export function isCurrentContextShapeWithoutCoverage(
   project: TypeScriptSemanticProject,
   candidate: { record: NativeContextRecord; state: ProjectRecord },
@@ -50,7 +41,7 @@ export function hasCurrentStagedOutput(
     : staged?.identity === project.stagedOutputIdentity &&
         staged.files.every((file) => project.virtualFiles?.has(file));
 }
-function hasCurrentCoverage(
+export function hasCurrentCoverage(
   project: TypeScriptSemanticProject,
   record: NativeContextRecord,
 ): boolean {

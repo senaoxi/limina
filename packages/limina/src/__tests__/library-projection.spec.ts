@@ -7,17 +7,20 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { createRequire } from 'node:module';
+import fs from 'node:fs/promises';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import ts from 'typescript';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import {
   AnalysisObserver,
   runWithProfile,
 } from '../application/analysis/observability';
+import { EpochInputs } from '../core/analysis-cache/epoch-inputs';
 import { assertExecutionLibraryProjections } from '../core/build-graph/library-projection';
 import { collectLibrarySelections } from '../core/typescript-semantic/library-selection';
 import { LiminaPreflightManager } from '../preflight';
@@ -78,7 +81,7 @@ function fixture(options: Record<string, unknown> = {}) {
   );
   write(
     'limina.config.mjs',
-    'export default {scope:{checkers:{tsc:{include:["tsconfig.json"]}}}};',
+    'export default {regions:{checkers:{tsc:{include:["tsconfig.json"]}}}};',
   );
   write('tsconfig.json', { files: [], references: [{ path: './packages/a' }] });
   write('packages/a/package.json', { name: '@example/a', private: true });
@@ -100,7 +103,7 @@ function fixture(options: Record<string, unknown> = {}) {
   const config = withFixtureGovernanceRoot({
     rootDir: root,
     configPath: file('limina.config.mjs'),
-    scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+    regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
   });
   return { root, file, write, config };
 }
@@ -238,46 +241,50 @@ interface CachedResult {
   seedRestored?: boolean;
 }
 
-it('selects the same staged catalog as the Program for a distinct compiler instance', () => {
-  const input = fixture();
-  const target = replacement(input, 'packages/a', 'local');
-  replacement(input, '.', 'workspace');
-  const configPath = input.file('generated/tsconfig.json');
-  const files = new Map([
-    [
-      input.file('generated/node_modules/@typescript/lib-dom/package.json'),
-      JSON.stringify({ types: target }),
-    ],
-  ]);
-  const select = (compiler: typeof ts) => {
-    const observer = new AnalysisObserver('graph prepare', performance.now());
-    const selections = runWithProfile(observer, () =>
-      collectLibrarySelections({
-        kind: 'projection',
-        compiler,
-        configPath,
-        libReplacement: true,
-        preparationCatalog: true,
-        files,
-      }),
-    );
-    const programs = observer
-      .snapshot()
-      .work.filter(({ op }) => op === 'library-selection-program-create');
-    return { selections, programs };
-  };
-  const catalog = select(ts);
-  const fallback = select({ ...ts });
-  expect(catalog.selections).toEqual(fallback.selections);
-  expect(catalog.selections).toContainEqual({
-    fileName: 'lib.dom.d.ts',
-    libraryName: '@typescript/lib-dom',
-    replacement: true,
-    target,
-  });
-  expect(catalog.programs).toHaveLength(0);
-  expect(fallback.programs).toHaveLength(1);
-});
+it.each([true, undefined])(
+  'matches a distinct compiler Program on staged libraries with libReplacement=%s',
+  (libraryReplacement) => {
+    const input = fixture();
+    const target = replacement(input, 'packages/a', 'local');
+    replacement(input, '.', 'workspace');
+    const configPath = input.file('generated/tsconfig.json');
+    const files = new Map([
+      [
+        input.file('generated/node_modules/@typescript/lib-dom/package.json'),
+        JSON.stringify({ types: target }),
+      ],
+    ]);
+    const select = (compiler: typeof ts) => {
+      const observer = new AnalysisObserver('graph prepare', performance.now());
+      const selections = runWithProfile(observer, () =>
+        collectLibrarySelections({
+          kind: 'projection',
+          compiler,
+          configPath,
+          libReplacement: libraryReplacement,
+          preparationCatalog: true,
+          files,
+        }),
+      );
+      const programs = observer
+        .snapshot()
+        .work.filter(({ op }) => op === 'library-selection-program-create');
+      return { selections, programs };
+    };
+    const catalog = select(ts);
+    const fallback = select({ ...ts });
+    expect(catalog.selections).toEqual(fallback.selections);
+    if (libraryReplacement)
+      expect(catalog.selections).toContainEqual({
+        fileName: 'lib.dom.d.ts',
+        libraryName: '@typescript/lib-dom',
+        replacement: true,
+        target,
+      });
+    expect(catalog.programs).toHaveLength(0);
+    expect(fallback.programs).toHaveLength(1);
+  },
+);
 
 it('preserves replacement identity when an output target activates a different default library', async () => {
   const input = fixture({ lib: undefined });
@@ -412,6 +419,72 @@ it('reuses the library bindings published after a library replacement', async ()
   expect(compiled.getSourceFile(first)).toBeUndefined();
 });
 
+it.each(['success', 'failure'])(
+  'bounds concurrent library manifest reads and drains them on %s',
+  async (outcome) => {
+    const input = fixture({ lib: ['ES5'] });
+    for (const library of ['es2015', 'es2020'])
+      replacement(input, 'packages/a', 'local', library);
+    const manager = new LiminaPreflightManager({ config: input.config });
+    const failure = new Error('library manifest read failed');
+    const root = input.file('.limina/tsconfig');
+    let started = 0;
+    let active = 0;
+    let peak = 0;
+    const read = fs.readFile;
+    const spy = vi
+      .spyOn(fs, 'readFile')
+      .mockImplementation(async (...parameters) => {
+        const [file, encoding] = parameters;
+        if (
+          encoding !== 'utf8' ||
+          typeof file !== 'string' ||
+          !file.startsWith(root) ||
+          !file.includes('/node_modules/@typescript/')
+        )
+          return read(...parameters);
+        const index = started++;
+        active++;
+        peak = Math.max(peak, active);
+        try {
+          if (outcome === 'failure' && index === 0) {
+            await Promise.resolve();
+            throw failure;
+          }
+          await setImmediate();
+          if (outcome === 'failure' && index === 1)
+            throw new Error('later library manifest failure');
+          return await read(...parameters);
+        } finally {
+          active--;
+        }
+      });
+    syncBuiltinESMExports();
+    try {
+      const preparation = manager.ensureGeneratedGraph();
+      if (outcome === 'failure') {
+        await expect(preparation).rejects.toHaveProperty('cause', failure);
+        expect(active).toBe(0);
+        expect(started).toBe(peak);
+      } else {
+        const graph = await preparation;
+        const manifests = graph.generatedFiles
+          .keys()
+          .filter((file) => file.includes('/node_modules/@typescript/'))
+          .toArray();
+        expect(manifests.length).toBeGreaterThan(16);
+        expect(manifests).toHaveLength(started);
+      }
+      expect(peak).toBeGreaterThan(1);
+      expect(peak).toBeLessThanOrEqual(16);
+    } finally {
+      spy.mockRestore();
+      syncBuiltinESMExports();
+      manager.dispose();
+    }
+  },
+);
+
 it('refuses a modified library forwarding manifest before launching the Checker', async () => {
   const input = fixture();
   replacement(input, 'packages/a', 'local');
@@ -442,30 +515,84 @@ it('refuses a modified library forwarding manifest before launching the Checker'
   }
 });
 
-it('validates execution library projections via the preparation catalog without spawning compiler Programs when libReplacement is inactive', async () => {
-  const input = fixture({ libReplacement: false });
-  const manager = new LiminaPreflightManager({ config: input.config });
-  try {
-    await manager.ensureGeneratedArtifactsMaterialized();
-    const graph = await manager.ensureGeneratedGraph();
-    const generatedConfigs = new Set(
-      (graph.libraryProjections ?? []).map(
-        (receipt) => receipt.generatedConfig,
-      ),
-    );
-    expect(generatedConfigs.size).toBeGreaterThan(0);
-    const observer = new AnalysisObserver(
-      'execution-library-check',
-      performance.now(),
-    );
-    runWithProfile(observer, () => {
-      assertExecutionLibraryProjections(graph, generatedConfigs);
+it('invalidates observed source lookups when a missing replacement appears in an existing scope', () => {
+  const input = fixture();
+  input.write('node_modules/@typescript/other/index.d.ts', 'export {};');
+  const epoch = new EpochInputs();
+  const select = () =>
+    collectLibrarySelections({
+      compiler: ts,
+      configPath: input.file('packages/a/tsconfig.json'),
+      kind: 'source',
+      libReplacement: true,
+      preparationCatalog: true,
     });
-    const programs = observer
-      .snapshot()
-      .work.filter(({ op }) => op === 'library-selection-program-create');
-    expect(programs).toHaveLength(0);
-  } finally {
-    manager.dispose();
-  }
+  const before = epoch.run(select);
+  const saved = epoch.snapshot()!;
+  expect(before.some((entry) => entry.replacement)).toBe(false);
+  expect(new EpochInputs().validateSynchronous(saved)).toBe(true);
+
+  const candidate = 'node_modules/@typescript/lib-dom.d.ts';
+  input.write(candidate, 'declare const late: true;');
+  expect(new EpochInputs().validateSynchronous(saved)).toBe(false);
+  expect(select()).toContainEqual({
+    fileName: 'lib.dom.d.ts',
+    libraryName: '@typescript/lib-dom',
+    target: input.file(candidate),
+    replacement: true,
+  });
 });
+
+it.each(['inactive', 'source', 'generated'] as const)(
+  'rechecks %s library candidates before execution without a library Program',
+  async (location) => {
+    const input = fixture({ libReplacement: location !== 'inactive' });
+    input.write(
+      'packages/a/node_modules/@types/other/index.d.ts',
+      'export {};',
+    );
+    const manager = new LiminaPreflightManager({ config: input.config });
+    try {
+      await manager.ensureGeneratedArtifactsMaterialized();
+      const graph = await manager.ensureGeneratedGraph();
+      const generatedConfigs = new Set(
+        (graph.libraryProjections ?? []).map(
+          (receipt) => receipt.generatedConfig,
+        ),
+      );
+      expect(generatedConfigs.size).toBeGreaterThan(0);
+      const observer = new AnalysisObserver(
+        'execution-library-check',
+        performance.now(),
+      );
+      runWithProfile(observer, () => {
+        assertExecutionLibraryProjections(graph, generatedConfigs);
+      });
+      const programs = observer
+        .snapshot()
+        .work.filter(({ op }) => op === 'library-selection-program-create');
+      expect(programs).toHaveLength(0);
+
+      const generated = graph.sourceToDts
+        .get('tsc')!
+        .get(input.file('packages/a/tsconfig.json'))!;
+      const candidate =
+        location === 'generated'
+          ? path.relative(
+              input.root,
+              path.join(
+                path.dirname(generated),
+                'node_modules/@typescript/lib-dom.ts',
+              ),
+            )
+          : 'packages/a/node_modules/@types/typescript__lib-dom.d.ts';
+      input.write(candidate, 'declare const late: true;');
+      const recheck = () =>
+        assertExecutionLibraryProjections(graph, generatedConfigs);
+      if (location === 'inactive') expect(recheck).not.toThrow();
+      else expect(recheck).toThrow(/Compiler library selections changed/);
+    } finally {
+      manager.dispose();
+    }
+  },
+);

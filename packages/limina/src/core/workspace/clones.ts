@@ -10,11 +10,15 @@ import type {
   WorkspaceRegionTopology,
 } from './regions';
 import type { ValidatedWorkspaceContext } from './validated-context';
+import { cloneDescriptorStamps } from './validated/source-inventory';
 
 /**
 Immutable root manifests remain the shared fact for this resolution generation.
 */
 function cloneManifest(manifest: PackageManifest): PackageManifest {
+  // Raw packages reach activation before validation. Spreading [] would
+  // silently turn an invalid child manifest into a valid empty object.
+  if (Array.isArray(manifest)) return structuredClone(manifest);
   return Object.isFrozen(manifest) ? manifest : { ...manifest };
 }
 
@@ -71,7 +75,7 @@ export function cloneValidatedWorkspaceContext(
     ...cloneWorkspaceRegionTopology(context),
     configRootDir: context.configRootDir,
     ...(context.descriptorStamps && {
-      descriptorStamps: new Map(context.descriptorStamps),
+      descriptorStamps: cloneDescriptorStamps(context.descriptorStamps),
     }),
     descriptorCandidates: context.descriptorCandidates.map((candidate) => ({
       ...candidate,

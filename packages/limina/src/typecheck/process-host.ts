@@ -1,4 +1,5 @@
 import { reserveProcessTree } from '#utils/process-budget';
+import { requestSignal } from '#utils/request-signal';
 import { type ChildProcess, spawn } from 'node:child_process';
 import {
   type InternalProcessEntry,
@@ -7,7 +8,9 @@ import {
 import {
   type CheckerHostSpawnMeasurement,
   type CheckerHostSpawnSpec,
+  type CheckerOutput,
   createCancelledCheckerMeasurement,
+  forwardCheckerOutput,
   spawnAndMeasure,
 } from './host-protocol';
 import {
@@ -57,7 +60,9 @@ function startSupervisor(
     child = spawn(options.entry.command, options.entry.args, {
       detached: true,
       env: process.env,
-      stdio: [stdio, 'inherit', 'inherit', 'ipc'],
+      stdio: options.onOutput
+        ? ['ignore', 'pipe', 'pipe', 'ipc']
+        : [stdio, 'inherit', 'inherit', 'ipc'],
     });
   } catch (error) {
     // Like asynchronous pre-dispatch failures, defer fallback until requested.
@@ -85,6 +90,7 @@ function startSupervisor(
       },
     };
   }
+  if (options.onOutput) forwardCheckerOutput(child, options.onOutput);
   const host = new CheckerProcessHost(child, options);
   activeHosts.add(host);
   return {
@@ -122,6 +128,7 @@ function isSupervisorDisabled(): boolean {
 
 export function prepareCheckerHost(
   stdio: CheckerHostSpawnSpec['stdio'],
+  onOutput?: CheckerOutput,
 ): PreparedCheckerHost | undefined {
   // Only run the bundled supervisor ahead of authorization. A source loader
   // or a Node preload could execute additional code during startup.
@@ -140,18 +147,20 @@ export function prepareCheckerHost(
   if (entry === undefined || entry.args.length !== 1) return undefined;
   let budget: ReturnType<typeof reserveProcessTree>;
   try {
-    budget = reserveProcessTree(undefined);
+    budget = reserveProcessTree(requestSignal());
   } catch {
     // Leave resource admission to the regular request if it cannot start early.
     return undefined;
   }
-  return startSupervisor({ entry, startedAt, ...budget }, stdio);
+  return startSupervisor({ entry, startedAt, ...budget, onOutput }, stdio);
 }
 
 export async function runCheckerSpawnMeasured(
   spec: CheckerHostSpawnSpec,
   options: {
     onDegraded?: CheckerHostDegradationListener;
+    onWatchReady?: () => void;
+    onOutput?: CheckerOutput;
     prepared?: PreparedCheckerHost;
     signal?: AbortSignal;
   } = {},
@@ -165,12 +174,23 @@ export async function runCheckerSpawnMeasured(
   const startedAt = performance.now();
   const isDisabled = isSupervisorDisabled();
   const entry = isDisabled ? undefined : resolveCheckerHostEntry();
-  const budget = reserveProcessTree(options.signal);
+  const owner = requestSignal();
+  const signal =
+    owner && options.signal
+      ? AbortSignal.any([owner, options.signal])
+      : (owner ?? options.signal);
+  const budget = reserveProcessTree(signal);
   try {
     const launch = {
-      signal: budget?.signal ?? options.signal,
+      signal: budget?.signal ?? signal,
       onChild: budget?.onChild,
+      onOutput: options.onOutput,
     };
+    if (options.onWatchReady)
+      return await spawnAndMeasure(spec, {
+        ...launch,
+        onWatchReady: options.onWatchReady,
+      });
     if (entry !== undefined)
       return await runSupervisor({
         ...options,

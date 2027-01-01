@@ -36,6 +36,34 @@ type ProviderIdentity = Pick<
   'checkerName' | 'context' | 'ownedFileNames'
 >;
 
+const ownedFileSets = new WeakMap<
+  readonly string[],
+  { readonly length: number; readonly set: ReadonlySet<string> }
+>();
+
+function hasAnyOwnedProviderFile(
+  ownedFileNames: readonly string[],
+  providerSourceFilePaths: readonly string[],
+): boolean {
+  if (ownedFileNames.length === 0 || providerSourceFilePaths.length === 0) {
+    return false;
+  }
+  if (ownedFileNames.length <= 8) {
+    return providerSourceFilePaths.some((file) =>
+      ownedFileNames.includes(file),
+    );
+  }
+  let cached = ownedFileSets.get(ownedFileNames);
+  if (cached === undefined || cached.length !== ownedFileNames.length) {
+    cached = {
+      length: ownedFileNames.length,
+      set: new Set(ownedFileNames),
+    };
+    ownedFileSets.set(ownedFileNames, cached);
+  }
+  return providerSourceFilePaths.some((file) => cached.set.has(file));
+}
+
 export function selectProviderIdentity<T extends ProviderIdentity>(options: {
   consumerProject: ProviderIdentity;
   providerSourceFilePaths: readonly string[];
@@ -47,8 +75,9 @@ export function selectProviderIdentity<T extends ProviderIdentity>(options: {
     (project) =>
       project.checkerName !== options.consumerProject.checkerName &&
       isBuildCapableProject(project) &&
-      options.providerSourceFilePaths.some((file) =>
-        project.ownedFileNames.includes(file),
+      hasAnyOwnedProviderFile(
+        project.ownedFileNames,
+        options.providerSourceFilePaths,
       ),
   );
   if (candidates.length === 1)

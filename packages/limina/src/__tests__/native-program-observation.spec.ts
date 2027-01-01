@@ -16,6 +16,7 @@ import { occurrenceKey } from '../core/analysis-cache/semantic-state';
 import { parseAnalysisSnapshot } from '../core/analysis-cache/snapshot-schema';
 import { analyzeProjectDependencies } from '../core/build-graph/prepare';
 import { SourceConfigDiscovery } from '../core/build-graph/source-config-discovery';
+import { observeNativeDeclarationCandidate } from '../core/declaration-governance/native-candidate';
 import { projectNativeDeclarationClosure } from '../core/typescript-semantic/native-closure';
 import { createNativeDependencyContext } from '../core/typescript-semantic/native-context-factory';
 import { NativeDependencyContext } from '../core/typescript-semantic/native-dependency-context';
@@ -35,6 +36,7 @@ import { nativeCollectionStatus } from '../domain/analysis/native-collection';
 import { summarizeCompilationObligation } from '../domain/analysis/native-obligation';
 import { projectNativeReferences } from '../domain/analysis/native-reference-projection';
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
+import { sourceImportDigest } from '../governance/source-imports';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { observeNativeIssuance } from './helpers/issued-observation';
 import { collectSourceConfigCoverage } from './helpers/native-coverage';
@@ -188,7 +190,7 @@ async function setup(
 
 async function analyzeWorkspaceFixture(
   files: Record<string, string>,
-  scope?: Parameters<typeof withFixtureGovernanceRoot>[0]['scope'],
+  regions?: Parameters<typeof withFixtureGovernanceRoot>[0]['regions'],
 ) {
   const manifest = { name: 'native-fixture', private: true };
   const fixture = await createManagedFixture({
@@ -199,7 +201,7 @@ async function analyzeWorkspaceFixture(
   const inputs = withFixtureGovernanceRoot({
     configPath: fixture.path('limina.config.mjs'),
     rootDir: fixture.root,
-    ...(scope && { scope }),
+    ...(regions && { regions }),
   });
   const workspace = await collectValidatedWorkspaceContext({
     config: inputs,
@@ -243,7 +245,7 @@ async function seedAndRestoreBoundedContext(
   expect(snapshot).toBeDefined();
   const warm = new NativeAnalysisCache(cacheName, snapshot, 'config-1');
   const restored = warm.restoreContext(input);
-  return { cold, fixture, input, restored, snapshot: snapshot!, warm };
+  return { cold, first, fixture, input, restored, snapshot: snapshot!, warm };
 }
 
 function findObligation(snapshot: Snapshot, requestId: string) {
@@ -506,6 +508,27 @@ describe('compiler-owned Native Program observations', () => {
       fixture.path('tsconfig.json'),
     ]);
     expectExplicitReference(evidence, fixture.path('tsconfig.dep.json'));
+  });
+
+  it('registers declaration realpath reads in the context capture scope', async () => {
+    const entry = 'node_modules/pkg/index.d.ts';
+    const { adapter, fixture } = await setup({
+      'tsconfig.json': minimalConfig([entry], { preserveSymlinks: true }),
+      [entry]: 'export type X = import("./model.js").X;',
+      'node_modules/pkg/model.d.ts': 'export interface X {}',
+    });
+    const reads = new EpochInputs();
+    const context = reads.collect(
+      () => new NativeDependencyContext(adapter.options, adapter),
+    );
+    expect(context.nativeInventory.modules).toMatchObject([
+      { sourceIsDeclaration: true, options: { preserveSymlinks: true } },
+    ]);
+    expect(reads.snapshot()).toContainEqual(
+      expect.objectContaining({
+        descriptor: { kind: 'realpath', path: fixture.path(entry) },
+      }),
+    );
   });
 
   it('retains JS compiler require and repeated imports without adopting TS runtime require', async () => {
@@ -1166,7 +1189,7 @@ describe('compiler-owned Native Program observations', () => {
   });
 
   it('restores neutral syntax independently of Native request kinds and rejects erased syntax', async () => {
-    const { fixture, restored, snapshot, warm } =
+    const { first, fixture, restored, snapshot, warm } =
       await seedAndRestoreBoundedContext(
         {
           'tsconfig.json': projectConfig(['main.ts', 'dep.ts']),
@@ -1189,6 +1212,17 @@ describe('compiler-owned Native Program observations', () => {
       { kind: 'static', specifier: './dep.js', line: 2, ordinal: 0 },
       { kind: 'commonjs', specifier: './dep.js', line: 3, ordinal: 0 },
     ]);
+    // A disk round trip alone must not invalidate the project's import check.
+    const digest = (cache: NativeAnalysisCache) =>
+      sourceImportDigest(
+        cache
+          .readSourceSyntax(fixture.path('main.ts'))!
+          .map((importRecord) => ({
+            importRecord,
+            resolvedFilePath: null,
+          })),
+      );
+    expect(digest(warm)).toBe(digest(first));
     expect(warm.metrics.semanticPrograms).toBe(0);
     const erased = structuredClone(snapshot);
     erased.files[fixture.path('main.ts')]!.requests = [];
@@ -1944,8 +1978,8 @@ it('does not transfer a declaration root grant to its physical alias', async () 
 });
 
 describe('built-in lib.*.d.ts and unmanaged node_modules .d.ts skipping in bounded Native Programs', () => {
-  it('skips bundled compiler lib.*.d.ts and unmanaged node_modules @types in ordinary bounded Programs while preserving requests and type-evidence loading', async () => {
-    const { fixture, project, coverage, adapter } = await setup({
+  it('skips bundled compiler lib.*.d.ts and unmanaged node_modules @types in ordinary bounded Programs while preserving requests', async () => {
+    const { fixture, project, adapter } = await setup({
       'tsconfig.json': projectConfig(['src/index.ts', 'src/local.ts'], {
         lib: ['ES2022'],
         types: ['ambient-pkg'],
@@ -1989,21 +2023,9 @@ describe('built-in lib.*.d.ts and unmanaged node_modules .d.ts skipping in bound
     expect(
       hasResolutionTarget(adapter.snapshot, fixture.path('src/local.ts')),
     ).toBe(true);
-
-    const typeEvidence = new NativeObservationAdapter({
-      project,
-      coverage,
-      context: adapter.options.context,
-      profileRole: 'type-evidence',
-    });
-    const typeEvidenceSourceFiles = getNormalizedSourceFiles(typeEvidence);
-    expect(
-      typeEvidenceSourceFiles.filter(isBundledCompilerLibrary).length,
-    ).toBeGreaterThan(0);
-    expect(typeEvidenceSourceFiles).toContain(ambientEntry);
   });
 
-  it('skips transitive unmanaged node_modules .d.ts loading while preserving in-repo unmanaged declarations, external symlinks, and type-evidence loading', async () => {
+  it('skips transitive unmanaged node_modules .d.ts loading while preserving in-repo unmanaged declarations and external symlinks', async () => {
     const fixture = await createManagedFixture({
       'tsconfig.json': projectConfig(['src/index.ts'], {
         noLib: true,
@@ -2092,16 +2114,6 @@ describe('built-in lib.*.d.ts and unmanaged node_modules .d.ts skipping in bound
       traversal: 'complete-within-boundary',
       compilationRelations: 'determined',
     });
-
-    const typeEvidence = new NativeObservationAdapter({
-      project,
-      coverage,
-      context,
-      profileRole: 'type-evidence',
-    });
-    const typeEvidenceFiles = getNormalizedSourceFiles(typeEvidence);
-    expect(typeEvidenceFiles).toContain(thirdPartyIndex);
-    expect(typeEvidenceFiles).toContain(thirdPartyInternal);
   });
 
   it('retains @typescript/lib-* replacements and workspace-covered lib.*.d.ts files in bounded Programs', async () => {
@@ -2125,5 +2137,120 @@ describe('built-in lib.*.d.ts and unmanaged node_modules .d.ts skipping in bound
       fixture.path('node_modules/@typescript/lib-dom/index.d.ts'),
     );
     expect(loadedFiles).toContain(fixture.path('src/lib.custom.d.ts'));
+  });
+
+  it('skips bundled compiler lib.*.d.ts in declaration-candidate contexts', async () => {
+    const fixture = await createManagedFixture({
+      'package.json': JSON.stringify({
+        name: 'decl-candidate-libs',
+        private: true,
+        type: 'module',
+      }),
+      'tsconfig.json': projectConfig(['src/index.ts', 'src/types.d.ts'], {
+        composite: true,
+        declaration: true,
+        emitDeclarationOnly: true,
+        outDir: 'dist',
+        rootDir: 'src',
+        lib: ['ES2022'],
+        types: [],
+      }),
+      'src/types.d.ts': 'export interface Widget { id: string; }\n',
+      'src/index.ts':
+        "import type { Widget } from './types.js';\nexport const widget: Widget = { id: 'ok' };\n",
+    });
+    const configPath = fixture.path('tsconfig.json');
+    const parsed = fixture.parse();
+    const coverage = collectCoverage(fixture, ['tsconfig.json'], {
+      discovery: 'closed',
+    });
+    const defaultLibraryDirectory = normalizeAbsolutePath(
+      path.dirname(ts.getDefaultLibFilePath(parsed.options)),
+    );
+    const isBundledCompilerLibrary = (fileName: string) =>
+      normalizeAbsolutePath(fileName).startsWith(`${defaultLibraryDirectory}/`);
+
+    const observation = observeNativeDeclarationCandidate({
+      sourceConfig: configPath,
+      generatedConfig: configPath,
+      checker: 'tsc',
+      parsed,
+      files: new Map(),
+      coverage,
+      roots: parsed.fileNames,
+      configs: [configPath],
+      declarations: [fixture.path('src/types.d.ts')],
+      requiresDelegationProof: false,
+    });
+    const candidateFiles = observation.sources.map((source) => source.file);
+    expect(candidateFiles.filter(isBundledCompilerLibrary)).toEqual([]);
+    expect(candidateFiles).toContain(fixture.path('src/types.d.ts'));
+    expect(candidateFiles).toContain(fixture.path('src/index.ts'));
+  });
+
+  it('skips redundant Pass 2 when observed redirects grant no unloaded file and still repeats when an uncovered output .d.ts exists', async () => {
+    const referenceOptions = {
+      composite: true,
+      declaration: true,
+      noLib: true,
+      types: [],
+      outDir: './out',
+    };
+    const countPasses = async (files: Record<string, string>) => {
+      let programCount = 0;
+      const createProgram: typeof ts.createProgram = (
+        ...callArguments: unknown[]
+      ) => {
+        programCount++;
+        return Reflect.apply(ts.createProgram, ts, callArguments) as ts.Program;
+      };
+      const result = await setup(files, {
+        extraConfigs: ['provider.json'],
+        compiler: { ...ts, createProgram },
+      });
+      return { ...result, programCount };
+    };
+
+    const missingOutput = await countPasses({
+      'tsconfig.json': minimalConfig(['main.ts'], {}, ['./provider.json']),
+      'main.ts':
+        'import { value } from "./provider.js"; export const x = value;',
+      'provider.json': projectConfig(['provider.ts'], referenceOptions),
+      'provider.ts': 'export const value = 1;',
+    });
+    expect(missingOutput.programCount).toBe(1);
+    expect(missingOutput.adapter.snapshot.failures).toEqual([]);
+    expect(
+      missingOutput.adapter.references.get(
+        missingOutput.fixture.path('provider.ts'),
+      ),
+    ).toMatchObject({
+      state: 'observed',
+      referenceConfig: missingOutput.fixture.path('provider.json'),
+      redirect: {
+        declarationTarget: missingOutput.fixture.path('out/provider.d.ts'),
+        availability: 'missing',
+      },
+    });
+    expect(
+      missingOutput.adapter.snapshot.obligations.some(
+        (obligation) =>
+          summarizeCompilationObligation(obligation) === 'already-satisfied',
+      ),
+    ).toBe(true);
+
+    const presentOutput = await countPasses({
+      'tsconfig.json': minimalConfig(['main.ts'], {}, ['./provider.json']),
+      'main.ts':
+        'import { value } from "./provider.js"; export const x = value;',
+      'provider.json': projectConfig(['provider.ts'], referenceOptions),
+      'provider.ts': 'export const value = 1;',
+      'out/provider.d.ts': 'export declare const value: number;',
+    });
+    expect(presentOutput.programCount).toBe(2);
+    expect(presentOutput.adapter.snapshot.failures).toEqual([]);
+    expect(getNormalizedSourceFiles(presentOutput.adapter)).toContain(
+      presentOutput.fixture.path('out/provider.d.ts'),
+    );
   });
 });

@@ -1,23 +1,32 @@
 import type { LiminaCheckIssue, LiminaCheckIssueSeverity } from '../snapshot';
 import {
-  compareCanonicalIssues,
   compareCodeUnits,
+  createCachedCanonicalIssueComparator,
   createRootCauseKey,
-  getHighestSeverity,
   getIssueSeverityRank,
 } from './location';
 
+type IssueComparator = (
+  left: LiminaCheckIssue,
+  right: LiminaCheckIssue,
+) => number;
+
 interface PackageCursor {
-  issues: LiminaCheckIssue[];
   index: number;
+  issues: LiminaCheckIssue[];
+  sorted: boolean;
 }
 
 interface RootCauseCursor {
+  activePackages: PackageCursor[] | undefined;
+  issues: LiminaCheckIssue[];
   key: string;
-  packages: PackageCursor[];
-  nextPackage: number;
+  nextPackages: PackageCursor[];
+  packageIndex: number;
+  remaining: number;
   representative: LiminaCheckIssue;
   severity: LiminaCheckIssueSeverity | undefined;
+  severityRank: number;
 }
 
 function comparePackageNames(
@@ -31,49 +40,85 @@ function comparePackageNames(
 
 function createRootCauseCursor(
   key: string,
-  issues: readonly LiminaCheckIssue[],
+  issues: LiminaCheckIssue[],
+  compareIssues: IssueComparator,
 ): RootCauseCursor {
-  const byPackage = Map.groupBy(issues, (issue) => issue.packageName);
-  const packages = [...byPackage]
-    .sort(([left], [right]) => comparePackageNames(left, right))
-    .map(([, group]) => ({
-      issues: group.sort(compareCanonicalIssues),
-      index: 0,
-    }));
+  let representative = issues[0]!;
+  let highestSeverity = representative.severity;
+  let highestSeverityRank = getIssueSeverityRank(highestSeverity);
+
+  for (let index = 1; index < issues.length; index += 1) {
+    const candidate = issues[index]!;
+    const rank = getIssueSeverityRank(candidate.severity);
+    if (rank > highestSeverityRank) {
+      highestSeverity = candidate.severity;
+      highestSeverityRank = rank;
+    }
+    if (compareIssues(candidate, representative) < 0) {
+      representative = candidate;
+    }
+  }
+
   return {
+    activePackages: undefined,
+    issues,
     key,
-    packages,
-    nextPackage: 0,
-    representative: [...issues].sort(compareCanonicalIssues)[0]!,
-    severity: getHighestSeverity(issues),
+    nextPackages: [],
+    packageIndex: 0,
+    remaining: issues.length,
+    representative,
+    severity: highestSeverity,
+    severityRank: highestSeverityRank,
   };
 }
 
-function compareRootCauses(
-  left: RootCauseCursor,
-  right: RootCauseCursor,
-): number {
-  return (
-    getIssueSeverityRank(right.severity) -
-      getIssueSeverityRank(left.severity) ||
-    compareCanonicalIssues(left.representative, right.representative) ||
-    compareCodeUnits(left.key, right.key)
-  );
+function initializePackages(cursor: RootCauseCursor): PackageCursor[] {
+  const byPackage = new Map<string | undefined, LiminaCheckIssue[]>();
+  for (const issue of cursor.issues) {
+    const bucket = byPackage.get(issue.packageName);
+    if (bucket === undefined) {
+      byPackage.set(issue.packageName, [issue]);
+    } else {
+      bucket.push(issue);
+    }
+  }
+  const packages = [...byPackage]
+    .sort(([left], [right]) => comparePackageNames(left, right))
+    .map(([, group]) => ({
+      index: 0,
+      issues: group,
+      sorted: group.length <= 1,
+    }));
+  cursor.activePackages = packages;
+  return packages;
 }
 
 function takeNextRootCauseIssue(
   cursor: RootCauseCursor,
+  compareIssues: IssueComparator,
 ): LiminaCheckIssue | undefined {
-  const count = cursor.packages.length;
-  for (let attempt = 0; attempt < count; attempt += 1) {
-    const current = cursor.packages[cursor.nextPackage]!;
-    cursor.nextPackage = (cursor.nextPackage + 1) % count;
-    if (current.index >= current.issues.length) continue;
-    const issue = current.issues[current.index];
-    current.index += 1;
-    return issue;
+  if (cursor.remaining <= 0) return undefined;
+  let activePackages = cursor.activePackages ?? initializePackages(cursor);
+  if (cursor.packageIndex >= activePackages.length) {
+    activePackages = cursor.nextPackages;
+    cursor.activePackages = activePackages;
+    cursor.nextPackages = [];
+    cursor.packageIndex = 0;
   }
-  return undefined;
+  const current = activePackages[cursor.packageIndex];
+  if (current === undefined) return undefined;
+  cursor.packageIndex += 1;
+  if (!current.sorted) {
+    current.issues.sort(compareIssues);
+    current.sorted = true;
+  }
+  const issue = current.issues[current.index]!;
+  current.index += 1;
+  cursor.remaining -= 1;
+  if (current.index < current.issues.length) {
+    cursor.nextPackages.push(current);
+  }
+  return issue;
 }
 
 export function selectInventoryIssues(
@@ -81,19 +126,45 @@ export function selectInventoryIssues(
   maxIssues: number | null,
 ): LiminaCheckIssue[] {
   const limit = maxIssues ?? issues.length;
-  if (limit <= 0) return [];
-  const cursors = [...Map.groupBy(issues, createRootCauseKey)]
-    .map(([key, group]) => createRootCauseCursor(key, group))
-    .sort(compareRootCauses);
-  const selected: LiminaCheckIssue[] = [];
-  while (selected.length < limit) {
-    const before = selected.length;
-    for (const cursor of cursors) {
-      const issue = takeNextRootCauseIssue(cursor);
-      if (issue !== undefined) selected.push(issue);
-      if (selected.length >= limit) return selected;
+  if (limit <= 0 || issues.length === 0) return [];
+
+  const compareIssues = createCachedCanonicalIssueComparator();
+  const byRootCause = new Map<string, LiminaCheckIssue[]>();
+  for (const issue of issues) {
+    const key = createRootCauseKey(issue);
+    const group = byRootCause.get(key);
+    if (group === undefined) {
+      byRootCause.set(key, [issue]);
+    } else {
+      group.push(issue);
     }
-    if (selected.length === before) break;
+  }
+
+  const cursors: RootCauseCursor[] = [];
+  for (const [key, group] of byRootCause) {
+    cursors.push(createRootCauseCursor(key, group, compareIssues));
+  }
+  cursors.sort(
+    (left, right) =>
+      right.severityRank - left.severityRank ||
+      compareIssues(left.representative, right.representative) ||
+      compareCodeUnits(left.key, right.key),
+  );
+
+  const selected: LiminaCheckIssue[] = [];
+  let activeCursors = cursors;
+  while (selected.length < limit && activeCursors.length > 0) {
+    const nextCursors: RootCauseCursor[] = [];
+    for (const cursor of activeCursors) {
+      const issue = takeNextRootCauseIssue(cursor, compareIssues);
+      if (issue === undefined) continue;
+      selected.push(issue);
+      if (selected.length >= limit) return selected;
+      if (cursor.remaining > 0) {
+        nextCursors.push(cursor);
+      }
+    }
+    activeCursors = nextCursors;
   }
   return selected;
 }

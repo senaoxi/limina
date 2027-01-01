@@ -1,7 +1,9 @@
+import { isInsideNodeModules } from '#utils/path';
 import {
   hasActivePathBindingReplay,
   PathBindingReplay,
 } from '#utils/path-binding';
+import { preparePhysicalPathBatch } from '#utils/physical-file-identity';
 import type ts from 'typescript';
 import type {
   NativeFileIdentity,
@@ -16,7 +18,6 @@ import {
   observeNativeFileIdentity,
   withNativeFingerprintRecords,
 } from '../typescript-semantic/native-file-identity';
-import { isNodeModulesPath } from '../workspace/lookup/shared';
 
 const declarationPositions = new WeakMap<
   SourceConfigCoverageIndex,
@@ -34,7 +35,7 @@ export function managedDeclarationRoots(
 }
 
 export function isManagedDeclarationRoot(file: string): boolean {
-  return isDeclarationFile(file) && !isNodeModulesPath(file);
+  return isDeclarationFile(file) && !isInsideNodeModules(file);
 }
 
 interface ConfigVisit {
@@ -99,6 +100,9 @@ export class SourceConfigDiscovery {
       withNativeFingerprintRecords(() => {
         const sources = [...this.#visits].filter(
           ([, visit]) => visit.role !== 'solution',
+        );
+        preparePhysicalPathBatch(
+          sources.values().flatMap(([, visit]) => visit.files),
         );
         const scope = nativeFingerprint(this.#entries);
         const positions = new Map<string, number[]>();

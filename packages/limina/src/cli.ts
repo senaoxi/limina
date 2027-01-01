@@ -5,7 +5,8 @@ import {
   parseCheckIssueFilterHelpKind,
 } from './cli/argv';
 import { createLiminaCli } from './cli/factory';
-import { isPrintCheckIssueFilterHelpIfRequested } from './cli/filter-help';
+import { withCommandTiming } from './cli/invocation';
+import { enableCliCompileCache } from './cli/load-actions';
 import { isForwardMigrationIfRequested } from './cli/migration-forward';
 import {
   assertCliProfileArgv,
@@ -16,10 +17,34 @@ import {
   finishCliProfiling,
   getCliProfileOptionsError,
 } from './cli/profiling';
-import { clearCliScreen, CliLogger, formatErrorMessage } from './logger';
+import { clearCliScreen } from './terminal-screen';
 
 export { createLiminaCli } from './cli/factory';
-export { runCheckWithCliFlowCleanup } from './cli/flow';
+
+// Use CAC's positional arguments so values such as `--mode export` never
+// change output channels. CLI exports still write their own stdout or file.
+function isMachineOutput(cli: ReturnType<typeof createLiminaCli>): boolean {
+  switch (cli.matchedCommand?.name) {
+    case 'graph': {
+      return cli.args[0] === 'export';
+    }
+    case 'check': {
+      return (
+        cli.options.issues === true &&
+        (cli.options.format === 'json' || cli.options.format === 'ndjson')
+      );
+    }
+    case 'daemon': {
+      return cli.options.json === true;
+    }
+    case 'mcp': {
+      return true;
+    }
+    default: {
+      return false;
+    }
+  }
+}
 
 function assertMatchedCommand(cli: ReturnType<typeof createLiminaCli>): void {
   const commandName = cli.args[0];
@@ -47,16 +72,15 @@ async function executeProductCli(
   argv: string[],
   profiling: CliProfiling | undefined,
 ): Promise<void> {
-  clearCliScreen();
-  assertCliProfileArgv(argv);
-
   const cli = createLiminaCli();
   cli.showHelpOnExit = parseCheckIssueFilterHelpKind(argv) === null;
-  let isDisplayedCommandHelp = false;
+  let displayedHelp: 'command' | 'global' | undefined;
   cli.globalCommand.helpCallback = (sections) => {
+    // CAC prints help during parse, then clears the matched command.
+    clearCliScreen();
+    assertCliProfileArgv(argv);
     assertCheckCommandArguments(cli);
-    // CAC clears matchedCommand after displaying help; preserve that outcome.
-    isDisplayedCommandHelp = cli.matchedCommand !== undefined;
+    displayedHelp = cli.matchedCommand === undefined ? 'global' : 'command';
     return sections;
   };
   try {
@@ -65,6 +89,11 @@ async function executeProductCli(
     if (profiling !== undefined) captureProfiledParseFailure(profiling, cli);
     throw error;
   }
+  if (displayedHelp === undefined) {
+    if (!cli.showHelpOnExit || !isMachineOutput(cli)) clearCliScreen();
+    assertCliProfileArgv(argv);
+  }
+  const isDisplayedCommandHelp = displayedHelp === 'command';
   const profileOptionsError = getCliProfileOptionsError(cli);
   const execute = () =>
     executeMatchedProductCli(
@@ -93,21 +122,26 @@ async function executeMatchedProductCli(
   assertIssueInventoryLimitArgv(argv);
   if (
     isDisplayedCommandHelp ||
-    (await isPrintCheckIssueFilterHelpIfRequested(argv))
+    (parseCheckIssueFilterHelpKind(argv) !== null &&
+      (await (
+        await import('./cli/filter-help')
+      ).isPrintCheckIssueFilterHelpIfRequested(argv)))
   )
     return;
   assertMatchedCommand(cli);
   if (profileOptionsError !== undefined) throw profileOptionsError;
-  await cli.runMatchedCommand();
+  await withCommandTiming(() => cli.runMatchedCommand());
 }
 
 export async function runCli(argv: string[] = process.argv): Promise<void> {
+  enableCliCompileCache();
   const profiling = beginCliProfiling(argv, import.meta.url);
   let failure: unknown;
   try {
     await executeCli(argv, profiling);
   } catch (error) {
     failure = error;
+    const { CliLogger, formatErrorMessage } = await import('./logger');
     CliLogger.error(`limina failed: ${formatErrorMessage(error)}`);
     process.exitCode = 1;
   } finally {

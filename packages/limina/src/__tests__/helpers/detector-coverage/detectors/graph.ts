@@ -18,12 +18,10 @@ export const GRAPH_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
     kind: 'fixture',
     producers: [
       'packages/limina/src/graph-check/access-denied.ts#addDeniedReferenceProblems',
-      'packages/limina/src/graph-check/import-access-denied.ts#addDeniedDependencyImportProblem',
       'packages/limina/src/graph-check/import-access-denied.ts#addDeniedReferenceImportProblem',
     ],
     task: 'graph:check',
     tests: [
-      'packages/limina/fixtures/detectors/graph/access-denied-import-dependency/case.mts',
       'packages/limina/fixtures/detectors/graph/access-denied-reference/case.mts',
       'packages/limina/integration/tests/detector-fixtures.spec.ts',
       'packages/limina/src/__tests__/graph-findings.spec.ts',
@@ -51,7 +49,7 @@ export const GRAPH_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
     producers: [
       'packages/limina/src/graph-check/dts-declaration-options.ts#addDtsOptionProblems',
       'packages/limina/src/graph-check/dts-typecheck-parity.ts#addTypecheckParityProblems',
-      'packages/limina/src/graph-check/rule-findings.ts#getRulesRecord',
+      'packages/limina/src/graph-check/rule-findings.ts#getRulesList',
       'packages/limina/src/graph-check/rule-findings.ts#addRuleEntryConfigFinding',
       'packages/limina/src/graph-check/check-context.ts#createGraphCheckManagedOutputProjectContexts',
       'packages/limina/src/graph-check/runner.ts#isRunGraphCheckImpl',
@@ -62,6 +60,17 @@ export const GRAPH_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
       'packages/limina/integration/tests/detector-fixtures.spec.ts',
       'packages/limina/src/__tests__/graph-findings.spec.ts',
       'packages/limina/src/__tests__/graph.spec.ts',
+    ],
+  },
+  [LIMINA_CHECK_ISSUE_CODES.graphDuplicateSourceOwner]: {
+    kind: 'fixture',
+    producers: [
+      'packages/limina/src/core/build-graph/problems.ts#createGeneratedGraphStructuredError',
+    ],
+    task: 'graph:prepare',
+    tests: [
+      'packages/limina/fixtures/detectors/graph/duplicate-source-owner/case.mts',
+      'packages/limina/integration/tests/detector-fixtures.spec.ts',
     ],
   },
   [LIMINA_CHECK_ISSUE_CODES.graphImportTargetUnmapped]: {
@@ -171,7 +180,7 @@ export const GRAPH_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
   [LIMINA_CHECK_ISSUE_CODES.graphWorkspaceDependencyUndeclared]: {
     kind: 'unit',
     producers: [
-      'packages/limina/src/graph-check/workspace-reference-dependencies.ts#addWorkspaceReferenceDependencyProblems',
+      'packages/limina/src/graph-check/workspace-reference-findings.ts#addUndeclaredWorkspaceDependencyFinding',
     ],
     reason:
       'Public preparation derives cross-package references from imports; the graph runner test supplies an isolated validated reference edge and executes the real dependency producer.',
@@ -210,7 +219,7 @@ export const GRAPH_DETECTOR_COVERAGE: PartialDetectorCoverageRegistry = {
   [LIMINA_CHECK_ISSUE_CODES.graphWorkspacePackageNameMissing]: {
     kind: 'unit',
     producers: [
-      'packages/limina/src/graph-check/workspace-reference-dependencies.ts#addNamelessWorkspaceReferenceProblem',
+      'packages/limina/src/graph-check/workspace-reference-findings.ts#addNamelessPackageFinding',
     ],
     reason:
       'Public preparation cannot stably retain a cross-package reference whose package identity is missing; the graph runner test injects that validated boundary and executes the real producer.',

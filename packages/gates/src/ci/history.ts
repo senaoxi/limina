@@ -1,6 +1,6 @@
 import { admitPlan, artifactName, domains } from './contract.ts';
 import { actualResult, executionOrigin, latestActual } from './evidence.ts';
-import { contractHash, gitText, isAncestor } from './git.ts';
+import { contractHash, gitText } from './git.ts';
 import type { GitHub } from './github.ts';
 import { oneArtifact } from './github.ts';
 import { hashObject, invariant } from './io.ts';
@@ -13,6 +13,8 @@ import type {
   Receipt,
   RunView,
 } from './types.ts';
+
+const COMMIT_QUERY_BATCH_SIZE = 4;
 
 export class History {
   private views = new Map<number, RunView>();
@@ -43,13 +45,21 @@ export class History {
   }
   async view(run: ApiRun): Promise<RunView> {
     if (this.views.has(run.id)) return this.views.get(run.id)!;
-    const attempts = new Map<number, ApiJob[]>();
-    for (
-      let attempt = Math.max(1, run.run_attempt - 29);
-      attempt <= run.run_attempt;
-      attempt++
-    )
-      attempts.set(attempt, await this.api.jobs(run.id, attempt));
+    const firstAttempt = Math.max(1, run.run_attempt - 29);
+    const attemptNumbers = Array.from(
+      { length: run.run_attempt - firstAttempt + 1 },
+      (_, index) => firstAttempt + index,
+    );
+    const [attemptEntries, artifacts] = await Promise.all([
+      Promise.all(
+        attemptNumbers.map(
+          async (attempt) =>
+            [attempt, await this.api.jobs(run.id, attempt)] as const,
+        ),
+      ),
+      this.api.artifacts(run.id),
+    ]);
+    const attempts = new Map<number, ApiJob[]>(attemptEntries);
     const jobs = attempts.get(run.run_attempt)!;
     const planners = jobs.filter((job) => job.name === 'Plan');
     invariant(
@@ -57,14 +67,19 @@ export class History {
       'No completed frozen plan; rerun all jobs',
     );
     const origin = executionOrigin(planners[0]!, attempts);
-    const artifacts = await this.api.artifacts(run.id);
     const planArtifact = oneArtifact(
       artifacts,
       artifactName('plan', origin.attempt),
     );
-    const plan = admitPlan(
-      await this.api.jsonArtifact<Plan>(planArtifact, 'plan.json'),
+    const auditArtifact = oneArtifact(
+      artifacts,
+      artifactName('audit', run.run_attempt),
     );
+    const [rawPlan, audit] = await Promise.all([
+      this.api.jsonArtifact<Plan>(planArtifact, 'plan.json'),
+      this.api.jsonArtifact<Receipt>(auditArtifact, 'audit.json'),
+    ]);
+    const plan = admitPlan(rawPlan);
     invariant(
       plan.runId === run.id &&
         plan.originAttempt === origin.attempt &&
@@ -80,10 +95,6 @@ export class History {
       plan.workflowId === run.workflow_id ||
         (plan.workflowId === 0 && plan.mode === 'full'),
       'Historical Workflow identity mismatch',
-    );
-    const audit = await this.api.jsonArtifact<Receipt>(
-      oneArtifact(artifacts, artifactName('audit', run.run_attempt)),
-      'audit.json',
     );
     invariant(
       audit.runId === run.id &&
@@ -105,89 +116,101 @@ export class History {
     this.api.remaining();
     const base = this.plan.baseHistorySha || this.plan.targetSha;
     const since = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    const sinceMs = Date.parse(since);
+    const ancestry = gitText(['rev-list', '--topo-order', base])
+      .split('\n')
+      .filter(Boolean);
+    const ancestryIndex = new Map(
+      ancestry.map((commit, index) => [commit, index]),
+    );
     const discovered = (await this.api.runs({ created: '>=' + since })).filter(
       (run) =>
         run.id !== this.plan.runId &&
         this.eligible(run) &&
-        isAncestor(run.head_sha, base),
+        ancestryIndex.has(run.head_sha),
     );
     const candidates = new Set(discovered.map((run) => run.head_sha));
     invariant(candidates.size > 0, 'No candidate validation checkpoints');
-    const ancestry = gitText(['rev-list', '--topo-order', base]).split('\n');
     const ordered = ancestry.filter((commit) => candidates.has(commit));
     const checkpoints: Partial<Record<Domain, Checkpoint>> = {};
     const mustRun = new Set<Domain>();
-    const relevant = new Set<string>();
     // Close the history from target through the oldest discovered candidate. Every SHA gets an
     // unrestricted query, so a Run created outside the window but recently rerun cannot disappear.
     const oldest = Math.max(
-      ...ordered.map((commit) => ancestry.indexOf(commit)),
+      ...ordered.map((commit) => ancestryIndex.get(commit)!),
     );
     invariant(
       oldest >= 0 && oldest < 1000,
       'Ancestral closure exceeds resolver budget',
     );
     const interval = ancestry.slice(0, oldest + 1);
-    for (const commit of interval) relevant.add(commit);
-    const results = new Map<string, { run: ApiRun; view: RunView }[]>();
-    for (const commit of relevant) {
-      const runs = (await this.api.runs({ head_sha: commit })).filter(
-        (run) => run.id !== this.plan.runId && this.eligible(run),
+    const unresolved = new Set<Domain>(domains);
+    // Walk newest-to-oldest in bounded batches and stop once every domain has a
+    // verified checkpoint; older commits cannot invalidate a newer checkpoint.
+    for (
+      let offset = 0;
+      offset < interval.length && unresolved.size > 0;
+      offset += COMMIT_QUERY_BATCH_SIZE
+    ) {
+      const batch = interval.slice(offset, offset + COMMIT_QUERY_BATCH_SIZE);
+      const batchRuns = await Promise.all(
+        batch.map((commit) => this.api.runs({ head_sha: commit })),
       );
-      const views: { run: ApiRun; view: RunView }[] = [];
-      for (const run of runs) {
-        if (!this.sameContract(run)) continue;
-        // A currently executing matching Run may later invalidate a success. Do not guess.
-        invariant(
-          run.status === 'completed',
-          'Concurrent historical validation is incomplete',
+      for (const [index, commit] of batch.entries()) {
+        if (unresolved.size === 0) continue;
+        const matching = batchRuns[index]!.filter(
+          (run) =>
+            run.id !== this.plan.runId &&
+            this.eligible(run) &&
+            this.sameContract(run),
         );
-        views.push({ run, view: await this.view(run) });
-      }
-      results.set(commit, views);
-    }
-    const findCheckpoint = (domain: Domain): Checkpoint | undefined => {
-      for (const commit of interval) {
-        const views = results.get(commit) || [];
-        const events = views.flatMap(({ run, view }) => {
-          const result = actualResult(view, domain);
-          return result ? [{ ...result, run, view }] : [];
-        });
-        const latest = latestActual(events);
-        if (!latest) continue;
-        if (latest.status === 'failure') {
-          mustRun.add(domain);
-          continue;
+        for (const run of matching) {
+          // A currently executing matching Run may later invalidate a success. Do not guess.
+          invariant(
+            run.status === 'completed',
+            'Concurrent historical validation is incomplete',
+          );
         }
-        if (
-          Date.parse(latest.at) < Date.parse(since) ||
-          Date.parse(latest.at) > Date.now()
-        )
-          continue;
-        const selected = events.filter(
-          (entry) =>
-            hashObject(entry.executions) === hashObject(latest.executions) &&
-            entry.at === latest.at,
+        if (matching.length === 0) continue;
+        const views = await Promise.all(
+          matching.map(async (run) => ({ run, view: await this.view(run) })),
         );
-        invariant(selected.length === 1, 'Ambiguous checkpoint source');
-        const event = selected[0]!;
-        return {
-          domain,
-          successfulSha: commit,
-          runId: event.run.id,
-          viewAttempt: event.run.run_attempt,
-          contractHash: this.plan.contractHash,
-          planHash: event.view.plan.planHash,
-          executions: latest.executions,
-          completedAt: latest.at,
-        };
+        for (const domain of unresolved) {
+          const events = views.flatMap(({ run, view }) => {
+            const result = actualResult(view, domain);
+            return result ? [{ ...result, run, view }] : [];
+          });
+          const latest = latestActual(events);
+          if (!latest) continue;
+          if (latest.status === 'failure') {
+            mustRun.add(domain);
+            continue;
+          }
+          const latestMs = Date.parse(latest.at);
+          if (latestMs < sinceMs || latestMs > Date.now()) continue;
+          const selected = events.filter(
+            (entry) =>
+              hashObject(entry.executions) === hashObject(latest.executions) &&
+              entry.at === latest.at,
+          );
+          invariant(selected.length === 1, 'Ambiguous checkpoint source');
+          const event = selected[0]!;
+          checkpoints[domain] = {
+            domain,
+            successfulSha: commit,
+            runId: event.run.id,
+            viewAttempt: event.run.run_attempt,
+            contractHash: this.plan.contractHash,
+            planHash: event.view.plan.planHash,
+            executions: latest.executions,
+            completedAt: latest.at,
+          };
+          unresolved.delete(domain);
+        }
       }
-      return undefined;
-    };
-    for (const domain of domains) {
-      checkpoints[domain] = findCheckpoint(domain);
-      invariant(checkpoints[domain], 'No valid checkpoint for ' + domain);
     }
+    for (const domain of domains)
+      invariant(checkpoints[domain], 'No valid checkpoint for ' + domain);
     this.api.remaining();
     return { checkpoints: checkpoints as Record<Domain, Checkpoint>, mustRun };
   }

@@ -3,6 +3,7 @@ import { normalizeAbsolutePath } from '#utils/path';
 import { registerHooks } from 'node:module';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import type { ConfigModuleSnapshot } from '../core/analysis-cache/contracts';
 import { captureFileDependencies } from './file-dependencies';
 import { ConfigLoadEvidence, type ConfigModuleEvidence } from './load-evidence';
 import type { ObservedConfigResolution } from './load-resolution';
@@ -16,9 +17,14 @@ const bindings = new WeakMap<
 >();
 const observations = new WeakMap<
   ReadonlyMap<string, string | null>,
-  ConfigLoadEvidence
+  ConfigModuleEvidence
 >();
 const activeObservations = new Set<ConfigLoadEvidence>();
+const boundModuleSnapshots = new WeakMap<
+  ResolvedLiminaConfig,
+  ConfigModuleSnapshot
+>();
+const daemonConfigSlices = new WeakSet<ResolvedLiminaConfig>();
 
 // Node keys compiled modules by URL. Keep equivalent loads stable across CLI
 // processes while isolating each loader instance and evaluation within one.
@@ -377,4 +383,39 @@ function resolveEntryResult<T extends { url: string }>(
     normalizeAbsolutePath(request.entryPath)
     ? urls.observedResult(entry, request.conditions)
     : entry;
+}
+
+// A receiving invocation owns these copies. No loader hooks or module instances cross the boundary.
+export function bindObservedConfig(
+  config: ResolvedLiminaConfig,
+  inputs: ReadonlyMap<string, string | null>,
+  evidence: ConfigModuleEvidence,
+): ResolvedLiminaConfig {
+  observations.set(inputs, evidence);
+  return bindConfigInputs(config, inputs);
+}
+
+export function bindConfigModuleSnapshot(
+  config: ResolvedLiminaConfig,
+  snapshot: ConfigModuleSnapshot,
+): ResolvedLiminaConfig {
+  boundModuleSnapshots.set(config, snapshot);
+  return config;
+}
+
+export function getBoundConfigModuleSnapshot(
+  config: ResolvedLiminaConfig,
+): ConfigModuleSnapshot | undefined {
+  return boundModuleSnapshots.get(config);
+}
+
+export function markDaemonConfigSlice(
+  config: ResolvedLiminaConfig,
+): ResolvedLiminaConfig {
+  daemonConfigSlices.add(config);
+  return config;
+}
+
+export function isDaemonConfigSlice(config: ResolvedLiminaConfig): boolean {
+  return daemonConfigSlices.has(config);
 }

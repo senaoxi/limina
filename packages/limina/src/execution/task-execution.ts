@@ -9,7 +9,8 @@ import type {
   StartDecision,
 } from './executor-types';
 import { createTaskProgressReporter } from './progress';
-import { runObservedTask } from './task-observers';
+import { withExecutionTaskContext } from './task-context';
+import { firstIssueDetail, runObservedTask } from './task-observers';
 import type {
   ExecutionTask,
   ExecutionTaskRunResult,
@@ -114,7 +115,9 @@ export async function normalizeRunnerResult(options: {
     const startedAt = performance.now();
     trace?.runnerStarted(options.task.id, startedAt);
     try {
-      return await options.task.run(context);
+      return await withExecutionTaskContext(options.task.id, () =>
+        options.task.run(context),
+      );
     } finally {
       const completedAt = performance.now();
       trace?.runnerCompleted(options.task.id, completedAt);
@@ -135,12 +138,7 @@ export async function normalizeRunnerResult(options: {
           execute,
           isPassed: (value) =>
             value.status === 'disabled' || value.status === 'passed',
-          failureDetail: ({ issues }) => {
-            const [issue] = issues;
-            return (
-              issue?.detailLines?.join('\n') || issue?.reason || issue?.code
-            );
-          },
+          failureDetail: ({ issues }) => firstIssueDetail(issues),
         }));
     assertRunnerStatus(result, options.task);
   } catch (error) {

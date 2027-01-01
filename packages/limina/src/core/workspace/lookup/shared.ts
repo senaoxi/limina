@@ -44,10 +44,6 @@ export function getManifestPackageName(
   return name.length > 0 ? name : undefined;
 }
 
-export function isNodeModulesPath(filePath: string): boolean {
-  return normalizeAbsolutePath(filePath).split('/').includes('node_modules');
-}
-
 export function isNodeModulesPackageRoot(directory: string): boolean {
   const parentDirectory = path.dirname(directory);
   const parentName = path.basename(parentDirectory);
@@ -57,12 +53,6 @@ export function isNodeModulesPackageRoot(directory: string): boolean {
     (parentName.startsWith('@') &&
       path.basename(path.dirname(parentDirectory)) === 'node_modules')
   );
-}
-
-export function isPackageInfoInsideNodeModules(
-  packageInfo: NearestPackageInfo,
-): boolean {
-  return isNodeModulesPath(packageInfo.directory);
 }
 
 export function setCachedPackageInfo(

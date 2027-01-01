@@ -9,7 +9,6 @@
   },
   "files": ["a.ts"],
   "liminaOptions": {
-    "graphRules": ["consumer"],
     "implicitRefs": [
       {
         "path": "./tsconfig.b.json",

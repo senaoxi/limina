@@ -248,6 +248,50 @@ export function guardEvidenceQuery(
   };
 }
 
+// Resident records issue a fresh root for each request. Only the byte digest
+// can follow the published children. Match every field in serialization order
+// and keep no page, binding or strong reference to a prior snapshot.
+const pageDigests = new WeakMap<
+  NativeEvidenceSnapshot['contexts'],
+  { fields: [string, unknown][]; digest: string }
+>();
+
+function publishedDigest(snapshot: NativeEvidenceSnapshot): string {
+  const previous = pageDigests.get(snapshot.contexts);
+  const fields: [string, unknown][] = Object.entries(snapshot);
+  if (
+    previous &&
+    previous.fields.length === fields.length &&
+    fields.every(([key, value], index) => {
+      const [name, part] = previous.fields[index]!;
+      if (key !== name) return false;
+      return part instanceof WeakRef
+        ? value !== undefined && value === part.deref()
+        : Object.is(value, part);
+    })
+  )
+    return previous.digest;
+  const bytes = serializeEvidence({
+    ...snapshot,
+    coverageIndexes: snapshot.coverageIndexes.map(
+      ({ universe, inputVersion }) => [
+        universe.id,
+        universe.revision,
+        inputVersion,
+      ],
+    ),
+  });
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  pageDigests.set(snapshot.contexts, {
+    fields: fields.map(([key, value]) => [
+      key,
+      value !== null && typeof value === 'object' ? new WeakRef(value) : value,
+    ]),
+    digest,
+  });
+  return digest;
+}
+
 function describe(snapshot: NativeEvidenceSnapshot): PageIdentity {
   const context = snapshot.contexts[0];
   if (
@@ -259,20 +303,10 @@ function describe(snapshot: NativeEvidenceSnapshot): PageIdentity {
     throw new Error(
       'An evidence page must have one published compiler context.',
     );
-  const bytes = serializeEvidence({
-    ...snapshot,
-    coverageIndexes: snapshot.coverageIndexes.map(
-      ({ universe, inputVersion }) => [
-        universe.id,
-        universe.revision,
-        inputVersion,
-      ],
-    ),
-  });
   return {
     endpoint: context.inputs.config,
     contextId: context.id,
-    digest: createHash('sha256').update(bytes).digest('hex'),
+    digest: publishedDigest(snapshot),
     requestCount: snapshot.requests.length,
     obligationCount: snapshot.obligations.length,
   };

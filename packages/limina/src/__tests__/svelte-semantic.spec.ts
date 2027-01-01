@@ -27,7 +27,10 @@ import { createSvelteModuleTarget } from '../core/svelte-semantic/module-resolut
 import { prepareSvelteSemanticDependencies } from '../core/svelte-semantic/preparation';
 import { mapGeneratedRange } from '../core/svelte-semantic/source-mapping';
 import { isSvelteTypeScriptSource } from '../core/svelte-semantic/source-records';
-import type { SvelteSemanticToolchain } from '../core/svelte-semantic/toolchain';
+import {
+  resolveSvelteSemanticToolchain,
+  type SvelteSemanticToolchain,
+} from '../core/svelte-semantic/toolchain';
 import {
   SVELTE_SEMANTIC_ADAPTER_VERSION,
   type SvelteSemanticProject,
@@ -38,6 +41,7 @@ import {
 } from '../domain/artifacts/virtual-files';
 import { withAnalysisReads } from '../utils/analysis-input';
 import { AnalysisInputDriftError } from '../utils/analysis-input-drift';
+import { subscribeToolchainResolved } from '../utils/toolchain-observation';
 import { createFixturePathResolver } from './helpers/path';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
@@ -363,23 +367,127 @@ describe('Svelte public bounded semantic adapter', () => {
     expect(preparation.directSourceRecords).toEqual([]);
     expect(
       preparation.facts.map((fact) => ({
-        evidence: fact.typeEvidence?.kind,
         resolvedBy: fact.target?.resolvedBy ?? null,
         specifier: fact.importRecord.specifier,
       })),
     ).toEqual([
       {
-        evidence: undefined,
         resolvedBy: 'checker-source',
         specifier: './Child.svelte',
       },
-      { evidence: undefined, resolvedBy: null, specifier: './theme.css' },
+      { resolvedBy: null, specifier: './theme.css' },
     ]);
     expect(
       preparation.facts.every(
         (fact) => fact.importRecord.filePath === fixture.appPath,
       ),
     ).toBe(true);
+  });
+
+  it('keeps NodeNext component observations for both package conditions under noResolve', async () => {
+    const { appPath, project } = await createProject();
+    const file = createFixturePathResolver(project.packageRootDir);
+    const dual = createFixturePathResolver(file('node_modules/dual'));
+    await mkdir(dual(), { recursive: true });
+    await writeFile(file('package.json'), '{"type":"module"}');
+    await writeFile(
+      dual('package.json'),
+      JSON.stringify({
+        name: 'dual',
+        type: 'module',
+        exports: {
+          './widget.svelte': {
+            import: './import.svelte',
+            require: './require.svelte',
+          },
+        },
+      }),
+    );
+    await writeFile(dual('import.svelte'), '<p>import</p>');
+    await writeFile(dual('require.svelte'), '<p>require</p>');
+    const sourceText = [
+      '<script lang="ts">',
+      'import First from "dual/widget.svelte";',
+      'import Second from "dual/widget.svelte";',
+      '</script><First /><Second />',
+    ].join('\n');
+    await writeFile(appPath, sourceText);
+    const reads = new EpochInputs();
+    const preparation = reads.collect(() =>
+      prepareSvelteSemanticDependencies({
+        filePath: appPath,
+        project: {
+          ...project,
+          options: {
+            ...project.options,
+            noLib: true,
+            noResolve: true,
+            types: [],
+          },
+        },
+        sourceText,
+        toolchain: createToolchain(),
+      }),
+    );
+    if (preparation.kind === 'unsupported') throw new Error(preparation.reason);
+    expect(preparation.facts).toHaveLength(2);
+    for (const fact of preparation.facts)
+      expect(fact).toMatchObject({
+        compilationObligation: {
+          state: 'absent',
+          reason: 'compiler-noResolve-disables-module-input',
+        },
+        provenance: 'strict-source-map',
+        resolutionMode: String(ts.ModuleKind.ESNext),
+        target: {
+          resolvedBy: 'checker-source',
+          resolvedFileName: dual('import.svelte'),
+        },
+      });
+    await reads.assertStable();
+    await rm(dual('require.svelte'));
+    await expect(reads.assertStable()).rejects.toThrow(AnalysisInputDriftError);
+  });
+
+  it('keeps type imports and repeated runtime occurrences at their original Svelte locations', async () => {
+    const { appPath, project } = await createProject();
+    const sourceText = [
+      '<script lang="ts">',
+      'import type { T } from "./shared";',
+      'const one = require("./shared");',
+      'const two = require.resolve("./shared");',
+      'const three = require("./shared");',
+      '</script>',
+    ].join('\r\n');
+    await writeFile(appPath, sourceText);
+    const preparation = prepareSvelteSemanticDependencies({
+      filePath: appPath,
+      includeRuntimeOnly: true,
+      project: {
+        ...project,
+        options: { ...project.options, noLib: true, types: [] },
+      },
+      sourceText,
+      toolchain: createToolchain(),
+    });
+    if (preparation.kind === 'unsupported') throw new Error(preparation.reason);
+    expect(
+      preparation.facts.map(({ importRecord, runtimeOnly }) => {
+        const { kind, line, locator } = importRecord;
+        return [
+          kind,
+          line,
+          locator.occurrence,
+          sourceText.slice(locator.sourceStart, locator.sourceEnd),
+          runtimeOnly === true,
+        ];
+      }),
+    ).toEqual([
+      ['import-type', 2, 0, '"./shared"', false],
+      ['commonjs', 3, 0, '"./shared"', true],
+      ['require-resolve', 4, 0, '"./shared"', true],
+      ['commonjs', 5, 1, '"./shared"', true],
+    ]);
   });
 
   it('reuses the transform across project views and resolves their imports independently', async () => {
@@ -424,10 +532,10 @@ describe('Svelte public bounded semantic adapter', () => {
       expect(prepare('b', 1)).toBe(file('b.d.ts'));
       expect(transform).toHaveBeenCalledTimes(1);
       expect(prepare('b', 2)).toBe(file('b.d.ts'));
-      expect(transform).toHaveBeenCalledTimes(2);
+      expect(transform).toHaveBeenCalledTimes(1);
       await writeFile(appPath, '<p>no imports</p>');
       expect(prepare('b', 2)).toBeUndefined();
-      expect(transform).toHaveBeenCalledTimes(3);
+      expect(transform).toHaveBeenCalledTimes(2);
     } finally {
       manager.dispose();
     }
@@ -598,7 +706,6 @@ describe('Svelte public bounded semantic adapter', () => {
       (fact) => fact.semanticSpecifier === './theme.css',
     );
     expect(css?.target).toBeNull();
-    expect(css?.typeEvidence).toBeUndefined();
   });
 
   it('only opts into TSX generation for an explicit script lang', () => {
@@ -985,4 +1092,95 @@ describe('Svelte occurrence-specific conditional exports', () => {
       }
     },
   );
+
+  it('shares immutable physical default-lib SourceFiles across Svelte bounded Programs while isolating virtual overlays', async () => {
+    const first = await createProject();
+    const second = await createProject();
+    await linkSvelteToolchain(first.project.packageRootDir);
+    await linkSvelteToolchain(second.project.packageRootDir);
+    const firstHelper = createFixturePathResolver(first.project.packageRootDir)(
+      'helper.ts',
+    );
+    const secondHelper = createFixturePathResolver(
+      second.project.packageRootDir,
+    )('helper.ts');
+    await writeFile(firstHelper, 'export const a: number = 1;\n');
+    await writeFile(secondHelper, 'export const b: number = 2;\n');
+    const manager = new SvelteSemanticContextManager();
+    try {
+      const firstContext = manager.acquire({
+        ...first.project,
+        fileNames: [...first.project.fileNames, firstHelper],
+        options: {
+          ...first.project.options,
+          lib: ['lib.es5.d.ts'],
+          noLib: false,
+          types: [],
+        },
+      });
+      const secondContext = manager.acquire({
+        ...second.project,
+        fileNames: [...second.project.fileNames, secondHelper],
+        options: {
+          ...second.project.options,
+          lib: ['lib.es5.d.ts'],
+          noLib: false,
+          types: [],
+        },
+      });
+      const firstLibrary = firstContext.boundedProgram.program
+        .getSourceFiles()
+        .find((sourceFile) => sourceFile.fileName.endsWith('/lib.es5.d.ts'));
+      const secondLibrary = secondContext.boundedProgram.program
+        .getSourceFiles()
+        .find((sourceFile) => sourceFile.fileName.endsWith('/lib.es5.d.ts'));
+      expect(firstLibrary).toBeDefined();
+      expect(secondLibrary).toBe(firstLibrary);
+
+      const overlayLibrary = createBoundedProgram({
+        project: {
+          ...secondContext.project,
+          virtualFiles: new Map([
+            [firstLibrary!.fileName, 'declare const virtualLib: 1;\n'],
+          ]),
+        },
+        toolchain: secondContext.toolchain,
+      }).program.getSourceFile(firstLibrary!.fileName);
+      expect(overlayLibrary).toBeDefined();
+      expect(overlayLibrary).not.toBe(firstLibrary);
+      expect(overlayLibrary?.text).toContain('virtualLib');
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it('memoizes Svelte toolchain discovery while notifying observers and invalidating on leaf removal', async () => {
+    const { project } = await createProject();
+    await linkSvelteToolchain(project.packageRootDir);
+    const observedScopes: string[] = [];
+    const unsubscribe = subscribeToolchainResolved((observation) => {
+      observedScopes.push(observation.scopeDir);
+    });
+    try {
+      const first = resolveSvelteSemanticToolchain(project.packageRootDir);
+      const second = resolveSvelteSemanticToolchain(project.packageRootDir);
+      expect(second).not.toBe(first);
+      expect(second.tsModule).toBe(first.tsModule);
+      expect(second.compiler).toBe(first.compiler);
+      expect(observedScopes).toEqual([
+        project.packageRootDir,
+        project.packageRootDir,
+      ]);
+
+      await rm(path.join(project.packageRootDir, 'node_modules/svelte'), {
+        force: true,
+        recursive: true,
+      });
+      expect(() =>
+        resolveSvelteSemanticToolchain(project.packageRootDir),
+      ).toThrow(/svelte/u);
+    } finally {
+      unsubscribe();
+    }
+  });
 });

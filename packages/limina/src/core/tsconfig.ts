@@ -3,16 +3,17 @@ import type {
   CheckerProjectParseContext,
 } from '#checkers';
 import type { ResolvedLiminaInputs } from '#config/runner';
-import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
+import type {
+  GeneratedTsconfigGraphResult,
+  SourceCheckGraph,
+} from '#core/build-graph/runner';
 import {
-  createFileOwnerLookup,
   filterProjectInfoToActivatedRegion,
   parseProject,
   type ProjectInfo,
 } from '#core/import-graph/context';
 import { collectSourceGraphProjectExtensions } from '#core/tsconfig/actions';
 import { normalizeAbsolutePath } from '#utils/path';
-import path from 'pathe';
 import { alignProjectWithFrozenSemanticAuthority } from './project-dependencies/project-alignment';
 import { mapPromise } from './promise';
 import type { WorkspaceCore } from './workspace';
@@ -52,22 +53,26 @@ export class TsconfigCore {
   async getProject(
     configPath: string,
     contextOrExtensions?: CheckerProjectParseContext | string[],
+    preparedGraph?: SourceCheckGraph,
   ): Promise<ProjectInfo> {
+    const parse = (generatedGraph: SourceCheckGraph) =>
+      alignProjectWithFrozenSemanticAuthority({
+        generatedGraph,
+        project: parseProject(
+          this.#config,
+          normalizeAbsolutePath(configPath),
+          contextOrExtensions,
+          generatedGraph.generatedFiles,
+          this.#projectConfigCache,
+        ),
+      });
+    // A caller with a prepared view already owns its graph. Keep this read
+    // separate from the provider's own graph and its project memo.
+    if (preparedGraph) return cloneProjectInfo(parse(preparedGraph));
     const cacheKey = createProjectCacheKey(configPath, contextOrExtensions);
     const projectPromise =
       this.#projectCache.get(cacheKey) ??
-      mapPromise(this.#generatedGraphProvider(), (generatedGraph) =>
-        alignProjectWithFrozenSemanticAuthority({
-          generatedGraph,
-          project: parseProject(
-            this.#config,
-            normalizeAbsolutePath(configPath),
-            contextOrExtensions,
-            generatedGraph.generatedFiles,
-            this.#projectConfigCache,
-          ),
-        }),
-      );
+      mapPromise(this.#generatedGraphProvider(), parse);
 
     this.#projectCache.set(cacheKey, projectPromise);
 
@@ -116,51 +121,6 @@ export class TsconfigCore {
       projects: result.projects.map(cloneProjectInfo),
     };
   }
-
-  async findOwningProject(filePath: string): Promise<ProjectInfo | null> {
-    const normalizedFilePath = normalizeAbsolutePath(filePath);
-    const { projects } = await this.getSourceGraphProjects();
-    const fileOwnerLookup = createFileOwnerLookup(projects);
-    const ownerProjectPath = selectOwnerProjectPath(
-      fileOwnerLookup.get(normalizedFilePath),
-    );
-
-    return findProjectByConfigPath(projects, ownerProjectPath);
-  }
-}
-
-function compareOwnerProjectPaths(left: string, right: string): number {
-  const directoryDepthDelta =
-    path.dirname(right).length - path.dirname(left).length;
-
-  return directoryDepthDelta === 0
-    ? left.localeCompare(right)
-    : directoryDepthDelta;
-}
-
-function selectOwnerProjectPath(
-  ownerProjectPaths: readonly string[] | undefined,
-): string | null {
-  if (ownerProjectPaths === undefined) {
-    return null;
-  }
-
-  const selectedPath = [...ownerProjectPaths].sort(compareOwnerProjectPaths)[0];
-  return selectedPath === undefined ? null : selectedPath;
-}
-
-function findProjectByConfigPath(
-  projects: readonly ProjectInfo[],
-  configPath: string | null,
-): ProjectInfo | null {
-  if (configPath === null) {
-    return null;
-  }
-
-  const project = projects.find(
-    (candidate) => candidate.configPath === configPath,
-  );
-  return project === undefined ? null : project;
 }
 
 function createProjectCacheKey(
@@ -195,7 +155,6 @@ export function cloneProjectInfo(project: ProjectInfo): ProjectInfo {
     configClosure: [...project.configClosure],
     extensions: [...project.extensions],
     fileNames: [...project.fileNames],
-    labels: [...project.labels],
     ownedFileNames: [...project.ownedFileNames],
     references: new Set(project.references),
     resolverProjectReferences: project.resolverProjectReferences.map(

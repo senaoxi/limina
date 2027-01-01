@@ -1,4 +1,5 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
+import { withRawSourceConfigCache } from '#utils/source-config-text';
 import path from 'pathe';
 import { currentProfile } from '../../application/analysis/observability';
 import {
@@ -8,7 +9,9 @@ import {
 } from '../../commands/graph';
 import { stringifyDependencyGraph } from '../../dependency-graph/runner';
 import { runObservedTask } from '../../execution/task-observers';
+import { markDaemonPublished } from '../../preflight/daemon-bridge';
 import { loadCliConfig } from '../command-runtime';
+import { currentInvocation } from '../invocation';
 import { parseDependencyGraphView } from '../parse';
 import { runStandaloneCommand } from '../standalone';
 import type { GraphFlags } from '../types';
@@ -23,7 +26,10 @@ async function exportGraph(
       : undefined,
     view: parseDependencyGraphView(flags.view),
   });
-  if (flags.output === undefined) {
+  const invocation = currentInvocation();
+  if (invocation?.structured) {
+    invocation.result.graph = graph;
+  } else if (flags.output === undefined) {
     process.stdout.write(stringifyDependencyGraph(graph));
   }
 }
@@ -68,12 +74,13 @@ async function runGraphExportAction(flags: GraphFlags): Promise<void> {
   }
 }
 
-export async function runGraphAction(
+async function executeGraphAction(
   action: string,
   flags: GraphFlags,
 ): Promise<void> {
   if (action === 'export') {
     await runGraphExportAction(flags);
+    markDaemonPublished();
     return;
   }
   if (action !== 'check' && action !== 'prepare') {
@@ -94,4 +101,11 @@ export async function runGraphAction(
       return isPassed;
     },
   });
+}
+
+export function runGraphAction(
+  action: string,
+  flags: GraphFlags,
+): Promise<void> {
+  return withRawSourceConfigCache(() => executeGraphAction(action, flags));
 }

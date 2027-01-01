@@ -9,7 +9,6 @@ import type {
   ImportRecord,
   ImportRecordKind,
 } from '../import-analysis/records';
-import type { TypeEvidence } from '../type-evidence/cache';
 import type { DeclarationEntry } from '../typescript-semantic/declaration-closure';
 import type { VueDependencyObservation } from '../vue-semantic/dependency-observation';
 import type { InputDependency } from './contracts';
@@ -39,7 +38,6 @@ export interface VueQueryResults {
     target: Omit<FrameworkSemanticEvidence, 'identityId'>['target'];
   };
   resolution: Omit<FrameworkSemanticEvidence, 'identityId'>;
-  evidence: Exclude<TypeEvidence, { kind: 'unsupported-checker' }>;
 }
 export type VueQueryKind = keyof VueQueryResults;
 export const VUE_QUERY_KINDS: readonly VueQueryKind[] = [
@@ -50,7 +48,6 @@ export const VUE_QUERY_KINDS: readonly VueQueryKind[] = [
   'runtime-source-syntax',
   'runtime-resolution',
   'resolution',
-  'evidence',
   'dependency-observation',
   'support-inputs',
   'type-environment-entries',

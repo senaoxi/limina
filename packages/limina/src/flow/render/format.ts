@@ -1,4 +1,5 @@
-import type { FlowStatus, FlowTreeNodeStatus } from './types';
+import { formatSubsecondDuration } from '#utils/reporting';
+import type { FlowLiveFooter, FlowStatus, FlowTreeNodeStatus } from './types';
 
 const ANSI_RESET = '\u{1B}[0m';
 const ANSI_GREEN = '\u{1B}[32m';
@@ -51,10 +52,12 @@ function colorInteractiveSymbol(status: FlowStatus, symbol: string): string {
   return color === undefined ? symbol : `${color}${symbol}${ANSI_RESET}`;
 }
 
-export function formatElapsedTime(milliseconds: number): string {
-  if (milliseconds < 1) return '<1ms';
+export function formatElapsedTime(
+  milliseconds: number,
+  isCacheHit = false,
+): string {
   return milliseconds < 1000
-    ? `${Math.round(milliseconds)}ms`
+    ? formatSubsecondDuration(milliseconds, isCacheHit)
     : `${(milliseconds / 1000).toFixed(2)}s`;
 }
 
@@ -62,6 +65,7 @@ export function formatMessageWithElapsed(
   message: string,
   elapsedTimeMs: number | null | undefined,
   elapsedTimeLabel?: 'total',
+  isCacheHit = false,
 ): string {
   if (
     typeof elapsedTimeMs !== 'number' ||
@@ -72,7 +76,7 @@ export function formatMessageWithElapsed(
   }
 
   const label = elapsedTimeLabel === undefined ? '' : ` ${elapsedTimeLabel}`;
-  return `${message} (${formatElapsedTime(elapsedTimeMs)}${label})`;
+  return `${message} (${formatElapsedTime(elapsedTimeMs, isCacheHit)}${label})`;
 }
 
 export function indentMessage(message: string, depth: number): string {
@@ -102,6 +106,18 @@ export function formatInteractiveLine(
   const renderedMessage = indentMessage(message, depth);
   const symbol = getInteractiveSymbol(status, spinnerFrameIndex);
   return `${colorInteractiveSymbol(status, symbol)}    ${renderedMessage}`;
+}
+
+export function formatLiveFooterLine(
+  footer: FlowLiveFooter,
+  spinnerFrameIndex: number,
+): string {
+  const spinner = SPINNER_FRAMES[spinnerFrameIndex % SPINNER_FRAMES.length]!;
+  const detail =
+    footer.detail === undefined || footer.detail.length === 0
+      ? ''
+      : ` · ${footer.detail}`;
+  return `└  ${spinner} ${footer.command} ${footer.phase}${detail}`;
 }
 
 export function toTreeFlowStatus(status: FlowTreeNodeStatus): FlowStatus {

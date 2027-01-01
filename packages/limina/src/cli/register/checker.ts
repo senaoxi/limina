@@ -1,34 +1,23 @@
+import { withCheckFileDigests } from '#utils/file-digest';
+import { withRawSourceConfigCache } from '#utils/source-config-text';
 import { runCheckerBuild, runCheckerTypecheck } from '../../commands/typecheck';
 import {
   getCheckerWatchFlag,
   parseBuildPreset,
   rejectUnknownCheckerOptions,
+  validateCheckerFlags,
 } from '../parse';
 import { runStandaloneCommand } from '../standalone';
 import type { CheckerFlags } from '../types';
 
-function validateCheckerFlags(
-  action: 'build' | 'typecheck',
+export function runCliCheckerAction(
+  action: string,
   configPath: string | undefined,
   flags: CheckerFlags,
-): void {
-  if (action === 'build') {
-    if (configPath !== undefined) return;
-    if (flags.preset !== undefined)
-      throw new Error('checker build --preset requires a config argument.');
-    if (getCheckerWatchFlag(flags))
-      throw new Error('checker build --watch requires a config argument.');
-    return;
-  }
-  if (configPath !== undefined)
-    throw new Error('checker typecheck does not accept a config argument.');
-  if (flags.preset !== undefined)
-    throw new Error('checker typecheck does not accept --preset.');
-  if (getCheckerWatchFlag(flags)) {
-    throw new Error(
-      'checker typecheck does not accept --watch; rerun it after source config, parser package, generated type, or framework source changes.',
-    );
-  }
+): Promise<void> {
+  return withCheckFileDigests(() =>
+    withRawSourceConfigCache(() => runCheckerAction(action, configPath, flags)),
+  );
 }
 
 export async function runCheckerAction(
@@ -37,16 +26,23 @@ export async function runCheckerAction(
   flags: CheckerFlags,
 ): Promise<void> {
   rejectUnknownCheckerOptions(flags);
-  if (action !== 'build' && action !== 'typecheck') {
+  if (action !== 'build' && action !== 'check' && action !== 'typecheck') {
     throw new Error(
-      `Unknown checker action "${action}". Expected build or typecheck.`,
+      `Unknown checker action "${action}". Expected check, build, or typecheck.`,
     );
   }
+  const executableTask =
+    action === 'typecheck' ? 'checker:typecheck' : 'checker:build';
   await runStandaloneCommand({
+    ...(action === 'check' && {
+      command: 'limina checker check',
+      subscriptionTasks: ['checker:build', 'checker:typecheck'] as const,
+    }),
     domain: 'checker',
-    task: `checker:${action}`,
+    task: executableTask,
     title: `Checker ${action}`,
-    configCommand: configPath === undefined ? 'check' : 'build',
+    configCommand:
+      action === 'check' || configPath === undefined ? 'check' : 'build',
     flags,
     validate: () => validateCheckerFlags(action, configPath, flags),
     async run(config, options) {
@@ -58,7 +54,7 @@ export async function runCheckerAction(
         });
         return result.passed;
       }
-      const result = await runCheckerBuild({
+      const buildResult = await runCheckerBuild({
         ...(configPath !== undefined && {
           checker: parseBuildPreset(flags.preset),
           configPath,
@@ -67,8 +63,17 @@ export async function runCheckerAction(
         ...options,
         config,
         cwd: process.cwd(),
+        enforceReferencePolicy: false,
       });
-      return result.passed;
+      if (action === 'build' || !buildResult.passed) {
+        return buildResult.passed;
+      }
+      const typecheckResult = await runCheckerTypecheck({
+        ...options,
+        config,
+        cwd: process.cwd(),
+      });
+      return typecheckResult.disabled || typecheckResult.passed;
     },
   });
 }

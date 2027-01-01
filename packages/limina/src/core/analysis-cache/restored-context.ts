@@ -12,6 +12,7 @@ import { nativeFileRequest } from '../typescript-semantic/native-file-requests';
 import type { ImporterRecord, NativeContextRecord } from './contracts';
 import { retainContextExecutionInputs } from './execution-inputs';
 import type { NativeAnalysisCache } from './native-cache';
+import { nativeContextInputReceipt } from './native-context-input-receipt';
 import { hasStoredImporterFacts, importerFact } from './semantic-state';
 
 const EMPTY_RECORDS: readonly ImportRecord[] = Object.freeze([]);
@@ -186,10 +187,15 @@ function restoredFact(
   };
 }
 
-function restoredNativeEvidence(context: NativeContextRecord) {
-  return context.native === undefined
-    ? undefined
-    : freezeNativeData(context.native.snapshot);
+function restoredNativeEvidence(
+  context: NativeContextRecord,
+): TypeScriptSemanticDependencyContext['nativeEvidence'] {
+  if (!context.native) return undefined;
+  const { snapshot, stagedOutput } = context.native;
+  const hasBoundOutput =
+    stagedOutput !== undefined &&
+    nativeContextInputReceipt(snapshot) !== undefined;
+  return freezeNativeData(hasBoundOutput ? { ...snapshot } : snapshot);
 }
 function restoredContextIdentity(
   identity: string,

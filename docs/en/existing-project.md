@@ -46,7 +46,22 @@ Look at your `tsconfig.json` to choose the next step.
 
 ## Which project references can you keep? {#migrate-existing-project-references-first}
 
-Find the configs that declare `references`. For ordinary TypeScript, run `pnpm exec tsc -p tsconfig.json --showConfig` to inspect the effective options and expanded file list. Substitute each config's path as needed. Even with `files: []`, check whether a local or inherited `include` selects source. For components, check the framework tool's inputs too.
+Find the configs that declare `references`. From the directory where TypeScript is installed, run this read-only command. Replace the final `tsconfig.json` with the path to each config.
+
+```sh
+node --input-type=commonjs -e "
+const ts = require('typescript')
+const path = require('node:path').resolve(process.argv[1])
+const config = ts.getParsedCommandLineOfConfigFile(path, {}, {
+  ...ts.sys,
+  onUnRecoverableConfigFileDiagnostic(d) { throw Error(ts.flattenDiagnosticMessageText(d.messageText, ' ')) }
+})
+for (const d of config.errors) console.error(ts.flattenDiagnosticMessageText(d.messageText, ' '))
+console.log(JSON.stringify({ options: config.options, files: config.fileNames }, null, 2))
+" tsconfig.json
+```
+
+Resolve any config errors first. The TypeScript API prints the parsed options, including inherited settings, and the root files in `files`. Even with `files: []` in the original config, a local or inherited `include` can select source. For components, check the framework tool's inputs too.
 
 | Config you find                                                                             | What to do                                                                               |
 | ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
@@ -101,20 +116,18 @@ Initialization searches upward for the nearest `package.json` and creates a conf
 
 If you already have `limina.config.mts`, review its coverage directly. You can skip initialization.
 
-The default source scope includes `.ts`, `.tsx`, `.mts`, `.cts`, and corresponding declaration files. A `limina.config.mts` therefore also needs coverage by a suitable `tsconfig`, or an exclusion from `scope.source` when appropriate. Otherwise it may be reported as uncovered. A manually created `.mjs` config does not match those default TypeScript patterns by extension.
+A `limina.config.mts` file in an active region [requires coverage](./config/source-boundary.md). Include it in a suitable `tsconfig` and rerun the check. A `.mjs` file falls outside the required TypeScript suffixes.
 
-For example, if the `.mts` file should not be checked and is not included by a `tsconfig`, add an exclusion under `scope.source`:
-
-`limina.config.mts`:
+If the config is intentionally checked elsewhere, document that exception in `limina.config.mts`.
 
 ```ts
 import { defineConfig } from 'limina';
 
 export default defineConfig({
-  scope: {
-    source: { exclude: ['...', 'limina.config.mts'] },
+  proof: {
+    allowlist: [{ file: 'limina.config.mts', reason: 'Checked by the tooling pipeline' }],
   },
 });
 ```
 
-The `...` keeps the default exclusions and adds this config file. Merge the exclusion into any existing source-scope config. If `scope.source.exclude` already has an array, add `limina.config.mts` to that array. Alternatively, include the file in an appropriate `tsconfig` and run the check again.
+Run `pnpm exec limina proof check` to see how many gaps are covered by [exceptions](./config/proof-allowlist.md).

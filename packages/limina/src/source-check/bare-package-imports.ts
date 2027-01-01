@@ -10,7 +10,8 @@ import {
 import { isTypeOnlyImportRecord } from '../core/import-analysis/records';
 import { isKnownFrameworkVirtualSpecifier } from '../core/import-analysis/virtual-modules';
 import { isDeclarationFile } from '../core/import-graph/declaration-classifier';
-import { isNodeBuiltinSpecifier } from '../graph-check/rules';
+import { getDefinitelyTypedPackageName } from '../core/packages/authority';
+import { isNodeBuiltinSpecifier } from './dependency-rules';
 import { addPackageImportAuthorizationProblem } from './import-authorization-finding';
 import { resolvePackageImportAuthorization } from './import-authorization-resolution';
 import { addResolvedPackageWithoutNameProblem } from './package-import-target-findings';
@@ -33,25 +34,6 @@ function isCommentDependency(importRecord: ImportRecord): boolean {
   ].includes(importRecord.kind);
 }
 
-function getDefinitelyTypedPackageName(packageName: string): string | null {
-  if (packageName.startsWith('@types/')) {
-    return null;
-  }
-
-  if (!packageName.startsWith('@')) {
-    return `@types/${packageName}`;
-  }
-
-  const slashIndex = packageName.indexOf('/');
-  if (slashIndex <= 1 || slashIndex === packageName.length - 1) {
-    return null;
-  }
-
-  const scope = packageName.slice(1, slashIndex);
-  const name = packageName.slice(slashIndex + 1);
-  return `@types/${scope}__${name}`;
-}
-
 function isAuthorizedViaDefinitelyTyped(
   options: BareImportOptions,
   packageName: string,
@@ -70,7 +52,7 @@ function isAuthorizedViaDefinitelyTyped(
 function checkAuthorization(
   options: BareImportOptions,
   packageName: string,
-  workspacePackage: WorkspacePackage | null,
+  workspacePackage?: WorkspacePackage | null,
   resolvedPackageName?: string,
 ): void {
   const authorization = resolvePackageImportAuthorization(options, packageName);
@@ -86,7 +68,12 @@ function checkAuthorization(
     dependencySpecifier:
       resolvedPackageName === packageName ? undefined : resolvedPackageName,
     packageName,
-    workspacePackage,
+    workspacePackage:
+      workspacePackage === undefined
+        ? (options.packages.find(
+            (candidate) => candidate.name === packageName,
+          ) ?? null)
+        : workspacePackage,
   });
 }
 
@@ -103,7 +90,11 @@ export function addBarePackageImportProblems(options: BareImportOptions): void {
     !isBarePackageSpecifier(specifier) ||
     isKnownFrameworkVirtualSpecifier(specifier) ||
     isCommentDependency(importRecord) ||
-    (runtimeModuleRules.usesDefaultRules && isNodeBuiltinSpecifier(specifier))
+    (runtimeModuleRules.usesDefaultRules &&
+      isNodeBuiltinSpecifier(specifier) &&
+      !workspaceLookup.findPackageForSpecifier(specifier) &&
+      (!resolvedFilePath ||
+        !workspaceLookup.findPackageForFile(resolvedFilePath)))
   )
     return;
   const packageName = getPackageRootSpecifier(specifier);
@@ -117,6 +108,7 @@ export function addBarePackageImportProblems(options: BareImportOptions): void {
     if (target.kind === 'current-owner') return;
     if (
       target.kind !== 'other-owner' &&
+      !workspaceLookup.findPackageForSpecifier(specifier) &&
       runtimeModuleRules.matchesConfigured(specifier) &&
       isDeclarationFile(resolvedFilePath) &&
       (target.kind === 'unowned' ||
@@ -146,16 +138,12 @@ export function addBarePackageImportProblems(options: BareImportOptions): void {
     }
   } else if (
     resolvedFilePath === null &&
+    !workspaceLookup.findPackageForSpecifier(specifier) &&
     (runtimeModuleRules.matchesConfigured(specifier) ||
       (runtimeModuleRules.usesDefaultRules &&
         isProtocolModuleSpecifier(specifier)))
   )
     return;
 
-  checkAuthorization(
-    options,
-    packageName,
-    options.packages.find((candidate) => candidate.name === packageName) ??
-      null,
-  );
+  checkAuthorization(options, packageName);
 }

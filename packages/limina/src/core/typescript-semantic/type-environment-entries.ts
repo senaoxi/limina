@@ -1,3 +1,4 @@
+import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import type ts from 'typescript';
 import type { DeclarationEntry } from './declaration-closure';
@@ -46,8 +47,9 @@ export function collectFrameworkEnvironmentEntries(input: {
   rootNames: readonly string[];
   scriptNames: readonly string[];
 }): DeclarationEntry[] {
-  const roots = new Set(input.rootNames);
+  const roots = new Set(input.rootNames.map(normalizeAbsolutePath));
   return input.scriptNames
+    .map(normalizeAbsolutePath)
     .filter((file) => !roots.has(file))
     .filter((file) => /\.d\.[cm]?ts$/.test(file))
     .filter((file) => input.host.fileExists(file))

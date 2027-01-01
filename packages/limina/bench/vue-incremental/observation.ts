@@ -50,7 +50,7 @@ export function observeDefaultWarm(work: string, folder: string, seed: string) {
     appDeclaration(seed),
     'default warm check changed the app declaration',
   );
-  return { profiled: false, references: checkReferences(work, 'warm') };
+  return { profiled: false, ...observeCheckArtifacts(work, 'warm') };
 }
 
 export function measureProfile(profile: AnalysisProfile, scenario: Scenario) {
@@ -199,7 +199,7 @@ export function checkGeneratedReferences(work: string, scenario: Scenario) {
   return references;
 }
 
-export function checkReferences(work: string, scenario: Scenario) {
+export function observeCheckArtifacts(work: string, scenario: Scenario) {
   const root = path.join(work, '.limina');
   const references = checkGeneratedReferences(work, scenario);
   const observedExports = appDeclaration(root)
@@ -212,5 +212,5 @@ export function checkReferences(work: string, scenario: Scenario) {
       : [appEdits[scenario].trimEnd()],
     'unexpected generated app declaration',
   );
-  return references;
+  return { references, declarationExports: observedExports };
 }

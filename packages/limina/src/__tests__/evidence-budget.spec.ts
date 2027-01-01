@@ -4,6 +4,10 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import {
+  compressedEvidencePage,
+  expandEvidenceBytes,
+} from '../core/analysis-cache/compressed-evidence-page';
+import {
   currentEvidenceSpool,
   EvidenceScope,
 } from '../core/analysis-cache/evidence-scope';
@@ -12,6 +16,7 @@ import { createNativeSemanticContext } from '../core/typescript-semantic/native-
 import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
 import { runKnipCli } from '../source-check/knip/cli';
 import {
+  availableEvidenceMemoryBytes,
   EvidenceBudgetError,
   reserveEvidenceBytes,
 } from '../utils/evidence-budget';
@@ -339,3 +344,42 @@ it.skipIf(process.platform === 'win32')(
     expect(latestProcessPool).toBe(0);
   },
 );
+
+it('buffers scoped CLI evidence pages in RAM under normal budget and spills cleanly to disk under tight memory pressure', () => {
+  const baseline = availableEvidenceMemoryBytes();
+  const scope = new EvidenceScope();
+  try {
+    const page = scope.run(() =>
+      compressedEvidencePage({ payload: 'alpha-'.repeat(2048) }),
+    );
+    // Buffered in RAM: charges evidence-budget 'buffer' pool while scope is live.
+    expect(availableEvidenceMemoryBytes()).toBeLessThan(baseline);
+    expect(expandEvidenceBytes(page, (raw) => raw.length)).toBe(
+      page.expandedLength,
+    );
+  } finally {
+    scope.dispose();
+  }
+  expect(availableEvidenceMemoryBytes()).toBe(baseline);
+
+  // Under tight memory pressure (only 64 KiB left), spill gracefully to disk without OOM.
+  const tightScope = new EvidenceScope();
+  const payload = Buffer.alloc(96 * 1024, 7);
+  const pressure = reserveEvidenceBytes(
+    'buffer',
+    availableEvidenceMemoryBytes() - 64 * 1024,
+  );
+  try {
+    const beforeTight = availableEvidenceMemoryBytes();
+    const shard = tightScope.run(() =>
+      currentEvidenceSpool()!.write(payload, { allowMemoryBuffer: true }),
+    );
+    // Spilled to disk: did not consume the remaining RAM budget.
+    expect(availableEvidenceMemoryBytes()).toBe(beforeTight);
+    expect(shard.read().equals(payload)).toBe(true);
+  } finally {
+    pressure.release();
+    tightScope.dispose();
+  }
+  expect(availableEvidenceMemoryBytes()).toBe(baseline);
+});

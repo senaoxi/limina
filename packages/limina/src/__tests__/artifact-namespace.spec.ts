@@ -9,6 +9,8 @@ import {
 } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { removeStaleGeneratedFiles } from '../core/build-graph/artifact-ledger';
+import { writeGeneratedContent } from '../core/build-graph/artifact-writer';
 import {
   createRelativePath,
   getGeneratedDtsConfigPath,
@@ -747,6 +749,158 @@ describe('trusted artifact namespace', () => {
       expect(pendingMutations).toEqual([firstPath, failingPath]);
       expect(await readFile(firstPath, 'utf8')).toBe('generated\n');
       expect(await readFile(manifestPath, 'utf8')).toBe(oldManifest);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it('materializes and deletes multi-directory batches safely while rejecting late symlink swaps', async () => {
+    const fixture = await createFixture();
+    const externalRoot = await createTemporaryDirectory(
+      'limina-artifact-batch-ext-',
+    );
+    const namespace = createLiminaArtifactNamespace({
+      generation: 0,
+      rootDir: fixture.rootDir,
+    });
+    const paths = Array.from({ length: 24 }, (_, index) =>
+      fixture.path(
+        '.limina',
+        'tsconfig',
+        `group-${index % 4}`,
+        `pkg-${index}`,
+        'tsconfig.dts.json',
+      ),
+    );
+    const firstPlan = await createFixtureMaterializationPlan(
+      namespace,
+      paths.map((filePath, index) => createChange(filePath, `v1-${index}\n`)),
+    );
+
+    try {
+      await materializeGeneratedArtifactPlan(namespace, firstPlan);
+      for (const [index, filePath] of paths.entries()) {
+        expect(await readFile(filePath, 'utf8')).toBe(`v1-${index}\n`);
+      }
+
+      // Parallel stale deletion removes every retired artifact across nested directories.
+      const removalPlan = await createFixtureMaterializationPlan(
+        namespace,
+        paths.map((filePath) => ({ path: filePath, status: 'delete' })),
+      );
+      await materializeGeneratedArtifactPlan(namespace, removalPlan);
+      for (const filePath of paths) {
+        await expect(isFileExists(filePath)).resolves.toBe(false);
+      }
+
+      // A late parent-directory symlink injected after plan safety validation is still rejected
+      // before any file in the multi-artifact write batch escapes the namespace.
+      const escapePlan = await createFixtureMaterializationPlan(
+        namespace,
+        paths
+          .slice(0, 4)
+          .map((filePath, index) => createChange(filePath, `v2-${index}\n`)),
+      );
+      await expect(
+        materializeGeneratedArtifactPlan(namespace, escapePlan, {
+          afterPlanSafetyValidation: async () => {
+            await rm(fixture.path('.limina', 'tsconfig', 'group-2'), {
+              force: true,
+              recursive: true,
+            });
+            await symlink(
+              externalRoot,
+              fixture.path('.limina', 'tsconfig', 'group-2'),
+              'dir',
+            );
+          },
+        }),
+      ).rejects.toThrow(/crosses a symbolic link/u);
+      await expect(
+        isFileExists(path.join(externalRoot, 'pkg-2', 'tsconfig.dts.json')),
+      ).resolves.toBe(false);
+    } finally {
+      await Promise.all([
+        fixture.cleanup(),
+        rm(externalRoot, { force: true, recursive: true }),
+      ]);
+    }
+  });
+
+  it('tracks create/unchanged/update statuses and preserves stale delete order across parallel checks', async () => {
+    const fixture = await createFixture();
+    const targetPath = fixture.path('.limina/configs/a.json');
+    const stalePaths = [
+      fixture.path('.limina/configs/stale-0.json'),
+      fixture.path('.limina/configs/missing-1.json'),
+      fixture.path('.limina/configs/stale-2.json'),
+      fixture.path('.limina/configs/stale-3.json'),
+    ];
+    await mkdir(fixture.path('.limina/configs'), { recursive: true });
+    await writeFile(stalePaths[0]!, 'old-0\n');
+    await writeFile(stalePaths[2]!, 'old-2\n');
+    await writeFile(stalePaths[3]!, 'old-3\n');
+
+    try {
+      const initialContext = {
+        changed: false,
+        changes: [] as ArtifactChange[],
+        expectedFiles: new Set<string>(),
+        files: new Map<string, string>(),
+        rootDir: fixture.rootDir,
+      };
+      await writeGeneratedContent({
+        content: '{"v":1}\n',
+        context: initialContext,
+        filePath: targetPath,
+      });
+      expect(initialContext.changes.map((change) => change.status)).toEqual([
+        'create',
+      ]);
+
+      await writeFile(targetPath, '{"v":1}\n');
+      const unchangedContext = {
+        changed: false,
+        changes: [] as ArtifactChange[],
+        expectedFiles: new Set<string>(),
+        files: new Map<string, string>(),
+        rootDir: fixture.rootDir,
+      };
+      await writeGeneratedContent({
+        content: '{"v":1}\n',
+        context: unchangedContext,
+        filePath: targetPath,
+      });
+      expect(unchangedContext.changes.map((change) => change.status)).toEqual([
+        'unchanged',
+      ]);
+      expect(unchangedContext.changed).toBe(false);
+
+      const updateContext = {
+        changed: false,
+        changes: [] as ArtifactChange[],
+        expectedFiles: new Set<string>(),
+        files: new Map<string, string>(),
+        rootDir: fixture.rootDir,
+      };
+      await writeGeneratedContent({
+        content: '{"v":2}\n',
+        context: updateContext,
+        filePath: targetPath,
+      });
+      expect(updateContext.changes.map((change) => change.status)).toEqual([
+        'update',
+      ]);
+
+      await removeStaleGeneratedFiles({
+        context: updateContext,
+        previousOwnedPaths: stalePaths,
+      });
+      expect(
+        updateContext.changes
+          .filter((change) => change.status === 'delete')
+          .map((change) => change.path),
+      ).toEqual([stalePaths[0], stalePaths[2], stalePaths[3]]);
     } finally {
       await fixture.cleanup();
     }

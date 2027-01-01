@@ -13,10 +13,12 @@ const sourceCliPath = path.join(packageDirectory, 'src/cli.ts');
 const require = createRequire(import.meta.url);
 
 if (existsSync(sourceCliPath)) {
-  const tsxCliPath = require.resolve('tsx/cli');
+  // The tsx CLI opens an IPC socket under TMPDIR. Frozen build workspaces
+  // can exceed the Unix socket path limit before the command even starts.
+  const loader = pathToFileURL(require.resolve('tsx')).href;
   const result = spawnSync(
     process.execPath,
-    [tsxCliPath, sourceCliPath, ...process.argv.slice(2)],
+    ['--import', loader, sourceCliPath, ...process.argv.slice(2)],
     {
       stdio: 'inherit',
     },

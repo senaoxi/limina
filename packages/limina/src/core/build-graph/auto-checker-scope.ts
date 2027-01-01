@@ -1,28 +1,17 @@
 import type { CheckerName, ResolvedLiminaInputs } from '#config/runner';
-import type { JsonObject } from '#core/tsconfig/actions';
 import { compareCodeUnits } from '#utils/collections';
-import path from 'pathe';
+import { readSolutionRoleFileNames } from '../checkers/solution-inputs';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
-import { readSolutionRoleFileNames } from './auto-checker-project';
 import type { SourceConfigCandidate } from './auto-checker-types';
+import type { BuildOutputDiagnostics } from './build-output-diagnostics';
 import { inspectFrameworkIntent } from './framework-intent';
 import type { AutoFrameworkEvidence } from './source-capabilities';
 import { collectCheckerSourceConfigs } from './source-config-collection';
 import type { AutoScope } from './types';
 
-function isRoleProbeNeeded(
-  configPath: string,
-  configObject: JsonObject,
-): boolean {
-  return (
-    path.basename(configPath) === 'tsconfig.json' &&
-    Object.hasOwn(configObject, 'references') &&
-    !(Array.isArray(configObject.files) && configObject.files.length > 0)
-  );
-}
-
 export function collectOwnershipScope(options: {
   activatedRegions: WorkspaceRegionPathIndex;
+  buildOutputDiagnostics?: BuildOutputDiagnostics;
   checkerName?: CheckerName;
   config: ResolvedLiminaInputs;
   entryConfigPath: string;
@@ -33,9 +22,14 @@ export function collectOwnershipScope(options: {
   const candidates = new Map<string, SourceConfigCandidate>();
   const frameworkEvidence: AutoFrameworkEvidence[] = [];
   const collection = collectCheckerSourceConfigs({
-    ...options,
+    activatedRegions: options.activatedRegions,
+    buildOutputDiagnostics: options.buildOutputDiagnostics,
     checkerName: options.checkerName ?? 'tsc',
+    config: options.config,
     entryConfigPaths: [options.entryConfigPath],
+    explicitOwnerByConfigPath: options.explicitOwnerByConfigPath,
+    onInputError: options.onInputError,
+    onProblems: options.onProblems,
     sourceConfigParser: (configPath, _referencedFrom, configObject) => {
       candidates.set(configPath, {
         configObject,
@@ -48,14 +42,14 @@ export function collectOwnershipScope(options: {
           configPath,
           intentHints: inspectFrameworkIntent({ configPath, configObject }),
         });
-      if (!isRoleProbeNeeded(configPath, configObject)) return {};
       const checkerName =
         options.checkerName ??
         options.explicitOwnerByConfigPath.get(configPath);
       return {
         fileNames: readSolutionRoleFileNames({
-          ...options,
+          config: options.config,
           configPath,
+          configObject,
           checkerName,
         }),
       };

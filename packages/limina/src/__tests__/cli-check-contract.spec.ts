@@ -3,14 +3,29 @@ import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify, stripVTControlCharacters } from 'node:util';
-import { describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import {
+  type BundledTestRunner,
+  createBundledLiminaCli,
+} from './helpers/bundled-runner';
 import { createTemporaryDirectory } from './helpers/fixture-files';
 import { createFixturePathResolver, toPortablePath } from './helpers/path';
 
 const execFileAsync = promisify(execFile);
-const cliPath = fileURLToPath(new URL('../../bin/limina.js', import.meta.url));
+const cliState: {
+  bundled?: BundledTestRunner & { readonly cliPath: string };
+} = {};
 
-async function createFixture() {
+beforeAll(async () => {
+  cliState.bundled = await createBundledLiminaCli('cli-check-contract');
+});
+
+afterAll(() => {
+  cliState.bundled?.cleanup();
+  cliState.bundled = undefined;
+});
+
+async function createFixture(cliPath = cliState.bundled!.cliPath) {
   const rootDirectory = await createTemporaryDirectory(
     'limina check contract ',
   );
@@ -105,7 +120,11 @@ describe('check CLI workflow contract', () => {
   it.each(['graph', 'graph:check'])(
     'selects the named %s workflow',
     async (selector) => {
-      const fixture = await createFixture();
+      const fixture = await createFixture(
+        selector === 'graph'
+          ? fileURLToPath(new URL('../../bin/limina.js', import.meta.url))
+          : undefined,
+      );
       try {
         await fixture.run(['check', selector]);
         expect(existsSync(fixture.path('command.jsonl'))).toBe(true);

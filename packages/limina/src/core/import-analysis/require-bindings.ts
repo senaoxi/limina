@@ -1,14 +1,15 @@
 import ts from 'typescript';
 import {
-  buildLineStarts,
   type CollectedImportRecord,
   createImportRecord,
+  createLineStartsGetter,
   type ImportRecordKind,
 } from './records';
 import { prepareRequireBindings } from './require-binding-aliases';
 import {
   type PreparedRequireBindings,
   resolveRequireBinding,
+  walkRequireNodes,
 } from './require-binding-scope';
 
 export interface RequireImportCollectionOptions {
@@ -78,13 +79,14 @@ function getResolveRequireKind(
 function hasRequireCandidateCallee(
   node: ts.CallExpression,
   tsModule: typeof ts,
+  isRequireOnly: boolean,
 ): boolean {
   if (node.questionDotToken !== undefined) return false;
   const expression = node.expression;
-  return (
-    tsModule.isIdentifier(expression) ||
-    isRequireResolveAccess(expression, tsModule)
-  );
+  return tsModule.isIdentifier(expression)
+    ? !isRequireOnly || expression.text === 'require'
+    : isRequireResolveAccess(expression, tsModule) &&
+        (!isRequireOnly || expression.expression.text === 'require');
 }
 
 function getRequireCallKind(options: {
@@ -112,7 +114,8 @@ function getLiteralArgument(
 function collectCallRecord(options: {
   bindings: () => PreparedRequireBindings;
   collection: RequireImportCollectionOptions;
-  lineStarts: readonly number[];
+  getLineStarts: () => readonly number[];
+  isRequireOnly: boolean;
   node: ts.CallExpression;
   sourceFile: ts.SourceFile;
   tsModule: typeof ts;
@@ -120,7 +123,11 @@ function collectCallRecord(options: {
   const argument = getLiteralArgument(options.node, options.tsModule);
   if (
     argument === null ||
-    !hasRequireCandidateCallee(options.node, options.tsModule)
+    !hasRequireCandidateCallee(
+      options.node,
+      options.tsModule,
+      options.isRequireOnly,
+    )
   ) {
     return null;
   }
@@ -137,7 +144,7 @@ function collectCallRecord(options: {
 function createRequireImportRecord(
   options: {
     collection: RequireImportCollectionOptions;
-    lineStarts: readonly number[];
+    getLineStarts: () => readonly number[];
     sourceFile: ts.SourceFile;
   },
   argument: ts.StringLiteralLike,
@@ -148,27 +155,47 @@ function createRequireImportRecord(
     filePath: options.collection.filePath,
     kind,
     lineOffset: options.collection.lineOffset ?? 0,
-    lineStarts: options.lineStarts,
+    lineStarts: options.getLineStarts(),
     pos: argument.getStart(options.sourceFile),
     sourceOffset: options.collection.sourceOffset ?? 0,
     specifier: argument.text,
   });
 }
 
+function getRequireScanMode(sourceText: string): 'all' | 'none' | 'require' {
+  if (sourceText.includes('createRequire') || sourceText.includes('\\')) {
+    return 'all';
+  }
+  return sourceText.includes('require') ? 'require' : 'none';
+}
+
+function noopRequireCallCollector(): void {
+  // No require or createRequire candidates exist in this source text.
+}
+
 export function createRequireCallCollector(
   collection: RequireImportCollectionOptions & { sourceFile: ts.SourceFile },
-  lineStarts: readonly number[],
+  getLineStarts: () => readonly number[],
   records: CollectedImportRecord[],
 ): (node: ts.CallExpression) => void {
-  const { sourceFile, tsModule = ts } = collection;
+  const { sourceFile, sourceText, tsModule = ts } = collection;
+  const mode =
+    sourceFile.text === sourceText ? getRequireScanMode(sourceText) : 'all';
+  if (mode === 'none') return noopRequireCallCollector;
+  const isRequireOnly = mode === 'require';
   let prepared: PreparedRequireBindings | undefined;
   const bindings = () =>
-    (prepared ??= prepareRequireBindings(sourceFile, tsModule));
+    (prepared ??= prepareRequireBindings(
+      sourceFile,
+      tsModule,
+      isRequireOnly ? 'require' : undefined,
+    ));
   return (node) => {
     const record = collectCallRecord({
       bindings,
       collection,
-      lineStarts,
+      getLineStarts,
+      isRequireOnly,
       node,
       sourceFile,
       tsModule,
@@ -181,11 +208,12 @@ export function collectRequireImports(
   options: RequireImportCollectionOptions,
 ): CollectedImportRecord[] {
   const tsModule = options.tsModule ?? ts;
+  if (getRequireScanMode(options.sourceText) === 'none') return [];
   const sourceFile = tsModule.createSourceFile(
     options.filePath,
     options.sourceText,
     tsModule.ScriptTarget.Latest,
-    true,
+    false,
     options.scriptKind,
   );
   return collectRequireImportsFromSourceFile({
@@ -202,13 +230,13 @@ export function collectRequireImportsFromSourceFile(
   const records: CollectedImportRecord[] = [];
   const collectCall = createRequireCallCollector(
     options,
-    buildLineStarts(options.sourceText),
+    createLineStartsGetter(options.sourceText),
     records,
   );
-  const visit = (node: ts.Node): void => {
-    if (tsModule.isCallExpression(node)) collectCall(node);
-    tsModule.forEachChild(node, visit);
-  };
-  visit(options.sourceFile);
+  if (collectCall === noopRequireCallCollector) return records;
+  const callKind = tsModule.SyntaxKind.CallExpression;
+  walkRequireNodes(options.sourceFile, tsModule, undefined, (node) => {
+    if (node.kind === callKind) collectCall(node as ts.CallExpression);
+  });
   return records;
 }

@@ -4,6 +4,7 @@ import {
   normalizeAbsolutePath,
 } from 'limina/internal/utils/path';
 import { mkdtemp, open, readFile, realpath, rm } from 'node:fs/promises';
+import { mapBounded, MIGRATION_IO_CONCURRENCY } from '../concurrency';
 import { assertUniquePhysicalTargets } from './cleanup';
 import { collectCreatedSnapshot } from './create-snapshot';
 import { collectModifiedSnapshot } from './file-validation';
@@ -127,11 +128,9 @@ export async function collectModifiedSnapshots(options: {
   items: readonly MigrationUpdatePlanItem[];
   runtime: TransactionRuntimeOptions;
 }): Promise<ModifiedTargetSnapshot[]> {
-  const snapshots: ModifiedTargetSnapshot[] = [];
-  for (const item of options.items) {
-    snapshots.push(await collectItemSnapshot({ ...options, item }));
-  }
-  return snapshots;
+  return mapBounded(options.items, MIGRATION_IO_CONCURRENCY, (item) =>
+    collectItemSnapshot({ ...options, item }),
+  );
 }
 
 export function partitionMigrationPlan(

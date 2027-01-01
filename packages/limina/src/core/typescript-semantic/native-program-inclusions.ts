@@ -3,6 +3,7 @@ import type ts from 'typescript';
 import type { NativeRequest } from '../../domain/analysis/native-evidence';
 import { nativeLibraryFileName } from './native-library-api';
 import {
+  canReuseNativeContext,
   nativeProgramSource,
   nativeTypeReferenceMode,
 } from './native-program-api';
@@ -17,7 +18,7 @@ export interface NativeInclusions {
   readonly projectReferences: readonly string[];
 }
 
-// TypeScript 6.0 FileIncludeKind. Persistent Native composition requires
+// TypeScript 5.9.3 and 6.0.3 FileIncludeKind. Persistent Native composition requires
 // these reason records in addition to getSourceFile membership.
 const ROOT = 0;
 const SOURCE_FROM_PROJECT_REFERENCE = 1;
@@ -53,7 +54,7 @@ export function captureNativeInclusions(
   requests: readonly NativeRequest[],
   compiler: typeof ts,
 ): NativeInclusions | undefined {
-  if (compiler.version !== '6.0.3') return undefined;
+  if (!canReuseNativeContext(compiler)) return undefined;
   const reasons = (
     program as ts.Program & {
       getFileIncludeReasons?: () => ReadonlyMap<

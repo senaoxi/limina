@@ -1,57 +1,23 @@
-import {
-  type CheckerProjectConfigCache,
-  type CheckerProjectParseContext,
-  isBuildCapablePreset,
-  normalizeExtensions,
-} from '#checkers';
-import { getActiveCheckers, type ResolvedLiminaConfig } from '#config/runner';
-import type { GeneratedTsconfigGraphResult } from '#core/build-graph/runner';
-import { parseProject } from '#core/import-graph/context';
-import { readJsonConfig } from '#core/tsconfig/actions';
+import type { ResolvedLiminaConfig } from '#config/runner';
+import type { SourceCheckGraph } from '#core/build-graph/runner';
 import type { PackageOwner } from '#core/workspace/actions';
-import { uniqueValues } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
+import { currentProfile } from '../application/analysis/observability';
 import { LIMINA_CHECK_ISSUE_CODES } from '../check-reporting/codes';
-import { isDeclarationFile } from '../core/import-graph/declaration-classifier';
 import type { WorkspaceLookupIndex } from '../core/workspace/lookup';
 import type { CheckCounter } from '../execution/stats';
 import { createSourceDiagnosticFinding } from './finding-utilities';
 import type { SourceFinding } from './findings';
 import type {
-  GovernanceUnit,
   TsconfigGovernanceCollection,
+  TsconfigScopeFacts,
 } from './tsconfig-governance-types';
-import { isReferenceOnlySolutionConfig } from './tsconfig-ownership-resolution';
 
 interface CollectionOptions {
-  checks: CheckCounter;
   config: ResolvedLiminaConfig;
   configPaths: string[];
-  findings: SourceFinding[];
-  generatedGraph: GeneratedTsconfigGraphResult;
-  projectConfigCache?: CheckerProjectConfigCache;
+  generatedGraph: SourceCheckGraph;
   workspaceLookup: WorkspaceLookupIndex;
-}
-
-function getSourceGovernanceContext(
-  config: ResolvedLiminaConfig,
-  generatedGraph: GeneratedTsconfigGraphResult,
-): CheckerProjectParseContext {
-  const checkers =
-    generatedGraph.checkers.length > 0
-      ? generatedGraph.checkers
-      : getActiveCheckers(config);
-
-  return {
-    checkerPresets: uniqueValues(
-      checkers.map((checker) =>
-        isBuildCapablePreset(checker.name) ? checker.name : 'tsc',
-      ),
-    ),
-    extensions: normalizeExtensions(
-      checkers.flatMap((checker) => checker.extensions),
-    ),
-  };
 }
 
 function addMissingConfigOwnerFinding(options: {
@@ -80,44 +46,22 @@ function addMissingConfigOwnerFinding(options: {
   );
 }
 
-function getGovernedConfigOwner(options: {
-  config: ResolvedLiminaConfig;
-  configObject: Record<string, unknown>;
-  configPath: string;
-  findings: SourceFinding[];
-  workspaceLookup: WorkspaceLookupIndex;
-}): PackageOwner | null {
-  if (isReferenceOnlySolutionConfig(options.configObject)) {
-    return null;
-  }
-
-  const owner = options.workspaceLookup.findGovernedPackageScopeInfo(
-    options.configPath,
-  );
-  if (!owner) {
-    addMissingConfigOwnerFinding(options);
-    return null;
-  }
-
-  return owner;
-}
-
 function getConfigOwnerPaths(options: {
-  fileOwner: PackageOwner | null;
-  owner: PackageOwner;
+  fileOwner: string | null;
+  owner: Pick<PackageOwner, 'name' | 'packageJsonPath'>;
 }): string[] {
   return options.fileOwner
-    ? [options.owner.packageJsonPath, options.fileOwner.packageJsonPath]
+    ? [options.owner.packageJsonPath, options.fileOwner]
     : [options.owner.packageJsonPath];
 }
 
 function getFileOwnerLines(options: {
   config: ResolvedLiminaConfig;
-  fileOwner: PackageOwner | null;
+  fileOwner: string | null;
 }): string[] {
   return options.fileOwner
     ? [
-        `  file source owner: ${toRelativePath(options.config.rootDir, options.fileOwner.packageJsonPath)}`,
+        `  file source owner: ${toRelativePath(options.config.rootDir, options.fileOwner)}`,
       ]
     : [];
 }
@@ -126,9 +70,9 @@ function addConfigOwnerScopeFinding(options: {
   config: ResolvedLiminaConfig;
   configPath: string;
   fileName: string;
-  fileOwner: PackageOwner | null;
+  fileOwner: string | null;
   findings: SourceFinding[];
-  owner: PackageOwner;
+  owner: Pick<PackageOwner, 'name' | 'packageJsonPath'>;
 }): void {
   const title = 'Tsconfig source file set crosses source owner scope';
   const reason =
@@ -162,125 +106,63 @@ function addConfigOwnerScopeFinding(options: {
   );
 }
 
-function addUnitToFileMap(options: {
-  configPath: string;
-  fileName: string;
-  map: Map<string, Map<string, GovernanceUnit>>;
-  owner: PackageOwner;
-  unitKey: string;
+export function addTsconfigScopeFindings(options: {
+  checks: CheckCounter;
+  config: ResolvedLiminaConfig;
+  findings: SourceFinding[];
+  scope: TsconfigScopeFacts;
 }): void {
-  const units = options.map.get(options.fileName) ?? new Map();
-  const unit = units.get(options.unitKey) ?? {
-    configPaths: [],
-    owner: options.owner,
-  };
-
-  unit.configPaths.push(options.configPath);
-  units.set(options.unitKey, unit);
-  options.map.set(options.fileName, units);
-}
-
-function hasDifferentSourceOwner(options: {
-  fileOwner: PackageOwner | null;
-  owner: PackageOwner;
-}): boolean {
-  return (
-    !options.fileOwner ||
-    options.fileOwner.packageJsonPath !== options.owner.packageJsonPath
+  currentProfile()?.metric(
+    'governance.source.scope.checked',
+    ['invocation'],
+    'items',
+    1,
   );
-}
-
-function collectProjectFile(options: {
-  base: CollectionOptions;
-  collection: TsconfigGovernanceCollection;
-  configPath: string;
-  fileName: string;
-  owner: PackageOwner;
-}): void {
-  options.base.checks.add();
-
-  const fileOwner = options.base.workspaceLookup.findGovernedPackageScopeInfo(
-    options.fileName,
-  );
-  if (hasDifferentSourceOwner({ fileOwner, owner: options.owner })) {
-    addConfigOwnerScopeFinding({
-      config: options.base.config,
-      configPath: options.configPath,
-      fileName: options.fileName,
-      fileOwner,
-      findings: options.base.findings,
-      owner: options.owner,
-    });
-  }
-
-  if (isDeclarationFile(options.fileName)) return;
-  addUnitToFileMap({
-    configPath: options.configPath,
-    fileName: options.fileName,
-    map: options.collection.governanceUnitsByFile,
-    owner: options.owner,
-    unitKey: options.configPath,
-  });
-}
-
-function collectConfig(options: {
-  base: CollectionOptions;
-  collection: TsconfigGovernanceCollection;
-  configPath: string;
-}): void {
-  const configObject = readJsonConfig(options.base.config, options.configPath);
-  const owner = getGovernedConfigOwner({
-    config: options.base.config,
-    configObject,
-    configPath: options.configPath,
-    findings: options.base.findings,
-    workspaceLookup: options.base.workspaceLookup,
-  });
-  if (!owner) {
+  const { owner, configPath, files } = options.scope;
+  if (owner === undefined) return;
+  if (owner === null) {
+    addMissingConfigOwnerFinding({ ...options, configPath });
     return;
   }
-
-  options.base.checks.add();
-  const governed = options.base.generatedGraph.governedSources
-    .values()
-    .map((units) => units.get(options.configPath))
-    .find((unit) => unit !== undefined);
-  const fileNames =
-    governed?.ownedFileNames ??
-    parseProject(
-      options.base.config,
-      options.configPath,
-      options.collection.context,
-      undefined,
-      options.base.projectConfigCache,
-    ).ownedFileNames;
-  options.collection.projectFileSetsByConfigPath.set(
-    options.configPath,
-    new Set(fileNames),
-  );
-  for (const fileName of fileNames) {
-    collectProjectFile({
-      base: options.base,
-      collection: options.collection,
-      configPath: options.configPath,
-      fileName,
-      owner,
-    });
+  options.checks.add(1 + files.length);
+  for (const [fileName, fileOwner] of files) {
+    if (fileOwner !== owner.packageJsonPath) {
+      addConfigOwnerScopeFinding({
+        ...options,
+        configPath,
+        fileName,
+        fileOwner,
+        owner,
+      });
+    }
   }
 }
 
 export function collectTsconfigGovernance(
   options: CollectionOptions,
 ): TsconfigGovernanceCollection {
-  const collection: TsconfigGovernanceCollection = {
-    context: getSourceGovernanceContext(options.config, options.generatedGraph),
-    governanceUnitsByFile: new Map(),
-    projectFileSetsByConfigPath: new Map(),
-  };
-
+  const { workspaceLookup, generatedGraph } = options;
+  const scopes: TsconfigScopeFacts[] = [];
+  const units = new Map(
+    generatedGraph.governedSources
+      .values()
+      .flatMap((projects) => projects.entries()),
+  );
   for (const configPath of options.configPaths) {
-    collectConfig({ base: options, collection, configPath });
+    const governed = units.get(configPath);
+    if (!governed) throw new Error(`Missing direct members for ${configPath}`);
+    const owner = workspaceLookup.findGovernedPackageScopeInfo(configPath);
+    scopes.push({
+      configPath,
+      owner: owner
+        ? { name: owner.name, packageJsonPath: owner.packageJsonPath }
+        : null,
+      files: governed.ownedFileNames.map((file) => [
+        file,
+        workspaceLookup.findGovernedPackageScopeInfo(file)?.packageJsonPath ??
+          null,
+      ]),
+    });
   }
-
-  return collection;
+  return { scopes };
 }

@@ -25,6 +25,10 @@ export function assessDeclarationContexts(
   const decisions = (analysis.declarationContexts ?? []).filter((decision) =>
     configs.has(decision.consumerConfig),
   );
+  const referencePairs =
+    decisions.length > 0
+      ? new Set(candidate.references.map((edge) => `${edge.from}\0${edge.to}`))
+      : undefined;
   for (const decision of decisions) {
     const selection = decision.selection;
     const location = `${decision.consumerConfig}: ${decision.file.lexicalPath}`;
@@ -37,13 +41,7 @@ export function assessDeclarationContexts(
       );
     else if (
       selection.state === 'selected' &&
-      candidate.references.every(
-        (edge) =>
-          !(
-            edge.from === decision.consumerConfig &&
-            edge.to === selection.config
-          ),
-      )
+      !referencePairs!.has(`${decision.consumerConfig}\0${selection.config}`)
     )
       result.denied.push(
         `${location}: missing declaration context reference to ${selection.config}.`,
@@ -57,17 +55,17 @@ export function assessDeclarationContexts(
       result.denied.push(...validation.diagnostics);
     else if (validation.state === 'unavailable')
       result.unknown.push(...validation.diagnostics);
-    else
+    else if (decisions.length > 0) {
+      const receiptConfigs = new Set(
+        validation.receipts.map((receipt) => receipt.sourceConfig),
+      );
       for (const decision of decisions) {
-        if (
-          validation.receipts.every(
-            (receipt) => receipt.sourceConfig !== decision.consumerConfig,
-          )
-        )
+        if (!receiptConfigs.has(decision.consumerConfig))
           result.unknown.push(
             `${decision.consumerConfig}: declaration context receipt is missing.`,
           );
       }
+    }
   }
   return result;
 }

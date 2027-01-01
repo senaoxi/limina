@@ -26,25 +26,20 @@ import type { AnalysisProfile } from '../../src/application/analysis/observabili
 import {
   cliRepo,
   codeIdentity,
+  createBenchmarkChildEnvironment,
   describe,
   physicalPath,
   pnpm,
   writeJson,
 } from '../cli-benchmark';
-import {
-  type GraphPrepareVerification,
-  invokeBenchmarkLimina,
-  observeCheckSnapshot,
-  observeGraphPrepareArtifacts,
-} from '../walltime-harness';
 import { appEdits, createFixture } from './fixture';
 import {
-  checkGeneratedReferences,
-  checkReferences,
   measureProfile,
+  observeCheckArtifacts,
   observeDefaultWarm,
   type Scenario,
 } from './observation';
+import { runVueIncrementalCases } from './unprofiled';
 
 const repo = path.resolve(import.meta.dirname, '../../../..');
 const distribution = path.join(cliRepo, 'packages/limina/dist');
@@ -53,40 +48,7 @@ const restoredScenarios = ['warm', 'same-edge', 'edited'] as const;
 const profiledScenarios = ['cold', ...restoredScenarios] as const;
 const scenarios = [...profiledScenarios, 'warm-unprofiled'] as const;
 type BenchmarkCase = (typeof scenarios)[number];
-const walltimeCases = [
-  'graph-prepare-cold',
-  'graph-prepare-warm',
-  'cold',
-  'warm',
-  'same-edge',
-  'edited',
-] as const;
-type WalltimeCase = (typeof walltimeCases)[number];
-const walltimeNames: Record<WalltimeCase, string> = {
-  'graph-prepare-cold': 'Vue graph prepare (cold)',
-  'graph-prepare-warm': 'Vue graph prepare (warm)',
-  cold: 'Vue check (cold)',
-  warm: 'Vue check (warm)',
-  'same-edge': 'Vue check (existing project dependency edit)',
-  edited: 'Vue check (cross-project dependency edit)',
-};
 const metrics = ['firstReceiptUs', 'appDependencyUs'] as const;
-
-const childEnvironment = Object.fromEntries(
-  Object.entries(process.env).filter(
-    ([key]) => !key.startsWith('LIMINA_PROFILE'),
-  ),
-);
-
-function createVueChildEnvironment(): NodeJS.ProcessEnv {
-  return {
-    ...childEnvironment,
-    CI: process.env.CI ?? 'true',
-    FORCE_COLOR: undefined,
-    NO_COLOR: '1',
-    NODE_OPTIONS: '',
-  };
-}
 
 async function invokePaired(
   work: string,
@@ -107,7 +69,7 @@ async function invokePaired(
     cwd: work,
     entry: { executable: process.execPath, args: [cli] },
     fixtureName: scenario,
-    env: createVueChildEnvironment(),
+    env: createBenchmarkChildEnvironment(),
     inheritParentEnv: false,
     onOutput: (chunk) => {
       writeSync(log, chunk);
@@ -131,7 +93,7 @@ function observe(work: string, folder: string, scenario: Scenario) {
   const profile = JSON.parse(readFileSync(report, 'utf8')) as AnalysisProfile;
   return {
     ...measureProfile(profile, scenario),
-    references: checkReferences(work, scenario),
+    references: observeCheckArtifacts(work, scenario).references,
   };
 }
 
@@ -272,190 +234,6 @@ async function runPairs(
   return samples;
 }
 
-interface WalltimeCaseResult {
-  readonly caseId: WalltimeCase;
-  readonly command: readonly string[];
-  readonly elapsedMs: number;
-  readonly name: string;
-  readonly verification: Record<string, unknown>;
-}
-
-async function runWalltimeCases(
-  work: string,
-  output: string,
-  options: { readonly dryRun: boolean; readonly isWalltime: boolean },
-): Promise<WalltimeCaseResult[]> {
-  const cache = path.join(work, '.limina');
-  const seed = path.join(path.dirname(work), 'seed');
-  const entry = path.join(work, 'packages/app/src/index.ts');
-  const original = readFileSync(entry, 'utf8');
-  const originalTime = Math.floor(statSync(entry).mtimeMs / 1000);
-  utimesSync(entry, originalTime, originalTime);
-
-  const results: WalltimeCaseResult[] = [];
-  let graphPrepareSeed: GraphPrepareVerification | undefined;
-  let coldCheckStartedAt: string | undefined;
-  let coldCheckCacheRevision: string | undefined;
-
-  try {
-    for (const caseId of walltimeCases) {
-      const name = walltimeNames[caseId];
-      const folder = path.join(output, `000-${caseId}`);
-
-      if (caseId === 'graph-prepare-cold' || caseId === 'graph-prepare-warm') {
-        if (caseId === 'graph-prepare-cold' && !options.dryRun) {
-          rmSync(cache, { force: true, recursive: true });
-        }
-        const timing = await invokeBenchmarkLimina({
-          args: ['graph', 'prepare'],
-          caseId,
-          cli,
-          dryRun: options.dryRun,
-          env: createVueChildEnvironment(),
-          fixtureRoot: work,
-          folder,
-          isWalltime: options.isWalltime,
-          name,
-        });
-        const verification = options.dryRun
-          ? { dryRun: true }
-          : {
-              ...observeGraphPrepareArtifacts(
-                work,
-                caseId === 'graph-prepare-warm' ? graphPrepareSeed : undefined,
-              ),
-              profiled: false,
-              references: checkGeneratedReferences(work, 'cold'),
-            };
-        if (caseId === 'graph-prepare-cold' && !options.dryRun) {
-          graphPrepareSeed =
-            verification as unknown as GraphPrepareVerification;
-        }
-        if (!options.dryRun) {
-          writeJson(path.join(folder, 'sample.json'), {
-            ...verification,
-            ...(!options.isWalltime && { elapsedMs: timing.elapsedMs }),
-          });
-        }
-        results.push({ caseId, name, ...timing, verification });
-        continue;
-      }
-
-      if (caseId === 'cold') {
-        if (!options.dryRun) {
-          rmSync(cache, { force: true, recursive: true });
-        }
-        const timing = await invokeBenchmarkLimina({
-          args: ['check'],
-          caseId,
-          cli,
-          dryRun: options.dryRun,
-          env: createVueChildEnvironment(),
-          fixtureRoot: work,
-          folder,
-          isWalltime: options.isWalltime,
-          name,
-        });
-        const verification = options.dryRun
-          ? { dryRun: true }
-          : {
-              ...observeCheckSnapshot(work, { requireAnalysisCache: true }),
-              profiled: false,
-              references: checkReferences(work, 'cold'),
-            };
-        if (!options.dryRun) {
-          coldCheckStartedAt = (verification as { startedAt: string })
-            .startedAt;
-          coldCheckCacheRevision = (verification as { cacheRevision: string })
-            .cacheRevision;
-          writeJson(path.join(folder, 'sample.json'), {
-            ...verification,
-            ...(!options.isWalltime && { elapsedMs: timing.elapsedMs }),
-          });
-          rmSync(seed, { force: true, recursive: true });
-          renameSync(cache, seed);
-        }
-        results.push({ caseId, name, ...timing, verification });
-        continue;
-      }
-
-      const edit =
-        caseId === 'same-edge' || caseId === 'edited'
-          ? appEdits[caseId]
-          : undefined;
-      if (!options.dryRun) {
-        rmSync(cache, { force: true, recursive: true });
-        cpSync(seed, cache, {
-          preserveTimestamps: true,
-          recursive: true,
-          verbatimSymlinks: true,
-        });
-        if (edit !== undefined) writeFileSync(entry, original + edit);
-      }
-
-      try {
-        const timing = await invokeBenchmarkLimina({
-          args: ['check'],
-          caseId,
-          cli,
-          dryRun: options.dryRun,
-          env: createVueChildEnvironment(),
-          fixtureRoot: work,
-          folder,
-          isWalltime: options.isWalltime,
-          name,
-        });
-        let verification: Record<string, unknown>;
-        if (options.dryRun) {
-          verification = { dryRun: true };
-        } else if (caseId === 'warm') {
-          const snapshot = observeCheckSnapshot(work, {
-            expectedCacheRevision: coldCheckCacheRevision,
-            previousStartedAt: coldCheckStartedAt,
-            requireAnalysisCache: true,
-          });
-          const warmDefault = observeDefaultWarm(work, folder, seed);
-          verification = { ...snapshot, ...warmDefault };
-        } else {
-          const snapshot = observeCheckSnapshot(work, {
-            previousStartedAt: coldCheckStartedAt,
-            requireAnalysisCache: true,
-          });
-          assert.notEqual(
-            snapshot.cacheRevision,
-            coldCheckCacheRevision,
-            `${caseId} edit unexpectedly preserved the pre-edit cache revision`,
-          );
-          verification = {
-            ...snapshot,
-            profiled: false,
-            references: checkReferences(work, caseId),
-          };
-        }
-        if (!options.dryRun) {
-          writeJson(path.join(folder, 'sample.json'), {
-            ...verification,
-            ...(!options.isWalltime && { elapsedMs: timing.elapsedMs }),
-          });
-        }
-        results.push({ caseId, name, ...timing, verification });
-      } finally {
-        if (!options.dryRun) {
-          rmSync(cache, { force: true, recursive: true });
-          if (edit !== undefined) {
-            writeFileSync(entry, original);
-            utimesSync(entry, originalTime, originalTime);
-          }
-        }
-      }
-    }
-  } finally {
-    rmSync(seed, { force: true, recursive: true });
-  }
-
-  return results;
-}
-
 function summary(samples: Samples) {
   const cases = Object.fromEntries(
     profiledScenarios.map((scenario) => [
@@ -498,7 +276,6 @@ async function main() {
       'allow-node-mismatch': { type: 'boolean', default: false },
       'dry-run': { type: 'boolean', default: false },
       pairs: { type: 'string' },
-      walltime: { type: 'boolean', default: false },
       'local-walltime': { type: 'boolean', default: false },
       output: { type: 'string', default: os.tmpdir() },
       help: { type: 'boolean', short: 'h' },
@@ -506,24 +283,16 @@ async function main() {
   });
   if (values.help) {
     process.stdout.write(
-      'Usage: pnpm run bench:vue-incremental [--pairs N | --walltime | --local-walltime] [--output DIRECTORY] [--dry-run] [--allow-node-mismatch]\n',
+      'Usage: pnpm run bench:vue-incremental [--pairs N | --local-walltime] [--output DIRECTORY] [--dry-run] [--allow-node-mismatch]\n',
     );
     return;
   }
-  const isUnprofiled = values.walltime || values['local-walltime'];
-  assert.ok(
-    !(values.walltime && values['local-walltime']),
-    'choose one walltime instrument',
-  );
+  const isUnprofiled = values['local-walltime'];
   if (isUnprofiled) {
-    assert.ok(values.pairs === undefined, 'walltime measures one suite');
-    if (values.walltime && !values['dry-run']) {
-      assert.ok(
-        process.env.CODSPEED_RUNNER_MODE === 'walltime' &&
-          process.env.CODSPEED_PROFILE_FOLDER,
-        '--walltime requires the CodSpeed Walltime runner',
-      );
-    }
+    assert.ok(
+      values.pairs === undefined,
+      '--local-walltime measures one suite',
+    );
   }
   const pairs = values.pairs ?? (isUnprofiled ? '1' : '5');
   const count = Number(pairs);
@@ -566,15 +335,15 @@ async function main() {
       tools,
       codeHash: identity,
       pairs: count,
-      ...(isUnprofiled && {
-        instrument: values.walltime ? 'codspeed-walltime' : 'local-walltime',
-      }),
+      ...(isUnprofiled && { instrument: 'local-walltime' }),
     };
     writeJson(path.join(run, 'environment.json'), environment);
     if (isUnprofiled) {
-      const cases = await runWalltimeCases(work, run, {
+      const cases = await runVueIncrementalCases({
+        cli,
         dryRun: values['dry-run'],
-        isWalltime: values.walltime,
+        output: run,
+        work,
       });
       assert.equal(
         codeIdentity(cliRepo, 'dist'),

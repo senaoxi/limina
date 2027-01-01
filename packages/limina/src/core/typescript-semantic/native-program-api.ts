@@ -7,6 +7,10 @@ import { NativeObservationError } from './native-observation-failure';
 
 export const NATIVE_PROGRAM_ADAPTER = 'bounded-program-ts5.4-6.0-v16';
 
+export function canReuseNativeContext(compiler: typeof ts): boolean {
+  return compiler.version === '5.9.3' || compiler.version === '6.0.3';
+}
+
 /**
  * Internal observations adapted across TypeScript 5.4–5.9 and 6.0. No collector,
  * resolution algorithm or checker is implemented here. Unsupported tuples

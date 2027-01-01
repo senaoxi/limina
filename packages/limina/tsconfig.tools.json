@@ -11,6 +11,7 @@
   },
   "include": [
     "bin/limina.js",
+    "check-public-types.ts",
     "package.json",
     "packagePlugin.ts",
     "rolldown.config.ts"

@@ -139,7 +139,7 @@ test('a writable manifest cannot authorize an installation hook or replace the m
   }
   await writeFile(
     path.join(root, 'package.json'),
-    '{"name":"example","private":true,"scripts":{"build":"tsc"}}',
+    '{"name":"example","private":true,"scripts":{"build":"limina build"}}',
   );
   const { status } = await check(baseline);
   assert.equal(status, 'accepted');

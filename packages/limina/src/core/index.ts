@@ -25,9 +25,11 @@ import { CoreOwnershipProvider } from './facts/ownership';
 import { PackageArtifactProvider } from './facts/package-artifacts';
 import { CoreFactSession } from './facts/session';
 import type { SubscriptionPlan } from './facts/subscription';
-import type { ImportAnalysisMetricsRecorder } from './import-analysis/runner';
-import { ImportCore } from './imports';
-import { PackageDomainCore } from './packages';
+import {
+  createImportAnalysisContext,
+  type ImportAnalysisContext,
+  type ImportAnalysisMetricsRecorder,
+} from './import-analysis/runner';
 import {
   createProjectDependencyCaches,
   type ProjectDependencyCaches,
@@ -35,8 +37,6 @@ import {
 } from './project-dependencies/runner';
 import { SvelteSemanticContextManager } from './svelte-semantic/context';
 import { TsconfigCore } from './tsconfig';
-import { TypeEvidenceCore } from './type-evidence';
-import type { TypeEvidenceMetricsRecorder } from './type-evidence/cache';
 import { VueSemanticContextManager } from './vue-semantic/context';
 import {
   WorkspaceCore,
@@ -45,7 +45,6 @@ import {
 } from './workspace';
 
 type AnalysisCoreMetricsRecorder = ImportAnalysisMetricsRecorder &
-  TypeEvidenceMetricsRecorder &
   WorkspaceCoreMetricsRecorder &
   AnalysisMetricsRecorder;
 
@@ -81,25 +80,12 @@ export type {
   RuleSubscription,
   SubscriptionPlan,
 } from './facts/subscription';
-export { ImportCore } from './imports';
-export type { ResolvedImportRecord, ResolveImportOptions } from './imports';
-export { PackageDomainCore } from './packages';
-export type { PackageDomain } from './packages';
 export { TsconfigCore } from './tsconfig';
 export type { SourceGraphProjects } from './tsconfig';
-export { TypeEvidenceCore } from './type-evidence';
-export type {
-  AmbientSymbolLookupCache,
-  ImportTypeEvidenceCache,
-  ProgramCache,
-  TypeEvidence,
-  TypeEvidenceProgramHandle,
-  TypeEvidenceProvider,
-  TypeEvidenceProviderCache,
-} from './type-evidence';
 export { WorkspaceCore, type WorkspaceValidatedHandoff } from './workspace';
 
 export interface AnalysisProviderSetDependencies {
+  readonly outputBuildTarget?: string;
   readonly analysisCache?: NativeAnalysisCache;
   readonly producerHandoff?: ProducerHandoffContext;
   readonly subscriptionPlan?: SubscriptionPlan;
@@ -119,15 +105,13 @@ export class AnalysisProviderSet {
   readonly buildGraph: BuildGraphCore;
   readonly config: ResolvedLiminaInputs;
   readonly facts: CoreFactSession;
-  readonly imports: ImportCore;
+  readonly imports: ImportAnalysisContext;
   readonly ownership: CoreOwnershipProvider;
   readonly packageArtifacts: PackageArtifactProvider;
-  readonly packages: PackageDomainCore;
   readonly projectConfigs: CheckerProjectConfigCache;
   readonly projectDependencies: ProjectDependencyCaches;
   readonly svelteSemanticContexts: SvelteSemanticContextManager;
   readonly tsconfig: TsconfigCore;
-  readonly typeEvidence: TypeEvidenceCore;
   readonly workspace: WorkspaceCore;
   readonly vueSemanticContexts: VueSemanticContextManager;
 
@@ -165,6 +149,7 @@ export class AnalysisProviderSet {
     this.packageArtifacts = new PackageArtifactProvider();
     this.workspace = new WorkspaceCore(options.config, options.metrics, {
       ...options.dependencies.workspace,
+      deferOutputFields: options.dependencies.outputBuildTarget !== undefined,
       runWithInputs: (operation) => {
         const cache = options.dependencies.analysisCache;
         return cache === undefined
@@ -182,22 +167,15 @@ export class AnalysisProviderSet {
       metrics: options.metrics,
     });
     this.svelteSemanticContexts = new SvelteSemanticContextManager();
-    this.imports = new ImportCore(options.config, {
+    this.imports = createImportAnalysisContext({
       astroSemanticContexts: this.astroSemanticContexts,
       metrics: options.metrics,
+      projectRootDir: options.config.rootDir,
       svelteSemanticContexts: this.svelteSemanticContexts,
       vueSemanticContexts: this.vueSemanticContexts,
-      workspaceSourceBoundaryProvider: this.facts.getWorkspaceSourceBoundary,
-    });
-    this.typeEvidence = new TypeEvidenceCore({
-      analysisCache: options.dependencies.analysisCache,
-      generation: options.artifactNamespace.generation,
-      importAnalysis: this.imports.context,
-      metrics: options.metrics,
-      vueSemanticContexts: this.vueSemanticContexts,
-      workspaceSourceBoundaryProvider: this.facts.getWorkspaceSourceBoundary,
     });
     this.ownership = new CoreOwnershipProvider({
+      outputBuildTarget: options.dependencies.outputBuildTarget,
       config: options.config,
       facts: this.facts,
       imports: this.imports,
@@ -221,10 +199,6 @@ export class AnalysisProviderSet {
       projectConfigCache: this.projectConfigs,
       workspace: this.workspace,
     });
-    this.packages = new PackageDomainCore({
-      buildGraph: this.buildGraph,
-      workspace: this.workspace,
-    });
     attachProjectEvidence(
       this.projectDependencies,
       options.dependencies.analysisCache !== undefined,
@@ -234,19 +208,20 @@ export class AnalysisProviderSet {
   releaseDependencyMemos(): void {
     this.facts.dispose();
     releaseProjectDependencyMemos(this.projectDependencies);
-    this.imports.releaseDependencyMemos();
   }
 
   dispose(): void {
     retireCollectionGeneration(this.projectDependencies);
     clearProducerLockedHandoffs(this.projectDependencies);
-    closeProjectEvidence(this.projectDependencies);
-    this.facts.dispose();
-    this.packageArtifacts.dispose();
-    this.typeEvidence.dispose();
-    this.astroSemanticContexts.dispose();
-    this.svelteSemanticContexts.dispose();
-    this.vueSemanticContexts.dispose();
+    try {
+      this.facts.dispose();
+      this.packageArtifacts.dispose();
+      this.astroSemanticContexts.dispose();
+      this.svelteSemanticContexts.dispose();
+      this.vueSemanticContexts.dispose();
+    } finally {
+      closeProjectEvidence(this.projectDependencies);
+    }
   }
 }
 

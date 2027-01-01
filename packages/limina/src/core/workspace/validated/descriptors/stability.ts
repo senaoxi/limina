@@ -5,8 +5,20 @@ import {
   normalizeAbsolutePath,
   normalizeAbsolutePathIdentity,
 } from '#utils/path';
+import {
+  type CanonicalProjectedPathCache,
+  createCanonicalProjectedPathCache,
+} from '#utils/physical-file-identity';
 import { LiminaStructuredError } from '../../../../check-reporting/errors';
-import type { PackageScopeRegionBoundary } from '../../regions';
+import type {
+  PackageScopeRegionBoundary,
+  WorkspaceRegionBoundary,
+} from '../../regions';
+import {
+  createSourceOutputValidator,
+  throwOutputIssues,
+} from '../outputs/collection';
+import type { OutputRootValidator } from '../outputs/validation';
 import {
   canonicalProjectedPathSync,
   createWorkspaceIssue,
@@ -14,10 +26,12 @@ import {
   isInsideOrEqual,
 } from '../shared';
 import type { WorkspaceDescriptorCandidate } from '../types';
+import { createRegionDescriptorSelector } from './tsconfig-discovery';
 
 interface StabilityState {
   candidates: WorkspaceDescriptorCandidate[];
   outputs: Set<string>;
+  explicitOutputs: Map<string, string>;
 }
 
 type RootsByPath = Map<string, string[]>;
@@ -45,12 +59,15 @@ function indexRoots(roots: Iterable<string>): RootsByPath {
 function isDescriptorInsideRoots(
   roots: RootsByPath,
   target: string,
-  exemptRoot?: string,
+  candidate?: WorkspaceDescriptorCandidate,
 ): boolean {
-  // Keep the original spellings for the exact package-root exemption. The
-  // shared predicate also decides drive roots and drive-like POSIX filenames.
+  // A package cut only hides descriptors of its own island. A deeper
+  // activation has its own configs and output roots. Outputs, in contrast,
+  // apply across all islands and have no candidate exemption.
   const isContainingRoot = (root: string) =>
-    root !== exemptRoot && isInsideOrEqual(root, target);
+    root !== candidate?.rootDir &&
+    isInsideOrEqual(root, target) &&
+    (!candidate || isInsideOrEqual(candidate.ownerDirectory, root));
   const normalized = containmentKey(target);
   if (driveRoot.test(normalized)) {
     return roots.values().some((group) => group.some(isContainingRoot));
@@ -61,13 +78,28 @@ function isDescriptorInsideRoots(
   return false;
 }
 
+export function createOutputMatcher(
+  outputs: Iterable<string>,
+): (file: string) => boolean {
+  let roots: RootsByPath | undefined;
+  return (file) => {
+    roots ??= indexRoots(outputs);
+    return roots.size > 0 && isDescriptorInsideRoots(roots, file);
+  };
+}
+
 export function outsideOutputs(
   descriptors: readonly WorkspaceDescriptorCandidate[],
   outputs: ReadonlySet<string>,
+  canonicalCache?: CanonicalProjectedPathCache,
 ): WorkspaceDescriptorCandidate[] {
   if (outputs.size === 0) return [...descriptors];
   const lexical = indexRoots(outputs);
-  const canonical = indexRoots([...outputs].map(canonicalProjectedPathSync));
+  const canonical = indexRoots(
+    [...outputs].map((output) =>
+      canonicalProjectedPathSync(output, canonicalCache),
+    ),
+  );
   return descriptors.filter(
     (candidate) =>
       !isDescriptorInsideRoots(lexical, candidate.path) &&
@@ -87,38 +119,21 @@ function classifyVisibleDescriptors(options: {
       .map((boundary) => boundary.rootDir),
   );
   return options.candidates.filter(
-    (candidate) =>
-      !isDescriptorInsideRoots(roots, candidate.path, candidate.rootDir),
+    (candidate) => !isDescriptorInsideRoots(roots, candidate.path, candidate),
   );
-}
-
-function collectVisibleOutputs(options: {
-  explicitOutputs: ReadonlyMap<string, string>;
-  packageOutputs: ReadonlySet<string>;
-  visible: readonly WorkspaceDescriptorCandidate[];
-}): Set<string> {
-  const visibleTsconfigPaths = new Set(
-    options.visible
-      .filter((candidate) => candidate.kind === 'tsconfig')
-      .map((candidate) => candidate.path),
-  );
-  const outputs = new Set(options.packageOutputs);
-  for (const [producer, outputRoot] of options.explicitOutputs) {
-    if (visibleTsconfigPaths.has(producer)) outputs.add(outputRoot);
-  }
-  return outputs;
 }
 
 function createCycleError(
   config: ResolvedLiminaInputs,
-  outputs: ReadonlySet<string>,
+  declarations: ReadonlyMap<string, string>,
 ): LiminaStructuredError {
   return new LiminaStructuredError('Workspace output set does not stabilize.', [
     createWorkspaceIssue({
       code: 'LIMINA_WORKSPACE_OUTPUT_CYCLE',
       config,
-      evidence: [...outputs].map(
-        (root) => `output root: ${displayWorkspacePath(config.rootDir, root)}`,
+      evidence: [...declarations].map(
+        ([file, root]) =>
+          `${displayWorkspacePath(config.rootDir, file)} declares output root: ${displayWorkspacePath(config.rootDir, root)}`,
       ),
       filePath: config.configPath,
       fix: 'Remove self-output or mutually hiding tsconfig output declarations.',
@@ -129,34 +144,105 @@ function createCycleError(
   ]);
 }
 
-export function resolveStableDescriptors(options: {
+// Resolve unlisted symlinks only after checking the spelling of the reference.
+// A physical lookup must not inspect a config in an excluded package.
+export function createConfigAliasGuard(options: {
+  activatedPackageRoots: readonly string[];
+  boundaries: readonly WorkspaceRegionBoundary[];
+}): (file: string) => boolean {
+  const regions = new Map(
+    options.boundaries.map(({ rootDir }) => [containmentKey(rootDir), false]),
+  );
+  for (const root of options.activatedPackageRoots)
+    regions.set(containmentKey(root), true);
+  return (file) => {
+    const directories = ancestorDirectories(containmentKey(file));
+    for (const directory of directories) {
+      const active = regions.get(directory);
+      if (active !== undefined) return active;
+    }
+    return false;
+  };
+}
+
+export async function resolveStableDescriptors(options: {
+  deferOutputFields?: boolean;
+  activatedPackageRoots: readonly string[];
+  boundaries: readonly WorkspaceRegionBoundary[];
   config: ResolvedLiminaInputs;
-  explicitOutputs: ReadonlyMap<string, string>;
-  packageBoundaries: readonly PackageScopeRegionBoundary[];
   packageOutputs: ReadonlySet<string>;
   universe: readonly WorkspaceDescriptorCandidate[];
-}): StabilityState {
+  validateOutputRoot?: OutputRootValidator;
+  // Migration needs a package-only view to repair invalid source declarations.
+  packageOutputsOnly?: boolean;
+}): Promise<StabilityState> {
+  const packageBoundaries = options.boundaries.filter(
+    (boundary) => boundary.kind === 'package-scope',
+  );
+  const canonicalCache = createCanonicalProjectedPathCache();
+  const universe = outsideOutputs(
+    options.universe,
+    options.packageOutputs,
+    canonicalCache,
+  );
+  const inRegion = createConfigAliasGuard(options);
+  const isPackageOutput = createOutputMatcher(options.packageOutputs);
+  const selectDescriptors = createRegionDescriptorSelector(
+    options.config,
+    universe,
+    (file) => inRegion(file) && !isPackageOutput(file),
+  );
+  const validateSources = options.packageOutputsOnly
+    ? undefined
+    : createSourceOutputValidator(
+        options.config,
+        options.activatedPackageRoots,
+        options.deferOutputFields,
+        options.validateOutputRoot,
+      );
   let currentOutputs = new Set(options.packageOutputs);
-  const seenOutputSets = new Set<string>();
+  const seenOutputSets = new Set([
+    JSON.stringify([...currentOutputs].sort(compareCodeUnits)),
+  ]);
+  let previousDeclarations = new Map<string, string>();
 
   while (true) {
-    const key = JSON.stringify([...currentOutputs].sort(compareCodeUnits));
-    if (seenOutputSets.has(key))
-      throw createCycleError(options.config, currentOutputs);
-    seenOutputSets.add(key);
-    const candidates = outsideOutputs(options.universe, currentOutputs);
-    const visible = classifyVisibleDescriptors({
-      candidates,
-      packageBoundaries: options.packageBoundaries,
-    });
-    const outputs = collectVisibleOutputs({ ...options, visible });
-    // The output roots determine the candidates for this generation.
+    const candidates =
+      currentOutputs.size === options.packageOutputs.size
+        ? universe
+        : outsideOutputs(universe, currentOutputs, canonicalCache);
+    const { visible, declarations } = selectDescriptors(
+      classifyVisibleDescriptors({
+        candidates,
+        packageBoundaries,
+      }),
+      createOutputMatcher(currentOutputs),
+    );
+    const { explicitOutputs, issues } = (await validateSources?.(
+      declarations,
+    )) ?? { explicitOutputs: new Map<string, string>(), issues: [] };
+    const outputs = new Set([
+      ...options.packageOutputs,
+      ...explicitOutputs.values(),
+    ]);
     if (
       outputs.size === currentOutputs.size &&
       outputs.isSubsetOf(currentOutputs)
     ) {
-      return { candidates: visible, outputs };
+      throwOutputIssues(issues);
+      return { candidates: visible, outputs, explicitOutputs };
     }
+    const key = JSON.stringify([...outputs].sort(compareCodeUnits));
+    if (seenOutputSets.has(key)) {
+      const changed = new Map([...previousDeclarations, ...explicitOutputs]);
+      for (const [file, root] of changed) {
+        if (currentOutputs.has(root) === outputs.has(root))
+          changed.delete(file);
+      }
+      throw createCycleError(options.config, changed);
+    }
+    seenOutputSets.add(key);
+    previousDeclarations = explicitOutputs;
     currentOutputs = outputs;
   }
 }

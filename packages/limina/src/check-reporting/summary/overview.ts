@@ -45,10 +45,6 @@ interface BlockerState {
   packages: Map<string, number>;
 }
 
-type IssueValueSelector = (
-  issue: LiminaCheckIssue,
-) => string | readonly string[] | undefined;
-
 function compareCountEntries(left: CountEntry, right: CountEntry): number {
   const countOrder = right.count - left.count;
   return countOrder === 0
@@ -85,15 +81,45 @@ function countByHuman(
   return createCountEntries(issues, getValue, compareHumanCountEntries);
 }
 
+function addIssueFilePaths(files: Set<string>, issue: LiminaCheckIssue): void {
+  if (issue.filePath) files.add(issue.filePath);
+  if (issue.packageManifestPath) files.add(issue.packageManifestPath);
+  const locations = issue.locations;
+  if (locations !== undefined) {
+    for (const location of locations) {
+      if (location.filePath) files.add(location.filePath);
+      if (location.packageManifestPath) files.add(location.packageManifestPath);
+    }
+  }
+}
+
+function getFirstIssueFilePath(issue: LiminaCheckIssue): string | undefined {
+  if (issue.filePath) return issue.filePath;
+  if (issue.packageManifestPath) return issue.packageManifestPath;
+  const locations = issue.locations;
+  if (locations !== undefined) {
+    for (const location of locations) {
+      if (location.filePath) return location.filePath;
+      if (location.packageManifestPath) return location.packageManifestPath;
+    }
+  }
+  return undefined;
+}
+
 export function getIssueFilePaths(issue: LiminaCheckIssue): string[] {
-  return [
-    issue.filePath,
-    issue.packageManifestPath,
-    ...(issue.locations ?? []).flatMap((location) => [
-      location.filePath,
-      location.packageManifestPath,
-    ]),
-  ].filter((value): value is string => Boolean(value));
+  const paths: string[] = [];
+  if (issue.filePath) paths.push(issue.filePath);
+  if (issue.packageManifestPath) paths.push(issue.packageManifestPath);
+  const locations = issue.locations;
+  if (locations !== undefined) {
+    for (const location of locations) {
+      if (location.filePath) paths.push(location.filePath);
+      if (location.packageManifestPath) {
+        paths.push(location.packageManifestPath);
+      }
+    }
+  }
+  return paths;
 }
 
 function formatDirectoryScope(filePath: string): string {
@@ -103,31 +129,27 @@ function formatDirectoryScope(filePath: string): string {
 
 export function getIssueScope(issue: LiminaCheckIssue): string | undefined {
   if (issue.scope !== undefined) return issue.scope;
-  const filePath = getIssueFilePaths(issue)[0];
+  const filePath = getFirstIssueFilePath(issue);
   return filePath === undefined ? undefined : formatDirectoryScope(filePath);
 }
 
-function addValueList(values: Set<string>, items: readonly string[]): void {
-  for (const item of items) values.add(item);
-}
-
-function addIssueValues(
-  values: Set<string>,
-  value: ReturnType<IssueValueSelector>,
-): void {
-  if (typeof value === 'string') {
-    values.add(value);
-    return;
+function countUniqueFiles(issues: readonly LiminaCheckIssue[]): number {
+  const files = new Set<string>();
+  for (const issue of issues) {
+    addIssueFilePaths(files, issue);
   }
-  if (value !== undefined) addValueList(values, value);
+  return files.size;
 }
 
-function countUnique(
+function countUniqueDefinedStrings(
   issues: readonly LiminaCheckIssue[],
-  getValues: IssueValueSelector,
+  getValue: (issue: LiminaCheckIssue) => string | undefined,
 ): number {
   const values = new Set<string>();
-  for (const issue of issues) addIssueValues(values, getValues(issue));
+  for (const issue of issues) {
+    const value = getValue(issue);
+    if (value !== undefined) values.add(value);
+  }
   return values.size;
 }
 
@@ -136,9 +158,12 @@ function createOverview(
   counter: typeof countBy,
 ): CheckIssueOverview {
   return {
-    affectedFiles: countUnique(issues, getIssueFilePaths),
-    affectedPackages: countUnique(issues, (issue) => issue.packageName),
-    affectedScopes: countUnique(issues, getIssueScope),
+    affectedFiles: countUniqueFiles(issues),
+    affectedPackages: countUniqueDefinedStrings(
+      issues,
+      (issue) => issue.packageName,
+    ),
+    affectedScopes: countUniqueDefinedStrings(issues, getIssueScope),
     checkers: counter(issues, (issue) => issue.checkerName),
     issueCount: issues.length,
     packages: counter(issues, (issue) => issue.packageName),
@@ -209,12 +234,11 @@ function updateBlockerState(
   state: BlockerState,
   issue: LiminaCheckIssue,
 ): void {
-  for (const filePath of getIssueFilePaths(issue)) state.files.add(filePath);
+  addIssueFilePaths(state.files, issue);
   incrementPackage(state.packages, issue.packageName);
   state.blocker.affectedFiles = state.files.size;
   state.blocker.affectedPackages = state.packages.size;
   state.blocker.count += 1;
-  state.blocker.packages = createPackageCounts(state.packages);
 }
 
 function getOrCreateBlockerState(
@@ -235,23 +259,19 @@ function severityRank(severity: string | undefined): number {
     : (SEVERITY_RANKS[severity] ?? 1);
 }
 
-function firstNonZero(values: readonly number[]): number {
-  return values.find((value) => value !== 0) ?? 0;
-}
-
 function compareBlockers(
   left: CheckTopBlocker,
   right: CheckTopBlocker,
 ): number {
-  return firstNonZero([
-    severityRank(right.severity) - severityRank(left.severity),
-    right.count - left.count,
-    right.affectedPackages - left.affectedPackages,
-    right.affectedFiles - left.affectedFiles,
-    compareCodeUnits(left.task, right.task),
-    compareCodeUnits(left.code, right.code),
-    compareCodeUnits(left.title, right.title),
-  ]);
+  return (
+    severityRank(right.severity) - severityRank(left.severity) ||
+    right.count - left.count ||
+    right.affectedPackages - left.affectedPackages ||
+    right.affectedFiles - left.affectedFiles ||
+    compareCodeUnits(left.task, right.task) ||
+    compareCodeUnits(left.code, right.code) ||
+    compareCodeUnits(left.title, right.title)
+  );
 }
 
 export function selectTopBlockers(
@@ -265,10 +285,13 @@ export function selectTopBlockers(
   }
   return states
     .values()
-    .map((state) => state.blocker)
     .toArray()
-    .sort(compareBlockers)
-    .slice(0, limit);
+    .sort((left, right) => compareBlockers(left.blocker, right.blocker))
+    .slice(0, limit)
+    .map((state) => {
+      state.blocker.packages = createPackageCounts(state.packages);
+      return state.blocker;
+    });
 }
 
 export function formatTopCounts(

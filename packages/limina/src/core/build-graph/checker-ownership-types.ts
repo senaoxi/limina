@@ -66,6 +66,8 @@ export interface TypeConfigOwnershipState {
 export interface SolutionOwnershipState {
   configPath: string;
   declaredConstraint?: CheckerName;
+  // Keep nested solutions addressable for output diagnostics after flattening.
+  readonly directReferencePaths?: readonly string[];
   kind: 'solution';
   sourceConfigPaths: string[];
 }
@@ -80,12 +82,6 @@ export interface CheckerDependencyFact {
   importRecord: ImportRecord;
   physicalTargetPath: string | null;
   physicalTargetProvenance: 'checker-source' | null;
-  typeEvidenceKind:
-    | 'ambient'
-    | 'checker-source'
-    | 'concrete-declaration'
-    | 'missing'
-    | 'unobserved';
 }
 
 export interface CheckerOwnershipPlan {

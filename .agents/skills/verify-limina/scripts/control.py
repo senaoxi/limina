@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -208,6 +209,20 @@ def is_issue_query_args(args):
     return command == "check" and has_issues
 
 
+def capture_terminal(terminal, command, work):
+    # Raising inside capture lets the recorder reap the PTY process group.
+    def expired(*_):
+        raise TimeoutError("Terminal command exceeded 60 seconds")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(60)
+    try:
+        return terminal.capture(command, str(work), 100, 80)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def drive(run, label, surface, args):
     if not label or any(c not in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in label):
         raise ValueError("Use a unique lowercase/digit/hyphen evidence label")
@@ -238,7 +253,7 @@ def drive(run, label, surface, args):
                 spec = importlib.util.spec_from_file_location("limina_terminal", REPO / "scripts/docs/capture-terminal.py")
                 terminal = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(terminal)
-                result = terminal.capture(command, str(work), 100, 80, 60)
+                result = capture_terminal(terminal, command, work)
                 write_json(evidence / "terminal.json", result)
                 (evidence / "terminal.txt").write_text("".join(c["text"] for c in result["chunks"]))
                 code = result["exitCode"]

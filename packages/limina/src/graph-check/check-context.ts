@@ -128,7 +128,7 @@ function setManagedOutputContext(options: {
 function addManagedOutputProjectContext(options: {
   config: ResolvedLiminaConfig;
   contextsByKey: Map<string, ManagedOutputProjectContext>;
-  findings: GraphFinding[];
+  findings?: GraphFinding[];
   project: ProjectInfo;
   projectCheckerNamesByPath: Map<string, string>;
 }): void {
@@ -143,11 +143,12 @@ function addManagedOutputProjectContext(options: {
     options.config,
     options.project.resolverConfigPath,
   );
-  addOutputOptionDiagnostics({
-    checkerName,
-    diagnostics: outputOptions.diagnostics,
-    findings: options.findings,
-  });
+  if (options.findings)
+    addOutputOptionDiagnostics({
+      checkerName,
+      diagnostics: outputOptions.diagnostics,
+      findings: options.findings,
+    });
   if (!outputOptions.outputs) {
     return;
   }
@@ -162,7 +163,7 @@ function addManagedOutputProjectContext(options: {
 
 export function createGraphCheckManagedOutputProjectContexts(options: {
   config: ResolvedLiminaConfig;
-  findings: GraphFinding[];
+  findings?: GraphFinding[];
   projectCheckerNamesByPath: Map<string, string>;
   projects: ProjectInfo[];
 }): ManagedOutputProjectContext[] {
@@ -173,14 +174,4 @@ export function createGraphCheckManagedOutputProjectContexts(options: {
   }
 
   return contextsByKey.values().toArray();
-}
-
-export function createGeneratedGraphPathAliases(
-  generatedGraph: GeneratedTsconfigGraphResult,
-): Map<string, string> {
-  return new Map(
-    generatedGraph.sourceToDts
-      .values()
-      .flatMap((sourceToDts) => [...sourceToDts]),
-  );
 }

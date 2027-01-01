@@ -19,10 +19,12 @@ export type ArtifactPathSafetyRole =
   | 'target-file';
 export type ArtifactTargetKind = 'directory' | 'file';
 
+type SafetyStats = Pick<Stats, 'isSymbolicLink' | 'isDirectory' | 'isFile'>;
+
 interface StatsSafetyValidator {
   applies(roles: ReadonlySet<ArtifactPathSafetyRole>): boolean;
   message(targetPath: string): string;
-  valid(stats: Stats): boolean;
+  valid(stats: SafetyStats): boolean;
 }
 
 const statsSafetyValidators: readonly StatsSafetyValidator[] = [
@@ -74,7 +76,7 @@ export async function lstatIfPresent(
 
 function isValidatorFails(options: {
   roles: ReadonlySet<ArtifactPathSafetyRole>;
-  stats: Stats;
+  stats: SafetyStats;
   validator: StatsSafetyValidator;
 }): boolean {
   return (
@@ -85,7 +87,7 @@ function isValidatorFails(options: {
 
 export function assertArtifactPathStatsSafe(
   targetPath: string,
-  stats: Stats,
+  stats: SafetyStats,
   roles: ReadonlySet<ArtifactPathSafetyRole>,
 ): void {
   const invalid = statsSafetyValidators.find((validator) =>

@@ -9,6 +9,7 @@ import type {
 } from '../check-reporting/snapshot';
 import type {
   SourceCrossGovernanceBoundaryFacts,
+  SourceDependencyDeniedFacts,
   SourceImportAuthorityInvalidFacts,
   SourceKnipBuildScriptUnsupportedFacts,
   SourceKnipConfigInvalidFacts,
@@ -17,6 +18,7 @@ import type {
   SourcePackageImportUnauthorizedFacts,
   SourceRelativeImportEscapesScopeFacts,
   SourceResourceModuleNotFoundFacts,
+  SourceRuleInvalidFacts,
   SourceTsconfigGovernanceFacts,
   SourceUnusedModuleFacts,
   SourceUnusedWorkspaceDependencyFacts,
@@ -26,28 +28,34 @@ export type * from './finding-facts';
 
 export type SourceSemanticIssueCode =
   | typeof LIMINA_CHECK_ISSUE_CODES.sourceCrossGovernanceBoundary
+  | typeof LIMINA_CHECK_ISSUE_CODES.sourceDependencyDenied
   | typeof LIMINA_CHECK_ISSUE_CODES.sourceImportAuthorityInvalid
   | typeof LIMINA_CHECK_ISSUE_CODES.sourceKnipBuildScriptUnsupported
   | typeof LIMINA_CHECK_ISSUE_CODES.sourceKnipConfigInvalid
   | typeof LIMINA_CHECK_ISSUE_CODES.sourceOwnerInvalid
   | typeof LIMINA_CHECK_ISSUE_CODES.sourcePackageImportInvalid
   | typeof LIMINA_CHECK_ISSUE_CODES.sourcePackageImportUnauthorized
+  | typeof LIMINA_CHECK_ISSUE_CODES.sourcePackageSubpathNotExported
   | typeof LIMINA_CHECK_ISSUE_CODES.sourceRelativeImportEscapesScope
   | typeof LIMINA_CHECK_ISSUE_CODES.sourceResourceModuleNotFound
+  | typeof LIMINA_CHECK_ISSUE_CODES.sourceRuleInvalid
   | typeof LIMINA_CHECK_ISSUE_CODES.sourceTsconfigGovernance
   | typeof LIMINA_CHECK_ISSUE_CODES.sourceUnusedModule
   | typeof LIMINA_CHECK_ISSUE_CODES.sourceUnusedWorkspaceDependency;
 
 export const SOURCE_SEMANTIC_ISSUE_CODES: readonly SourceSemanticIssueCode[] = [
   LIMINA_CHECK_ISSUE_CODES.sourceCrossGovernanceBoundary,
+  LIMINA_CHECK_ISSUE_CODES.sourceDependencyDenied,
   LIMINA_CHECK_ISSUE_CODES.sourceImportAuthorityInvalid,
   LIMINA_CHECK_ISSUE_CODES.sourceKnipBuildScriptUnsupported,
   LIMINA_CHECK_ISSUE_CODES.sourceKnipConfigInvalid,
   LIMINA_CHECK_ISSUE_CODES.sourceOwnerInvalid,
   LIMINA_CHECK_ISSUE_CODES.sourcePackageImportInvalid,
   LIMINA_CHECK_ISSUE_CODES.sourcePackageImportUnauthorized,
+  LIMINA_CHECK_ISSUE_CODES.sourcePackageSubpathNotExported,
   LIMINA_CHECK_ISSUE_CODES.sourceRelativeImportEscapesScope,
   LIMINA_CHECK_ISSUE_CODES.sourceResourceModuleNotFound,
+  LIMINA_CHECK_ISSUE_CODES.sourceRuleInvalid,
   LIMINA_CHECK_ISSUE_CODES.sourceTsconfigGovernance,
   LIMINA_CHECK_ISSUE_CODES.sourceUnusedModule,
   LIMINA_CHECK_ISSUE_CODES.sourceUnusedWorkspaceDependency,
@@ -55,14 +63,23 @@ export const SOURCE_SEMANTIC_ISSUE_CODES: readonly SourceSemanticIssueCode[] = [
 
 export interface SourceFindingFactsByCode {
   readonly [LIMINA_CHECK_ISSUE_CODES.sourceCrossGovernanceBoundary]: SourceCrossGovernanceBoundaryFacts;
+  readonly [LIMINA_CHECK_ISSUE_CODES.sourceDependencyDenied]: SourceDependencyDeniedFacts;
   readonly [LIMINA_CHECK_ISSUE_CODES.sourceImportAuthorityInvalid]: SourceImportAuthorityInvalidFacts;
   readonly [LIMINA_CHECK_ISSUE_CODES.sourceKnipBuildScriptUnsupported]: SourceKnipBuildScriptUnsupportedFacts;
   readonly [LIMINA_CHECK_ISSUE_CODES.sourceKnipConfigInvalid]: SourceKnipConfigInvalidFacts;
   readonly [LIMINA_CHECK_ISSUE_CODES.sourceOwnerInvalid]: SourceOwnerInvalidFacts;
   readonly [LIMINA_CHECK_ISSUE_CODES.sourcePackageImportInvalid]: SourcePackageImportInvalidFacts;
   readonly [LIMINA_CHECK_ISSUE_CODES.sourcePackageImportUnauthorized]: SourcePackageImportUnauthorizedFacts;
+  readonly [LIMINA_CHECK_ISSUE_CODES.sourcePackageSubpathNotExported]: {
+    readonly kind: 'private-workspace-subpath';
+    readonly specifier: string;
+    readonly subpath: string;
+    readonly targetManifestPath: string;
+    readonly line: number;
+  };
   readonly [LIMINA_CHECK_ISSUE_CODES.sourceRelativeImportEscapesScope]: SourceRelativeImportEscapesScopeFacts;
   readonly [LIMINA_CHECK_ISSUE_CODES.sourceResourceModuleNotFound]: SourceResourceModuleNotFoundFacts;
+  readonly [LIMINA_CHECK_ISSUE_CODES.sourceRuleInvalid]: SourceRuleInvalidFacts;
   readonly [LIMINA_CHECK_ISSUE_CODES.sourceTsconfigGovernance]: SourceTsconfigGovernanceFacts;
   readonly [LIMINA_CHECK_ISSUE_CODES.sourceUnusedModule]: SourceUnusedModuleFacts;
   readonly [LIMINA_CHECK_ISSUE_CODES.sourceUnusedWorkspaceDependency]: SourceUnusedWorkspaceDependencyFacts;

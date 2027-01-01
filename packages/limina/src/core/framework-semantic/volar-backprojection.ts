@@ -80,12 +80,11 @@ export function collectVolarCandidates(
     dependencies: readonly GeneratedSemanticDependency[];
     mapper: StrictSourceMapper;
     sourceText: string;
+    getLineStarts: () => readonly number[];
   },
 ): ProjectionFailure | { candidates: CompilerCandidate[]; kind: 'supported' } {
   const { dependencies, framework, mapper, sourceText, filePath } = input;
   const candidates: CompilerCandidate[] = [];
-  let lineStarts: number[] | undefined;
-  const getLineStarts = () => (lineStarts ??= buildLineStarts(sourceText));
   for (const dependency of dependencies) {
     const projection =
       framework === 'vue' &&
@@ -97,7 +96,7 @@ export function collectVolarCandidates(
             mapper,
             sourceText,
             sourceFilePath: filePath,
-            getLineStarts,
+            getLineStarts: input.getLineStarts,
           });
     const candidate = projectCompilerCandidate(input, dependency, projection);
     if (candidate === null) continue;

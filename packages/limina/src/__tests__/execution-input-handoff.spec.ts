@@ -1,6 +1,13 @@
-import { writeFile } from 'node:fs/promises';
+import { mkdir, symlink, unlink, writeFile } from 'node:fs/promises';
 import { describe, expect, it } from 'vitest';
+import { AnalysisInputDriftError } from '../core/analysis-cache/contracts';
+import { registerRemoteGraphInputValidator } from '../core/analysis-cache/execution-inputs';
 import { LiminaPreflightManager } from '../preflight/manager';
+import { ExecutionInputCoordinator } from '../typecheck/admission/input-coordinator';
+import {
+  captureOutputReadAliases,
+  includeStableReadAliases,
+} from '../typecheck/admission/output-read-aliases';
 import { executeCheckerBuildTargets } from '../typecheck/checker/build-execution';
 import { createCheckerTarget } from '../typecheck/targets';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
@@ -45,7 +52,6 @@ async function createHandoffFixture(hasMissingInput = false) {
       liminaOptions: {
         outputs: { rootDir: 'src', outDir: 'dist' },
         ...(hasMissingInput && {
-          graphRules: ['denied'],
           implicitRefs: [{ path: '../x/tsconfig.json', reason: 'fixture' }],
         }),
       },
@@ -65,16 +71,17 @@ async function createHandoffFixture(hasMissingInput = false) {
     configPath: f.path('limina.config.mjs'),
     cache: false,
     concurrency: { checkerBuild: 3 },
-    scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+    regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
     ...(hasMissingInput && {
       graph: {
-        rules: {
-          denied: {
+        rules: [
+          {
+            from: 'b/tsconfig.json',
             deny: {
               refs: [{ path: 'x/tsconfig.json', reason: 'refuse provider' }],
             },
           },
-        },
+        ],
       },
     }),
   });
@@ -141,6 +148,44 @@ it('blocks a missing-input consumer when its selected producer is denied', async
 });
 
 describe('execution input handoff', () => {
+  it('requests one strict proof when a managed declaration remains unchanged', async () => {
+    const { f, graph, preflight, targets } = await createHandoffFixture();
+    const output = f.path('b/dist/index.d.ts');
+    const checks: (readonly string[] | undefined)[] = [];
+    let failure: Error | undefined;
+    try {
+      registerRemoteGraphInputValidator(graph, {
+        assertGraphStable: async () => {},
+        selectScope: () => async (except) => {
+          checks.push(except);
+          if (failure) throw failure;
+          return [output];
+        },
+      });
+      const coordinator = new ExecutionInputCoordinator(preflight, graph);
+      await coordinator.withManagedWrites(
+        targets[0]!,
+        new Set([output]),
+        async (recordWrites) => recordWrites(),
+      );
+      checks.length = 0;
+      await coordinator.withManagedWrites(
+        targets[1]!,
+        new Set(),
+        async () => {},
+      );
+      expect(checks).toEqual([undefined]);
+      failure = new Error('Lost the daemon snapshot.');
+      await expect(
+        coordinator.withManagedWrites(targets[1]!, new Set(), async () => {}),
+      ).rejects.toBe(failure);
+      expect(checks).toEqual([undefined, undefined]);
+    } finally {
+      preflight.dispose();
+      await f.cleanup();
+    }
+  });
+
   it.each([false, true])(
     'refreshes produced declaration evidence without accepting source drift (drift=%s)',
     async (hasSourceDrift) => {
@@ -381,5 +426,35 @@ it('waits for a single refreshed execution view before preparing another target'
     publish.resolve();
     input.preflight.dispose();
     await input.f.cleanup();
+  }
+});
+
+it('rejects a package link retargeted between output projection and receipt capture', async () => {
+  const f = await createSemanticRepairFixture({
+    'package.json': '{}',
+    'a/package.json': '{}',
+    'b/dist/index.d.ts': 'export const answer: number;',
+  });
+  try {
+    await mkdir(f.path('node_modules'));
+    const link = f.path('node_modules', 'provider');
+    await symlink(f.path('a'), link, 'junction');
+    const input = f.path('node_modules', 'provider', 'dist', 'index.d.ts');
+    const output = f.path('a', 'dist', 'index.d.ts');
+    const outputs = new Set([output]);
+    const aliases = captureOutputReadAliases(new Set([input]), outputs);
+    await mkdir(f.path('a', 'dist'));
+    await writeFile(output, 'export const answer: number;');
+    const stable = new Set(outputs);
+    includeStableReadAliases(stable, aliases);
+    expect(stable.has(input)).toBe(true);
+    await unlink(link);
+    await symlink(f.path('b'), link, 'junction');
+    expect(() => includeStableReadAliases(outputs, aliases)).toThrow(
+      AnalysisInputDriftError,
+    );
+    expect(outputs.has(input)).toBe(false);
+  } finally {
+    await f.cleanup();
   }
 });

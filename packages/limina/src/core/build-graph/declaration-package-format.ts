@@ -1,12 +1,36 @@
-import type { VueSourceProfile } from '#checkers';
+import type { VueProjectSemanticIdentity, VueSourceProfile } from '#checkers';
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
 import ts from 'typescript';
+import { EpochInputs } from '../analysis-cache/epoch-inputs';
 import { DeclarationObservationUnavailable } from '../declaration-governance/candidate';
 import { observedResolutionHost } from '../typescript-semantic/observed-resolution-host';
 import { withVirtualResolutionFiles } from '../typescript-semantic/virtual-resolution-host';
 import { stringifyJson } from './problems';
+
+// TypeScript normalizes cache keys. Distinct overlay keys can differ in case,
+// and resolving a parent after a link can change the physical directory.
+function createPackageFormatReader(
+  compiler: typeof ts,
+  sourceConfig: string,
+  options: ts.CompilerOptions,
+) {
+  const cache = compiler
+    .createModuleResolutionCache(
+      path.dirname(sourceConfig),
+      (file) => file,
+      options,
+    )
+    .getPackageJsonInfoCache();
+  return (file: string, host: ts.ModuleResolutionHost) =>
+    compiler.getImpliedNodeFormatForFile(
+      file,
+      normalizeAbsolutePath(file) === file ? cache : undefined,
+      host,
+      options,
+    );
+}
 
 /** Preserve the package identity of ambiguous .d.ts outputs, including nested
  * scopes. Explicit .d.mts/.d.cts formats need no package marker. */
@@ -30,16 +54,11 @@ export function declarationPackageFiles(input: {
     ...parsed.options,
     moduleResolution: compiler.ModuleResolutionKind.NodeNext,
   };
-  const packageJsonInfoCache = compiler
-    .createModuleResolutionCache(
-      path.dirname(input.sourceConfig),
-      (fileName) =>
-        compiler.sys.useCaseSensitiveFileNames
-          ? fileName
-          : fileName.toLowerCase(),
-      formatOptions,
-    )
-    .getPackageJsonInfoCache();
+  const readFormat = createPackageFormatReader(
+    compiler,
+    input.sourceConfig,
+    formatOptions,
+  );
   for (const source of parsed.fileNames) {
     const isVueInput = input.vueProfiles?.has(source) === true;
     if (
@@ -58,12 +77,7 @@ export function declarationPackageFiles(input: {
       ? outputs[0]
       : outputs.find((file) => file.endsWith('.d.ts'));
     if (output === undefined) continue;
-    const format = compiler.getImpliedNodeFormatForFile(
-      isVueInput ? `${source}.d.ts` : source,
-      packageJsonInfoCache,
-      host,
-      formatOptions,
-    );
+    const format = readFormat(isVueInput ? `${source}.d.ts` : source, host);
     if (format === undefined)
       throw new DeclarationObservationUnavailable(
         `Declaration package format is unavailable: ${source}`,
@@ -79,46 +93,76 @@ export function declarationPackageFiles(input: {
   return packageFiles(formats);
 }
 
-/** Validate the actual compiler reference output, independently of the
- * source-free directory projection used to stage package metadata. */
-export function validateDeclarationPackageFormat(input: {
+interface DeclarationProvider {
   sourceConfig: string;
-  sourceFile: string;
-  outputFile: string;
-  files: ReadonlyMap<string, string>;
-  compiler?: typeof ts;
-  vueProfiles?: ReadonlyMap<string, VueSourceProfile>;
-}): void {
-  if (!input.outputFile.endsWith('.d.ts')) return;
-  const compiler = input.compiler ?? ts;
+  executionIdentity?: VueProjectSemanticIdentity;
+}
+
+function packageLookups(
+  provider: DeclarationProvider,
+  files: ReadonlyMap<string, string>,
+) {
+  const compiler = provider.executionIdentity?.toolchain.tsModule ?? ts;
   const host = withVirtualResolutionFiles(
-    observedResolutionHost(compiler, input.sourceConfig),
-    input.files,
+    observedResolutionHost(compiler, provider.sourceConfig),
+    files,
   );
-  // This queries package scope at the original directory. It creates no
-  // SourceFile, root, request, or compilation obligation.
-  const sourceProbe = input.vueProfiles?.has(input.sourceFile)
-    ? `${input.sourceFile}.d.ts`
-    : input.sourceFile;
   const options = { moduleResolution: compiler.ModuleResolutionKind.NodeNext };
-  const expected = compiler.getImpliedNodeFormatForFile(
-    sourceProbe,
-    undefined,
+  return {
     host,
-    options,
-  );
-  const actual = compiler.getImpliedNodeFormatForFile(
-    input.outputFile,
-    undefined,
-    // Emit creates these directories. Observe physical package.json lookups,
-    // including misses, without freezing the output directory's absence.
-    withVirtualResolutionFiles(host, undefined, [input.outputFile]),
-    options,
-  );
-  if (expected === undefined || actual !== expected)
-    throw new DeclarationObservationUnavailable(
-      `Compiler reference output changes package format: ${input.sourceFile}; output: ${input.outputFile}`,
-    );
+    reads: new EpochInputs(),
+    source: createPackageFormatReader(compiler, provider.sourceConfig, options),
+    output: createPackageFormatReader(compiler, provider.sourceConfig, options),
+  };
+}
+
+export function createDeclarationPackageValidator(
+  files: ReadonlyMap<string, string>,
+): (
+  provider: DeclarationProvider,
+  sourceFile: string,
+  outputFile: string,
+) => void {
+  const providers = new Map<
+    DeclarationProvider,
+    ReturnType<typeof packageLookups>
+  >();
+  return function validateDeclarationPackageFormat(
+    provider,
+    sourceFile,
+    outputFile,
+  ) {
+    if (!outputFile.endsWith('.d.ts')) return;
+    let lookups = providers.get(provider);
+    if (!lookups) {
+      lookups = packageLookups(provider, files);
+      providers.set(provider, lookups);
+    }
+    const sourceProbe = provider.executionIdentity?.profilesByFileName.has(
+      sourceFile,
+    )
+      ? `${sourceFile}.d.ts`
+      : sourceFile;
+    let expected: ts.ResolutionMode;
+    let actual: ts.ResolutionMode;
+    try {
+      expected = lookups.reads.collect(() =>
+        lookups.source(sourceProbe, lookups.host),
+      );
+      actual = lookups.reads.collect(() =>
+        lookups.output(
+          outputFile,
+          withVirtualResolutionFiles(lookups.host, undefined, [outputFile]),
+        ),
+      );
+    } finally {
+      lookups.reads.publish();
+    }
+    if (expected === undefined || actual !== expected)
+      throw new DeclarationObservationUnavailable(
+        `Compiler reference output changes package format: ${sourceFile}; output: ${outputFile}`,
+      );
+  };
 }
 
 function packageFiles(

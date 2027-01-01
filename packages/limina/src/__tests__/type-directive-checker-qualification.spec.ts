@@ -109,7 +109,7 @@ async function createFixture(channel: Channel, mapping: Mapping) {
   const config = withFixtureGovernanceRoot({
     rootDir: fixture.root,
     configPath: fixture.path('limina.config.mjs'),
-    scope: {
+    regions: {
       checkers: {
         tsgo: {
           include: ['a/tsconfig.json', 'b/tsconfig.json', 'c/tsconfig.json'],

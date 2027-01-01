@@ -1,3 +1,4 @@
+import { currentIncrementalTrace } from '../../application/analysis/incremental-trace';
 import { PathBindingReplay } from '../analysis-cache/directory-fingerprint';
 import type {
   ProjectDependencyCollection,
@@ -35,21 +36,55 @@ function getSharedRuntimeResolver(
   return resolver;
 }
 
+type RuntimeRequest = Omit<
+  ProjectDependencyRequest,
+  | 'purpose'
+  | 'compilationObligationScope'
+  | 'typeScriptSemanticContext'
+  | 'projectSemanticCacheIdentity'
+  | 'runtimeSourceResolver'
+  | 'runtimeWork'
+>;
+
 export function collectRuntimeProjectDependencies(
-  input: Omit<
-    ProjectDependencyRequest,
-    | 'purpose'
-    | 'compilationObligationScope'
-    | 'typeScriptSemanticContext'
-    | 'projectSemanticCacheIdentity'
-    | 'runtimeSourceResolver'
-  >,
+  input: RuntimeRequest,
 ): ProjectDependencyCollection {
+  const trace = currentIncrementalTrace();
+  const started = trace?.now();
   const collection: ProjectDependencyCollection = {
     dependencies: [],
     failures: [],
     observations: [],
   };
+  if (!trace) return collectRuntime(input, collection);
+  const work = {
+    fileSlots: 0,
+    preparationHits: 0,
+    preparationMisses: 0,
+    directEvidence: 0,
+  };
+  let result: ProjectDependencyCollection | undefined;
+  try {
+    result = collectRuntime(input, collection, work);
+    return result;
+  } finally {
+    trace.emit({
+      kind: 'runtime-collection',
+      config: trace.path(input.context.configPath),
+      hit: false,
+      ...work,
+      dependencies: collection.dependencies.length,
+      outcome: result?.failures.length === 0 ? 'completed' : 'failed',
+      durationUs: trace.elapsed(started),
+    });
+  }
+}
+
+function collectRuntime(
+  input: RuntimeRequest,
+  collection: ProjectDependencyCollection,
+  runtimeWork?: ProjectDependencyRequest['runtimeWork'],
+): ProjectDependencyCollection {
   const shared = lookupSharedNativeContext(input);
   const runtimeFileNames = input.runtimeFileNames ?? input.context.fileNames;
   const request = withDeclarationLoading({
@@ -69,6 +104,7 @@ export function collectRuntimeProjectDependencies(
           : undefined;
       const semanticRequest = {
         ...request,
+        runtimeWork,
         typeScriptSemanticContext: native,
         runtimeSourceResolver: resolver,
         vueGraphFacts:
@@ -78,12 +114,15 @@ export function collectRuntimeProjectDependencies(
         projectSemanticCacheIdentity: getProjectSemanticCacheIdentity(request),
       };
       prewarmSvelteProjectFiles(semanticRequest, runtimeFileNames);
-      for (const fileName of runtimeFileNames)
+      for (const fileName of runtimeFileNames) {
+        // Count the attempted prefix even when a collector aborts early.
+        if (runtimeWork) runtimeWork.fileSlots++;
         collectProjectDependencyFile({
           collection,
           fileName,
           request: semanticRequest,
         });
+      }
     };
     if (request.context.semanticAuthority.family === 'vue') {
       new PathBindingReplay({ reuseLeafBindings: true }).run(collectFiles);

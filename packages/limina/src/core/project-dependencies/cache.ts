@@ -4,9 +4,6 @@ import { currentEvidenceSpool } from '../analysis-cache/evidence-scope';
 import type { NativeAnalysisCache } from '../analysis-cache/native-cache';
 import { clearProducerLockedHandoffs } from '../build-graph/producer-handoff';
 import type { SubscriptionPlan } from '../facts/subscription';
-import { cloneTypeEvidence } from '../framework-semantic/prepared-dependency';
-import type { ImportRecord } from '../import-analysis/records';
-import type { TypeEvidence } from '../type-evidence/cache';
 import type {
   ProjectDependencyCaches,
   ProjectDependencyCollection,
@@ -102,7 +99,6 @@ export function cloneProjectDependencyCollection(
           ? null
           : { ...dependency.referenceRequirement },
       importRecord: clonePlainValue(dependency.importRecord),
-      typeEvidence: cloneTypeEvidence(dependency.typeEvidence),
     })),
     failures: collection.failures.map((failure) => ({
       ...failure,
@@ -137,11 +133,6 @@ export function cloneProjectDependencyPreparation(
           : clonePlainValue(fact.compilationObligation),
       importRecord: clonePlainValue(fact.importRecord),
       target: fact.target === null ? null : clonePlainValue(fact.target),
-      typeEvidence: cloneTypeEvidence(fact.typeEvidence),
-      typeEvidenceOrigin:
-        fact.typeEvidenceOrigin === undefined
-          ? undefined
-          : { ...fact.typeEvidenceOrigin },
     })),
     failures: preparation.failures.map((failure) => ({
       ...failure,
@@ -166,67 +157,11 @@ function cloneObservation(
       ...observation,
       evidence: cloneDependencyEvidence(observation.evidence),
     };
-  return cloneMappedObservation(observation);
-}
-
-function cloneMissingObservation(
-  observation: Extract<ProjectDependencyObservation, { kind: 'missing' }>,
-  importRecord: ImportRecord,
-): ProjectDependencyObservation {
   return {
+    ...observation,
     evidence: cloneDependencyEvidence(observation.evidence),
-    importRecord,
-    resolutionMode: observation.resolutionMode,
-    kind: 'missing',
-    typeEvidence:
-      observation.typeEvidence === undefined ? undefined : { kind: 'missing' },
+    importRecord: clonePlainValue(observation.importRecord),
   };
-}
-
-function cloneResourceObservation(
-  observation: Extract<ProjectDependencyObservation, { kind: 'resource' }>,
-  importRecord: ImportRecord,
-): ProjectDependencyObservation {
-  return {
-    evidence: cloneDependencyEvidence(observation.evidence),
-    importRecord,
-    resolutionMode: observation.resolutionMode,
-    kind: 'resource',
-    typeEvidence:
-      observation.typeEvidence === undefined
-        ? undefined
-        : { ...observation.typeEvidence },
-  };
-}
-
-function cloneSemanticOnlyObservation(
-  observation: Extract<ProjectDependencyObservation, { kind: 'semantic-only' }>,
-  importRecord: ImportRecord,
-): ProjectDependencyObservation {
-  return {
-    evidence: cloneDependencyEvidence(observation.evidence),
-    importRecord,
-    resolutionMode: observation.resolutionMode,
-    kind: 'semantic-only',
-    typeEvidence: cloneTypeEvidence(observation.typeEvidence) as Extract<
-      TypeEvidence,
-      { kind: 'ambient' }
-    >,
-  };
-}
-
-function cloneMappedObservation(
-  observation: Exclude<
-    ProjectDependencyObservation,
-    { kind: 'unmapped-generated' }
-  >,
-): ProjectDependencyObservation {
-  const importRecord = clonePlainValue(observation.importRecord);
-  if (observation.kind === 'missing')
-    return cloneMissingObservation(observation, importRecord);
-  return observation.kind === 'resource'
-    ? cloneResourceObservation(observation, importRecord)
-    : cloneSemanticOnlyObservation(observation, importRecord);
 }
 
 export function cloneSourceEvidence(evidence: SourceEvidence): SourceEvidence {

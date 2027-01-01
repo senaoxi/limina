@@ -1,20 +1,105 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import { formatUnknownValue, isPlainRecord } from '#utils/values';
+import {
+  matchSourceConfigPattern as matchSharedSourceConfigPattern,
+  normalizeFromPatterns,
+  type SourceConfigPatternUnmatched,
+  type SourceConfigUniverse,
+} from '../governance/source-config-rules';
 import type { GraphFinding } from './findings';
 import { addRuleEntryConfigFinding } from './rule-findings';
-import type {
-  GraphRuleKindSelection,
-  NormalizedGraphRules,
-} from './rule-types';
+import type { NormalizedGraphRule } from './rule-types';
 
-export interface NormalizationState extends NormalizedGraphRules {
+export {
+  buildSourceConfigUniverse,
+  type SourceConfigUniverse,
+} from '../governance/source-config-rules';
+
+export interface NormalizationState {
+  readonly allowRawProjectPaths: boolean;
+  readonly config: ResolvedLiminaConfig;
+  readonly findings: GraphFinding[];
+  readonly rules: NormalizedGraphRule[];
+  readonly selectedSourceConfigPaths: ReadonlySet<string> | undefined;
+  readonly universe: SourceConfigUniverse;
+  readonly onUnmatched?: (info: SourceConfigPatternUnmatched) => void;
+}
+
+export function matchSourceConfigPattern(options: {
+  allowRawProjectPaths: boolean;
   config: ResolvedLiminaConfig;
+  field: string;
   findings: GraphFinding[];
-  include: GraphRuleKindSelection | undefined;
-  projectPathAliases:
-    | ReadonlyMap<string, string | readonly string[]>
-    | undefined;
-  projectPathSet: Set<string>;
+  rawPattern: string;
+  universe: SourceConfigUniverse;
+  onUnmatched?: NormalizationState['onUnmatched'];
+}): { readonly matched: readonly string[]; readonly valid: boolean } {
+  return matchSharedSourceConfigPattern({
+    allowRawProjectPaths: options.allowRawProjectPaths,
+    config: options.config,
+    field: options.field,
+    onInvalid: ({ field, rawPattern, reason }) => {
+      addRuleEntryConfigFinding({
+        config: options.config,
+        details: [
+          `  field: ${field}`,
+          `  path: ${rawPattern}`,
+          `  reason: ${reason}`,
+        ],
+        findings: options.findings,
+        reason,
+      });
+    },
+    onUnmatched: options.onUnmatched,
+    rawPattern: options.rawPattern,
+    universe: options.universe,
+    warnOnUnmatched: options.onUnmatched !== undefined,
+  });
+}
+
+export function normalizeGraphRuleFromField(options: {
+  rawFrom: unknown;
+  ruleField: string;
+  state: NormalizationState;
+}): {
+  readonly fromPatterns: string[];
+  readonly fromSources: Set<string>;
+  readonly valid: boolean;
+} {
+  const { rawFrom, ruleField, state } = options;
+  return normalizeFromPatterns({
+    allowRawProjectPaths: state.allowRawProjectPaths,
+    config: state.config,
+    emptyReason:
+      'graph rule from must be a non-empty string or non-empty array of strings.',
+    onInvalidField: ({ field, reason, value }) => {
+      addConfigFinding({
+        details: [
+          `  field: ${field}`,
+          `  value: ${formatUnknownValue(value)}`,
+          `  reason: ${reason}`,
+        ],
+        reason,
+        state,
+      });
+    },
+    onInvalidPattern: ({ field, rawPattern, reason }) => {
+      addConfigFinding({
+        details: [
+          `  field: ${field}`,
+          `  path: ${rawPattern}`,
+          `  reason: ${reason}`,
+        ],
+        reason,
+        state,
+      });
+    },
+    onUnmatched: state.onUnmatched,
+    rawFrom,
+    ruleField,
+    universe: state.universe,
+    warnOnUnmatched: state.onUnmatched !== undefined,
+  });
 }
 
 export function addConfigFinding(options: {
@@ -28,13 +113,6 @@ export function addConfigFinding(options: {
     findings: options.state.findings,
     reason: options.reason,
   });
-}
-
-export function isRuleKindEnabled(
-  include: GraphRuleKindSelection | undefined,
-  kind: keyof GraphRuleKindSelection,
-): boolean {
-  return include === undefined || include[kind] !== false;
 }
 
 export function addUnknownFields(options: {
@@ -61,7 +139,7 @@ export function addUnknownFields(options: {
 }
 
 export function getRuleRecord(options: {
-  rawLabel: string;
+  field: string;
   rawRule: unknown;
   state: NormalizationState;
 }): Record<string, unknown> | null {
@@ -71,7 +149,7 @@ export function getRuleRecord(options: {
   const reason = 'each graph rule must be an object.';
   addConfigFinding({
     details: [
-      `  field: graph.rules.${options.rawLabel}`,
+      `  field: ${options.field}`,
       `  value: ${formatUnknownValue(options.rawRule)}`,
       `  reason: ${reason}`,
     ],
@@ -82,7 +160,7 @@ export function getRuleRecord(options: {
 }
 
 export function getRuleSection(options: {
-  label: string;
+  ruleField: string;
   rawRule: Record<string, unknown>;
   section: 'allow' | 'deny';
   state: NormalizationState;
@@ -97,7 +175,7 @@ export function getRuleSection(options: {
   const reason = `graph rule ${options.section} must be an object.`;
   addConfigFinding({
     details: [
-      `  field: graph.rules.${options.label}.${options.section}`,
+      `  field: ${options.ruleField}.${options.section}`,
       `  value: ${formatUnknownValue(value)}`,
       `  reason: ${reason}`,
     ],

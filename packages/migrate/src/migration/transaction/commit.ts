@@ -1,6 +1,7 @@
 import { replaceFileWithRetry } from 'limina/internal/check-reporting/atomic-writer';
 import type { FileHandle } from 'node:fs/promises';
 import { rename } from 'node:fs/promises';
+import { runAllSettledInOrder } from '../concurrency';
 import { formatUnknownError } from './error';
 import { validateFile, validateOriginalTarget } from './file-validation';
 import {
@@ -34,18 +35,21 @@ async function commitAtomicItem(options: {
     options.item.nextPath,
     options.item.snapshot.item.configPath,
     {
-      beforeAttempt: async () => {
-        await validateOriginalTarget({
-          snapshot: options.item.snapshot,
-          validation: options.runtime,
-        });
-        await validateFile({
-          comparison: fullComparison(),
-          expected: options.item.nextIdentity!,
-          filePath: options.item.nextPath,
-          readFileBytes: options.runtime.readFileBytes,
-        });
-      },
+      beforeAttempt: () =>
+        runAllSettledInOrder([
+          () =>
+            validateOriginalTarget({
+              snapshot: options.item.snapshot,
+              validation: options.runtime,
+            }),
+          () =>
+            validateFile({
+              comparison: fullComparison(),
+              expected: options.item.nextIdentity!,
+              filePath: options.item.nextPath,
+              readFileBytes: options.runtime.readFileBytes,
+            }),
+        ]),
       replace: options.transactionOptions.replace ?? rename,
       retryDelaysMs: options.runtime.retryDelaysMs,
     },

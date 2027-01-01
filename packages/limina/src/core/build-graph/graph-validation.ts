@@ -6,17 +6,23 @@ import type {
 import { appendRecords } from '#utils/collections';
 import { toRelativePath } from '#utils/path';
 import { workflowMode } from '#utils/workflow-mode';
+import { OutputTargetError } from '../../domain/analysis/output-target';
+import { createBuildArtifactScope } from '../../domain/artifacts/plan';
 import { createProjectDependencyCaches } from '../project-dependencies/cache';
 import type { ProjectDependencyCaches } from '../project-dependencies/contracts';
 import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 import { finishAnalysisOutcome } from './analysis-outcome';
+import {
+  type BuildOutputDiagnostics,
+  recordBuildOutputProblems,
+} from './build-output-diagnostics';
 import {
   assertGeneratedGraphAdmission,
   createCandidateBuildPlan,
 } from './candidate-build-plan';
 import { compareDependencyEdges } from './dependency-edge-order';
 import { archiveAnalysisDiagnostics } from './diagnostic-budget';
-import { readOutputOptions } from './generated/config-readers';
+import { readOutputDeclaration } from './generated/config-readers';
 import {
   addDuplicateCheckerOwnershipProblems,
   addOverlappingCheckerEntryProblems,
@@ -24,6 +30,7 @@ import {
 import { mergeManifestEdges } from './manifest-edge-merge';
 import { mergeNativeAnalysis } from './native-analysis-evidence';
 import { createCheckerOutputGraph } from './output-graph';
+import { createOutputTargetSelector } from './output-target';
 import type { GeneratedGraphPreparationState } from './prepare-state';
 import { getCheckerProjects } from './prepare-state';
 import { createSourceProjectsByDtsPath } from './project-indexes';
@@ -192,16 +199,17 @@ function addFrameworkOutputProblems(options: {
   config: ResolvedLiminaInputs;
   governedSources: readonly GovernedSourceUnit[];
   problems: string[];
+  buildOutputDiagnostics?: BuildOutputDiagnostics;
 }): void {
-  options.problems.push(
-    ...options.governedSources.flatMap((unit) => {
-      if (unit.frameworkCapabilities.length === 0) return [];
-      const output = readOutputOptions(options.config, unit.configPath);
-      return output.outputs === null
-        ? []
-        : [formatFrameworkOutputProblem({ config: options.config, unit })];
-    }),
-  );
+  for (const unit of options.governedSources) {
+    if (unit.frameworkCapabilities.length === 0) continue;
+    const output = readOutputDeclaration(options.config, unit.configPath);
+    if (output.outputs !== null)
+      recordBuildOutputProblems(
+        { ...options, sourceConfigPath: unit.configPath },
+        [formatFrameworkOutputProblem({ config: options.config, unit })],
+      );
+  }
 }
 
 function synchronizeBuildProjectionSolutions(
@@ -237,16 +245,21 @@ function addCheckerOutputGraph(options: {
   const collection =
     options.state.checkerCollectionsByName.get(options.checker.name) ??
     createEmptySourceConfigCollection([]);
+  const projects = getCheckerProjects(options);
+  const selected = options.state.outputSelection;
   const outputGraph = createCheckerOutputGraph({
+    scope: selected?.scope,
     allProjectsByDtsPath: options.allProjectsByDtsPath,
     checker: options.checker,
     collection,
     config: options.config,
     problems: options.state.problems,
-    projects: getCheckerProjects({
-      checker: options.checker,
-      state: options.state,
-    }),
+    projects:
+      selected === undefined
+        ? projects
+        : projects.filter((project) =>
+            selected.sourceConfigPaths.has(project.configPath),
+          ),
   });
   options.state.configToOutputBuildByChecker.set(
     options.checker.name,
@@ -275,7 +288,30 @@ function addCheckerOutputGraphs(options: {
   const allProjectsByDtsPath = createSourceProjectsByDtsPath(
     options.allProjects,
   );
+  const { state, config } = options;
+  const request = state.outputBuild;
+  if (request !== undefined) {
+    if (state.problems.length > 0) return;
+    const { sourceConfigPath } = request;
+    const target = createOutputTargetSelector({ state, config })(
+      sourceConfigPath,
+    );
+    if (target.kind === 'problem') throw new OutputTargetError(target.problem);
+    state.outputSelection = {
+      sourceConfigPaths: target.sourceConfigPaths,
+      scope: createBuildArtifactScope({
+        rootDir: config.rootDir,
+        checkerName: target.checkerName,
+        sourceConfigPath,
+      }),
+    };
+  }
   for (const checker of options.checkers) {
+    if (
+      state.outputSelection &&
+      checker.name !== state.outputSelection.scope.checkerName
+    )
+      continue;
     addCheckerOutputGraph({
       allProjectsByDtsPath,
       checker,
@@ -302,6 +338,7 @@ export function analyzeAndCompleteGeneratedGraph(options: {
     allProjects,
   });
   addFrameworkOutputProblems({
+    buildOutputDiagnostics: options.state.outputBuild?.diagnostics,
     config: options.config,
     governedSources: allGovernedSources,
     problems: options.state.problems,
@@ -339,6 +376,7 @@ export function analyzeAndCompleteGeneratedGraph(options: {
       : allGovernedSources,
     options.state.dependencyEdges,
   );
+  const candidateConfigPaths = new Set(analysis.candidate.configPaths);
   for (const [configPath, ownership] of options.state.checkerOwnershipPlan
     .typeConfigs) {
     if (
@@ -347,7 +385,7 @@ export function analyzeAndCompleteGeneratedGraph(options: {
       !isBuildCapablePreset(ownership.finalOwner)
     )
       continue;
-    if (!analysis.candidate.configPaths.includes(configPath))
+    if (!candidateConfigPaths.has(configPath))
       options.state.problems.push(
         `Selected source config is missing from the build candidate: ${configPath}`,
       );

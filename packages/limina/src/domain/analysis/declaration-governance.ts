@@ -13,10 +13,7 @@ export interface CheckerAuthority {
   readonly executionEntry: string;
 }
 
-export type CompilationPurpose =
-  | 'graph'
-  | 'candidate-validation'
-  | 'type-provider';
+export type CompilationPurpose = 'graph' | 'candidate-validation';
 
 export interface DeclarationLoadingPlan {
   readonly version: 1;

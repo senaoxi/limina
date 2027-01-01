@@ -1,6 +1,13 @@
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'node:path';
 import ts from 'typescript';
+import {
+  currentIncrementalTrace,
+  type IncrementalTrace,
+} from '../../application/analysis/incremental-trace';
+import { currentProfile } from '../../application/analysis/observability';
+import type { CompilerTraceEvent } from '../../profiling/incremental-compiler';
+import type { TracedSiblingResolution } from '../analysis-cache/resolution-queries';
 import type {
   BoundedResolutionQueries,
   CallbackRequest,
@@ -12,6 +19,7 @@ import {
   recordNativeConfigFailure,
 } from './native-host-failures';
 import {
+  isStockTypeScriptSys,
   observeNativeHostInputs,
   observeNativeRootSourceReads,
 } from './native-host-inputs';
@@ -57,26 +65,119 @@ interface HostInputs extends NativeHostFailures {
   syntaxFiles?: ReadonlySet<string>;
 }
 
-function resolveCallback<T>(
+export function nativeProgramSourceConfig(
+  project: TypeScriptSemanticProject,
+): string {
+  return (
+    project.declarationContextValidation?.sourceConfig ??
+    project.sourceConfigPath ??
+    project.configPath
+  );
+}
+
+type NativeResolution =
+  | ts.ResolvedModuleWithFailedLookupLocations
+  | ts.ResolvedTypeReferenceDirectiveWithFailedLookupLocations;
+
+function resolutionResult(
+  trace: IncrementalTrace,
+  raw: NativeResolution | undefined,
+): Extract<CompilerTraceEvent, { kind: 'resolution-callback' }>['result'] {
+  if (raw === undefined) return { status: 'failed' };
+  const path =
+    'resolvedModule' in raw
+      ? raw.resolvedModule?.resolvedFileName
+      : raw.resolvedTypeReferenceDirective?.resolvedFileName;
+  return path === undefined
+    ? { status: 'unresolved' }
+    : { status: 'resolved', path: trace.path(path) };
+}
+
+function resolutionTrace(
+  trace: IncrementalTrace,
+  started: number | undefined,
+  project: TypeScriptSemanticProject,
+  request: CallbackRequest | ModuleQuery,
+  raw: NativeResolution | undefined,
+) {
+  return {
+    durationUs: trace.elapsed(started),
+    config: trace.path(nativeProgramSourceConfig(project)),
+    importer: trace.path(request.file),
+    query: trace.key(request.name),
+    mode:
+      request.mode === undefined
+        ? 'default'
+        : request.mode === ts.ModuleKind.CommonJS
+          ? 'require'
+          : 'import',
+    result: resolutionResult(trace, raw),
+  } as const;
+}
+
+function resolveCallback<T extends NativeResolution>(
   input: HostInputs,
   host: ts.CompilerHost,
   request: CallbackRequest,
   resolve: (host: ts.ModuleResolutionHost) => T,
+  siblingCache?: Map<string, TracedSiblingResolution>,
 ): T {
-  return input.queries === undefined
-    ? resolve(host)
-    : input.queries.resolve(host, request, input.frontier, resolve);
+  const trace = currentIncrementalTrace();
+  let calls = 0;
+  const run = trace
+    ? (observed: ts.ModuleResolutionHost) => {
+        calls++;
+        return resolve(observed);
+      }
+    : resolve;
+  const started = trace?.now();
+  let raw: T | undefined;
+  try {
+    raw =
+      input.queries === undefined
+        ? run(host)
+        : input.queries.resolve(
+            host,
+            request,
+            input.frontier,
+            run,
+            trace === undefined ? siblingCache : undefined,
+          );
+    return raw;
+  } finally {
+    trace?.emit({
+      kind: 'resolution-callback',
+      ...resolutionTrace(trace, started, input.project, request, raw),
+      channel: request.channel,
+      calls,
+      answer:
+        raw === undefined
+          ? 'failed'
+          : input.queries === undefined
+            ? 'direct'
+            : calls === 0
+              ? 'receipt'
+              : 'computed',
+    });
+  }
 }
 
 function attachModuleResolver(
   host: NativeProgramHost,
   input: HostInputs,
   cache: ts.ModuleResolutionCache,
+  siblingResolutions?: Map<string, TracedSiblingResolution>,
 ): void {
   host.resolveModuleNameLiterals = (...arguments_) => {
     const [literals, from, redirect, effective, source] = arguments_;
     const sourceOptions = redirect?.commandLine.options ?? effective;
     input.requests.optionsBySource.set(source, sourceOptions);
+    const activeSiblingCache =
+      siblingResolutions !== undefined &&
+      effective.traceResolution !== true &&
+      sourceOptions.traceResolution !== true
+        ? siblingResolutions
+        : undefined;
     return literals.map((literal) => {
       const mode = input.compiler.getModeForUsageLocation(
         source,
@@ -97,11 +198,13 @@ function attachModuleResolver(
         },
         (observed) =>
           resolveNativeModule(
-            input.compiler,
+            input,
+            'compiler',
             { file: from, name: literal.text, effective, redirect, mode },
             observed,
             input.queries ? undefined : cache,
           ),
+        activeSiblingCache,
       );
       if (!sourceOptions.noResolve)
         input.loads.resolved(raw.resolvedModule?.resolvedFileName);
@@ -112,21 +215,46 @@ function attachModuleResolver(
 }
 
 function resolveNativeModule(
-  compiler: typeof ts,
+  input: HostInputs,
+  origin: 'compiler' | 'runtime',
   request: ModuleQuery,
   host: ts.ModuleResolutionHost,
   cache?: ts.ModuleResolutionCache,
 ) {
-  return resolveModuleWithOrigin(
-    compiler,
-    request.name,
-    request.file,
-    request.effective,
-    host,
-    cache,
-    request.redirect,
-    request.mode,
+  // Count resolver executions, excluding compiler callbacks answered from
+  // validated query receipts, library imports and type directives.
+  currentProfile()?.metric(
+    'native.module-resolution.calls',
+    ['invocation'],
+    'calls',
+    1,
   );
+  const trace = currentIncrementalTrace();
+  const work = trace && { typescriptCalls: 0 };
+  const started = trace?.now();
+  let raw: ts.ResolvedModuleWithFailedLookupLocations | undefined;
+  try {
+    raw = resolveModuleWithOrigin(
+      input.compiler,
+      request.name,
+      request.file,
+      request.effective,
+      host,
+      cache,
+      request.redirect,
+      request.mode,
+      work,
+    );
+    return raw;
+  } finally {
+    if (trace && work)
+      trace.emit({
+        kind: 'native-module-resolution',
+        ...resolutionTrace(trace, started, input.project, request, raw),
+        origin,
+        typescriptCalls: work.typescriptCalls,
+      });
+  }
 }
 
 function configuredTypeField(
@@ -282,9 +410,17 @@ function isExternalLibrarySource(
 
 export function createNativeProgramHost(input: HostInputs): NativeProgramHost {
   const base = input.compiler.createCompilerHost(input.project.options);
+  const canUsePassCache = input.compiler === ts && isStockTypeScriptSys();
+  const resolutionReadCache = canUsePassCache
+    ? new Map<string, string | undefined>()
+    : undefined;
+  const siblingResolutions =
+    canUsePassCache && input.queries !== undefined
+      ? new Map<string, TracedSiblingResolution>()
+      : undefined;
   // Only physical fallbacks belong to the filesystem epoch. Staged answers
   // are bound to the candidate plan and may materialize during this command.
-  observeNativeHostInputs(base, input.compiler === ts);
+  observeNativeHostInputs(base, input.compiler === ts, resolutionReadCache);
   if (input.project.virtualFiles !== undefined)
     Object.assign(
       base,
@@ -335,7 +471,7 @@ export function createNativeProgramHost(input: HostInputs): NativeProgramHost {
     ...base,
     readFile,
     resolveRuntimeModule: (request, resolutionHost) =>
-      resolveNativeModule(input.compiler, request, resolutionHost),
+      resolveNativeModule(input, 'runtime', request, resolutionHost),
     getSourceFile: (...arguments_) =>
       input.loads.allow(arguments_[0])
         ? readNativeSource(input, arguments_[0], () =>
@@ -367,7 +503,7 @@ export function createNativeProgramHost(input: HostInputs): NativeProgramHost {
     host.getCanonicalFileName,
     input.project.options,
   );
-  attachModuleResolver(host, input, cache);
+  attachModuleResolver(host, input, cache, siblingResolutions);
   attachTypeResolver(host, input);
   attachLibraryResolver(host, input, cache);
   return host;

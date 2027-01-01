@@ -77,12 +77,12 @@ Use a new lowercase evidence label per action. `limina` and `migrate` invoke the
 real built binaries in isolated PTYs; `query` captures stdout/stderr separately
 for machine-readable `check --issues` results (including replay forms where
 leading global flags like `--config`, `--config-loader`, or `--mode` precede
-`check`). When driving PTY stdout commands whose output you parse directly (such
-as `limina graph export` without `--output`), set `CI=1`, `CODEX_CI=1`, or
-`TERM=dumb` so Limina does not emit interactive screen-clear padding and ANSI
-escapes. The helper returns the child's exit code, so expected failures must be
-handled explicitly in a script. A query exit code of zero is not a successful
-check: inspect its inventory and run result.
+`check`). For machine output, parse the captured bytes without stripping
+screen controls. Include an interactive PTY with `CI=0`, `CODEX_CI=0` and
+`TERM=xterm-256color` and at least 24 rows. Keep profiles on a separate stderr
+stream or use a file destination when the PTY merges streams. The helper returns
+the child's exit code, so handle expected failures explicitly in a script.
+Even when a query exits successfully, inspect its inventory and run result.
 
 Each run owns one workspace and refuses concurrent drives through `.busy`.
 Use separate `setup` results for simultaneous journeys. Never point the harness

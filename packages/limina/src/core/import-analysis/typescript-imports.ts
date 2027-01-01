@@ -1,9 +1,9 @@
 import ts from 'typescript';
 import { collectCommentImports } from './comment-imports';
 import {
-  buildLineStarts,
   type CollectedImportRecord,
   createImportRecord,
+  createLineStartsGetter,
   finalizeImportRecords,
   type ImportRecord,
 } from './records';
@@ -14,6 +14,7 @@ import {
 } from './typescript-node-collectors';
 
 interface TypeScriptImportCollectionOptions {
+  includeCommentImports?: boolean;
   filePath: string;
   lineOffset?: number;
   scriptKind: ts.ScriptKind;
@@ -46,20 +47,28 @@ export function getSourceFileKind(
   tsModule: typeof ts = ts,
 ): ts.ScriptKind {
   if (isTypeScriptJsonSourcePath(filePath)) return tsModule.ScriptKind.JSON;
-  const scriptKinds = new Map<string, ts.ScriptKind>([
-    ['.cjs', tsModule.ScriptKind.JS],
-    ['.js', tsModule.ScriptKind.JS],
-    ['.jsx', tsModule.ScriptKind.JSX],
-    ['.mjs', tsModule.ScriptKind.JS],
-    ['.tsx', tsModule.ScriptKind.TSX],
-  ]);
-  return scriptKinds.get(getFileExtension(filePath)) ?? tsModule.ScriptKind.TS;
+  switch (getFileExtension(filePath)) {
+    case '.cjs':
+    case '.js':
+    case '.mjs': {
+      return tsModule.ScriptKind.JS;
+    }
+    case '.jsx': {
+      return tsModule.ScriptKind.JSX;
+    }
+    case '.tsx': {
+      return tsModule.ScriptKind.TSX;
+    }
+    default: {
+      return tsModule.ScriptKind.TS;
+    }
+  }
 }
 
 function createAddImport(options: {
   collection: NormalizedTypeScriptImportCollectionOptions;
   imports: CollectedImportRecord[];
-  lineStarts: number[];
+  getLineStarts: () => readonly number[];
   sourceFile: ts.SourceFile;
 }): AddTypeScriptImport {
   const lineOffset = options.collection.lineOffset ?? 0;
@@ -71,7 +80,7 @@ function createAddImport(options: {
         filePath: options.collection.filePath,
         kind,
         lineOffset,
-        lineStarts: options.lineStarts,
+        lineStarts: options.getLineStarts(),
         pos: node.getStart(options.sourceFile),
         sourceOffset,
         specifier,
@@ -88,7 +97,7 @@ export function collectTypeScriptImports(
     options.filePath,
     options.sourceText,
     tsModule.ScriptTarget.Latest,
-    true,
+    false,
     options.scriptKind,
   );
   return collectTypeScriptImportsFromSourceFile({
@@ -101,27 +110,37 @@ export function collectTypeScriptImports(
 function collectTypeScriptImportsFromSourceFile(
   options: NormalizedTypeScriptImportCollectionOptions & {
     sourceFile: ts.SourceFile;
+    getLineStarts?: () => readonly number[];
   },
 ): CollectedImportRecord[] {
   const imports: CollectedImportRecord[] = [];
   const requires: CollectedImportRecord[] = [];
-  const lineStarts = buildLineStarts(options.sourceText);
+  const getLineStarts =
+    options.getLineStarts ?? createLineStartsGetter(options.sourceText);
   const add = createAddImport({
     collection: options,
     imports,
-    lineStarts,
+    getLineStarts,
     sourceFile: options.sourceFile,
   });
   visitTypeScriptImportNodes({
     add,
     collectRequireCall: createRequireCallCollector(
       options,
-      lineStarts,
+      getLineStarts,
       requires,
     ),
     node: options.sourceFile,
     tsModule: options.tsModule,
   });
+  if (options.includeCommentImports) {
+    const comments = collectCommentImports({
+      ...options,
+      sourceFile: options.sourceFile,
+      getLineStarts,
+    });
+    return [...imports, ...requires, ...comments];
+  }
   return [...imports, ...requires];
 }
 
@@ -142,44 +161,36 @@ export function collectTypeScriptSourceTextImports(options: {
       isTypeScriptJsonSourcePath(options.filePath))
   )
     return [];
-  const syntax = collectTypeScriptImports({
-    ...options,
-    scriptKind,
-    tsModule,
-  });
-  return finalizeImportRecords([
-    ...syntax,
-    ...collectCommentImports({ ...options, tsModule }),
-  ]);
+  return finalizeImportRecords(
+    collectTypeScriptImports({
+      ...options,
+      includeCommentImports: true,
+      scriptKind,
+      tsModule,
+    }),
+  );
 }
 
 export function collectTypeScriptSourceFileImports(options: {
   filePath: string;
   sourceFile: ts.SourceFile;
+  getLineStarts?: () => readonly number[];
   tsModule?: typeof ts;
   includeCommentImports?: boolean;
 }): ImportRecord[] {
   const tsModule = options.tsModule ?? ts;
   if ((options.sourceFile.flags & tsModule.NodeFlags.JsonFile) !== 0) return [];
-  ensureParentPointers(options.sourceFile, tsModule);
-  const sourceText = options.sourceFile.text;
-  const syntax = collectTypeScriptImportsFromSourceFile({
-    filePath: options.filePath,
-    scriptKind: getSourceFileKind(options.filePath, tsModule),
-    sourceFile: options.sourceFile,
-    sourceText,
-    tsModule,
-  });
-  if (options.includeCommentImports === false)
-    return finalizeImportRecords(syntax);
-  return finalizeImportRecords([
-    ...syntax,
-    ...collectCommentImports({
+  return finalizeImportRecords(
+    collectTypeScriptImportsFromSourceFile({
       filePath: options.filePath,
-      sourceText,
+      getLineStarts: options.getLineStarts,
+      includeCommentImports: options.includeCommentImports !== false,
+      scriptKind: getSourceFileKind(options.filePath, tsModule),
+      sourceFile: options.sourceFile,
+      sourceText: options.sourceFile.text,
       tsModule,
     }),
-  ]);
+  );
 }
 
 export function hasCompleteParentPointers(sourceFile: ts.SourceFile): boolean {

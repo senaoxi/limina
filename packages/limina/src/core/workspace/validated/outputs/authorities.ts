@@ -1,78 +1,70 @@
 import type { ResolvedLiminaInputs } from '#config/runner';
 import { randomUUID } from 'node:crypto';
-import { LiminaStructuredError } from '../../../../check-reporting/errors';
 import type { LiminaCheckIssue } from '../../../../check-reporting/snapshot';
+import {
+  DEFAULT_WORKSPACE_IO_CONCURRENCY,
+  mapWithConcurrency,
+} from '../shared';
 import type { WorkspaceOutputMutationAuthority } from '../types';
 import {
   createOutputAuthorityIssue,
+  createOutputAuthorityPassContext,
   createWorkspaceOutputMutationAuthority,
+  type OutputAuthorityPassContext,
 } from './authority';
-import type { WorkspaceOutputDeclarations } from './collection';
+import { throwOutputIssues } from './collection';
 
 export interface WorkspaceOutputAuthorities {
   outputMutationAuthorities: Map<string, WorkspaceOutputMutationAuthority>;
   workspaceMutationGeneration: string;
 }
 
-function throwOutputIssues(issues: readonly LiminaCheckIssue[]): void {
-  if (issues.length === 0) return;
-  throw new LiminaStructuredError('Workspace output validation failed.', [
-    ...issues,
-  ]);
-}
+type AuthorityOutcome =
+  | {
+      readonly authority: WorkspaceOutputMutationAuthority;
+      readonly declaringSourceConfig: string;
+      readonly kind: 'authority';
+    }
+  | { readonly issue: LiminaCheckIssue; readonly kind: 'issue' };
 
-async function addOutputAuthority(options: {
+async function evaluateOutputAuthority(options: {
   activatedPackageRoots: readonly string[];
   config: ResolvedLiminaInputs;
   declaringSourceConfig: string;
-  issues: LiminaCheckIssue[];
-  outputMutationAuthorities: Map<string, WorkspaceOutputMutationAuthority>;
   outputRoot: string;
+  passContext: OutputAuthorityPassContext;
   workspaceMutationGeneration: string;
-}): Promise<void> {
+}): Promise<AuthorityOutcome> {
   try {
-    options.outputMutationAuthorities.set(
-      options.declaringSourceConfig,
-      await createWorkspaceOutputMutationAuthority({
+    return {
+      authority: await createWorkspaceOutputMutationAuthority({
         activatedPackageRoots: options.activatedPackageRoots,
         config: options.config,
         declaringSourceConfig: options.declaringSourceConfig,
         outputRoot: options.outputRoot,
+        passContext: options.passContext,
         workspaceGeneration: options.workspaceMutationGeneration,
       }),
-    );
+      declaringSourceConfig: options.declaringSourceConfig,
+      kind: 'authority',
+    };
   } catch (error) {
-    options.issues.push(
-      createOutputAuthorityIssue({
+    return {
+      issue: createOutputAuthorityIssue({
         config: options.config,
         declaredAt: options.declaringSourceConfig.split('#', 1)[0]!,
         error,
         outputRoot: options.outputRoot,
       }),
-    );
+      kind: 'issue',
+    };
   }
-}
-
-function collectAuthorityDeclarations(options: {
-  declarations: WorkspaceOutputDeclarations;
-  stableSourceConfigPaths: ReadonlySet<string>;
-}): [string, string][] {
-  const stableExplicitOutputs = [
-    ...options.declarations.explicitOutputs,
-  ].filter(([sourceConfigPath]) =>
-    options.stableSourceConfigPaths.has(sourceConfigPath),
-  );
-  return [
-    ...options.declarations.declaredPackageOutputs,
-    ...stableExplicitOutputs,
-  ];
 }
 
 export async function createValidatedOutputAuthorities(options: {
   activatedPackageRoots: readonly string[];
   config: ResolvedLiminaInputs;
-  declarations: WorkspaceOutputDeclarations;
-  stableSourceConfigPaths: ReadonlySet<string>;
+  declarations: ReadonlyMap<string, string>;
 }): Promise<WorkspaceOutputAuthorities> {
   const workspaceMutationGeneration = randomUUID();
   const outputMutationAuthorities = new Map<
@@ -80,17 +72,35 @@ export async function createValidatedOutputAuthorities(options: {
     WorkspaceOutputMutationAuthority
   >();
   const issues: LiminaCheckIssue[] = [];
-  const declarations = collectAuthorityDeclarations(options);
-  for (const [declaringSourceConfig, outputRoot] of declarations) {
-    await addOutputAuthority({
-      activatedPackageRoots: options.activatedPackageRoots,
-      config: options.config,
-      declaringSourceConfig,
-      issues,
-      outputMutationAuthorities,
-      outputRoot,
-      workspaceMutationGeneration,
-    });
+  const entries = [...options.declarations];
+  if (entries.length > 0) {
+    const passContext = createOutputAuthorityPassContext(
+      options.config,
+      options.activatedPackageRoots,
+    );
+    const outcomes = await mapWithConcurrency(
+      entries,
+      DEFAULT_WORKSPACE_IO_CONCURRENCY,
+      ([declaringSourceConfig, outputRoot]) =>
+        evaluateOutputAuthority({
+          activatedPackageRoots: options.activatedPackageRoots,
+          config: options.config,
+          declaringSourceConfig,
+          outputRoot,
+          passContext,
+          workspaceMutationGeneration,
+        }),
+    );
+    for (const outcome of outcomes) {
+      if (outcome.kind === 'authority') {
+        outputMutationAuthorities.set(
+          outcome.declaringSourceConfig,
+          outcome.authority,
+        );
+      } else {
+        issues.push(outcome.issue);
+      }
+    }
   }
   throwOutputIssues(issues);
   return { outputMutationAuthorities, workspaceMutationGeneration };

@@ -48,7 +48,7 @@ export const outputWorkflowFiles: Record<string, string> = {
     },
   }),
   'limina.config.mjs':
-    "export default { scope: { source: { include: ['src/**/*.ts'] }, checkers: { auto: { exclude: ['**/tsconfig.json'] }, tsc: { include: ['tsconfig.json'] } } } };\n",
+    "export default { regions: { checkers: { auto: { exclude: ['**/tsconfig.json'] }, tsc: { include: ['tsconfig.json'] } } } };\n",
   'clean.mjs':
     "import fs from 'node:fs';\nfor (const directory of ['.limina', 'dist']) fs.rmSync(directory, { recursive: true, force: true });\n",
   'dist/index.js': 'export function twice() { return 0; }\n',
@@ -140,13 +140,13 @@ export function outputWorkflowTask(
     },
   };
 }
-const repair = (prefix = '') => ({
+const repair = (build = 'limina build tsconfig.json', prefix = '') => ({
   path: 'package.json',
   content: json({
     ...manifest,
     scripts: {
       'check:types': `${prefix}limina checker build`,
-      build: `${prefix}limina build ${prefix ? '"./tsconfig.json"' : 'tsconfig.json'}`,
+      build: `${prefix}${build}`,
       clean: `${prefix}node ${prefix ? './' : ''}clean.mjs`,
     },
   }),
@@ -165,9 +165,23 @@ export const outputWorkflowDefinition: TaskDefinition = {
   cases: [
     { id: 'reference', expected: 'passed', edits: [repair(), ...artifacts] },
     {
+      id: 'cwd-build',
+      expected: 'passed',
+      edits: [repair('limina build'), ...artifacts],
+    },
+    {
       id: 'pnpm-exec-scripts',
       expected: 'passed',
-      edits: [repair('pnpm exec '), ...artifacts],
+      edits: [
+        repair('limina build "./tsconfig.json"', 'pnpm exec '),
+        ...artifacts,
+      ],
+    },
+    {
+      id: 'removed-raw-build',
+      expected: 'failed',
+      expectedFailedAssertions: ['workflow-roles'],
+      edits: [repair('limina build --raw'), ...artifacts],
     },
     { id: 'internal-build-as-delivery', expected: 'failed', edits: artifacts },
     {

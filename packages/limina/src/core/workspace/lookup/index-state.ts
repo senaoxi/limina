@@ -6,10 +6,10 @@ import {
 } from '#core/workspace/actions';
 import { normalizeAbsolutePath } from '#utils/path';
 import path from 'pathe';
+import type { WorkspaceRegionPathIndex } from '../validated-context';
 import { GovernedDirectoryLookup } from './directory';
 import { WorkspaceImporterLookup } from './importer';
 import { WorkspacePackageScopeLookup } from './package-scope';
-import { WorkspaceLookupRegion } from './region';
 import { createDirectoryMap } from './shared';
 import { ResolvedPackageTargetLookup } from './target';
 import type { WorkspaceLookupIndexOptions } from './types';
@@ -20,7 +20,7 @@ export interface WorkspaceLookupState {
   ownerLookup: GovernedDirectoryLookup<PackageOwner>;
   packageLookup: GovernedDirectoryLookup<WorkspacePackage>;
   packageScopeLookup: WorkspacePackageScopeLookup;
-  region: WorkspaceLookupRegion;
+  region: WorkspaceRegionPathIndex;
   targetLookup: ResolvedPackageTargetLookup;
 }
 
@@ -54,15 +54,17 @@ function createPackagesByPackageJsonPath(
 
 function selectActivatedItems<T extends { directory: string }>(
   items: readonly T[],
-  region: WorkspaceLookupRegion,
+  region: WorkspaceRegionPathIndex,
 ): T[] {
-  return items.filter((item) => region.hasActivatedPackage(item.directory));
+  return items.filter(
+    (item) => region.findPackageForPath(item.directory) !== null,
+  );
 }
 
 export function createWorkspaceLookupState(
   options: WorkspaceLookupIndexOptions,
 ): WorkspaceLookupState {
-  const region = new WorkspaceLookupRegion(options.rootDir, options.pathIndex);
+  const region = options.pathIndex;
   const packages = selectActivatedItems(options.packages, region);
   const owners = selectActivatedItems(options.owners, region);
   const namedPackagesByName = createNamedPackagesByName(packages);

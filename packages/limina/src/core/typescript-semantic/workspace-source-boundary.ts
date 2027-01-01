@@ -1,9 +1,14 @@
 import { compareCodeUnits } from '#utils/collections';
 import { normalizeAbsolutePath } from '#utils/path';
-import { resolvePhysicalPath } from '#utils/physical-file-identity';
+import {
+  resolvePhysicalPath,
+  withPhysicalRootBatch,
+} from '#utils/physical-file-identity';
 import { createHash } from 'node:crypto';
 import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
 import { FileOwnerLookup } from '../build-graph/file-owner-lookup';
+import { regionsForCoverage } from '../declaration-governance/regions';
+import type { WorkspaceRegionPathIndex } from '../workspace/validated-context';
 import { nativeFingerprint } from './native-file-identity';
 
 function getRealPath(fileName: string): string {
@@ -43,11 +48,13 @@ export function createWorkspaceSourceBoundary(
     return resolved;
   };
   const identities = new Set<string>();
-  for (const fileName of fileNames) {
-    for (const identity of getCachedPathIdentities(fileName)) {
-      identities.add(identity);
+  withPhysicalRootBatch(fileNames, () => {
+    for (const fileName of fileNames) {
+      for (const identity of getCachedPathIdentities(fileName)) {
+        identities.add(identity);
+      }
     }
-  }
+  });
   const sortedIdentities = [...identities].sort(compareCodeUnits);
   return {
     sourceConfigCoverage,
@@ -101,39 +108,35 @@ export function createWorkspaceSourceBoundaryFromProjects(
     configPath?: string;
     packageRootDir?: string;
   }>,
-  governance?: WorkspaceSourceBoundary['governance'],
-  sourceConfigCoverage?: SourceConfigCoverageIndex,
+  options: {
+    membership?: FileOwnerLookup;
+    regions?: Pick<WorkspaceRegionPathIndex, 'isInsideActivatedRegion'>;
+    sourceConfigCoverage?: SourceConfigCoverageIndex;
+  } = {},
 ): WorkspaceSourceBoundary {
   const inputs = [...projects];
+  const { sourceConfigCoverage } = options;
+  const regions = options.regions ?? regionsForCoverage(sourceConfigCoverage);
   const membership =
-    governance === undefined
-      ? new FileOwnerLookup(
-          inputs.flatMap((project) =>
-            project.configPath === undefined
-              ? []
-              : [
-                  {
-                    configPath: project.configPath,
-                    fileNames: project.ownedFileNames ?? project.fileNames,
-                  },
-                ],
-          ),
-        )
-      : governance.membership;
-  const roots = inputs.flatMap((project) =>
-    project.packageRootDir ? [getRealPath(project.packageRootDir)] : [],
-  );
+    options.membership ??
+    new FileOwnerLookup(
+      inputs.flatMap((project) =>
+        project.configPath === undefined
+          ? []
+          : [
+              {
+                configPath: project.configPath,
+                fileNames: project.ownedFileNames ?? project.fileNames,
+              },
+            ],
+      ),
+    );
   return createWorkspaceSourceBoundary(
     inputs.flatMap((project) => project.ownedFileNames ?? project.fileNames),
-    governance ?? {
+    {
       membership,
-      isWorkspaceFile: (file) => {
-        const real = getRealPath(file);
-        return (
-          !real.includes('/node_modules/') &&
-          roots.some((root) => real.startsWith(`${root}/`))
-        );
-      },
+      isWorkspaceFile: (file) =>
+        regions?.isInsideActivatedRegion(file) ?? false,
     },
     sourceConfigCoverage,
   );

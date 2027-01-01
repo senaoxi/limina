@@ -35,8 +35,18 @@ export class RegionPackageScopes {
       scopes.set(scope.packageJsonPath, 'extended');
     for (const package_ of context.packages)
       scopes.set(path.join(package_.directory, 'package.json'), 'active');
+    const canonicalByDirectory = new Map<string, string>();
+    for (const identity of context.packageIdentities) {
+      canonicalByDirectory.set(
+        normalizeAbsolutePath(identity.package.directory),
+        identity.canonicalDirectory,
+      );
+    }
     this.manifests = [...scopes].map(([file, role]) => {
-      const directory = canonical(path.dirname(file));
+      const normalizedDirectory = normalizeAbsolutePath(path.dirname(file));
+      const directory =
+        canonicalByDirectory.get(normalizedDirectory) ??
+        canonical(normalizedDirectory);
       const manifest = normalizeAbsolutePath(file);
       if (role !== 'boundary') this.#directories.set(directory, manifest);
       return { path: manifest, directory, role };

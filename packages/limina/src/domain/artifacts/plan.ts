@@ -4,20 +4,30 @@ import {
   identifier,
   type MaterializationRevision,
 } from '../shared/identifiers';
+import {
+  assertArtifactScope,
+  type BuildArtifactScope,
+  toOwnedArtifactRelativePath,
+} from './build-scope';
 import type {
   ArtifactRevisionContent,
   BoundArtifactByteSource,
 } from './content';
 import type { ArtifactNamespaceGenerationToken } from './namespace-core';
 import {
-  assertArtifactPathLexicallyContained,
   assertLiminaArtifactNamespace,
   type LiminaArtifactNamespace,
   toArtifactNamespaceRelativePath,
 } from './namespace-core';
 
+export {
+  createBuildArtifactScope,
+  type BuildArtifactScope,
+} from './build-scope';
+
 const artifactPlanBrand: unique symbol = Symbol('ArtifactPlan');
 const authenticatedArtifactPlans = new WeakSet<object>();
+const remoteArtifactPlans = new WeakSet<object>();
 
 export type ArtifactKind =
   | 'generated-config'
@@ -53,6 +63,7 @@ export interface ArtifactPlan {
   readonly generationToken: ArtifactNamespaceGenerationToken;
   readonly ownedPaths: readonly string[];
   readonly desiredRevision: MaterializationRevision;
+  readonly scope?: BuildArtifactScope;
 }
 
 function updateHashContent(
@@ -118,47 +129,35 @@ function getChangePath(change: ArtifactChange): string {
   return change.status === 'delete' ? change.path : change.artifact.path;
 }
 
-function assertChangesContained(
+function validateChanges(
   namespace: LiminaArtifactNamespace,
   changes: readonly ArtifactChange[],
-): void {
-  for (const change of changes) {
-    assertArtifactPathLexicallyContained(namespace, getChangePath(change));
-  }
-}
-
-function collectDeletedPaths(
-  namespace: LiminaArtifactNamespace,
-  changes: readonly ArtifactChange[],
+  scope?: BuildArtifactScope,
 ): Set<string> {
-  return new Set(
-    changes.flatMap((change) =>
-      change.status === 'delete'
-        ? [toArtifactNamespaceRelativePath(namespace, change.path)]
-        : [],
-    ),
-  );
+  const deleted = new Set<string>();
+  for (const change of changes) {
+    const relative = toOwnedArtifactRelativePath(
+      namespace,
+      getChangePath(change),
+      scope,
+    );
+    // Keep the validated path fixed without eagerly reading staged content.
+    if (change.status === 'delete') deleted.add(relative);
+    else Object.freeze(change.artifact);
+    Object.freeze(change);
+  }
+  return deleted;
 }
 
-function normalizeOwnedPaths(options: {
-  deletedPaths: ReadonlySet<string>;
-  namespace: LiminaArtifactNamespace;
-  ownedPaths: readonly string[];
-}): string[] {
-  return options.ownedPaths
-    .map((ownedPath) =>
-      toArtifactNamespaceRelativePath(options.namespace, ownedPath),
-    )
-    .filter((ownedPath) => !options.deletedPaths.has(ownedPath))
-    .sort(compareCodeUnits);
-}
-
-function normalizeBaseOwnedPaths(
+function normalizeOwnedPaths(
   namespace: LiminaArtifactNamespace,
   ownedPaths: readonly string[],
+  scope?: BuildArtifactScope,
 ): string[] {
   return ownedPaths
-    .map((ownedPath) => toArtifactNamespaceRelativePath(namespace, ownedPath))
+    .map((ownedPath) =>
+      toOwnedArtifactRelativePath(namespace, ownedPath, scope),
+    )
     .sort(compareCodeUnits);
 }
 
@@ -175,25 +174,28 @@ export function createRevisionedArtifactPlan(
     readonly baseOwnedPaths: readonly string[];
     readonly baseRevision: MaterializationRevision;
     readonly ownedPaths: readonly string[];
+    readonly scope?: BuildArtifactScope;
   },
 ): ArtifactPlan {
   assertLiminaArtifactNamespace(namespace);
-  assertChangesContained(namespace, changes);
-  const deletedPaths = collectDeletedPaths(namespace, changes);
-  const relativeOwnedPaths = normalizeOwnedPaths({
-    deletedPaths,
+  const { scope } = options;
+  assertArtifactScope(scope, namespace);
+  const deletedPaths = validateChanges(namespace, changes, scope);
+  const relativeOwnedPaths = normalizeOwnedPaths(
     namespace,
-    ownedPaths: options.ownedPaths,
-  });
+    options.ownedPaths,
+    scope,
+  ).filter((ownedPath) => !deletedPaths.has(ownedPath));
   const plan = Object.freeze({
     [artifactPlanBrand]: true as const,
     baseOwnedPaths: Object.freeze(
-      normalizeBaseOwnedPaths(namespace, options.baseOwnedPaths),
+      normalizeOwnedPaths(namespace, options.baseOwnedPaths, scope),
     ),
     baseRevision: options.baseRevision,
     changes: Object.freeze(sortChanges(changes)),
     generationToken: namespace.generationToken,
     ownedPaths: Object.freeze(relativeOwnedPaths),
+    scope,
     desiredRevision: createDesiredRevision(
       namespace,
       changes,
@@ -202,6 +204,45 @@ export function createRevisionedArtifactPlan(
   });
   authenticatedArtifactPlans.add(plan);
   return plan;
+}
+
+export function createRemoteArtifactPlan(
+  namespace: LiminaArtifactNamespace,
+  options: {
+    readonly baseOwnedPaths: readonly string[];
+    readonly baseRevision: MaterializationRevision;
+    readonly desiredRevision: MaterializationRevision;
+    readonly ownedPaths: readonly string[];
+    readonly scope?: BuildArtifactScope;
+  },
+): ArtifactPlan {
+  assertLiminaArtifactNamespace(namespace);
+  const { scope } = options;
+  assertArtifactScope(scope, namespace);
+  const relativeOwnedPaths = normalizeOwnedPaths(
+    namespace,
+    options.ownedPaths,
+    scope,
+  );
+  const plan = Object.freeze({
+    [artifactPlanBrand]: true as const,
+    baseOwnedPaths: Object.freeze(
+      normalizeOwnedPaths(namespace, options.baseOwnedPaths, scope),
+    ),
+    baseRevision: options.baseRevision,
+    changes: Object.freeze([]),
+    generationToken: namespace.generationToken,
+    ownedPaths: Object.freeze(relativeOwnedPaths),
+    desiredRevision: options.desiredRevision,
+    scope,
+  });
+  authenticatedArtifactPlans.add(plan);
+  remoteArtifactPlans.add(plan);
+  return plan;
+}
+
+export function isRemoteArtifactPlan(plan: ArtifactPlan): boolean {
+  return remoteArtifactPlans.has(plan);
 }
 
 export function assertArtifactPlan(plan: ArtifactPlan): void {

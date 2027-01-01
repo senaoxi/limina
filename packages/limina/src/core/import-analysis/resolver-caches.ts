@@ -14,7 +14,6 @@ export function createImportAnalysisCaches(): ImportAnalysisCaches {
   return {
     importsCache: new Map(),
     importsPromiseCache: new Map(),
-    canonicalResolutionIndex: new Map(),
     checkerResolutionIndex: new Map(),
     moduleResolutionIndex: new Map(),
     moduleResolverIdentityCache: new Map(),

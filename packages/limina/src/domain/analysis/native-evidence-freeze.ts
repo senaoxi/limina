@@ -44,10 +44,13 @@ function cloneArray(value: readonly unknown[], ancestors: Set<object>): object {
     const descriptor = Object.getOwnPropertyDescriptor(value, index);
     if (descriptor !== undefined && !('value' in descriptor))
       throw new TypeError('Evidence accessors are not data');
-    copy[index] = cloneData(
-      descriptor === undefined ? value[index] : descriptor.value,
-      ancestors,
-    );
+    const raw = descriptor === undefined ? value[index] : descriptor.value;
+    copy[index] =
+      raw === null
+        ? null
+        : typeof raw === 'string' || typeof raw === 'boolean'
+          ? raw
+          : cloneData(raw, ancestors);
   }
   return copy;
 }
@@ -59,13 +62,23 @@ function clonePlainEntries(value: object, ancestors: Set<object>): object {
     const descriptor = Object.getOwnPropertyDescriptor(value, name)!;
     if (!('value' in descriptor))
       throw new TypeError('Evidence accessors are not data');
-    if (descriptor.enumerable) {
+    if (!descriptor.enumerable) continue;
+    const raw = descriptor.value;
+    const cloned =
+      raw === null
+        ? null
+        : typeof raw === 'string' || typeof raw === 'boolean'
+          ? raw
+          : cloneData(raw, ancestors);
+    if (name === '__proto__') {
       Object.defineProperty(copy, name, {
-        value: cloneData(descriptor.value, ancestors),
+        value: cloned,
         enumerable: true,
         writable: true,
         configurable: true,
       });
+    } else {
+      copy[name] = cloned;
     }
   }
   return copy;

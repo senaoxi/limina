@@ -31,7 +31,7 @@ async function workflow(): Promise<Workflow> {
   ) as Workflow;
 }
 describe('Limina CI product validation entry points', () => {
-  it('builds bootstrap tools before product artifacts and uses read-only quality commands', async () => {
+  it('builds the managed tools graph before product artifacts and uses read-only quality commands', async () => {
     const manifest = JSON.parse(
       await readFile(path.join(root, 'package.json'), 'utf8'),
     ) as { scripts: Record<string, string> };
@@ -39,7 +39,7 @@ describe('Limina CI product validation entry points', () => {
       'pnpm run build:tools && pnpm --filter limina run build && pnpm --filter limina-migrate run build',
     );
     expect(manifest.scripts['build:tools']).toBe(
-      'pnpm --filter @limina/gates run build && pnpm --filter @limina/build-tools run build',
+      'limina build packages/build-tools',
     );
     const quality = await readFile(
       path.join(root, '.github/actions/build-and-check/action.yml'),
@@ -56,7 +56,7 @@ describe('Limina CI product validation entry points', () => {
       expect(quality).toContain(`pnpm run ${command}`);
     const config = await loadConfig({
       configLoader: 'tsx',
-      configPath: path.join(root, 'limina.config.mts'),
+      configPath: path.join(root, 'limina.config.ts'),
       cwd: root,
     });
     expect(quality).not.toContain('pnpm run typecheck');
@@ -65,10 +65,10 @@ describe('Limina CI product validation entry points', () => {
         .tasks.filter((task) => task.kind === 'task')
         .map((task) => task.issueTask),
     ).toEqual([
-      'checker:build',
       'graph:check',
       'source:check',
       'proof:check',
+      'checker:build',
       'checker:typecheck',
     ]);
     for (const [script, pipeline, tool, requiredFlag, forbiddenFlag] of [
@@ -93,9 +93,12 @@ describe('Limina CI product validation entry points', () => {
     const { jobs } = await workflow();
     expect(jobs['repository-gates'].needs).toEqual(['plan']);
     expect(jobs['native-build'].needs).toEqual(['plan']);
+    expect(jobs['native-build-mac-intel'].needs).toEqual(['plan']);
     for (const name of [
       'limina-unit',
+      'limina-unit-mac-intel',
       'validation',
+      'validation-mac-intel',
       'platform-smoke',
       'windows-behavior',
       'vue-compatibility',
@@ -152,7 +155,7 @@ it('selects portable evidence and real framework admission in the Windows focuse
   for (const file of [
     'path.spec.ts',
     'framework-config-inputs.spec.ts',
-    'type-evidence.spec.ts',
+    'import-runtime.spec.ts',
     'execution-admission.spec.ts',
   ])
     expect(commands).toContain(`src/__tests__/${file}`);

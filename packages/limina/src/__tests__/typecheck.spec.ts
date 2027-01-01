@@ -258,13 +258,12 @@ async function withFixture<T>(
 
 function createCheckerConfig(
   rootDirectory: string,
-  checkers: NonNullable<ResolvedLiminaConfig['scope']>['checkers'],
-  source?: NonNullable<ResolvedLiminaConfig['scope']>['source'],
+  checkers: NonNullable<ResolvedLiminaConfig['regions']>['checkers'],
 ): ResolvedLiminaConfig {
   return withFixtureGovernanceRoot({
     configPath: path.join(rootDirectory, 'limina.config.mjs'),
     rootDir: rootDirectory,
-    scope: { checkers, ...(source !== undefined && { source }) },
+    regions: { checkers },
   });
 }
 
@@ -1152,7 +1151,7 @@ describe('runBuild', () => {
     });
   });
 
-  it('builds the nearest solution tsconfig from cwd', async () => {
+  it('uses only the solution tsconfig directly in cwd', async () => {
     await withFixture(
       {
         'packages/pkg/src/index.ts': 'export const value = 1;\n',
@@ -1163,11 +1162,21 @@ describe('runBuild', () => {
       },
       async (fixture) => {
         const calls: TypecheckTarget[] = [];
+        await expect(
+          runBuild({
+            config: createCheckerConfig(fixture.rootDir, {
+              tsc: { include: ['packages/pkg/tsconfig.json'] },
+            }),
+            cwd: fixture.path('packages/pkg/src'),
+            runner: passingRunner(calls),
+          }),
+        ).rejects.toThrow('packages/pkg/src/tsconfig.json');
+        expect(calls).toEqual([]);
         const result = await runBuild({
           config: createCheckerConfig(fixture.rootDir, {
             tsc: { include: ['packages/pkg/tsconfig.json'] },
           }),
-          cwd: path.join(fixture.rootDir, 'packages/pkg/src'),
+          cwd: fixture.path('packages/pkg'),
           runner: async (target) => {
             expect(existsSync(target.configPath)).toBe(true);
             calls.push(target);
@@ -1184,7 +1193,9 @@ describe('runBuild', () => {
           [
             tscEntry,
             '-b',
-            '.limina/tsconfig/checkers/tsc/outputs/solutions/packages/pkg/tsconfig.output.json',
+            expect.stringMatching(
+              /^\.limina\/tsconfig\/checkers\/tsc\/outputs\/targets\/[a-f0-9]{64}\/solutions\/packages\/pkg\/tsconfig\.output\.json$/u,
+            ),
             '--pretty',
             'false',
           ],
@@ -1217,7 +1228,9 @@ describe('runBuild', () => {
           [
             tscEntry,
             '-b',
-            '.limina/tsconfig/checkers/tsc/outputs/projects/packages/pkg/tsconfig.lib.output.json',
+            expect.stringMatching(
+              /^\.limina\/tsconfig\/checkers\/tsc\/outputs\/targets\/[a-f0-9]{64}\/projects\/packages\/pkg\/tsconfig\.lib\.output\.json$/u,
+            ),
             '--pretty',
             'false',
           ],
@@ -1252,9 +1265,7 @@ describe('runBuild', () => {
             failureKind: 'target-selection',
             passed: false,
           });
-          expect(result.problems?.join('\n')).toContain(
-            'Unmanaged Limina output build config',
-          );
+          expect(result.problems?.join('\n')).toContain('typecheck-only');
           expect(calls).toEqual([]);
           expect(infoSpy!.mock.calls.join('\n')).not.toContain(
             'TypeScript dependency solution',
@@ -1737,207 +1748,143 @@ describe('runBuild', () => {
     );
   });
 
-  it('skips declaration input copying in watch mode', async () => {
+  it('rejects inaccessible named configs and generated paths without invoking a checker', async () => {
     await withFixture(
       {
-        'packages/pkg/src/index.ts': 'export const value = 1;\n',
-        'packages/pkg/src/vite-env.d.ts':
-          '/// <reference types="vite/client" />\n',
-        'packages/pkg/tsconfig.json': solutionTsconfig(['./tsconfig.lib.json']),
-        'packages/pkg/tsconfig.lib.json': tsProject({
-          include: ['src/**/*'],
-          liminaOptions: { outputs: { outDir: './dist', rootDir: './src' } },
-        }),
+        'tsconfig.json': tsProject({ liminaOptions: { outputs: {} } }),
+        'src/index.ts': 'export const value = 1;\n',
+        'tsconfig.orphan.json': tsProject({ liminaOptions: { outputs: {} } }),
+        '.limina/fake/tsconfig.json': tsProject(),
       },
       async (fixture) => {
         const calls: TypecheckTarget[] = [];
-        const result = await runBuild({
+        const request = {
           config: createCheckerConfig(fixture.rootDir, {
-            tsc: { include: ['packages/pkg/tsconfig.json'] },
-          }),
-          configPath: 'packages/pkg/tsconfig.lib.json',
-          cwd: fixture.rootDir,
-          runner: passingRunner(calls),
-          watch: true,
-        });
-        expect(result.passed).toBe(true);
-        expect(
-          existsSync(
-            path.join(fixture.rootDir, 'packages/pkg/dist/vite-env.d.ts'),
-          ),
-        ).toBe(false);
-      },
-    );
-  });
-
-  it('raw builds selected configs that are not governed by a checker', async () => {
-    await withFixture(
-      {
-        'packages/app/src/index.ts': 'export const value = 1;\n',
-        'packages/app/tsconfig.json': tsProject({
-          liminaOptions: { outputs: {} },
-        }),
-        'packages/lib/src/index.ts': 'export const value = 1;\n',
-        'packages/lib/tsconfig.json': tsProject(),
-      },
-      async (fixture) => {
-        const calls: TypecheckTarget[] = [];
-        const result = await runBuild({
-          checker: 'tsc',
-          config: createCheckerConfig(fixture.rootDir, {
-            tsc: { include: ['packages/app/tsconfig.json'] },
+            tsc: { include: ['tsconfig.json'] },
           }),
           cwd: fixture.rootDir,
-          configPath: 'packages/lib/tsconfig.json',
-          raw: true,
           runner: passingRunner(calls),
+        };
+        const orphan = await runBuild({
+          ...request,
+          configPath: 'tsconfig.orphan.json',
         });
-        expect(result.passed).toBe(true);
-        expect(calls.map((target) => target.command)).toEqual([
-          process.execPath,
-        ]);
-        expect(calls.map((target) => target.args)).toEqual([
-          [tscEntry, '-b', 'packages/lib/tsconfig.json', '--pretty', 'false'],
-        ]);
-      },
-    );
-  });
-
-  it('passes watch mode to raw build targets', async () => {
-    await withFixture(
-      {
-        'packages/app/src/index.ts': 'export const value = 1;\n',
-        'packages/app/tsconfig.raw.json': tsProject(),
-        'packages/managed/src/index.ts': 'export const value = 1;\n',
-        'packages/managed/tsconfig.json': tsProject(),
-      },
-      async (fixture) => {
-        const calls: TypecheckTarget[] = [];
-        const result = await runBuild({
-          checker: 'tsc',
-          config: createCheckerConfig(fixture.rootDir, {
-            tsc: { include: ['packages/managed/tsconfig.json'] },
-          }),
-          cwd: fixture.rootDir,
-          configPath: 'packages/app/tsconfig.raw.json',
-          raw: true,
-          runner: passingRunner(calls),
-          watch: true,
+        expect(orphan).toMatchObject({
+          passed: false,
+          failureKind: 'target-selection',
         });
-        expect(result.passed).toBe(true);
-        expect(calls.map((target) => target.args)).toEqual([
-          [
-            tscEntry,
-            '-b',
-            'packages/app/tsconfig.raw.json',
-            '--pretty',
-            'false',
-            '--watch',
-            '--preserveWatchOutput',
-          ],
-        ]);
-        expect(calls.map((target) => target.label)).toEqual([
-          'tsc -b packages/app/tsconfig.raw.json --watch',
-        ]);
-      },
-    );
-  });
-
-  it('raw builds selected configs with the requested checker', async () => {
-    await withFixture(
-      {
-        'packages/app/src/index.vue': '<script setup lang="ts"></script>\n',
-        'packages/app/tsconfig.raw.json': tsProject({
-          include: ['src/**/*.vue'],
-        }),
-        'packages/managed/src/index.ts': 'export const value = 1;\n',
-        'packages/managed/tsconfig.json': tsProject(),
-      },
-      async (fixture) => {
-        const calls: TypecheckTarget[] = [];
-        const result = await runBuild({
-          checker: 'vue-tsc',
-          config: createCheckerConfig(fixture.rootDir, {
-            tsc: { include: ['packages/managed/tsconfig.json'] },
-          }),
-          cwd: fixture.rootDir,
-          configPath: 'packages/app/tsconfig.raw.json',
-          raw: true,
-          runner: passingRunner(calls),
-        });
-        expect(result.passed).toBe(true);
-        expect(calls.map((target) => target.command)).toEqual([
-          process.execPath,
-        ]);
-        expect(calls.map((target) => target.args)).toEqual([
-          [
-            requireFromTest.resolve('vue-tsc/bin/vue-tsc.js'),
-            '-b',
-            'packages/app/tsconfig.raw.json',
-            '--pretty',
-            'false',
-          ],
-        ]);
-      },
-    );
-  });
-
-  it('rejects raw builds for generated .limina configs', async () => {
-    await withFixture(
-      {
-        '.limina/tsconfig/generated.json': tsconfig({ include: [] }),
-        'packages/managed/src/index.ts': 'export const value = 1;\n',
-        'packages/managed/tsconfig.json': tsProject(),
-      },
-      async (fixture) => {
+        expect(orphan.problems?.join('\n')).toContain(
+          'Unmanaged Limina output build config',
+        );
         await expect(
           runBuild({
-            checker: 'tsc',
-            config: createCheckerConfig(fixture.rootDir, {
-              tsc: { include: ['packages/managed/tsconfig.json'] },
-            }),
-            configPath: '.limina/tsconfig/generated.json',
-            cwd: fixture.rootDir,
-            raw: true,
-            runner: passingRunner(),
+            ...request,
+            configPath: '.limina/fake/tsconfig.json',
+            project: '.limina/fake',
           }),
         ).rejects.toThrow('.limina generated configs');
+        await expect(
+          runBuild({
+            ...request,
+            configPath: 'absent.json',
+            project: 'absent.json',
+          }),
+        ).rejects.toThrow('does not exist');
+        expect(calls).toEqual([]);
+        expect(existsSync(fixture.path('.limina/tsconfig'))).toBe(false);
       },
     );
   });
 
-  it('raw build ignores liminaOptions.outputs validation', async () => {
+  it('requires one checker across output-enabled solution members before materializing any config', async () => {
+    const output = tsProject({ liminaOptions: { outputs: {} } });
     await withFixture(
       {
-        'packages/app/src/index.ts': 'export const value = 1;\n',
-        'packages/app/tsconfig.raw.json': tsProject({
-          liminaOptions: { outputs: { unknownFutureField: true } },
-        }),
-        'packages/managed/src/index.ts': 'export const value = 1;\n',
-        'packages/managed/tsconfig.json': tsProject(),
+        'tsconfig.json': solutionTsconfig(['./a', './b']),
+        'a/tsconfig.json': output,
+        'b/tsconfig.json': output,
+        'a/src/index.ts': 'export const value = 1;\n',
+        'b/src/index.ts': 'export const value = 2;\n',
       },
       async (fixture) => {
         const calls: TypecheckTarget[] = [];
-        const result = await runBuild({
-          checker: 'tsc',
+        const request = {
           config: createCheckerConfig(fixture.rootDir, {
-            tsc: { include: ['packages/managed/tsconfig.json'] },
+            tsc: { include: ['a/tsconfig.json'] },
+            tsgo: { include: ['b/tsconfig.json'] },
           }),
-          configPath: 'packages/app/tsconfig.raw.json',
           cwd: fixture.rootDir,
-          raw: true,
           runner: passingRunner(calls),
+        };
+        const mixed = await runBuild(request);
+        expect(mixed).toMatchObject({
+          passed: false,
+          failureKind: 'target-selection',
         });
-        expect(result.passed).toBe(true);
-        expect(calls.map((target) => target.args)).toEqual([
-          [
-            tscEntry,
-            '-b',
-            'packages/app/tsconfig.raw.json',
-            '--pretty',
-            'false',
-          ],
+        expect(mixed.problems?.join('\n')).toContain('a/tsconfig.json (tsc)');
+        expect(mixed.problems?.join('\n')).toContain('b/tsconfig.json (tsgo)');
+        expect(calls).toEqual([]);
+        expect(existsSync(fixture.path('.limina/tsconfig'))).toBe(false);
+        await writeFile(fixture.path('b/tsconfig.json'), tsProject());
+        expect((await runBuild(request)).passed).toBe(true);
+        expect(calls).toHaveLength(1);
+        const generated = JSON.parse(
+          await readFile(calls[0].configPath, 'utf8'),
+        );
+        expect(generated.references).toEqual([
+          { path: expect.stringContaining('/projects/a/tsconfig.output.json') },
         ]);
+      },
+    );
+  });
+
+  it('isolates unrelated invalid outputs and keeps the original diagnostic when the dependency becomes required', async () => {
+    const output = tsProject({ liminaOptions: { outputs: {} } });
+    await withFixture(
+      {
+        'main/tsconfig.json': output,
+        'main/src/index.ts': 'export const value = 1;\n',
+        'other/tsconfig.json': tsProject({
+          liminaOptions: { outputs: { declarationMap: 'true' } },
+        }),
+        'other/src/index.ts': 'export const other = 2;\n',
+      },
+      async (fixture) => {
+        const calls: TypecheckTarget[] = [];
+        const request = {
+          config: createCheckerConfig(fixture.rootDir, {
+            tsc: { include: ['main/tsconfig.json', 'other/tsconfig.json'] },
+          }),
+          cwd: fixture.rootDir,
+          configPath: 'main',
+          runner: passingRunner(calls),
+        };
+        expect((await runBuild(request)).passed).toBe(true);
+        expect(calls).toHaveLength(1);
+        await writeFile(
+          fixture.path('main/tsconfig.json'),
+          tsProject({
+            liminaOptions: {
+              outputs: {},
+              implicitRefs: [
+                {
+                  path: '../other/tsconfig.json',
+                  reason: 'Generated routes require declarations.',
+                },
+              ],
+            },
+          }),
+        );
+        const failed = await runBuild(request);
+        expect(failed).toMatchObject({
+          passed: false,
+          failureKind: 'target-selection',
+        });
+        expect(failed.problems?.join('\n')).toContain('other/tsconfig.json');
+        expect(failed.problems?.join('\n')).toContain(
+          'declarationMap must be a boolean',
+        );
+        expect(calls).toHaveLength(1);
       },
     );
   });
@@ -2006,7 +1953,7 @@ describe('runBuild', () => {
     });
   });
 
-  it('builds only the requested managed checker preset when it covers the config', async () => {
+  it('uses the final owner of a managed named config in a multi-checker workspace', async () => {
     await withFixture(
       {
         'packages/native/src/index.ts': 'export const nativeValue = 1;\n',
@@ -2022,7 +1969,7 @@ describe('runBuild', () => {
       async (fixture) => {
         const calls: TypecheckTarget[] = [];
         const result = await runBuild({
-          checker: 'tsc',
+          configPath: 'packages/shared/tsconfig.lib.json',
           config: createCheckerConfig(fixture.rootDir, {
             tsgo: { include: ['packages/native/tsconfig.json'] },
             tsc: { include: ['packages/ts/tsconfig.json'] },
@@ -2039,43 +1986,15 @@ describe('runBuild', () => {
           [
             tscEntry,
             '-b',
-            '.limina/tsconfig/checkers/tsc/outputs/projects/packages/shared/tsconfig.lib.output.json',
+            expect.stringMatching(
+              /^\.limina\/tsconfig\/checkers\/tsc\/outputs\/targets\/[a-f0-9]{64}\/projects\/packages\/shared\/tsconfig\.lib\.output\.json$/u,
+            ),
             '--pretty',
             'false',
           ],
         ]);
       },
     );
-  });
-
-  it('reports requested managed checker presets that do not cover the config', async () => {
-    await withLoggerSpies(['error'], async ({ error: errorSpy }) => {
-      await withFixture(
-        {
-          'packages/app/src/index.ts': 'export const value = 1;\n',
-          'packages/app/tsconfig.json': tsProject({
-            liminaOptions: { outputs: {} },
-          }),
-        },
-        async (fixture) => {
-          const calls: TypecheckTarget[] = [];
-          const result = await runBuild({
-            checker: 'vue-tsc',
-            config: createCheckerConfig(fixture.rootDir, {
-              tsc: { include: ['packages/app/tsconfig.json'] },
-            }),
-            cwd: fixture.rootDir,
-            configPath: 'packages/app/tsconfig.json',
-            runner: passingRunner(calls),
-          });
-          expect(result.passed).toBe(false);
-          expect(calls).toHaveLength(0);
-          expect(errorSpy!.mock.calls.join('\n')).toContain(
-            'Invalid Limina build preset',
-          );
-        },
-      );
-    });
   });
 
   it('rejects tsc and vue-tsc inherited owners for the same source config', async () => {
@@ -2285,7 +2204,7 @@ describe('runBuild', () => {
     );
   });
 
-  it('keeps a selected watch entry responsible for its referenced projects', async () => {
+  it('passes a single non-watch entry and includes its referenced projects', async () => {
     await withFixture(
       {
         'packages/app/src/index.ts':
@@ -2313,9 +2232,14 @@ describe('runBuild', () => {
           cwd: fixture.rootDir,
           project: 'packages/app',
           runner: delayed.runner,
-          watch: true,
         });
         expect(result.passed).toBe(true);
+        const entry = JSON.parse(
+          await readFile(result.rootConfigPaths[0], 'utf8'),
+        );
+        expect(entry.references).toEqual([
+          { path: expect.stringContaining('/theme/tsconfig.output.json') },
+        ]);
         expect(
           calls
             .map((target) => target.command)
@@ -2327,11 +2251,11 @@ describe('runBuild', () => {
             [
               tscEntry,
               '-b',
-              '.limina/tsconfig/checkers/tsc/outputs/projects/packages/app/tsconfig.output.json',
+              expect.stringMatching(
+                /^\.limina\/tsconfig\/checkers\/tsc\/outputs\/targets\/[a-f0-9]{64}\/projects\/packages\/app\/tsconfig\.output\.json$/u,
+              ),
               '--pretty',
               'false',
-              '--watch',
-              '--preserveWatchOutput',
             ],
           ]),
         );
@@ -2387,14 +2311,10 @@ describe('runCheckerTypecheck', () => {
         'packages/provider/src/Widget.astro': '<p>provider</p>\n',
       },
       async (fixture) => {
-        const config = createCheckerConfig(
-          fixture.rootDir,
-          {
-            astro: { include: ['packages/provider/tsconfig.json'] },
-            auto: {},
-          },
-          { include: ['...', '**/*.astro'], exclude: ['**/.astro/**'] },
-        );
+        const config = createCheckerConfig(fixture.rootDir, {
+          astro: { include: ['packages/provider/tsconfig.json'] },
+          auto: {},
+        });
         const consumer = fixture.path('packages/consumer/tsconfig.json');
         const check = () =>
           runCheckerTypecheckCommand({

@@ -1,10 +1,10 @@
 {
   "capture": {
     "paths": "workspace-relative",
-    "node": "v26.14.0",
+    "node": "v26.15.1",
     "pnpm": "12.10.1",
     "typescript": "6.0.3",
-    "limina": "0.5.0",
+    "limina": "0.6.0",
     "platform": "darwin-arm64",
     "mode": "interactive",
     "terminal": { "columns": 100, "rows": 80 },
@@ -16,8 +16,8 @@
       "TERM": "xterm-256color",
       "verifyDepsBeforeRun": "default"
     },
-    "sourceSha256": "e96488df0b8dea7a31e4c27d1f733b0f51fe2d04fe8dbbe6b401fccee5996ac1",
-    "cliSha256": "9f92ba63fafbeb1a316a2b830eda9f4f03c313a6c683ce3126dea61f7eab29da"
+    "sourceSha256": "487adcd6371f6105bf6a30dbd983cbb733c84f5a27b473c0656fa42025cd1fbf",
+    "cliSha256": "84a65ba84f78108fd093cb60c5ddfa04681fc1f38f83fed74b2a05dc601f67d8"
   },
   "commands": {
     "prepare": {
@@ -26,47 +26,14 @@
       "argv": ["pnpm", "exec", "limina", "graph", "prepare"],
       "workspace": "limina-workspace",
       "exitCode": 0,
-      "outputSha256": "f530ff2dd35d895cac7b3c870a83652389c236d6f658f94b1f72d16a13c7a03a",
+      "outputSha256": "cf82a07513b5acc7862c9e39cc5cb551da890073552d67528dffb198f2b4b0c8",
       "frames": [
-        { "atMs": 869, "lines": ["┌  limina graph prepare"] },
         {
-          "atMs": 1182,
+          "atMs": 1250,
           "lines": [
             "limina[task.graph]: graph prepare started",
             "┌  limina graph prepare",
-            "⠋    graph prepare"
-          ]
-        },
-        {
-          "atMs": 1262,
-          "lines": [
-            "limina[task.graph]: graph prepare started",
-            "┌  limina graph prepare",
-            "⠙    graph prepare"
-          ]
-        },
-        {
-          "atMs": 1344,
-          "lines": [
-            "limina[task.graph]: graph prepare started",
-            "┌  limina graph prepare",
-            "⠹    graph prepare"
-          ]
-        },
-        {
-          "atMs": 1400,
-          "lines": [
-            "limina[task.graph]: graph prepare started",
-            "┌  limina graph prepare",
-            "◆    graph prepare (219ms)"
-          ]
-        },
-        {
-          "atMs": 1462,
-          "lines": [
-            "limina[task.graph]: graph prepare started",
-            "┌  limina graph prepare",
-            "◆    graph prepare (219ms)",
+            "◆    graph prepare (100ms)",
             "└  limina graph passed"
           ]
         }
@@ -74,7 +41,7 @@
       "lines": [
         "limina[task.graph]: graph prepare started",
         "┌  limina graph prepare",
-        "◆    graph prepare (219ms)",
+        "◆    graph prepare (100ms)",
         "└  limina graph passed"
       ]
     },
@@ -84,125 +51,10 @@
       "argv": ["pnpm", "exec", "limina", "checker", "build"],
       "workspace": "limina-workspace",
       "exitCode": 0,
-      "outputSha256": "66ab212c2284a94cbf1c4667302d45dbdd444bda4eec970143307871709694a5",
+      "outputSha256": "70b6a96a62b52c8f82d4f74feb4ae8fc365ea284db3710ffac3b7ca69c29190e",
       "frames": [
-        { "atMs": 413, "lines": ["┌  limina checker build"] },
         {
-          "atMs": 460,
-          "lines": ["┌  limina checker build", "⠋    checker build"]
-        },
-        {
-          "atMs": 541,
-          "lines": ["┌  limina checker build", "⠙    checker build"]
-        },
-        {
-          "atMs": 627,
-          "lines": [
-            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
-            "CWD: .",
-            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
-            "┌  limina checker build",
-            "⠹    checker build",
-            "│      found 1 checker build entry(s)"
-          ]
-        },
-        {
-          "atMs": 702,
-          "lines": [
-            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
-            "CWD: .",
-            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
-            "┌  limina checker build",
-            "⠸    checker build",
-            "│      found 1 checker build entry(s)"
-          ]
-        },
-        {
-          "atMs": 752,
-          "lines": [
-            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
-            "CWD: .",
-            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
-            "┌  limina checker build",
-            "⠸    checker build",
-            "│      found 1 checker build entry(s)",
-            "⠸      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
-          ]
-        },
-        {
-          "atMs": 783,
-          "lines": [
-            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
-            "CWD: .",
-            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
-            "┌  limina checker build",
-            "⠼    checker build",
-            "│      found 1 checker build entry(s)",
-            "⠼      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
-          ]
-        },
-        {
-          "atMs": 864,
-          "lines": [
-            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
-            "CWD: .",
-            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
-            "┌  limina checker build",
-            "⠴    checker build",
-            "│      found 1 checker build entry(s)",
-            "⠴      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
-          ]
-        },
-        {
-          "atMs": 945,
-          "lines": [
-            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
-            "CWD: .",
-            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
-            "┌  limina checker build",
-            "⠦    checker build",
-            "│      found 1 checker build entry(s)",
-            "⠦      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
-          ]
-        },
-        {
-          "atMs": 1026,
-          "lines": [
-            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
-            "CWD: .",
-            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
-            "┌  limina checker build",
-            "⠧    checker build",
-            "│      found 1 checker build entry(s)",
-            "⠧      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
-          ]
-        },
-        {
-          "atMs": 1108,
-          "lines": [
-            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
-            "CWD: .",
-            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
-            "┌  limina checker build",
-            "⠇    checker build",
-            "│      found 1 checker build entry(s)",
-            "⠇      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
-          ]
-        },
-        {
-          "atMs": 1187,
-          "lines": [
-            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
-            "CWD: .",
-            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
-            "┌  limina checker build",
-            "⠏    checker build",
-            "│      found 1 checker build entry(s)",
-            "⠏      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
-          ]
-        },
-        {
-          "atMs": 1268,
+          "atMs": 477,
           "lines": [
             "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
             "CWD: .",
@@ -214,7 +66,7 @@
           ]
         },
         {
-          "atMs": 1349,
+          "atMs": 540,
           "lines": [
             "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
             "CWD: .",
@@ -226,7 +78,7 @@
           ]
         },
         {
-          "atMs": 1430,
+          "atMs": 623,
           "lines": [
             "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
             "CWD: .",
@@ -238,7 +90,7 @@
           ]
         },
         {
-          "atMs": 1511,
+          "atMs": 705,
           "lines": [
             "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
             "CWD: .",
@@ -250,7 +102,7 @@
           ]
         },
         {
-          "atMs": 1592,
+          "atMs": 787,
           "lines": [
             "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
             "CWD: .",
@@ -262,7 +114,7 @@
           ]
         },
         {
-          "atMs": 1673,
+          "atMs": 868,
           "lines": [
             "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
             "CWD: .",
@@ -274,7 +126,7 @@
           ]
         },
         {
-          "atMs": 1754,
+          "atMs": 950,
           "lines": [
             "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
             "CWD: .",
@@ -286,7 +138,7 @@
           ]
         },
         {
-          "atMs": 1835,
+          "atMs": 1032,
           "lines": [
             "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
             "CWD: .",
@@ -298,71 +150,67 @@
           ]
         },
         {
-          "atMs": 1919,
+          "atMs": 1113,
           "lines": [
             "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
             "CWD: .",
             "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
             "┌  limina checker build",
-            "◆    checker build (1.46s)",
+            "⠇    checker build",
             "│      found 1 checker build entry(s)",
-            "◆      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json (1.01s)",
-            "└  limina checker passed"
+            "⠇      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
           ]
-        }
-      ],
-      "lines": [
-        "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
-        "CWD: .",
-        "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
-        "┌  limina checker build",
-        "◆    checker build (1.46s)",
-        "│      found 1 checker build entry(s)",
-        "◆      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json (1.01s)",
-        "└  limina checker passed"
-      ]
-    },
-    "incremental": {
-      "id": "incremental",
-      "command": "pnpm exec limina checker build",
-      "argv": ["pnpm", "exec", "limina", "checker", "build"],
-      "workspace": "limina-workspace",
-      "exitCode": 0,
-      "outputSha256": "5a5177e57ae59ea27eacb872c9b117c56ff6713774d537704290c7f7df1a859b",
-      "frames": [
-        { "atMs": 420, "lines": ["┌  limina checker build"] },
-        {
-          "atMs": 461,
-          "lines": ["┌  limina checker build", "⠋    checker build"]
         },
         {
-          "atMs": 541,
-          "lines": ["┌  limina checker build", "⠙    checker build"]
+          "atMs": 1196,
+          "lines": [
+            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
+            "CWD: .",
+            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
+            "┌  limina checker build",
+            "⠏    checker build",
+            "│      found 1 checker build entry(s)",
+            "⠏      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
+          ]
         },
         {
-          "atMs": 627,
+          "atMs": 1278,
+          "lines": [
+            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
+            "CWD: .",
+            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
+            "┌  limina checker build",
+            "⠋    checker build",
+            "│      found 1 checker build entry(s)",
+            "⠋      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
+          ]
+        },
+        {
+          "atMs": 1360,
+          "lines": [
+            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
+            "CWD: .",
+            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
+            "┌  limina checker build",
+            "⠙    checker build",
+            "│      found 1 checker build entry(s)",
+            "⠙      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
+          ]
+        },
+        {
+          "atMs": 1440,
           "lines": [
             "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
             "CWD: .",
             "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
             "┌  limina checker build",
             "⠹    checker build",
-            "│      found 1 checker build entry(s)"
+            "│      found 1 checker build entry(s)",
+            "⠹      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
           ]
         },
         {
-          "atMs": 703,
-          "lines": [
-            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
-            "CWD: .",
-            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
-            "┌  limina checker build",
-            "⠸    checker build",
-            "│      found 1 checker build entry(s)"
-          ]
-        },
-        {
-          "atMs": 755,
+          "atMs": 1523,
           "lines": [
             "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
             "CWD: .",
@@ -374,51 +222,15 @@
           ]
         },
         {
-          "atMs": 784,
+          "atMs": 1600,
           "lines": [
             "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
             "CWD: .",
             "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
             "┌  limina checker build",
-            "⠼    checker build",
+            "◆    checker build (1.26s)",
             "│      found 1 checker build entry(s)",
-            "⠼      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
-          ]
-        },
-        {
-          "atMs": 864,
-          "lines": [
-            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
-            "CWD: .",
-            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
-            "┌  limina checker build",
-            "⠴    checker build",
-            "│      found 1 checker build entry(s)",
-            "⠴      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
-          ]
-        },
-        {
-          "atMs": 946,
-          "lines": [
-            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
-            "CWD: .",
-            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
-            "┌  limina checker build",
-            "⠦    checker build",
-            "│      found 1 checker build entry(s)",
-            "⠦      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
-          ]
-        },
-        {
-          "atMs": 1029,
-          "lines": [
-            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
-            "CWD: .",
-            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
-            "┌  limina checker build",
-            "◆    checker build (567ms)",
-            "│      found 1 checker build entry(s)",
-            "◆      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json (108ms)",
+            "◆      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json (1.20s)",
             "└  limina checker passed"
           ]
         }
@@ -428,9 +240,78 @@
         "CWD: .",
         "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
         "┌  limina checker build",
-        "◆    checker build (567ms)",
+        "◆    checker build (1.26s)",
         "│      found 1 checker build entry(s)",
-        "◆      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json (108ms)",
+        "◆      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json (1.20s)",
+        "└  limina checker passed"
+      ]
+    },
+    "incremental": {
+      "id": "incremental",
+      "command": "pnpm exec limina checker build",
+      "argv": ["pnpm", "exec", "limina", "checker", "build"],
+      "workspace": "limina-workspace",
+      "exitCode": 0,
+      "outputSha256": "69b3b86b2a74961ecfefcbb5cd989969765a526f53dee92e01de0c1f59faf1f9",
+      "frames": [
+        {
+          "atMs": 373,
+          "lines": [
+            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
+            "CWD: .",
+            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
+            "┌  limina checker build",
+            "⠋    checker build",
+            "│      found 1 checker build entry(s)",
+            "⠋      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
+          ]
+        },
+        {
+          "atMs": 438,
+          "lines": [
+            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
+            "CWD: .",
+            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
+            "┌  limina checker build",
+            "⠙    checker build",
+            "│      found 1 checker build entry(s)",
+            "⠙      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
+          ]
+        },
+        {
+          "atMs": 519,
+          "lines": [
+            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
+            "CWD: .",
+            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
+            "┌  limina checker build",
+            "⠹    checker build",
+            "│      found 1 checker build entry(s)",
+            "⠹      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json"
+          ]
+        },
+        {
+          "atMs": 554,
+          "lines": [
+            "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
+            "CWD: .",
+            "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
+            "┌  limina checker build",
+            "◆    checker build (273ms)",
+            "│      found 1 checker build entry(s)",
+            "◆      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json (179ms)",
+            "└  limina checker passed"
+          ]
+        }
+      ],
+      "lines": [
+        "limina[task.typecheck]: Running build checks for 1 checker entry(s).",
+        "CWD: .",
+        "Entries: .limina/tsconfig/checkers/tsc/tsconfig.build.json",
+        "┌  limina checker build",
+        "◆    checker build (273ms)",
+        "│      found 1 checker build entry(s)",
+        "◆      tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json (179ms)",
         "└  limina checker passed"
       ]
     },
@@ -440,24 +321,51 @@
       "argv": ["pnpm", "exec", "limina", "graph", "check"],
       "workspace": "limina-workspace",
       "exitCode": 0,
-      "outputSha256": "9bd96ab3f81afe29761e42e7333b1953316bc93ed5d1b527a328245beceb1bf8",
+      "outputSha256": "32c8721549a2ff0de86f0ca13610299446924df5c102f02f893f03ac135bc11a",
       "frames": [
-        { "atMs": 422, "lines": ["┌  limina graph check"] },
-        { "atMs": 499, "lines": ["┌  limina graph check", "⠋    graph check"] },
-        { "atMs": 579, "lines": ["┌  limina graph check", "⠙    graph check"] },
         {
-          "atMs": 664,
+          "atMs": 330,
           "lines": [
             "┌  limina graph check",
-            "◆    graph check (165ms)",
+            "◆    graph check (13ms total)",
             "└  limina graph passed"
+          ]
+        },
+        {
+          "atMs": 355,
+          "lines": [
+            "┌  limina graph check",
+            "◆    graph check (13ms total)",
+            "└  limina graph passed",
+            "",
+            "╭ Limina graph check summary ──────────────────────────────────────────────────────────╮",
+            "│ Config: limina.config.mjs                                                            │",
+            "│ Duration: 222ms (wall)                                                               │",
+            "│ Daemon: init 49ms (2 projects) · IPC 2ms (9 calls, 9.9 KB)                           │",
+            "│ Checks:                                                                         13ms │",
+            "│ ✓ graph:check                                                                   13ms │",
+            "│   ✓ source graph routes                                             2 projects  <1ms │",
+            "│   ✓ project references                                                0 checks  <1ms │",
+            "│   ✓ reference completeness                                         1 reference  <1ms │",
+            "╰──────────────────────────────────────────────────────────────────────────────────────╯"
           ]
         }
       ],
       "lines": [
         "┌  limina graph check",
-        "◆    graph check (165ms)",
-        "└  limina graph passed"
+        "◆    graph check (13ms total)",
+        "└  limina graph passed",
+        "",
+        "╭ Limina graph check summary ──────────────────────────────────────────────────────────╮",
+        "│ Config: limina.config.mjs                                                            │",
+        "│ Duration: 222ms (wall)                                                               │",
+        "│ Daemon: init 49ms (2 projects) · IPC 2ms (9 calls, 9.9 KB)                           │",
+        "│ Checks:                                                                         13ms │",
+        "│ ✓ graph:check                                                                   13ms │",
+        "│   ✓ source graph routes                                             2 projects  <1ms │",
+        "│   ✓ project references                                                0 checks  <1ms │",
+        "│   ✓ reference completeness                                         1 reference  <1ms │",
+        "╰──────────────────────────────────────────────────────────────────────────────────────╯"
       ]
     },
     "source": {
@@ -466,30 +374,63 @@
       "argv": ["pnpm", "exec", "limina", "source", "check"],
       "workspace": "limina-workspace",
       "exitCode": 0,
-      "outputSha256": "decb49ebcb3241abd6a1ee78bc6c9456f95834e59b2058cb3b3437cf99c5ce67",
+      "outputSha256": "e71d7063faa7e5ef54763b2d28c35877519acf64bfc7fdf27539c13d367803e3",
       "frames": [
-        { "atMs": 414, "lines": ["┌  limina source check"] },
         {
-          "atMs": 505,
-          "lines": ["┌  limina source check", "⠋    source check"]
-        },
-        {
-          "atMs": 587,
-          "lines": ["┌  limina source check", "⠙    source check"]
-        },
-        {
-          "atMs": 632,
+          "atMs": 322,
           "lines": [
             "┌  limina source check",
-            "◆    source check (120ms)",
+            "◇    source check",
+            "└  ⠋ limina source check syncing · workspace daemon"
+          ]
+        },
+        {
+          "atMs": 361,
+          "lines": [
+            "┌  limina source check",
+            "◆    source check (40ms total)",
             "└  limina source passed"
+          ]
+        },
+        {
+          "atMs": 388,
+          "lines": [
+            "┌  limina source check",
+            "◆    source check (40ms total)",
+            "└  limina source passed",
+            "",
+            "╭ Limina source check summary ─────────────────────────────────────────────────────────╮",
+            "│ Config: limina.config.mjs                                                            │",
+            "│ Duration: 266ms (wall)                                                               │",
+            "│ Daemon: init 45ms (2 projects) · IPC 4ms (22 calls, 39 KB)                           │",
+            "│ Checks:                                                                         40ms │",
+            "│ ✓ source:check                                                                  40ms │",
+            "│   ✓ source graph routes                                             2 projects   1ms │",
+            "│   ✓ tsconfig governance                                               4 checks  <1ms │",
+            "│   ◇ knip source usage                                                  skipped       │",
+            "│   ✓ source project ownership                                          4 checks  <1ms │",
+            "│   ✓ source import authority                                           1 import  10ms │",
+            "╰──────────────────────────────────────────────────────────────────────────────────────╯"
           ]
         }
       ],
       "lines": [
         "┌  limina source check",
-        "◆    source check (120ms)",
-        "└  limina source passed"
+        "◆    source check (40ms total)",
+        "└  limina source passed",
+        "",
+        "╭ Limina source check summary ─────────────────────────────────────────────────────────╮",
+        "│ Config: limina.config.mjs                                                            │",
+        "│ Duration: 266ms (wall)                                                               │",
+        "│ Daemon: init 45ms (2 projects) · IPC 4ms (22 calls, 39 KB)                           │",
+        "│ Checks:                                                                         40ms │",
+        "│ ✓ source:check                                                                  40ms │",
+        "│   ✓ source graph routes                                             2 projects   1ms │",
+        "│   ✓ tsconfig governance                                               4 checks  <1ms │",
+        "│   ◇ knip source usage                                                  skipped       │",
+        "│   ✓ source project ownership                                          4 checks  <1ms │",
+        "│   ✓ source import authority                                           1 import  10ms │",
+        "╰──────────────────────────────────────────────────────────────────────────────────────╯"
       ]
     },
     "proof": {
@@ -498,25 +439,49 @@
       "argv": ["pnpm", "exec", "limina", "proof", "check"],
       "workspace": "limina-workspace",
       "exitCode": 0,
-      "outputSha256": "358c99b4e889daa67d56543695c175d73aeb97f0abcd1e818cc5a171648b3e90",
+      "outputSha256": "e26c83bf296f677b80fe466c6695542d33feff727120184d02c6a9c853df59f0",
       "frames": [
-        { "atMs": 419, "lines": ["┌  limina proof check"] },
-        { "atMs": 462, "lines": ["┌  limina proof check", "⠋    proof check"] },
-        { "atMs": 544, "lines": ["┌  limina proof check", "⠙    proof check"] },
-        { "atMs": 624, "lines": ["┌  limina proof check", "⠹    proof check"] },
         {
-          "atMs": 652,
+          "atMs": 340,
           "lines": [
             "┌  limina proof check",
-            "◆    proof check (189ms)",
+            "◆    proof check (41ms total)",
             "└  limina proof passed"
+          ]
+        },
+        {
+          "atMs": 375,
+          "lines": [
+            "┌  limina proof check",
+            "◆    proof check (41ms total)",
+            "└  limina proof passed",
+            "",
+            "╭ Limina proof check summary ──────────────────────────────────────────────────────────╮",
+            "│ Config: limina.config.mjs                                                            │",
+            "│ Duration: 240ms (wall)                                                               │",
+            "│ Daemon: warm hit (<1ms) · IPC 2ms (5 calls, 4.5 KB)                                  │",
+            "│ Checks:                                                                         41ms │",
+            "│ ✓ proof:check                                                                   41ms │",
+            "│   ✓ source coverage                                                    2 files  <1ms │",
+            "│   ◇ entry ancestry                                                     skipped       │",
+            "╰──────────────────────────────────────────────────────────────────────────────────────╯"
           ]
         }
       ],
       "lines": [
         "┌  limina proof check",
-        "◆    proof check (189ms)",
-        "└  limina proof passed"
+        "◆    proof check (41ms total)",
+        "└  limina proof passed",
+        "",
+        "╭ Limina proof check summary ──────────────────────────────────────────────────────────╮",
+        "│ Config: limina.config.mjs                                                            │",
+        "│ Duration: 240ms (wall)                                                               │",
+        "│ Daemon: warm hit (<1ms) · IPC 2ms (5 calls, 4.5 KB)                                  │",
+        "│ Checks:                                                                         41ms │",
+        "│ ✓ proof:check                                                                   41ms │",
+        "│   ✓ source coverage                                                    2 files  <1ms │",
+        "│   ◇ entry ancestry                                                     skipped       │",
+        "╰──────────────────────────────────────────────────────────────────────────────────────╯"
       ]
     },
     "check": {
@@ -525,508 +490,215 @@
       "argv": ["pnpm", "exec", "limina", "check"],
       "workspace": "limina-workspace",
       "exitCode": 0,
-      "outputSha256": "86e0a8843a7a26202626b25b0fd90f982797d6a052607f0427f9a4d87b614d13",
+      "outputSha256": "d635aea3723c690877f7f339dc9cb9a111490d4f88af916ff90f2c7c329aae08",
       "frames": [
+        { "atMs": 442, "lines": ["┌  limina check"] },
         {
-          "atMs": 567,
+          "atMs": 480,
           "lines": [
             "┌  limina check",
-            "◆    workspace validate (17ms)",
-            "◆    core analyze (40ms total)",
-            "◆      discover checker ownership (17ms)",
-            "◆      analyze workspace dependencies (12ms)",
-            "◆      finalize checker ownership (1ms)",
-            "⠋    prepare reference graph",
-            "⠋      materialize complete reference graph",
-            "◇    checker build",
             "◇    graph check",
             "◇    source check",
             "◇    proof check",
-            "◇    checker typecheck"
+            "◇    checker check",
+            "└  ⠋ limina check syncing · workspace daemon"
           ]
         },
         {
-          "atMs": 628,
+          "atMs": 523,
           "lines": [
             "┌  limina check",
-            "◆    workspace validate (17ms)",
-            "◆    core analyze (40ms total)",
-            "◆      discover checker ownership (17ms)",
-            "◆      analyze workspace dependencies (12ms)",
-            "◆      finalize checker ownership (1ms)",
-            "◆    prepare reference graph (41ms total)",
-            "◆      materialize complete reference graph (39ms)",
-            "⠋    checker build",
-            "◆      plan build targets (4ms)",
-            "⠋    graph check",
-            "⠋      prepare graph check inputs",
-            "◇      source graph routes",
-            "◇      project references",
-            "◇      reference completeness",
+            "◇    graph check",
             "◇    source check",
-            "⠋    proof check",
-            "◆      prepare proof inputs (10ms)",
-            "◆      project routes and configs (7ms)",
-            "◆      checker coverage targets (<1ms)",
-            "◇      expected source files",
-            "◇      proof allowlist",
-            "◇      source coverage",
-            "⠋    checker typecheck"
+            "◇    proof check",
+            "◇    checker check",
+            "└  ⠙ limina check syncing · workspace daemon"
           ]
         },
         {
-          "atMs": 724,
+          "atMs": 604,
           "lines": [
             "┌  limina check",
-            "◆    workspace validate (17ms)",
-            "◆    core analyze (40ms total)",
-            "◆      discover checker ownership (17ms)",
-            "◆      analyze workspace dependencies (12ms)",
-            "◆      finalize checker ownership (1ms)",
-            "◆    prepare reference graph (41ms total)",
-            "◆      materialize complete reference graph (39ms)",
-            "⠙    checker build",
-            "◆      plan build targets (4ms)",
-            "◆    graph check (110ms total)",
-            "◆      prepare graph check inputs (95ms)",
-            "◆      source graph routes (<1ms)",
-            "◆      project references (4ms)",
-            "◆      reference completeness (<1ms)",
-            "◇    source check",
-            "◆    proof check (117ms total)",
-            "◆      prepare proof inputs (10ms)",
-            "◆      project routes and configs (7ms)",
-            "◆      checker coverage targets (<1ms)",
-            "◆      expected source files (30ms)",
-            "◆      proof allowlist (<1ms)",
-            "◆      source coverage (<1ms)",
-            "◇    checker typecheck (disabled: no framework targets)"
+            "◆    graph check (17ms total)",
+            "⠹    source check",
+            "◆      prepare source check inputs (2ms)",
+            "◆      source graph routes (7ms)",
+            "⠹      tsconfig governance",
+            "◇      source.knip is disabled",
+            "◇      source project ownership",
+            "◇      source import authority",
+            "◆    proof check (8ms total)",
+            "◇    checker check",
+            "└  ⠹ limina check running · source check › tsconfig governance (2/4)"
           ]
         },
         {
-          "atMs": 760,
+          "atMs": 634,
           "lines": [
             "┌  limina check",
-            "◆    workspace validate (17ms)",
-            "◆    core analyze (40ms total)",
-            "◆      discover checker ownership (17ms)",
-            "◆      analyze workspace dependencies (12ms)",
-            "◆      finalize checker ownership (1ms)",
-            "◆    prepare reference graph (41ms total)",
-            "◆      materialize complete reference graph (39ms)",
-            "⠹    checker build",
-            "◆      plan build targets (4ms)",
-            "◆    graph check (110ms total)",
-            "◆      prepare graph check inputs (95ms)",
-            "◆      source graph routes (<1ms)",
-            "◆      project references (4ms)",
-            "◆      reference completeness (<1ms)",
-            "◇    source check",
-            "◆    proof check (117ms total)",
-            "◆      prepare proof inputs (10ms)",
-            "◆      project routes and configs (7ms)",
-            "◆      checker coverage targets (<1ms)",
-            "◆      expected source files (30ms)",
-            "◆      proof allowlist (<1ms)",
-            "◆      source coverage (<1ms)",
-            "◇    checker typecheck (disabled: no framework targets)"
+            "◆    graph check (17ms total)",
+            "◆    source check (25ms total)",
+            "◆    proof check (8ms total)",
+            "⠹    checker check",
+            "◆      plan build targets (6ms)",
+            "└  ⠹ limina check running · checker check (3/4)"
           ]
         },
         {
-          "atMs": 809,
+          "atMs": 660,
           "lines": [
             "┌  limina check",
-            "◆    workspace validate (17ms)",
-            "◆    core analyze (40ms total)",
-            "◆      discover checker ownership (17ms)",
-            "◆      analyze workspace dependencies (12ms)",
-            "◆      finalize checker ownership (1ms)",
-            "◆    prepare reference graph (41ms total)",
-            "◆      materialize complete reference graph (39ms)",
-            "⠹    checker build",
-            "◆      plan build targets (4ms)",
-            "⠹      check build prerequisites",
-            "◆    graph check (110ms total)",
-            "◆      prepare graph check inputs (95ms)",
-            "◆      source graph routes (<1ms)",
-            "◆      project references (4ms)",
-            "◆      reference completeness (<1ms)",
-            "◇    source check",
-            "◆    proof check (117ms total)",
-            "◆      prepare proof inputs (10ms)",
-            "◆      project routes and configs (7ms)",
-            "◆      checker coverage targets (<1ms)",
-            "◆      expected source files (30ms)",
-            "◆      proof allowlist (<1ms)",
-            "◆      source coverage (<1ms)",
-            "◇    checker typecheck (disabled: no framework targets)"
+            "◆    graph check (17ms total)",
+            "◆    source check (25ms total)",
+            "◆    proof check (8ms total)",
+            "⠹    checker check",
+            "◆      plan build targets (6ms)",
+            "◆      check build prerequisites (<1ms)",
+            "⠹      tsc",
+            "⠹        verify build inputs",
+            "└  ⠹ limina check running · checker check › verify build inputs (3/4)"
           ]
         },
         {
-          "atMs": 843,
+          "atMs": 686,
           "lines": [
             "┌  limina check",
-            "◆    workspace validate (17ms)",
-            "◆    core analyze (40ms total)",
-            "◆      discover checker ownership (17ms)",
-            "◆      analyze workspace dependencies (12ms)",
-            "◆      finalize checker ownership (1ms)",
-            "◆    prepare reference graph (41ms total)",
-            "◆      materialize complete reference graph (39ms)",
-            "⠸    checker build",
-            "◆      plan build targets (4ms)",
-            "◆      check build prerequisites (31ms)",
+            "◆    graph check (17ms total)",
+            "◆    source check (25ms total)",
+            "◆    proof check (8ms total)",
+            "⠸    checker check",
+            "◆      plan build targets (6ms)",
+            "◆      check build prerequisites (<1ms)",
             "⠸      tsc",
             "⠸        verify build inputs",
-            "◆    graph check (110ms total)",
-            "◆      prepare graph check inputs (95ms)",
-            "◆      source graph routes (<1ms)",
-            "◆      project references (4ms)",
-            "◆      reference completeness (<1ms)",
-            "◇    source check",
-            "◆    proof check (117ms total)",
-            "◆      prepare proof inputs (10ms)",
-            "◆      project routes and configs (7ms)",
-            "◆      checker coverage targets (<1ms)",
-            "◆      expected source files (30ms)",
-            "◆      proof allowlist (<1ms)",
-            "◆      source coverage (<1ms)",
-            "◇    checker typecheck (disabled: no framework targets)"
+            "└  ⠸ limina check running · checker check › verify build inputs (3/4)"
           ]
         },
         {
-          "atMs": 894,
+          "atMs": 742,
           "lines": [
             "┌  limina check",
-            "◆    workspace validate (17ms)",
-            "◆    core analyze (40ms total)",
-            "◆      discover checker ownership (17ms)",
-            "◆      analyze workspace dependencies (12ms)",
-            "◆      finalize checker ownership (1ms)",
-            "◆    prepare reference graph (41ms total)",
-            "◆      materialize complete reference graph (39ms)",
-            "⠸    checker build",
-            "◆      plan build targets (4ms)",
-            "◆      check build prerequisites (31ms)",
+            "◆    graph check (17ms total)",
+            "◆    source check (25ms total)",
+            "◆    proof check (8ms total)",
+            "⠸    checker check",
+            "◆      plan build targets (6ms)",
+            "◆      check build prerequisites (<1ms)",
             "⠸      tsc",
-            "◆        verify build inputs (50ms)",
+            "◆        verify build inputs (78ms)",
             "⠸        tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json",
-            "◆    graph check (110ms total)",
-            "◆      prepare graph check inputs (95ms)",
-            "◆      source graph routes (<1ms)",
-            "◆      project references (4ms)",
-            "◆      reference completeness (<1ms)",
-            "◇    source check",
-            "◆    proof check (117ms total)",
-            "◆      prepare proof inputs (10ms)",
-            "◆      project routes and configs (7ms)",
-            "◆      checker coverage targets (<1ms)",
-            "◆      expected source files (30ms)",
-            "◆      proof allowlist (<1ms)",
-            "◆      source coverage (<1ms)",
-            "◇    checker typecheck (disabled: no framework targets)"
+            "└  ⠸ limina check running · checker check › tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.js…"
           ]
         },
         {
-          "atMs": 921,
+          "atMs": 766,
           "lines": [
             "┌  limina check",
-            "◆    workspace validate (17ms)",
-            "◆    core analyze (40ms total)",
-            "◆      discover checker ownership (17ms)",
-            "◆      analyze workspace dependencies (12ms)",
-            "◆      finalize checker ownership (1ms)",
-            "◆    prepare reference graph (41ms total)",
-            "◆      materialize complete reference graph (39ms)",
-            "⠼    checker build",
-            "◆      plan build targets (4ms)",
-            "◆      check build prerequisites (31ms)",
+            "◆    graph check (17ms total)",
+            "◆    source check (25ms total)",
+            "◆    proof check (8ms total)",
+            "⠼    checker check",
+            "◆      plan build targets (6ms)",
+            "◆      check build prerequisites (<1ms)",
             "⠼      tsc",
-            "◆        verify build inputs (50ms)",
+            "◆        verify build inputs (78ms)",
             "⠼        tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json",
-            "◆    graph check (110ms total)",
-            "◆      prepare graph check inputs (95ms)",
-            "◆      source graph routes (<1ms)",
-            "◆      project references (4ms)",
-            "◆      reference completeness (<1ms)",
-            "◇    source check",
-            "◆    proof check (117ms total)",
-            "◆      prepare proof inputs (10ms)",
-            "◆      project routes and configs (7ms)",
-            "◆      checker coverage targets (<1ms)",
-            "◆      expected source files (30ms)",
-            "◆      proof allowlist (<1ms)",
-            "◆      source coverage (<1ms)",
-            "◇    checker typecheck (disabled: no framework targets)"
+            "└  ⠼ limina check running · checker check › tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.js…"
           ]
         },
         {
-          "atMs": 1025,
+          "atMs": 817,
           "lines": [
             "┌  limina check",
-            "◆    workspace validate (17ms)",
-            "◆    core analyze (40ms total)",
-            "◆      discover checker ownership (17ms)",
-            "◆      analyze workspace dependencies (12ms)",
-            "◆      finalize checker ownership (1ms)",
-            "◆    prepare reference graph (41ms total)",
-            "◆      materialize complete reference graph (39ms)",
-            "◆    checker build (398ms total)",
-            "◆      plan build targets (4ms)",
-            "◆      check build prerequisites (31ms)",
-            "◆      tsc (154ms total)",
-            "◆        verify build inputs (50ms)",
-            "◆        tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json (59ms)",
-            "◆        publish build declarations (3ms)",
-            "◆      outside reported phases (210ms)",
-            "◆    graph check (110ms total)",
-            "◆      prepare graph check inputs (95ms)",
-            "◆      source graph routes (<1ms)",
-            "◆      project references (4ms)",
-            "◆      reference completeness (<1ms)",
-            "◆    source check (28ms total)",
-            "◆      prepare source check inputs (9ms)",
-            "◆      source graph routes (<1ms)",
-            "◆      tsconfig governance (1ms)",
-            "◇      source.knip is disabled",
-            "◆      source project ownership (<1ms)",
-            "◆      source import authority (6ms)",
-            "◆    proof check (117ms total)",
-            "◆      prepare proof inputs (10ms)",
-            "◆      project routes and configs (7ms)",
-            "◆      checker coverage targets (<1ms)",
-            "◆      expected source files (30ms)",
-            "◆      proof allowlist (<1ms)",
-            "◆      source coverage (<1ms)",
-            "◇    checker typecheck (disabled: no framework targets)",
-            "⠼    publish analysis cache"
+            "◆    graph check (17ms total)",
+            "◆    source check (25ms total)",
+            "◆    proof check (8ms total)",
+            "◆    checker check (189ms total)",
+            "└  ⠼ limina check finalizing · analysis cache"
           ]
         },
         {
-          "atMs": 1080,
+          "atMs": 849,
           "lines": [
             "┌  limina check",
-            "◆    workspace validate (17ms)",
-            "◆    core analyze (40ms total)",
-            "◆      discover checker ownership (17ms)",
-            "◆      analyze workspace dependencies (12ms)",
-            "◆      finalize checker ownership (1ms)",
-            "◆    prepare reference graph (41ms total)",
-            "◆      materialize complete reference graph (39ms)",
-            "◆    checker build (398ms total)",
-            "◆      plan build targets (4ms)",
-            "◆      check build prerequisites (31ms)",
-            "◆      tsc (154ms total)",
-            "◆        verify build inputs (50ms)",
-            "◆        tsc -b .limina/tsconfig/checkers/tsc/tsconfig.build.json (59ms)",
-            "◆        publish build declarations (3ms)",
-            "◆      outside reported phases (210ms)",
-            "◆    graph check (110ms total)",
-            "◆      prepare graph check inputs (95ms)",
-            "◆      source graph routes (<1ms)",
-            "◆      project references (4ms)",
-            "◆      reference completeness (<1ms)",
-            "◆    source check (28ms total)",
-            "◆      prepare source check inputs (9ms)",
-            "◆      source graph routes (<1ms)",
-            "◆      tsconfig governance (1ms)",
-            "◇      source.knip is disabled",
-            "◆      source project ownership (<1ms)",
-            "◆      source import authority (6ms)",
-            "◆    proof check (117ms total)",
-            "◆      prepare proof inputs (10ms)",
-            "◆      project routes and configs (7ms)",
-            "◆      checker coverage targets (<1ms)",
-            "◆      expected source files (30ms)",
-            "◆      proof allowlist (<1ms)",
-            "◆      source coverage (<1ms)",
-            "◇    checker typecheck (disabled: no framework targets)",
-            "◆    publish analysis cache (57ms)"
+            "◆    graph check (17ms total)",
+            "◆    source check (25ms total)",
+            "◆    proof check (8ms total)",
+            "◆    checker check (189ms total)",
+            "└  ⠴ limina check finalizing · analysis cache"
           ]
         },
         {
-          "atMs": 1110,
+          "atMs": 872,
           "lines": [
             "┌  limina check",
-            "◆    workspace validate (17ms)",
-            "◆    core analyze (40ms total)",
-            "◆      discover checker ownership (17ms)",
-            "◆      analyze workspace dependencies (12ms)",
-            "◆      finalize checker ownership (1ms)",
-            "◆    prepare reference graph (41ms total)",
-            "◆      materialize complete reference graph (39ms)",
-            "◆    checker build (398ms total)",
-            "◆      plan build targets (4ms)",
-            "◆      check build prerequisites (31ms)",
-            "◆      tsc (154ms total)",
-            "◆      outside reported phases (210ms)",
-            "◆    graph check (110ms total)",
-            "◆      prepare graph check inputs (95ms)",
-            "◆      source graph routes (<1ms)",
-            "◆      project references (4ms)",
-            "◆      reference completeness (<1ms)",
-            "◆    source check (28ms total)",
-            "◆      prepare source check inputs (9ms)",
-            "◆      source graph routes (<1ms)",
-            "◆      tsconfig governance (1ms)",
-            "◇      source.knip is disabled",
-            "◆      source project ownership (<1ms)",
-            "◆      source import authority (6ms)",
-            "◆    proof check (117ms total)",
-            "◆      prepare proof inputs (10ms)",
-            "◆      project routes and configs (7ms)",
-            "◆      checker coverage targets (<1ms)",
-            "◆      expected source files (30ms)",
-            "◆      proof allowlist (<1ms)",
-            "◆      source coverage (<1ms)",
-            "◇    checker typecheck (disabled: no framework targets)",
-            "◆    publish analysis cache (57ms)",
-            "│  ...",
+            "◆    graph check (17ms total)",
+            "◆    source check (25ms total)",
+            "◆    proof check (8ms total)",
+            "◆    checker check (189ms total)",
             "└  limina check passed"
           ]
         },
         {
-          "atMs": 1137,
+          "atMs": 898,
           "lines": [
             "┌  limina check",
-            "◆    workspace validate (17ms)",
-            "◆    core analyze (40ms total)",
-            "◆      discover checker ownership (17ms)",
-            "◆      analyze workspace dependencies (12ms)",
-            "◆      finalize checker ownership (1ms)",
-            "◆    prepare reference graph (41ms total)",
-            "◆      materialize complete reference graph (39ms)",
-            "◆    checker build (398ms total)",
-            "◆      plan build targets (4ms)",
-            "◆      check build prerequisites (31ms)",
-            "◆      tsc (154ms total)",
-            "◆      outside reported phases (210ms)",
-            "◆    graph check (110ms total)",
-            "◆      prepare graph check inputs (95ms)",
-            "◆      source graph routes (<1ms)",
-            "◆      project references (4ms)",
-            "◆      reference completeness (<1ms)",
-            "◆    source check (28ms total)",
-            "◆      prepare source check inputs (9ms)",
-            "◆      source graph routes (<1ms)",
-            "◆      tsconfig governance (1ms)",
-            "◇      source.knip is disabled",
-            "◆      source project ownership (<1ms)",
-            "◆      source import authority (6ms)",
-            "◆    proof check (117ms total)",
-            "◆      prepare proof inputs (10ms)",
-            "◆      project routes and configs (7ms)",
-            "◆      checker coverage targets (<1ms)",
-            "◆      expected source files (30ms)",
-            "◆      proof allowlist (<1ms)",
-            "◆      source coverage (<1ms)",
-            "◇    checker typecheck (disabled: no framework targets)",
-            "◆    publish analysis cache (57ms)",
-            "│  ...",
+            "◆    graph check (17ms total)",
+            "◆    source check (25ms total)",
+            "◆    proof check (8ms total)",
+            "◆    checker check (189ms total)",
             "└  limina check passed",
             "",
             "╭ Limina check summary ────────────────────────────────────────────────────────────────╮",
-            "│ Command: limina check                                                                │",
             "│ Config: limina.config.mjs                                                            │",
-            "│ Duration: 582ms (wall)                                                               │",
-            "│ Executed tasks: 4 / 5 (1 disabled)                                                   │",
-            "│ Passed tasks: 4 / 4                                                                  │",
-            "│ Open issues: 0                                                                       │",
-            "│ Preparation:                                                                         │",
-            "│ ✓ workspace:validate                                       17ms                      │",
-            "│ ✓ core:analyze                                             40ms                      │",
-            "│ ✓ graph:materialize                                        41ms                      │",
-            "│ Checks:                                                                              │",
-            "│ ✓ checker:build                                  1 entry  398ms                      │",
-            "│   ✓ tsc checker entry                            1 entry   97ms                      │",
-            "│ ✓ graph:check                                             110ms                      │",
-            "│   ✓ source graph routes                       2 projects   <1ms                      │",
-            "│   ✓ project references                         92 checks    4ms                      │",
-            "│   ✓ reference completeness                  3 references   <1ms                      │",
-            "│ ✓ source:check                                             28ms                      │",
-            "│   ✓ tsconfig governance                         6 checks    1ms                      │",
-            "│   ◇ knip source usage                            skipped                             │",
-            "│   ✓ source project ownership                    4 checks   <1ms                      │",
-            "│   ✓ source import authority                     1 import    6ms                      │",
-            "│ ✓ proof:check                                             117ms                      │",
-            "│   ✓ project routes and configs                 6 configs    7ms                      │",
-            "│   ✓ checker coverage targets                    1 target   <1ms                      │",
-            "│   ✓ source coverage                              2 files   <1ms                      │",
-            "│ ◇ checker:typecheck (no framework targets)      disabled   72ms                      │",
-            "│ Finalize:                                                                            │",
-            "│ ✓ publish analysis cache                                   57ms                      │",
+            "│ Duration: 740ms (wall)                                                               │",
+            "│ Daemon: init 91ms (2 projects) · IPC 24ms (29 calls, 94 KB)                          │",
+            "│ Checks:                                                                        216ms │",
+            "│ ✓ graph:check                                                                   17ms │",
+            "│   ✓ source graph routes                                           2 projects  cached │",
+            "│   ✓ project references                                              0 checks  cached │",
+            "│   ✓ reference completeness                                       1 reference  cached │",
+            "│ ✓ source:check                                                                  25ms │",
+            "│   ✓ tsconfig governance                                             4 checks     4ms │",
+            "│   ◇ knip source usage                                                skipped         │",
+            "│   ✓ source project ownership                                        4 checks  cached │",
+            "│   ✓ source import authority                                         1 import     4ms │",
+            "│ ✓ proof:check                                                                    8ms │",
+            "│   ✓ source coverage                                                  2 files  cached │",
+            "│   ◇ entry ancestry                                                   skipped         │",
+            "│ ✓ checker check                                                      1 entry   189ms │",
+            "│   ✓ tsc checker entry                                                1 entry   154ms │",
             "╰──────────────────────────────────────────────────────────────────────────────────────╯"
           ]
         }
       ],
       "lines": [
         "┌  limina check",
-        "◆    workspace validate (17ms)",
-        "◆    core analyze (40ms total)",
-        "◆      discover checker ownership (17ms)",
-        "◆      analyze workspace dependencies (12ms)",
-        "◆      finalize checker ownership (1ms)",
-        "◆    prepare reference graph (41ms total)",
-        "◆      materialize complete reference graph (39ms)",
-        "◆    checker build (398ms total)",
-        "◆      plan build targets (4ms)",
-        "◆      check build prerequisites (31ms)",
-        "◆      tsc (154ms total)",
-        "◆      outside reported phases (210ms)",
-        "◆    graph check (110ms total)",
-        "◆      prepare graph check inputs (95ms)",
-        "◆      source graph routes (<1ms)",
-        "◆      project references (4ms)",
-        "◆      reference completeness (<1ms)",
-        "◆    source check (28ms total)",
-        "◆      prepare source check inputs (9ms)",
-        "◆      source graph routes (<1ms)",
-        "◆      tsconfig governance (1ms)",
-        "◇      source.knip is disabled",
-        "◆      source project ownership (<1ms)",
-        "◆      source import authority (6ms)",
-        "◆    proof check (117ms total)",
-        "◆      prepare proof inputs (10ms)",
-        "◆      project routes and configs (7ms)",
-        "◆      checker coverage targets (<1ms)",
-        "◆      expected source files (30ms)",
-        "◆      proof allowlist (<1ms)",
-        "◆      source coverage (<1ms)",
-        "◇    checker typecheck (disabled: no framework targets)",
-        "◆    publish analysis cache (57ms)",
-        "│  ...",
+        "◆    graph check (17ms total)",
+        "◆    source check (25ms total)",
+        "◆    proof check (8ms total)",
+        "◆    checker check (189ms total)",
         "└  limina check passed",
         "",
         "╭ Limina check summary ────────────────────────────────────────────────────────────────╮",
-        "│ Command: limina check                                                                │",
         "│ Config: limina.config.mjs                                                            │",
-        "│ Duration: 582ms (wall)                                                               │",
-        "│ Executed tasks: 4 / 5 (1 disabled)                                                   │",
-        "│ Passed tasks: 4 / 4                                                                  │",
-        "│ Open issues: 0                                                                       │",
-        "│ Preparation:                                                                         │",
-        "│ ✓ workspace:validate                                       17ms                      │",
-        "│ ✓ core:analyze                                             40ms                      │",
-        "│ ✓ graph:materialize                                        41ms                      │",
-        "│ Checks:                                                                              │",
-        "│ ✓ checker:build                                  1 entry  398ms                      │",
-        "│   ✓ tsc checker entry                            1 entry   97ms                      │",
-        "│ ✓ graph:check                                             110ms                      │",
-        "│   ✓ source graph routes                       2 projects   <1ms                      │",
-        "│   ✓ project references                         92 checks    4ms                      │",
-        "│   ✓ reference completeness                  3 references   <1ms                      │",
-        "│ ✓ source:check                                             28ms                      │",
-        "│   ✓ tsconfig governance                         6 checks    1ms                      │",
-        "│   ◇ knip source usage                            skipped                             │",
-        "│   ✓ source project ownership                    4 checks   <1ms                      │",
-        "│   ✓ source import authority                     1 import    6ms                      │",
-        "│ ✓ proof:check                                             117ms                      │",
-        "│   ✓ project routes and configs                 6 configs    7ms                      │",
-        "│   ✓ checker coverage targets                    1 target   <1ms                      │",
-        "│   ✓ source coverage                              2 files   <1ms                      │",
-        "│ ◇ checker:typecheck (no framework targets)      disabled   72ms                      │",
-        "│ Finalize:                                                                            │",
-        "│ ✓ publish analysis cache                                   57ms                      │",
+        "│ Duration: 740ms (wall)                                                               │",
+        "│ Daemon: init 91ms (2 projects) · IPC 24ms (29 calls, 94 KB)                          │",
+        "│ Checks:                                                                        216ms │",
+        "│ ✓ graph:check                                                                   17ms │",
+        "│   ✓ source graph routes                                           2 projects  cached │",
+        "│   ✓ project references                                              0 checks  cached │",
+        "│   ✓ reference completeness                                       1 reference  cached │",
+        "│ ✓ source:check                                                                  25ms │",
+        "│   ✓ tsconfig governance                                             4 checks     4ms │",
+        "│   ◇ knip source usage                                                skipped         │",
+        "│   ✓ source project ownership                                        4 checks  cached │",
+        "│   ✓ source import authority                                         1 import     4ms │",
+        "│ ✓ proof:check                                                                    8ms │",
+        "│   ✓ source coverage                                                  2 files  cached │",
+        "│   ◇ entry ancestry                                                   skipped         │",
+        "│ ✓ checker check                                                      1 entry   189ms │",
+        "│   ✓ tsc checker entry                                                1 entry   154ms │",
         "╰──────────────────────────────────────────────────────────────────────────────────────╯"
       ]
     },
@@ -1036,215 +708,178 @@
       "argv": ["pnpm", "exec", "limina", "check", "release"],
       "workspace": "limina-workspace/packages/core",
       "exitCode": 0,
-      "outputSha256": "167f9c67397d90c2cb1184325a6c048a508ff83422cfa496d331ac5d8152c413",
+      "outputSha256": "856a7416b1c6f1fd6d284714e8e3269da759b5e11405d46d8c14df4bae737d5c",
       "frames": [
         {
-          "atMs": 534,
+          "atMs": 381,
           "lines": [
             "┌  limina check release",
             "⠋    command: pnpm build",
             "⠋      command execution",
             "◇    workspace validate",
             "◇    package check",
-            "◇    release check"
+            "◇    release check",
+            "└  ⠋ limina check release running · command: pnpm build › command execution (0/4)"
           ]
         },
         {
-          "atMs": 615,
+          "atMs": 444,
           "lines": [
             "┌  limina check release",
             "⠙    command: pnpm build",
             "⠙      command execution",
             "◇    workspace validate",
             "◇    package check",
-            "◇    release check"
+            "◇    release check",
+            "└  ⠙ limina check release running · command: pnpm build › command execution (0/4)"
           ]
         },
         {
-          "atMs": 695,
+          "atMs": 524,
           "lines": [
             "┌  limina check release",
             "⠹    command: pnpm build",
             "⠹      command execution",
             "◇    workspace validate",
             "◇    package check",
-            "◇    release check"
+            "◇    release check",
+            "└  ⠹ limina check release running · command: pnpm build › command execution (0/4)"
           ]
         },
         {
-          "atMs": 777,
+          "atMs": 607,
           "lines": [
             "┌  limina check release",
             "⠸    command: pnpm build",
             "⠸      command execution",
             "◇    workspace validate",
             "◇    package check",
-            "◇    release check"
+            "◇    release check",
+            "└  ⠸ limina check release running · command: pnpm build › command execution (0/4)"
           ]
         },
         {
-          "atMs": 858,
+          "atMs": 689,
           "lines": [
             "┌  limina check release",
             "⠼    command: pnpm build",
             "⠼      command execution",
             "◇    workspace validate",
             "◇    package check",
-            "◇    release check"
+            "◇    release check",
+            "└  ⠼ limina check release running · command: pnpm build › command execution (0/4)"
           ]
         },
         {
-          "atMs": 939,
+          "atMs": 771,
           "lines": [
             "┌  limina check release",
             "⠴    command: pnpm build",
             "⠴      command execution",
             "◇    workspace validate",
             "◇    package check",
-            "◇    release check"
+            "◇    release check",
+            "└  ⠴ limina check release running · command: pnpm build › command execution (0/4)"
           ]
         },
         {
-          "atMs": 1020,
+          "atMs": 853,
           "lines": [
             "┌  limina check release",
             "⠦    command: pnpm build",
             "⠦      command execution",
             "◇    workspace validate",
             "◇    package check",
-            "◇    release check"
+            "◇    release check",
+            "└  ⠦ limina check release running · command: pnpm build › command execution (0/4)"
           ]
         },
         {
-          "atMs": 1100,
+          "atMs": 933,
           "lines": [
             "┌  limina check release",
             "⠧    command: pnpm build",
             "⠧      command execution",
             "◇    workspace validate",
             "◇    package check",
-            "◇    release check"
+            "◇    release check",
+            "└  ⠧ limina check release running · command: pnpm build › command execution (0/4)"
           ]
         },
         {
-          "atMs": 1182,
+          "atMs": 1015,
           "lines": [
             "┌  limina check release",
             "⠇    command: pnpm build",
             "⠇      command execution",
             "◇    workspace validate",
             "◇    package check",
-            "◇    release check"
+            "◇    release check",
+            "└  ⠇ limina check release running · command: pnpm build › command execution (0/4)"
           ]
         },
         {
-          "atMs": 1263,
+          "atMs": 1097,
           "lines": [
             "┌  limina check release",
             "⠏    command: pnpm build",
             "⠏      command execution",
             "◇    workspace validate",
             "◇    package check",
-            "◇    release check"
+            "◇    release check",
+            "└  ⠏ limina check release running · command: pnpm build › command execution (0/4)"
           ]
         },
         {
-          "atMs": 1343,
+          "atMs": 1178,
           "lines": [
             "┌  limina check release",
             "⠋    command: pnpm build",
             "⠋      command execution",
             "◇    workspace validate",
             "◇    package check",
-            "◇    release check"
+            "◇    release check",
+            "└  ⠋ limina check release running · command: pnpm build › command execution (0/4)"
           ]
         },
         {
-          "atMs": 1425,
+          "atMs": 1260,
           "lines": [
             "┌  limina check release",
             "⠙    command: pnpm build",
             "⠙      command execution",
             "◇    workspace validate",
             "◇    package check",
-            "◇    release check"
-          ]
-        },
-        {
-          "atMs": 1503,
-          "lines": [
-            "limina[task.package]: Package check plan:",
-            "  config: limina.config.mjs",
-            "  cwd: packages/core",
-            "  selection: activated workspace package \"@repo/core\" matched configured package entry name.",
-            "  entries:",
-            "    - @repo/core",
-            "      outDir: packages/core/dist",
-            "      checks: publint, attw, boundary",
-            "limina[task.package]: package tarball packing started: @repo/core",
-            "┌  limina check release",
-            "◆    command: pnpm build (1.00s total)",
-            "◆      command execution (1.00s)",
-            "◆    workspace validate (17ms)",
-            "⠙    package check",
-            "⠙      @repo/core (publint, attw, boundary)",
             "◇    release check",
-            "⠙          package tarball: @repo/core"
+            "└  ⠙ limina check release running · command: pnpm build › command execution (0/4)"
           ]
         },
         {
-          "atMs": 1580,
+          "atMs": 1341,
           "lines": [
-            "limina[task.package]: Package check plan:",
-            "  config: limina.config.mjs",
-            "  cwd: packages/core",
-            "  selection: activated workspace package \"@repo/core\" matched configured package entry name.",
-            "  entries:",
-            "    - @repo/core",
-            "      outDir: packages/core/dist",
-            "      checks: publint, attw, boundary",
-            "limina[task.package]: package tarball packing started: @repo/core",
-            "limina[task.package]: publint started: @repo/core",
             "┌  limina check release",
-            "◆    command: pnpm build (1.00s total)",
-            "◆      command execution (1.00s)",
-            "◆    workspace validate (17ms)",
-            "⠹    package check",
-            "⠹      @repo/core (publint, attw, boundary)",
+            "⠹    command: pnpm build",
+            "⠹      command execution",
+            "◇    workspace validate",
+            "◇    package check",
             "◇    release check",
-            "◆          package tarball: @repo/core (52ms)",
-            "◆          publint: @repo/core (21ms)",
-            "⠹          attw: @repo/core"
+            "└  ⠹ limina check release running · command: pnpm build › command execution (0/4)"
           ]
         },
         {
-          "atMs": 1627,
+          "atMs": 1423,
           "lines": [
-            "limina[task.package]: Package check plan:",
-            "  config: limina.config.mjs",
-            "  cwd: packages/core",
-            "  selection: activated workspace package \"@repo/core\" matched configured package entry name.",
-            "  entries:",
-            "    - @repo/core",
-            "      outDir: packages/core/dist",
-            "      checks: publint, attw, boundary",
-            "limina[task.package]: package tarball packing started: @repo/core",
-            "limina[task.package]: publint started: @repo/core",
-            "limina[task.package]: attw started: @repo/core (profile: esm-only)",
             "┌  limina check release",
-            "◆    command: pnpm build (1.00s total)",
-            "◆      command execution (1.00s)",
-            "◆    workspace validate (17ms)",
-            "⠹    package check",
-            "⠹      @repo/core (publint, attw, boundary)",
+            "⠸    command: pnpm build",
+            "⠸      command execution",
+            "◇    workspace validate",
+            "◇    package check",
             "◇    release check",
-            "◆          package tarball: @repo/core (52ms)",
-            "◆          publint: @repo/core (21ms)",
-            "⠹          attw: @repo/core"
+            "└  ⠸ limina check release running · command: pnpm build › command execution (0/4)"
           ]
         },
         {
-          "atMs": 1659,
+          "atMs": 1477,
           "lines": [
             "limina[task.package]: Package check plan:",
             "  config: limina.config.mjs",
@@ -1255,9 +890,81 @@
             "      outDir: packages/core/dist",
             "      checks: publint, attw, boundary",
             "limina[task.package]: package tarball packing started: @repo/core",
-            "limina[task.package]: publint started: @repo/core",
-            "limina[task.package]: attw started: @repo/core (profile: esm-only)",
             "limina[task.package]: package boundary started: @repo/core",
+            "┌  limina check release",
+            "◆    command: pnpm build (1.11s total)",
+            "◆    workspace validate (28ms)",
+            "⠸    package check",
+            "⠸      @repo/core (publint, attw, boundary)",
+            "◇    release check",
+            "⠸          package tarball: @repo/core",
+            "◆          package boundary: @repo/core (4ms)",
+            "└  ⠸ limina check release running · package check › @repo/core (publint, attw, boundary) (2/4)"
+          ]
+        },
+        {
+          "atMs": 1506,
+          "lines": [
+            "limina[task.package]: Package check plan:",
+            "  config: limina.config.mjs",
+            "  cwd: packages/core",
+            "  selection: activated workspace package \"@repo/core\" matched configured package entry name.",
+            "  entries:",
+            "    - @repo/core",
+            "      outDir: packages/core/dist",
+            "      checks: publint, attw, boundary",
+            "limina[task.package]: package tarball packing started: @repo/core",
+            "limina[task.package]: package boundary started: @repo/core",
+            "┌  limina check release",
+            "◆    command: pnpm build (1.11s total)",
+            "◆    workspace validate (28ms)",
+            "⠼    package check",
+            "⠼      @repo/core (publint, attw, boundary)",
+            "◇    release check",
+            "⠼          package tarball: @repo/core",
+            "◆          package boundary: @repo/core (4ms)",
+            "└  ⠼ limina check release running · package check › @repo/core (publint, attw, boundary) (2/4)"
+          ]
+        },
+        {
+          "atMs": 1588,
+          "lines": [
+            "limina[task.package]: Package check plan:",
+            "  config: limina.config.mjs",
+            "  cwd: packages/core",
+            "  selection: activated workspace package \"@repo/core\" matched configured package entry name.",
+            "  entries:",
+            "    - @repo/core",
+            "      outDir: packages/core/dist",
+            "      checks: publint, attw, boundary",
+            "limina[task.package]: package tarball packing started: @repo/core",
+            "limina[task.package]: package boundary started: @repo/core",
+            "┌  limina check release",
+            "◆    command: pnpm build (1.11s total)",
+            "◆    workspace validate (28ms)",
+            "⠴    package check",
+            "⠴      @repo/core (publint, attw, boundary)",
+            "◇    release check",
+            "⠴          package tarball: @repo/core",
+            "◆          package boundary: @repo/core (4ms)",
+            "└  ⠴ limina check release running · package check › @repo/core (publint, attw, boundary) (2/4)"
+          ]
+        },
+        {
+          "atMs": 1739,
+          "lines": [
+            "limina[task.package]: Package check plan:",
+            "  config: limina.config.mjs",
+            "  cwd: packages/core",
+            "  selection: activated workspace package \"@repo/core\" matched configured package entry name.",
+            "  entries:",
+            "    - @repo/core",
+            "      outDir: packages/core/dist",
+            "      checks: publint, attw, boundary",
+            "limina[task.package]: package tarball packing started: @repo/core",
+            "limina[task.package]: package boundary started: @repo/core",
+            "limina[task.package]: attw started: @repo/core (profile: esm-only)",
+            "limina[task.package]: publint started: @repo/core",
             "limina[task.release]: Release check plan:",
             "  config: limina.config.mjs",
             "  cwd: packages/core",
@@ -1267,73 +974,28 @@
             "      outDir: packages/core/dist",
             "limina[task.release]: release tarball packing started: @repo/core",
             "┌  limina check release",
-            "◆    command: pnpm build (1.00s total)",
-            "◆      command execution (1.00s)",
-            "◆    workspace validate (17ms)",
-            "◆    package check (154ms total)",
-            "◆      @repo/core (publint, attw, boundary) (152ms)",
-            "◆    release check (5ms total)",
-            "◆      @repo/core (2ms)",
-            "◆          package tarball: @repo/core (52ms)",
-            "◆          publint: @repo/core (21ms)",
-            "◆          attw: @repo/core (72ms)",
-            "◆          package boundary: @repo/core (5ms)",
-            "◆        release tarball: @repo/core (<1ms)"
-          ]
-        },
-        {
-          "atMs": 1707,
-          "lines": [
-            "limina[task.package]: Package check plan:",
-            "  config: limina.config.mjs",
-            "  cwd: packages/core",
-            "  selection: activated workspace package \"@repo/core\" matched configured package entry name.",
-            "  entries:",
-            "    - @repo/core",
-            "      outDir: packages/core/dist",
-            "      checks: publint, attw, boundary",
-            "limina[task.package]: package tarball packing started: @repo/core",
-            "limina[task.package]: publint started: @repo/core",
-            "limina[task.package]: attw started: @repo/core (profile: esm-only)",
-            "limina[task.package]: package boundary started: @repo/core",
-            "limina[task.release]: Release check plan:",
-            "  config: limina.config.mjs",
-            "  cwd: packages/core",
-            "  selection: activated workspace package \"@repo/core\" matched configured package entry name.",
-            "  entries:",
-            "    - @repo/core",
-            "      outDir: packages/core/dist",
-            "limina[task.release]: release tarball packing started: @repo/core",
-            "┌  limina check release",
-            "◆    command: pnpm build (1.00s total)",
-            "◆      command execution (1.00s)",
-            "◆    workspace validate (17ms)",
-            "◆    package check (154ms total)",
-            "◆      @repo/core (publint, attw, boundary) (152ms)",
-            "◆    release check (5ms total)",
-            "◆      @repo/core (2ms)",
-            "◆          package tarball: @repo/core (52ms)",
-            "◆          publint: @repo/core (21ms)",
-            "◆          attw: @repo/core (72ms)",
-            "◆          package boundary: @repo/core (5ms)",
+            "◆    command: pnpm build (1.11s total)",
+            "◆    workspace validate (28ms)",
+            "◆    package check (223ms total)",
+            "◆    release check (10ms total)",
+            "◆          package tarball: @repo/core (43ms)",
+            "◆          package boundary: @repo/core (4ms)",
+            "◆          publint: @repo/core (177ms)",
+            "◆          attw: @repo/core (146ms)",
             "◆        release tarball: @repo/core (<1ms)",
             "└  limina check release passed",
             "",
             "╭ Limina check summary ────────────────────────────────────────────────────────────────╮",
-            "│ Command: limina check release                                                        │",
             "│ Config: limina.config.mjs                                                            │",
-            "│ Duration: 1.2s (wall)                                                                │",
-            "│ Executed tasks: 3 / 3                                                                │",
-            "│ Passed tasks: 3 / 3                                                                  │",
-            "│ Open issues: 0                                                                       │",
-            "│ Preparation:                                                                         │",
-            "│ ✓ workspace:validate                                  17ms                           │",
-            "│ Checks:                                                                              │",
-            "│ ✓ pnpm build                              1 command   1.0s                           │",
-            "│ ✓ package:check                            3 checks  154ms                           │",
-            "│   ✓ @repo/core (publint, attw, boundary)   3 checks  152ms                           │",
-            "│ ✓ release:check                           1 package    5ms                           │",
-            "│   ✓ @repo/core                            1 package    2ms                           │",
+            "│ Duration: 1.6s (wall)                                                                │",
+            "│ Preparation:                                                                    28ms │",
+            "│ ✓ workspace:validate                                                            28ms │",
+            "│ Checks:                                                                         1.4s │",
+            "│ ✓ pnpm build                                                        1 command   1.1s │",
+            "│ ✓ package:check                                                      3 checks  223ms │",
+            "│   ✓ @repo/core (publint, attw, boundary)                             3 checks  221ms │",
+            "│ ✓ release:check                                                     1 package   10ms │",
+            "│   ✓ @repo/core                                                      1 package    2ms │",
             "╰──────────────────────────────────────────────────────────────────────────────────────╯"
           ]
         }
@@ -1348,9 +1010,9 @@
         "      outDir: packages/core/dist",
         "      checks: publint, attw, boundary",
         "limina[task.package]: package tarball packing started: @repo/core",
-        "limina[task.package]: publint started: @repo/core",
-        "limina[task.package]: attw started: @repo/core (profile: esm-only)",
         "limina[task.package]: package boundary started: @repo/core",
+        "limina[task.package]: attw started: @repo/core (profile: esm-only)",
+        "limina[task.package]: publint started: @repo/core",
         "limina[task.release]: Release check plan:",
         "  config: limina.config.mjs",
         "  cwd: packages/core",
@@ -1360,35 +1022,28 @@
         "      outDir: packages/core/dist",
         "limina[task.release]: release tarball packing started: @repo/core",
         "┌  limina check release",
-        "◆    command: pnpm build (1.00s total)",
-        "◆      command execution (1.00s)",
-        "◆    workspace validate (17ms)",
-        "◆    package check (154ms total)",
-        "◆      @repo/core (publint, attw, boundary) (152ms)",
-        "◆    release check (5ms total)",
-        "◆      @repo/core (2ms)",
-        "◆          package tarball: @repo/core (52ms)",
-        "◆          publint: @repo/core (21ms)",
-        "◆          attw: @repo/core (72ms)",
-        "◆          package boundary: @repo/core (5ms)",
+        "◆    command: pnpm build (1.11s total)",
+        "◆    workspace validate (28ms)",
+        "◆    package check (223ms total)",
+        "◆    release check (10ms total)",
+        "◆          package tarball: @repo/core (43ms)",
+        "◆          package boundary: @repo/core (4ms)",
+        "◆          publint: @repo/core (177ms)",
+        "◆          attw: @repo/core (146ms)",
         "◆        release tarball: @repo/core (<1ms)",
         "└  limina check release passed",
         "",
         "╭ Limina check summary ────────────────────────────────────────────────────────────────╮",
-        "│ Command: limina check release                                                        │",
         "│ Config: limina.config.mjs                                                            │",
-        "│ Duration: 1.2s (wall)                                                                │",
-        "│ Executed tasks: 3 / 3                                                                │",
-        "│ Passed tasks: 3 / 3                                                                  │",
-        "│ Open issues: 0                                                                       │",
-        "│ Preparation:                                                                         │",
-        "│ ✓ workspace:validate                                  17ms                           │",
-        "│ Checks:                                                                              │",
-        "│ ✓ pnpm build                              1 command   1.0s                           │",
-        "│ ✓ package:check                            3 checks  154ms                           │",
-        "│   ✓ @repo/core (publint, attw, boundary)   3 checks  152ms                           │",
-        "│ ✓ release:check                           1 package    5ms                           │",
-        "│   ✓ @repo/core                            1 package    2ms                           │",
+        "│ Duration: 1.6s (wall)                                                                │",
+        "│ Preparation:                                                                    28ms │",
+        "│ ✓ workspace:validate                                                            28ms │",
+        "│ Checks:                                                                         1.4s │",
+        "│ ✓ pnpm build                                                        1 command   1.1s │",
+        "│ ✓ package:check                                                      3 checks  223ms │",
+        "│   ✓ @repo/core (publint, attw, boundary)                             3 checks  221ms │",
+        "│ ✓ release:check                                                     1 package   10ms │",
+        "│   ✓ @repo/core                                                      1 package    2ms │",
         "╰──────────────────────────────────────────────────────────────────────────────────────╯"
       ]
     },
@@ -1398,24 +1053,34 @@
       "argv": ["pnpm", "exec", "limina", "source", "check"],
       "workspace": "limina-workspace",
       "exitCode": 1,
-      "outputSha256": "c72b9972d0d83a123a96e4b1ab79ed2fd0c1a5aa40be0a543341f7effc8f8a09",
+      "outputSha256": "34cb2989b93a522921d6d93ea42f83d297042cfc854d5cdcc629352727f84f35",
       "frames": [
-        { "atMs": 418, "lines": ["┌  limina source check"] },
         {
-          "atMs": 510,
-          "lines": ["┌  limina source check", "⠋    source check"]
-        },
-        {
-          "atMs": 592,
-          "lines": ["┌  limina source check", "⠙    source check"]
-        },
-        {
-          "atMs": 704,
+          "atMs": 392,
           "lines": [
-            "╭ Source check summary ────────────────────────────────────────────────────────────────╮",
-            "│ Found 1 source check issue in 1 package.                                             │",
-            "╰──────────────────────────────────────────────────────────────────────────────────────╯",
-            "",
+            "┌  limina source check",
+            "✕    source check (75ms total)",
+            "◆      prepare source check inputs (35ms)",
+            "◆      source graph routes (2ms)",
+            "◆      tsconfig governance (cached)",
+            "◇      source.knip is disabled",
+            "◆      source project ownership (cached)",
+            "✕      source import authority (15ms)",
+            "└  limina source failed"
+          ]
+        },
+        {
+          "atMs": 441,
+          "lines": [
+            "┌  limina source check",
+            "✕    source check (75ms total)",
+            "◆      prepare source check inputs (35ms)",
+            "◆      source graph routes (2ms)",
+            "◆      tsconfig governance (cached)",
+            "◇      source.knip is disabled",
+            "◆      source project ownership (cached)",
+            "✕      source import authority (15ms)",
+            "└  limina source failed",
             "",
             "┌──────────────────────────────────────────────────────────────────────────────────────┐",
             "│ Relative import escapes package scope  1 issue                                       │",
@@ -1449,22 +1114,48 @@
             "│ files:                                                                               │",
             "│   - packages/app/src/index.ts                                                        │",
             "└──────────────────────────────────────────────────────────────────────────────────────┘",
-            "┌  limina source check",
-            "✕    source check failed (178ms)",
-            "⠹    source check",
-            "└  limina source failed",
             "",
-            "Standalone issue invocation: 31df5071-51f5-4945-b509-1ea06c09ec7f",
+            "╭ Limina source check summary ─────────────────────────────────────────────────────────╮",
+            "│ Config: limina.config.mjs                                                            │",
+            "│ Duration: 292ms (wall)                                                               │",
+            "│ Daemon: prewarm hit (bg 105ms, 1/2 projects, 1 file) · IPC 5ms (16 calls, 32 KB)     │",
+            "│ Open issues: 1                                                                       │",
+            "│ Checks:                                                                         75ms │",
+            "│ ✕ source:check                                                       1 issue    75ms │",
+            "│   ✓ source graph routes                                  2 projects              2ms │",
+            "│   ✓ tsconfig governance                                    4 checks           cached │",
+            "│   ◇ knip source usage                                       skipped                  │",
+            "│   ✓ source project ownership                               4 checks           cached │",
+            "│   ✕ source import authority                                1 import  1 issue    15ms │",
+            "│ Issue overview:                                                                      │",
+            "│ Total: 1 error                                                                       │",
+            "│ Affected packages: 1                                                                 │",
+            "│ Affected scopes: 1                                                                   │",
+            "│ Top rules:                                                                           │",
+            "│   1  LIMINA_SOURCE_RELATIVE_IMPORT_ESCAPES_SCOPE                                     │",
+            "│ Primary blockers:                                                                    │",
+            "│ 1. Relative import escapes package scope  1 issue                                    │",
+            "│    Rule: LIMINA_SOURCE_RELATIVE_IMPORT_ESCAPES_SCOPE                                 │",
+            "│    Relative import escapes package scope                                             │",
+            "│    Packages: @repo/app (1)                                                           │",
+            "╰──────────────────────────────────────────────────────────────────────────────────────╯",
+            "",
+            "Standalone issue invocation: e0c5370d-4fb2-4b59-ab20-3a809d755bdd",
             "Query: node node_modules/limina/bin/limina.js --config ./limina.config.mjs --config-loader native --",
-            "mode default check --issues --invocation 31df5071-51f5-4945-b509-1ea06c09ec7f"
+            "mode default check --issues --invocation e0c5370d-4fb2-4b59-ab20-3a809d755bdd"
           ]
         }
       ],
       "lines": [
-        "╭ Source check summary ────────────────────────────────────────────────────────────────╮",
-        "│ Found 1 source check issue in 1 package.                                             │",
-        "╰──────────────────────────────────────────────────────────────────────────────────────╯",
-        "",
+        "┌  limina source check",
+        "✕    source check (75ms total)",
+        "◆      prepare source check inputs (35ms)",
+        "◆      source graph routes (2ms)",
+        "◆      tsconfig governance (cached)",
+        "◇      source.knip is disabled",
+        "◆      source project ownership (cached)",
+        "✕      source import authority (15ms)",
+        "└  limina source failed",
         "",
         "┌──────────────────────────────────────────────────────────────────────────────────────┐",
         "│ Relative import escapes package scope  1 issue                                       │",
@@ -1498,14 +1189,35 @@
         "│ files:                                                                               │",
         "│   - packages/app/src/index.ts                                                        │",
         "└──────────────────────────────────────────────────────────────────────────────────────┘",
-        "┌  limina source check",
-        "✕    source check failed (178ms)",
-        "⠹    source check",
-        "└  limina source failed",
         "",
-        "Standalone issue invocation: 31df5071-51f5-4945-b509-1ea06c09ec7f",
+        "╭ Limina source check summary ─────────────────────────────────────────────────────────╮",
+        "│ Config: limina.config.mjs                                                            │",
+        "│ Duration: 292ms (wall)                                                               │",
+        "│ Daemon: prewarm hit (bg 105ms, 1/2 projects, 1 file) · IPC 5ms (16 calls, 32 KB)     │",
+        "│ Open issues: 1                                                                       │",
+        "│ Checks:                                                                         75ms │",
+        "│ ✕ source:check                                                       1 issue    75ms │",
+        "│   ✓ source graph routes                                  2 projects              2ms │",
+        "│   ✓ tsconfig governance                                    4 checks           cached │",
+        "│   ◇ knip source usage                                       skipped                  │",
+        "│   ✓ source project ownership                               4 checks           cached │",
+        "│   ✕ source import authority                                1 import  1 issue    15ms │",
+        "│ Issue overview:                                                                      │",
+        "│ Total: 1 error                                                                       │",
+        "│ Affected packages: 1                                                                 │",
+        "│ Affected scopes: 1                                                                   │",
+        "│ Top rules:                                                                           │",
+        "│   1  LIMINA_SOURCE_RELATIVE_IMPORT_ESCAPES_SCOPE                                     │",
+        "│ Primary blockers:                                                                    │",
+        "│ 1. Relative import escapes package scope  1 issue                                    │",
+        "│    Rule: LIMINA_SOURCE_RELATIVE_IMPORT_ESCAPES_SCOPE                                 │",
+        "│    Relative import escapes package scope                                             │",
+        "│    Packages: @repo/app (1)                                                           │",
+        "╰──────────────────────────────────────────────────────────────────────────────────────╯",
+        "",
+        "Standalone issue invocation: e0c5370d-4fb2-4b59-ab20-3a809d755bdd",
         "Query: node node_modules/limina/bin/limina.js --config ./limina.config.mjs --config-loader native --",
-        "mode default check --issues --invocation 31df5071-51f5-4945-b509-1ea06c09ec7f"
+        "mode default check --issues --invocation e0c5370d-4fb2-4b59-ab20-3a809d755bdd"
       ]
     }
   }

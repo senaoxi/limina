@@ -61,7 +61,8 @@ export interface CompleteCheckAttemptOptions {
   writeSnapshot(
     namespace: LiminaArtifactNamespace,
     snapshot: CheckIssueSnapshot,
-  ): Promise<void>;
+    atomicWriteOptions?: AtomicWriteOptions,
+  ): Promise<void | string>;
 }
 
 function ignoreError(error: unknown): void {
@@ -143,10 +144,14 @@ export async function publishCheckAttempt(options: {
   }
 }
 
-export function hashCheckIssueSnapshot(snapshot: CheckIssueSnapshot): string {
-  return createHash('sha256')
-    .update(`${JSON.stringify(snapshot, null, 2)}\n`)
-    .digest('hex');
+export function hashCheckIssueSnapshot(
+  snapshot: CheckIssueSnapshot | string,
+): string {
+  const serialized =
+    typeof snapshot === 'string'
+      ? snapshot
+      : `${JSON.stringify(snapshot, null, 2)}\n`;
+  return createHash('sha256').update(serialized).digest('hex');
 }
 
 async function writeSupersededStatus(
@@ -167,13 +172,29 @@ async function writeSupersededStatus(
 async function writeCompletedInventory(
   options: CompleteCheckAttemptOptions,
 ): Promise<void> {
-  await options.writeSnapshot(options.namespace, options.snapshot);
+  let serializedPayload: string | undefined;
+  const written = await options.writeSnapshot(
+    options.namespace,
+    options.snapshot,
+    {
+      serialize: (value) => {
+        const json = JSON.stringify(value, null, 2);
+        serializedPayload = `${json}\n`;
+        return json;
+      },
+    },
+  );
+  const snapshotHash = hashCheckIssueSnapshot(
+    typeof written === 'string'
+      ? written
+      : (serializedPayload ?? options.snapshot),
+  );
   const completed: LatestCompletedCheckAttempt = {
     version: 1,
     attemptId: options.attempt.latest.attemptId,
     sequence: options.attempt.latest.sequence,
     snapshotCreatedAt: options.snapshot.createdAt,
-    snapshotHash: hashCheckIssueSnapshot(options.snapshot),
+    snapshotHash,
   };
   if (workflowMode() === 'shadow') {
     const { version, attemptId, sequence } = options.attempt.started;
@@ -182,7 +203,7 @@ async function writeCompletedInventory(
       attemptId,
       sequence,
       snapshotCreatedAt: options.snapshot.createdAt,
-      snapshotHash: hashCheckIssueSnapshot(options.snapshot),
+      snapshotHash,
     };
     shadowComparison(
       'attempt-completed',
@@ -224,10 +245,11 @@ async function persistCompletionFailure(
 
 async function publishCompletedUnderLease(
   options: CompleteCheckAttemptOptions,
-): Promise<void> {
-  if (!(await isPrepareCompletedPublication(options))) return;
+): Promise<'published' | 'superseded'> {
+  if (!(await isPrepareCompletedPublication(options))) return 'superseded';
   try {
     await writeCompletedInventory(options);
+    return 'published';
   } catch (error) {
     await persistCompletionFailure(options, error);
     throw error;
@@ -250,17 +272,19 @@ async function isPrepareCompletedPublication(
 
 export async function completeCheckAttempt(
   options: CompleteCheckAttemptOptions,
-): Promise<void> {
+): Promise<'published' | 'superseded'> {
   const lease = await acquireCrossProcessWriteLease(
     options.namespace.canonicalRootDir,
     CHECK_INDEX_LEASE,
   );
+  let publication: 'published' | 'superseded';
   try {
-    await publishCompletedUnderLease(options);
+    publication = await publishCompletedUnderLease(options);
   } finally {
     await lease.release();
   }
   await cleanupCompletedAttemptRetention(options);
+  return publication;
 }
 
 async function cleanupCompletedAttemptRetention(

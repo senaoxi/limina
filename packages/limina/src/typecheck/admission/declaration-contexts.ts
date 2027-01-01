@@ -4,6 +4,7 @@ import ts from 'typescript';
 import { resolveVueSemanticToolchain } from '../../checker/vue-semantic-toolchain';
 import type { PreparedTsconfigGraph } from '../../core/build-graph/types';
 import { nativeFingerprint } from '../../core/typescript-semantic/native-file-identity';
+import { checkerArguments } from '../managed/tsc-watch';
 import type { TypecheckTarget } from '../target-types';
 import type { ExecutionReferenceClosure } from './reference-closure';
 
@@ -15,13 +16,14 @@ Only the matching concrete checker build command can redeem a context receipt.
 export function declarationExecutionGaps(
   graph: PreparedTsconfigGraph,
   closure: ExecutionReferenceClosure,
-  target: TypecheckTarget | undefined,
+  command: TypecheckTarget | undefined,
 ): string[] {
   const analysis = graph.dependencyAnalysis;
   const decisions = (analysis?.declarationContexts ?? []).filter((decision) =>
     closure.configs.has(decision.consumerConfig),
   );
   if (decisions.length === 0) return [];
+  const target = command && { ...command, args: checkerArguments(command) };
   if (target === undefined || !hasQualifiedBuildArguments(target))
     return [
       'Declaration contexts require a qualified checker build target; command overrides are not qualified.',

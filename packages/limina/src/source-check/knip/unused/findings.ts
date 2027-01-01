@@ -91,10 +91,6 @@ function indexModuleSet(options: {
   moduleSet: OwnerSourceModuleSet;
   moduleSetByFilePath: Map<string, OwnerSourceModuleSet>;
 }): void {
-  if (!options.moduleSet.checkUnusedFiles) {
-    return;
-  }
-
   for (const filePath of options.moduleSet.files) {
     options.checks.add();
     options.moduleSetByFilePath.set(filePath, options.moduleSet);
@@ -118,24 +114,6 @@ function createModuleSetIndex(options: {
   return index;
 }
 
-interface ResolvedModuleSet {
-  moduleSet: OwnerSourceModuleSet;
-  ownerName: string | undefined;
-}
-
-function getResolvedModuleSet(options: {
-  filePath: string;
-  moduleSetByFilePath: Map<string, OwnerSourceModuleSet>;
-}): ResolvedModuleSet | null {
-  const moduleSet = options.moduleSetByFilePath.get(options.filePath);
-  if (!moduleSet) {
-    return null;
-  }
-
-  const ownerName = moduleSet.owner.name;
-  return { moduleSet, ownerName };
-}
-
 function isModuleIssueReported(options: {
   ignoredModuleKeys: Set<string>;
   issueKey: string;
@@ -148,6 +126,7 @@ function isModuleIssueReported(options: {
 }
 
 function addUnusedModuleIfReported(options: {
+  checks: CheckCounter;
   config: ResolvedLiminaConfig;
   externalCode: string;
   filePath: string;
@@ -156,13 +135,13 @@ function addUnusedModuleIfReported(options: {
   moduleSetByFilePath: Map<string, OwnerSourceModuleSet>;
   reportedKeys: Set<string>;
 }): void {
-  const resolvedModuleSet = getResolvedModuleSet(options);
-  if (!resolvedModuleSet) {
+  const resolvedOwner = options.moduleSetByFilePath.get(options.filePath);
+  if (!resolvedOwner) {
     return;
   }
 
   const issueKey = createOwnerSourceFileKey(
-    resolvedModuleSet.moduleSet.ownerIdentity,
+    resolvedOwner.ownerIdentity,
     options.filePath,
   );
   if (isModuleIssueReported({ ...options, issueKey })) {
@@ -174,13 +153,10 @@ function addUnusedModuleIfReported(options: {
     createSourceUnusedModuleFinding({
       externalCode: options.externalCode,
       filePath: options.filePath,
-      ownerDirectory: resolvedModuleSet.moduleSet.owner.directory,
-      ownerName: resolvedModuleSet.ownerName,
-      configField: knipOwnerField(
-        options.config,
-        resolvedModuleSet.moduleSet.owner,
-      ),
-      packageJsonPath: resolvedModuleSet.moduleSet.owner.packageJsonPath,
+      ownerDirectory: resolvedOwner.owner.directory,
+      ownerName: resolvedOwner.owner.name,
+      configField: knipOwnerField(options.config, resolvedOwner.owner),
+      packageJsonPath: resolvedOwner.owner.packageJsonPath,
     }),
   );
 }
@@ -204,6 +180,7 @@ export function addUnusedModuleProblems(options: {
     );
     if (filePath === null) continue;
     addUnusedModuleIfReported({
+      checks: options.checks,
       config: options.config,
       externalCode: issue.externalCode,
       filePath,

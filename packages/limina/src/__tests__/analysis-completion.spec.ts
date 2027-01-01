@@ -1,3 +1,4 @@
+import { tmpdir } from 'node:os';
 import { describe, expect, it } from 'vitest';
 import {
   candidateAdmission,
@@ -6,6 +7,11 @@ import {
 import { retainAnalysisFailure } from '../core/build-graph/analysis-failure';
 import { finishAnalysisOutcome } from '../core/build-graph/analysis-outcome';
 import {
+  type CompilationInputs,
+  projectCompilationPrerequisite,
+} from '../core/build-graph/compilation-prerequisite';
+import {
+  bindCompilationProjection,
   bindCurrentCompilationContexts,
   bindExecutionCompilationProjection,
   projections,
@@ -20,8 +26,10 @@ import {
   retainNativeAnalysis,
 } from '../core/build-graph/native-analysis-evidence';
 import { analyzeProjectDependencies } from '../core/build-graph/prepare';
+import { selectProviderIdentity } from '../core/build-graph/provider-selection';
 import type { DependencyAnalysisResult } from '../core/build-graph/types';
 import { createProjectDependencyCaches } from '../core/project-dependencies/cache';
+import { nativeHostContract } from '../core/typescript-semantic/compiler-path-key';
 import { createNativeDependencyContext } from '../core/typescript-semantic/native-context-factory';
 import { createWorkspaceSourceBoundary } from '../core/typescript-semantic/workspace-source-boundary';
 import {
@@ -32,6 +40,7 @@ import { summarizeCompilationObligation } from '../domain/analysis/native-obliga
 import { createLiminaArtifactNamespace } from '../domain/artifacts/namespace';
 import { withFixtureGovernanceRoot } from './helpers/governance-root';
 import { observeNativeIssuance } from './helpers/issued-observation';
+import { createFixturePathResolver } from './helpers/path';
 import { createSemanticRepairFixture } from './helpers/semantic-repair';
 
 const observed = observeNativeIssuance();
@@ -184,6 +193,40 @@ describe('Core scheduling and candidate admission', () => {
       }).state,
     ).toBe('unavailable');
   });
+  it('distinguishes missing locked phases from incomplete baseline entries per config', () => {
+    const multi = analysis();
+    multi.candidate = {
+      configPaths: ['A', 'B'],
+      references: [],
+      schedules: [],
+    };
+    const core = summarizeCoreCollection({
+      closed: true,
+      entries: [
+        { ...item, id: 'a-base', configPath: 'A', phase: 'baseline' },
+        {
+          ...item,
+          id: 'b-base',
+          configPath: 'B',
+          phase: 'baseline',
+          execution: 'failed',
+          reason: 'baseline parse error',
+        },
+        { ...item, id: 'b-lock', configPath: 'B', phase: 'locked' },
+      ],
+      executionFailureIds: ['b-base'],
+    });
+    const admission = candidateAdmission(multi, {
+      core,
+      governance,
+      graphTransaction: transaction,
+    });
+    expect(admission.state).toBe('unavailable');
+    expect(admission.reasons).toContain(
+      'A: locked collection was not scheduled.',
+    );
+    expect(admission.reasons).toContain('B: baseline parse error (baseline)');
+  });
   it('keeps completed Core immutable when the post-collection transaction fails', () => {
     const caches = createProjectDependencyCaches();
     recordCoreWork(caches, item);
@@ -288,7 +331,7 @@ it.each([
       const config = withFixtureGovernanceRoot({
         rootDir: fixture.root,
         configPath: fixture.path('limina.config.mjs'),
-        scope: { checkers: { tsc: { include: ['tsconfig.json'] } } },
+        regions: { checkers: { tsc: { include: ['tsconfig.json'] } } },
       });
       const evidence = await analyzeProjectDependencies(config, {
         artifactNamespace: createLiminaArtifactNamespace({
@@ -451,19 +494,31 @@ function assertRelationIdentity(
     candidateAdmission({ ...evidence, candidate }, evidence.outcome!).state;
   const serialized = JSON.stringify(original);
   expect(assess(JSON.parse(serialized))).not.toBe('admitted');
-  for (const replacement of [
-    reference,
-    { ...reference, kind: 'framework-schedule' },
-    { ...reference, to: { ...reference.to, checkerName: 'wrong-checker' } },
-    { ...reference, toConfigPath: source.buildProjection.dtsConfigPath },
-  ]) {
+  const otherChecker = {
+    ...reference,
+    to: { ...reference.to, checkerName: 'wrong-checker' },
+  };
+  for (const [references, admitted] of [
+    [[reference], true],
+    // A pair can have several Checker bindings. Neither order nor an empty
+    // execution projection may substitute for an exact match.
+    [[otherChecker, reference], true],
+    [[reference, otherChecker], true],
+    [[], false],
+    [[{ ...reference, kind: 'framework-schedule' }], false],
+    [[otherChecker], false],
+    [
+      [{ ...reference, toConfigPath: source.buildProjection.dtsConfigPath }],
+      false,
+    ],
+  ] as const) {
     const candidate = { ...original, references: [pair], schedules: [pair] };
     bindExecutionCompilationProjection(original, candidate, {
       sources: projection.sources,
-      references: [replacement],
+      references,
       consumers: [reference.from],
     });
-    expect(assess(candidate) === 'admitted').toBe(replacement === reference);
+    expect(assess(candidate) === 'admitted').toBe(admitted);
   }
   const current = projection.contexts;
   bindCurrentCompilationContexts(
@@ -477,3 +532,178 @@ function assertRelationIdentity(
   bindCurrentCompilationContexts(original, current);
   expect(assess(original)).toBe('admitted');
 }
+
+describe('indexed build-graph lookups', () => {
+  it('preserves snapshot request/coverage order across multi-request obligations and updates on array growth', () => {
+    const file = createFixturePathResolver(tmpdir());
+    const consumerConfig = file('consumer', 'tsconfig.json');
+    const providerConfig = file('provider', 'tsconfig.json');
+    const firstTarget = file('provider', 'src', 'a.ts');
+    const secondTarget = file('provider', 'src', 'b.ts');
+    const context = {
+      id: 'ctx-1',
+      epoch: 'ep-1',
+      collectionId: 'col-1',
+      authority: {
+        phase: 'locked' as const,
+        family: 'typescript' as const,
+        selectionEvidenceIds: [],
+      },
+      inputs: {
+        hostContract: nativeHostContract(),
+        config: consumerConfig,
+        sourceConfig: consumerConfig,
+      },
+    } as unknown as CompilationInputs['contexts'][number];
+    const idA = {
+      lexicalPath: firstTarget,
+      physical: {
+        state: 'verified' as const,
+        canonicalId: 'canon-a',
+        inputVersion: 'v1',
+      },
+    };
+    const idB = {
+      lexicalPath: secondTarget,
+      physical: {
+        state: 'verified' as const,
+        canonicalId: 'canon-b',
+        inputVersion: 'v1',
+      },
+    };
+    const origin = {
+      source: 'typescript-observation' as const,
+      family: 'typescript' as const,
+      context,
+    };
+    const requests = [
+      { id: 'req-1', origin },
+      { id: 'req-2', origin },
+    ] as unknown as CompilationInputs['requests'][number][];
+    const resolutions = [
+      { requestId: 'req-1', target: idA },
+      { requestId: 'req-2', target: idB },
+      { requestId: 'req-2', target: idA },
+    ] as unknown as CompilationInputs['resolutions'][number][];
+    const coverage = [
+      {
+        state: 'unique',
+        completeness: 'complete',
+        target: idA,
+        members: [
+          { configId: providerConfig, checker: 'tsc', match: 'lexical' },
+        ],
+      },
+      {
+        state: 'unique',
+        completeness: 'complete',
+        target: idB,
+        members: [
+          { configId: providerConfig, checker: 'tsc', match: 'lexical' },
+        ],
+      },
+    ] as unknown as CompilationInputs['coverage'][number][];
+    const obligation = {
+      id: 'obl-multi',
+      consumerContextId: 'ctx-1',
+      consumerConfigId: consumerConfig,
+      targetConfigId: providerConfig,
+      requestIds: ['req-2', 'req-1'],
+      existence: {
+        state: 'present',
+        proof: { ruleOrObservation: 'module-resolution' },
+      },
+      structure: { state: 'required' },
+    } as unknown as CompilationInputs['obligations'][number];
+    const snapshot = {
+      contexts: [context],
+      obligations: [obligation],
+      requests,
+      resolutions,
+      coverage,
+    } as CompilationInputs;
+    const candidate: CandidateBuildPlan = {
+      configPaths: [consumerConfig, providerConfig],
+      references: [{ from: consumerConfig, to: providerConfig }],
+      schedules: [],
+    };
+    bindCompilationProjection(candidate, [
+      {
+        configPath: consumerConfig,
+        primaryCheckerName: 'tsc',
+        frameworkCapabilities: [],
+        ownedFileNames: [],
+        declarationReferences: new Set(),
+        buildProjection: { dtsConfigPath: file('dts', 'consumer.json') },
+        context: { checkerPresets: ['tsc'], extensions: ['.ts'] },
+      } as never,
+    ]);
+    bindCurrentCompilationContexts(candidate, [context]);
+
+    const projected = projectCompilationPrerequisite(
+      snapshot,
+      obligation,
+      candidate,
+    );
+    expect(projected?.requests.map((entry) => entry.id)).toEqual([
+      'req-1',
+      'req-2',
+    ]);
+    expect(
+      projected?.coverage.map((entry) => entry.target.lexicalPath),
+    ).toEqual([firstTarget, secondTarget]);
+    expect(
+      projected?.targetIdentities.map((entry) => entry.lexicalPath),
+    ).toEqual([firstTarget, secondTarget, firstTarget]);
+
+    // Mutating snapshot arrays invalidates the cached index.
+    requests.push({ id: 'req-3', origin } as never);
+    resolutions.push({ requestId: 'req-3', target: idA } as never);
+    const grown = projectCompilationPrerequisite(
+      snapshot,
+      { ...obligation, requestIds: ['req-3'] },
+      candidate,
+    );
+    expect(grown?.requests.map((entry) => entry.id)).toEqual(['req-3']);
+  });
+
+  it('matches provider files through the Set index when ownedFileNames exceeds inline threshold', () => {
+    const file = createFixturePathResolver(tmpdir());
+    const owned = Array.from({ length: 20 }, (_, index) =>
+      file('pkg', 'src', `f${index}.ts`),
+    );
+    const result = selectProviderIdentity({
+      consumerProject: {
+        checkerName: 'tsc',
+        context: { checkerPresets: ['tsc'], extensions: ['.ts'] },
+        ownedFileNames: [],
+      },
+      providerSourceFilePaths: [owned[19]!],
+      targetProjects: [
+        {
+          checkerName: 'tsgo',
+          context: { checkerPresets: ['tsgo'], extensions: ['.ts'] },
+          ownedFileNames: owned,
+        },
+      ],
+    });
+    expect(result.kind).toBe('selected');
+
+    const missing = selectProviderIdentity({
+      consumerProject: {
+        checkerName: 'tsc',
+        context: { checkerPresets: ['tsc'], extensions: ['.ts'] },
+        ownedFileNames: [],
+      },
+      providerSourceFilePaths: [file('pkg', 'src', 'absent.ts')],
+      targetProjects: [
+        {
+          checkerName: 'tsgo',
+          context: { checkerPresets: ['tsgo'], extensions: ['.ts'] },
+          ownedFileNames: owned,
+        },
+      ],
+    });
+    expect(missing.kind).toBe('missing');
+  });
+});

@@ -184,11 +184,20 @@ export async function fetchRegistryPackageMetadata(
   packageName: string,
   state: ReleaseConsistencyState,
   authority: EffectiveRegistryAuthority,
+  concurrencyLimit?: number,
 ): Promise<RegistryMetadataResult> {
   const cacheKey = JSON.stringify([authority.baseUrl, packageName]);
   const cached = state.registryMetadataCache.get(cacheKey);
   if (cached !== undefined) return cached;
-  const result = await loadRegistryPackageMetadata(packageName, authority);
+  const sharedCache = state.sharedCache;
+  const result =
+    sharedCache === undefined
+      ? await loadRegistryPackageMetadata(packageName, authority)
+      : await sharedCache.getOrLoadMetadata(
+          cacheKey,
+          () => loadRegistryPackageMetadata(packageName, authority),
+          concurrencyLimit ?? state.dependencyConcurrency,
+        );
   return cacheMetadataResult({ packageName: cacheKey, result, state });
 }
 

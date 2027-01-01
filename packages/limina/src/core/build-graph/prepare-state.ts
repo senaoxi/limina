@@ -2,6 +2,8 @@ import { isBuildCapablePreset } from '#checkers';
 import type { ResolvedCheckerConfig } from '#config/runner';
 import { workflowMode } from '#utils/workflow-mode';
 import type { SourceConfigCoverageIndex } from '../../domain/analysis/native-coverage';
+import type { BuildArtifactScope } from '../../domain/artifacts/plan';
+import type { BuildOutputDiagnostics } from './build-output-diagnostics';
 import type { CheckerOwnershipPlan } from './checker-ownership-types';
 import type { SvelteConsumerView } from './svelte-consumer-view';
 import type {
@@ -18,7 +20,17 @@ import type {
   SourceProject,
 } from './types';
 
+export interface OutputBuildRequest {
+  readonly sourceConfigPath: string;
+  readonly diagnostics: BuildOutputDiagnostics;
+}
+
 export interface GeneratedGraphPreparationState {
+  outputBuild?: OutputBuildRequest;
+  outputSelection?: {
+    readonly scope: BuildArtifactScope;
+    readonly sourceConfigPaths: ReadonlySet<string>;
+  };
   svelteConsumerView?: SvelteConsumerView;
   purpose: 'complete' | 'producer-build';
   sourceConfigCoverage?: SourceConfigCoverageIndex;

@@ -1,16 +1,15 @@
-import type { BuildCheckerPreset, ResolvedLiminaInputs } from '#config/runner';
+import type { ResolvedLiminaInputs } from '#config/runner';
+import { resolveProjectConfigPath } from '#core/tsconfig/actions';
 import type { WorkspacePackage } from '#core/workspace/actions';
 import { normalizeAbsolutePath, toRelativePath } from '#utils/path';
 import path from 'pathe';
 
 export interface PackageBuildScript {
-  checker?: BuildCheckerPreset;
   command: string;
   configPath: string;
   name: string;
   packageJsonPath: string;
   packageName?: string;
-  raw: boolean;
 }
 
 export interface PackageBuildScriptDiagnostic {
@@ -36,23 +35,24 @@ interface PackageBuildScriptSource {
 
 function tokenizeStaticCommand(command: string): string[] | null {
   const tokens: string[] = [];
-  let current = '';
+  let current: string | undefined;
   let quote: '"' | "'" | undefined;
   for (const character of command) {
     if (quote !== undefined) {
       if (character === quote) quote = undefined;
       else current += character;
     } else if (character === '"' || character === "'") {
+      current ??= '';
       quote = character;
     } else if (/\s/u.test(character)) {
-      if (current) tokens.push(current);
-      current = '';
+      if (current !== undefined) tokens.push(current);
+      current = undefined;
     } else {
-      current += character;
+      current = (current ?? '') + character;
     }
   }
   if (quote !== undefined) return null;
-  if (current) tokens.push(current);
+  if (current !== undefined) tokens.push(current);
   return tokens;
 }
 
@@ -79,6 +79,24 @@ function hasDynamicShellSyntax(command: string): boolean {
   return (
     /(?:^|\s)(?:&&|\|\||[;|<>])(?:\s|$)/u.test(command) || /[$`]/u.test(command)
   );
+}
+
+function unsupportedBuildFlag(flag: string): string {
+  switch (flag.split('=', 1)[0].replace(/^--no-/u, '--')) {
+    case '--raw': {
+      return 'limina build no longer accepts --raw. Run the compiler directly for unmanaged configs, for example tsc -b <config>.';
+    }
+    case '--preset': {
+      return 'limina build no longer accepts --preset. Omit it or select a managed target with a single checker in regions.checkers.';
+    }
+    case '-w':
+    case '--watch': {
+      return 'limina build no longer accepts -w or --watch. Use an external watcher to rerun limina build [target].';
+    }
+    default: {
+      return `Unsupported build script flag ${flag}. Use limina build with at most one literal target.`;
+    }
+  }
 }
 
 function parsePackageBuildScript(
@@ -109,61 +127,30 @@ function parsePackageBuildScript(
     );
   }
 
-  let isRaw = false;
-  let checker: BuildCheckerPreset | undefined;
-  let configPath: string | undefined;
-  for (let index: number = prefix.length; index < tokens.length; index += 1) {
-    const token = tokens[index]!;
-    if (token === '-w' || token === '--watch') continue;
-    if (token === '--raw') {
-      isRaw = true;
-    } else if (token === '--preset' || token.startsWith('--preset=')) {
-      if (token === '--preset') index += 1;
-      const value =
-        token === '--preset' ? tokens[index] : token.slice('--preset='.length);
-      if (value !== 'tsc' && value !== 'vue-tsc' && value !== 'tsgo') {
-        return createBuildScriptDiagnostic(
-          source,
-          '--preset must be one of: tsc, vue-tsc, tsgo.',
-        );
-      }
-      checker = value;
-    } else if (token.startsWith('-')) {
-      return createBuildScriptDiagnostic(
-        source,
-        'Limina build script analysis only supports --raw, --preset, -w/--watch, plus one literal config argument.',
-      );
-    } else if (configPath === undefined) {
-      configPath = token;
-    } else {
-      return createBuildScriptDiagnostic(
-        source,
-        'Limina build script analysis found multiple config arguments.',
-      );
-    }
+  const arguments_ = tokens
+    .slice(prefix.length)
+    .filter((token) => token !== '--verbose');
+  const flag = arguments_.find((token) => token.startsWith('-'));
+  if (flag !== undefined) {
+    return createBuildScriptDiagnostic(source, unsupportedBuildFlag(flag));
   }
-  if (configPath === undefined) {
+  if (arguments_.length > 1 || arguments_[0] === '') {
     return createBuildScriptDiagnostic(
       source,
-      'Limina build script analysis requires a config argument.',
-    );
-  }
-  if (isRaw && checker === undefined) {
-    return createBuildScriptDiagnostic(
-      source,
-      'limina build --raw package scripts require --preset.',
+      'Use limina build with at most one non-empty literal target.',
     );
   }
   return {
-    ...(checker !== undefined && { checker }),
     command,
-    configPath: normalizeAbsolutePath(
-      path.resolve(source.packageDirectory, configPath),
-    ),
+    configPath:
+      arguments_.length === 0
+        ? normalizeAbsolutePath(
+            path.join(source.packageDirectory, 'tsconfig.json'),
+          )
+        : resolveProjectConfigPath(source.packageDirectory, arguments_[0]),
     name: source.scriptName,
     packageJsonPath: source.packageJsonPath,
     packageName: source.packageName,
-    raw: isRaw,
   };
 }
 

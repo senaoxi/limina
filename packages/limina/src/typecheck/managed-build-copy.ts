@@ -10,10 +10,7 @@ import {
   type BuildTargetDescriptor,
   getOutputDeclarationCopyContexts,
 } from './build/target-resolution';
-import {
-  collectLeafClassifications,
-  collectTargetLeafConfigs,
-} from './managed/config';
+import { collectTargetLeafConfigs } from './managed/config';
 import type { RunCheckerBuildOptions } from './runner-types';
 import type { TypecheckTarget } from './targets';
 
@@ -30,7 +27,7 @@ export function coveredOutputDescriptors(
 ): BuildTargetDescriptor[] {
   const closure = new Set(
     collectTargetLeafConfigs({
-      classifications: collectLeafClassifications(graph),
+      graph,
       rootConfigPath: target.configPath,
     }).leafPaths,
   );

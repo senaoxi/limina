@@ -130,18 +130,28 @@ export function encodeVueModuleResult(
   }
 }
 
-const qualified = new WeakSet<object>();
+const qualified = new WeakMap<object, string | null>();
+
+// Schema validation has already decoded immutable table entries. Coverage
+// needs only their resolved target, not another copy of failed lookups.
+export function vueModuleTarget(
+  data: unknown,
+  decodeValues?: WeakMap<object, unknown>,
+): string | null | undefined {
+  const isPrivateData = isRecordTableData(data);
+  if (isPrivateData && qualified.has(data)) return qualified.get(data);
+  const decoded = decodeVueModuleResult(data, decodeValues, isPrivateData);
+  if (decoded === undefined) return undefined;
+  const target = decoded.resolvedModule?.resolvedFileName ?? null;
+  if (isPrivateData) qualified.set(data, target);
+  return target;
+}
 
 export function isQualifiedVueModuleResult(
   data: unknown,
   decodeValues?: WeakMap<object, unknown>,
 ): boolean {
-  const isPrivateData = isRecordTableData(data);
-  if (isPrivateData && qualified.has(data)) return true;
-  if (decodeVueModuleResult(data, decodeValues, isPrivateData) === undefined)
-    return false;
-  if (isPrivateData) qualified.add(data);
-  return true;
+  return vueModuleTarget(data, decodeValues) !== undefined;
 }
 
 // Keep the original tagged value for replay. A privately reconstructed table

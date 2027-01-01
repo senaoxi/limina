@@ -38,17 +38,21 @@ export const packageExportsFiles: Record<string, string> = {
       module: 'NodeNext',
       moduleResolution: 'NodeNext',
       strict: true,
-      declaration: true,
-      rootDir: 'src',
-      outDir: 'dist/lib',
+      noEmit: true,
       types: [],
     },
     include: ['src/**/*.ts'],
+    liminaOptions: {
+      outputs: { rootDir: 'src', outDir: 'dist/lib', declarationMap: false },
+    },
   }),
   'build.mjs': String.raw`import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 fs.rmSync('dist', { recursive: true, force: true });
-const compiled = spawnSync(process.execPath, ['node_modules/typescript/bin/tsc', '-p', 'tsconfig.json', '--pretty', 'false'], { stdio: 'inherit' });
+const compiled = spawnSync(process.execPath, ['node_modules/limina/bin/limina.js', 'build', 'tsconfig.json'], {
+  stdio: 'inherit',
+  env: { ...process.env, LIMINA_DAEMON: 'false' },
+});
 if (compiled.status !== 0) process.exit(compiled.status ?? 1);
 const { name, version, type, exports } = JSON.parse(fs.readFileSync('package.json', 'utf8'));
 fs.writeFileSync('dist/package.json', JSON.stringify({ name, version, type, exports }, null, 2) + '\n');

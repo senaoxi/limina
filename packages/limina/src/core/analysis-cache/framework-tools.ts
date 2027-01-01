@@ -13,6 +13,7 @@ import { types } from 'node:util';
 import { ResolverFactory } from 'oxc-resolver';
 import ts from 'typescript';
 import { resolveSvelteSemanticToolchain } from '../svelte-semantic/toolchain';
+import { EpochInputs } from './epoch-inputs';
 import { analysisHash } from './identity';
 import { packageLocation } from './package-inputs';
 
@@ -420,7 +421,28 @@ export function readFrameworkTools(
   }
 }
 
-export function observeFrameworkTools(tools: FrameworkTools): void {
+function canReplayToolDigests(
+  tools: FrameworkTools,
+  previous: EpochInputs,
+): boolean {
+  const digests = previous
+    .snapshot()
+    ?.filter((read) => read.descriptor.kind === 'file-digest');
+  if (
+    digests?.length !== tools.files.length ||
+    digests.some((read, index) => read.path !== tools.files[index])
+  )
+    return false;
+  const verified = new EpochInputs();
+  if (!verified.validateSynchronous(digests)) return false;
+  verified.publish();
+  return true;
+}
+
+export function observeFrameworkTools(
+  tools: FrameworkTools,
+  previous?: EpochInputs,
+): void {
   for (const file of tools.lookups)
     readAnalysisInput(file, () => ts.sys.fileExists(file), 'file');
   if (ts.sys.realpath !== undefined) {
@@ -428,5 +450,6 @@ export function observeFrameworkTools(tools: FrameworkTools): void {
     for (const file of tools.realpaths)
       readAnalysisInput(file, () => realpath(file), 'realpath');
   }
+  if (previous && canReplayToolDigests(tools, previous)) return;
   for (const file of tools.files) readAnalysisFileDigest(file);
 }

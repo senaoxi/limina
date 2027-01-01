@@ -10,7 +10,7 @@ import { defineConfig } from 'limina';
 export default defineConfig({});
 ```
 
-使用 `.mts` 或 `.ts` 时，配置文件本身也可能进入默认源码范围；如果没有被项目的 `tsconfig` 覆盖，请按[接入项目时的建议](../existing-project.md#config-coverage)调整覆盖或源码范围。
+激活区域内的 `.ts` 或 `.mts` 配置文件自身也[需要获得覆盖](../existing-project.md#config-coverage)。
 
 配置模块可以导出对象、`Promise`，或接收 `{ command, mode }` 的函数。`defineConfig` 提供类型提示并保留传入值；实际加载和格式检查由 Limina 完成。各字段的职责见[配置概览](./index.md)。
 
@@ -54,13 +54,13 @@ pnpm exec limina --config ./limina.config.mjs check
 
 ## 默认检查 {#default-governance}
 
-保存后运行 `pnpm exec limina check`。即使配置只返回 `{}`，也会安排[五项默认任务](../built-in-tasks.md#先理解默认检查)。`scope` 决定检查哪些输入和使用哪些检查器。顶层 `graph`、`source` 和 `proof` 用来补充规则，省略它们仍会检查项目引用、源码依赖和覆盖。`source.knip: false` 只关闭可选的 Knip 分析。包检查和发布检查需要单独运行。
+保存后运行 `pnpm exec limina check`。即使配置只返回 `{}`，也会安排[五项默认任务](../built-in-tasks.md#先理解默认检查)。`regions` 决定检查哪些输入和使用哪些检查器。顶层 `graph`、`source` 和 `proof` 用来补充规则，省略它们仍会检查项目引用、源码依赖和覆盖。`source.knip: false` 只关闭可选的 Knip 分析。包检查和发布检查需要单独运行。
 
-配置最外层可以留空。开始写某一组规则后，要提供该组要求的字段。例如，想暂时清空图规则，可以省略 `graph` 或写 `graph: { rules: {} }`，写成 `graph: {}` 会在加载时出错。
+配置最外层可以留空。开始写某一组规则后，要提供该组要求的字段。例如，想暂时清空图规则，可以省略 `graph` 或写 `graph: { rules: [] }`，写成 `graph: {}` 会在加载时出错。
 
-- `graph` 需要 `rules`，没有额外规则时可写 `rules: {}`。
-- `proof` 需要 `allowlist`，没有例外时可写 `allowlist: []`。
-- `source` 至少需要 `knip`、`forbidCrossPackageRelativeImports`、`importAuthority` 或 `runtimeModules` 之一。其中 `importAuthority` 需要 `allow`（空集合写成 `allow: {}`），`runtimeModules: []` 表示关闭默认运行时环境模块豁免。对象形式的 `knip` 至少需要 `root` 或 `workspaces`。
+- `graph` 需要 `rules`，没有额外规则时可写 `rules: []`。
+- `proof` 接受 `allowlist` 和 `requireAncestorEntry`，至少提供其中一项。空的 `allowlist` 不放行任何缺口。
+- `source` 至少需要 `knip`、`forbidCrossPackageRelativeImports`、`importAuthority`、`rules` 或 `runtimeModules` 之一。其中 `importAuthority` 需要 `allow`（空集合写成 `allow: {}`），`rules: []` 表示没有额外依赖禁止规则，`runtimeModules: []` 表示关闭默认运行时环境模块豁免。对象形式的 `knip` 至少需要 `root` 或 `workspaces`。
 
 这三个配置域及其内部字段不接受显式 `undefined`；需要使用默认值时，省略对应字段。未知字段、错误的字段类型和空的配置域会在加载时报错；需要结合工作区判断的路径、归属和覆盖问题由相应检查报告。
 
@@ -103,7 +103,7 @@ export default defineConfig(({ mode }) => (mode === 'ci' ? { concurrency: { task
 | `graph ...`、`source check`、`proof check`          | 对应的 `'graph'`、`'source'`、`'proof'` |
 | `package check`、`release check`                    | 对应的 `'package'`、`'release'`         |
 | 不带配置路径的 `checker build`、`checker typecheck` | `'check'`                               |
-| `checker build <config>`、`build <config>`          | `'build'`                               |
+| `checker build <config>`、`build [target]`          | `'build'`                               |
 | `limina-migrate`                                    | `'migration'`                           |
 
 包输出条目不仅供包检查和发布检查使用，`outDir` 还会参与工作区输出范围的识别和源码过滤。如果日常检查也需要把目录识别为输出，应在日常检查时保留对应条目。
@@ -137,7 +137,7 @@ export default defineConfig(({ command }) => ({
 
 对象形式启用缓存，并要求显式包含 `dependencies: string[]`。空数组合法，`{}` 非法；`enabled`、`force` 等未知字段会报错。`limina` 公开导出 `CacheOptions`。
 
-`check` 和 `graph prepare` 可以读取并保存合格的分析事实。`graph check`、`graph export` 和 `source check` 只能读取。`limina check [pipeline] --force` 跳过本次的持久化复用，通常仍会保存合格的新事实。`cache: false` 时，`--force` 对持久化分析缓存没有额外影响。
+`check` 和 `graph prepare` 可以读取并保存合格的分析事实。`graph check`、`graph export`、`source check` 和 `build` 只能读取。`limina check [pipeline] --force` 跳过本次的持久化复用，通常仍会保存合格的新事实。`cache: false` 时，`--force` 对持久化分析缓存没有额外影响。
 
 `--force` 不删除快照，也不强制检查器重建。该参数不能与只查询结果的 `--issues` 合用。
 
@@ -153,7 +153,7 @@ pnpm exec limina check --force
 
 ::: details 哪些变化会影响复用
 
-持久化分析不要求锁文件。每次运行都会重新发现配置和聚合入口。包清单的文件身份、修改时间、状态变更时间以及包边界变化都会影响关联项目。Limina 还会记录本地类型目录和已安装类型包的清单、链接等信息。能确定影响范围时，普通 TypeScript 项目可以只重新分析受影响的入口。检查器仍可能加载它们依赖的其他文件。
+持久化分析不要求锁文件。独立运行时会重新发现配置和聚合入口。复用分析前，Daemon 会一起核对已记录的输入、目录成员和已送达的变更。包清单的文件身份、修改时间、状态变更时间以及包边界变化都会影响关联项目。Limina 还会记录本地类型目录和已安装类型包的清单、链接等信息。能确定影响范围时，普通 TypeScript 项目可以只重新分析受影响的入口。检查器仍可能加载它们依赖的其他文件。
 
 对于路径仍指向原文件的源码，如果修改时间不晚于上次保存分析结果的时间，Limina 可以复用原来的内容标识。保留或回退时间戳的编辑可能绕过这一步的内容检查，因此这类操作后建议使用 `--force`。
 
@@ -166,16 +166,17 @@ pnpm exec limina check --force
 
 如果配置通过 Node 模块系统之外的方式读取本地文件，并且文件内容会影响配置或检查结果，请在 `cache.dependencies` 中声明它。
 
+`cache.dependencies` 作用于整份配置。若要按包关闭 Knip 缓存，或声明只影响特定包 Knip 结果的额外文件，请使用[按包 Knip 缓存配置](./source-checks.md#knip-cache)，其中依赖路径相对于各自的包目录。
+
 例如，在 Limina 配置文件旁创建 `rules.json`：
 
 ```json
-{
-  "browser": {
-    "deny": {
-      "deps": [{ "name": "node:*", "reason": "浏览器代码不能依赖 Node 内置模块" }]
-    }
+[
+  {
+    "from": "apps/web/tsconfig.json",
+    "deny": [{ "dep": "node:*", "reason": "浏览器代码不能依赖 Node 内置模块" }]
   }
-}
+]
 ```
 
 下面的 `limina.config.mjs` 用 `fs.readFileSync()` 读取该文件，并将它声明为缓存依赖：
@@ -188,11 +189,11 @@ const rules = JSON.parse(readFileSync(new URL('./rules.json', import.meta.url), 
 
 export default defineConfig({
   cache: { dependencies: ['./rules.json'] },
-  graph: { rules },
+  source: { rules },
 });
 ```
 
-如果项目已有 Limina 配置，请将这些字段合并进去。`browser` 规则只作用于使用该标签的源码配置，具体设置方式见[图规则](./graph-rules.md)。
+如果项目已有 Limina 配置，请将这些字段合并进去。每条规则作用于命中 `from` 的已激活源码配置，详见[源码检查](./source-checks.md#rules)。
 
 把这份配置放进项目后，有几个细节会影响下一次检查。
 
@@ -201,6 +202,12 @@ export default defineConfig({
 - 文件修改时间变化后，Limina 会重新计算内容哈希。只改时间、内容相同，仍有机会复用上次结果。内容改变时，即使最后返回的配置相同，也要重新分析。如果修改文件后恢复了原时间戳，运行 `pnpm exec limina check --force`，避免复用旧哈希。
 
 如果 `rules.json` 是脚本生成的，请先让脚本执行完，再启动 Limina。配置执行结束后，Limina 会记录文件内容，并在使用分析结果和保存缓存前再次检查。期间内容或文件指向变化会中断命令，已执行的检查器和写入不会自动重做。这个机制无法捕获配置代码读取文件到登记文件之间的所有变化。
+
+### 何时声明锁文件？
+
+如果希望安装依赖后重新分析，可以声明锁文件。Limina 会在下次检查时按工作区包管理器的选择规则核对成员增删。新增包命中已有通配符时，无需修改锁文件或使用 `--force`。监听目录之外的变更可能不会触发空闲预热。Limina 不监听 `node_modules`，也不会自动用上级工作区的锁文件使分析失效。
+
+如果 Limina 配置与 pnpm 工作区文件位于同一目录，可用 `cache: { dependencies: ['./pnpm-lock.yaml', './pnpm-workspace.yaml'] }` 同时声明这两个文件。任一文件的有效版本变化后，下次调用会重新绑定配置并重新发现成员。配置文件放在子目录时，请按实际位置填写相对路径。如果安装依赖后没有已声明的输入发生变化，可运行 `pnpm exec limina check --force` 重新分析。各个 Checker 仍自行管理增量缓存。
 
 ### 哪些外部文件需要自己列出来？
 
@@ -220,6 +227,29 @@ export default defineConfig({
 
 ## 配置结构 {#configuration-structure}
 
-`scope` 选择治理区域、源码和检查器入口。`graph`、`source`、`proof`、`package`、`release`、`pipelines`、`concurrency` 和 `cache` 都是顶层字段；可以按需要逐项配置，未填写的字段使用相应默认行为。
+`regions` 的两个可选字段对所有激活包共同生效。
+
+| 字段                                | 用途                                             |
+| ----------------------------------- | ------------------------------------------------ |
+| [`regions.scope`](./regions.md)     | 决定哪些包参与，以及遇到嵌套包时在哪里停止查找。 |
+| [`regions.checkers`](./checkers.md) | 选择项目入口并指定负责的检查器。                 |
+
+假设 `scripts/tsconfig.json` 已经覆盖 `scripts/.tools/` 中的工具。下面的配置允许 Limina 继续查找符合条件的嵌套包作用域，在默认覆盖范围上加上隐藏目录中的工具，并指定 `tsc` 负责脚本项目。
+
+```js
+import { defineConfig } from 'limina';
+
+export default defineConfig({
+  regions: {
+    scope: { extendNestedPackageScopes: true },
+    checkers: { tsc: { include: ['scripts/tsconfig.json'] } },
+  },
+  source: { forbidCrossPackageRelativeImports: true },
+});
+```
+
+顶层 [`source`](./source-checks.md) 设置导入策略。上例禁止跨包相对导入。Proof 在激活区域清点哪些文件，见[必须覆盖的文件](./source-boundary.md)。
+
+其他顶层字段包括 `graph`、`proof`、`package`、`release`、`pipelines`、`concurrency` 和 `cache`。省略的字段使用各自的默认行为。
 
 配置路径的基准并不完全相同：源码和区域选择器相对于治理根 `config.rootDir`，而 `cache.dependencies` 相对于配置文件所在目录。`package.entries[].outDir` 即使在没有运行包检查时，也会参与输出目录发现和源码过滤。各字段的用途见[配置概览](./index.md)。

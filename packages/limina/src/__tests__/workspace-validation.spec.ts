@@ -1,12 +1,26 @@
 import type { ResolvedLiminaConfig } from '#config/runner';
 import type { WorkspacePackage } from '#core/workspace/actions';
+import { compareCodeUnits } from '#utils/collections';
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, rm, symlink } from 'node:fs/promises';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  EpochInputReplay,
+  EpochInputs,
+} from '../core/analysis-cache/epoch-inputs';
+import { getBuildGraphWorkspace } from '../core/build-graph/workspace-input';
+import { collectExpectedSourceFiles } from '../core/workspace/expected-source-files';
+import { createWorkspaceLookupIndex } from '../core/workspace/lookup';
+import {
+  bindWorkspaceSelection,
   collectValidatedWorkspaceContext,
+  type DirectoryReplay,
+  type ValidatedWorkspaceContext,
   WorkspaceRegionPathIndex,
+  WorkspaceWatchScope,
 } from '../core/workspace/validated-context';
+import * as workspacePaths from '../core/workspace/validated/shared';
 import {
   createTemporaryDirectory,
   writeFiles,
@@ -168,12 +182,32 @@ function setPackageOutput(
   };
 }
 
+function expectRegionMembership(
+  context: ValidatedWorkspaceContext,
+  rootDirectory: string,
+  expected: Record<string, boolean>,
+): void {
+  const file = createFixturePathResolver(rootDirectory);
+  const pathIndex = new WorkspaceRegionPathIndex(context);
+  const lookup = createWorkspaceLookupIndex({
+    importers: [],
+    owners: [],
+    packages: context.packages,
+    pathIndex,
+  });
+  for (const [relative, inside] of Object.entries(expected)) {
+    const target = file(relative);
+    expect(pathIndex.isInsideActivatedRegion(target), target).toBe(inside);
+    expect(lookup.isInsideActivatedRegion(target), target).toBe(inside);
+  }
+}
+
 function excludeWorkspacePackages(
   config: ResolvedLiminaConfig,
   include: string[],
   reason: string,
 ): void {
-  (config.scope ??= {}).regions = {
+  (config.regions ??= {}).scope = {
     exclude: [{ include, kind: 'workspace-package', reason }],
   };
 }
@@ -220,6 +254,231 @@ function expectOutputAuthority(
 }
 
 describe('validated workspace context', () => {
+  it.each([true, false])(
+    'projects empty directories, re-entry and literal output cuts with root active %s',
+    async (rootActive) => {
+      const fixture = await createFixture({
+        'a/package.json': privateManifest('a'),
+        'a/b/package.json': privateManifest('b'),
+        'a/b/skip/index.ts': '',
+        'a/b/c/package.json': privateManifest('c'),
+        'a/b/c/src/index.ts': '',
+        'a/b/c/tsconfig.json': outputsTsconfig('dist[beta]'),
+        'a/b/c/dist[beta]/nested/unowned.ts': '',
+        'a/b/c/fixture/package.json': privateManifest('child-boundary'),
+        'a/b/c/fixture/src/hidden.ts': '',
+        'a/fixtures/package.json': privateManifest('nested'),
+        'a/fixtures/private/unknown.ts': '',
+        'a/tsconfig.json': outputsTsconfig('dist[beta]'),
+        'a/dist[beta]/nested/index.ts': '',
+        'a/distb/index.ts': '',
+        'a/.tsbuild/state/index.ts': '',
+        'a/node_modules/x/index.ts': '',
+        'a/.git/x/index.ts': '',
+        'a/.limina/x/index.ts': '',
+        'other/ignored.ts': '',
+      });
+      await mkdir(fixture.path('a/empty'));
+      excludeWorkspacePackages(
+        fixture.config,
+        rootActive ? ['a/b'] : ['.', 'a/b'],
+        'Independently governed.',
+      );
+      const context = await validateFixture(fixture, [
+        ['.', 'fixture-root'],
+        ['a', 'a'],
+        ['a/b', 'b'],
+        ['a/b/c', 'c'],
+      ]);
+      const scope = new WorkspaceWatchScope(
+        context,
+        new WorkspaceRegionPathIndex(context),
+      );
+      expectRegionMembership(context, fixture.rootDir, {
+        'other/ignored.ts': rootActive,
+        'a/b/skip/index.ts': false,
+        'a/b/c/src/index.ts': true,
+        'a/b/c/fixture/src/hidden.ts': false,
+        'a/b/c/dist[beta]/nested/unowned.ts': false,
+        'a/distb/index.ts': true,
+        'a/.tsbuild/state/index.ts': true,
+      });
+      expect(context.sourceConfigPaths).toContain(
+        fixture.path('a/b/c/tsconfig.json'),
+      );
+      expect(context.outputRoots).toContain(fixture.path('a/b/c/dist[beta]'));
+      expect(
+        scope.descriptors.has(fixture.path('a/b/c/fixture/package.json')),
+      ).toBe(true);
+      const expected = ['a', 'a/empty', 'a/distb', 'a/b/c', 'a/b/c/src'];
+      if (rootActive) expected.push('.', 'other');
+      expect(new Set(scope.directories.keys())).toEqual(
+        new Set(expected.map((name) => fixture.path(name))),
+      );
+      expect(
+        scope.descriptors.has(fixture.path('a/fixtures/package.json')),
+      ).toBe(true);
+      expect(scope.descriptors.has(fixture.path('a/b/package.json'))).toBe(
+        false,
+      );
+      expect(scope.descriptors.has(fixture.path('pnpm-workspace.yaml'))).toBe(
+        false,
+      );
+      expect(
+        scope.acceptsChild(fixture.path('a/empty'), 'tsconfig.new.json'),
+      ).toBe(true);
+      expect(scope.acceptsChild(fixture.path('a'), 'notes.yaml')).toBe(false);
+    },
+  );
+
+  it('matches complete skipped segments below the active root even in missing paths', async () => {
+    const root = 'node_modules/repo';
+    const fixture = await createFixture({
+      [`${root}/package.json`]: privateManifest('repo'),
+      [`${root}/.git/separate/package.json`]: privateManifest('separate'),
+      [`${root}/.git/separate/src/index.ts`]: '',
+      [`${root}/.git/separate/child/package.json`]: privateManifest('child'),
+    });
+    const context = await validateFixture(fixture, [
+      [root, 'repo'],
+      [`${root}/.git/separate`, 'separate'],
+    ]);
+    expectRegionMembership(context, fixture.path(root), {
+      '.git/other.ts': false,
+      '.git/separate/src/index.ts': true,
+      'new/deep/node_modules': false,
+      'new/deep/node_modules/dep/file.ts': false,
+      'new/deep/.git': false,
+      'new/deep/.git/file.ts': false,
+      'new/deep/.limina': false,
+      'new/deep/.limina/file.ts': false,
+      'new/deep/node_modules2/file.ts': true,
+      'new/deep/.github/file.ts': true,
+      'new/deep/.limina-local/file.ts': true,
+    });
+    const scope = new WorkspaceWatchScope(
+      context,
+      new WorkspaceRegionPathIndex(context),
+    );
+    const nested = createFixturePathResolver(
+      fixture.path(root, '.git/separate'),
+    );
+    expect(scope.plan.roots.map(({ rootDir }) => rootDir)).toEqual([
+      fixture.path(root),
+      nested(),
+    ]);
+    expect(scope.plan.rootFor(nested('src'))).toBe(nested());
+    expect(scope.descriptors.has(nested('child/package.json'))).toBe(true);
+    expect(scope.ignores(nested('src/index.ts'))).toBe(false);
+    expect(scope.ignores(nested('.limina/new.ts'))).toBe(true);
+  });
+
+  it('applies the same platform case policy to discovery, missing paths and events', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/NODE_MODULES/tsconfig.json': '{}',
+      'packages/app/NODE_MODULES/a.ts': '',
+      'packages/app/NODE_MODULES-x/b.ts': '',
+    });
+    const context = await validateFixture(fixture);
+    const index = new WorkspaceRegionPathIndex(context);
+    const scope = new WorkspaceWatchScope(context, index);
+    const app = (name: string) => fixture.path('packages/app', name);
+    const isCaseSensitive = process.platform === 'linux';
+    expect(
+      context.sourceConfigPaths.includes(app('NODE_MODULES/tsconfig.json')),
+    ).toBe(isCaseSensitive);
+    const sources = await collectExpectedSourceFiles(
+      fixture.config,
+      undefined,
+      context,
+      { pathIndex: index },
+    );
+    expect(sources.has(app('NODE_MODULES/a.ts'))).toBe(isCaseSensitive);
+    expect(sources.has(app('NODE_MODULES-x/b.ts'))).toBe(true);
+    for (const name of [
+      'NODE_MODULES/a.ts',
+      '.LIMINA/missing.ts',
+      'src/.GiT',
+    ]) {
+      const file = app(name);
+      expect(index.isInsideActivatedRegion(file)).toBe(isCaseSensitive);
+      expect(scope.classifyEvent(file, file)).toBe(
+        isCaseSensitive ? 'member' : 'ignored',
+      );
+    }
+  });
+
+  it('projects a linked external activation onto its physical directories only', async () => {
+    const fixture = await createFixture();
+    const external = await createManagedDirectory('limina-watch-external-');
+    await writeFiles(external, {
+      'package.json': privateManifest('external'),
+      'src/index.ts': 'export {}',
+    });
+    await symlink(external, fixture.path('linked'), 'junction');
+    const context = await validateFixture(fixture, [['linked', 'external']]);
+    const scope = new WorkspaceWatchScope(
+      context,
+      new WorkspaceRegionPathIndex(context),
+    );
+    const file = createFixturePathResolver(external);
+    expect(new Set(scope.directories.keys())).toEqual(
+      new Set([file(), file('src')]),
+    );
+    expect(scope.directories.get(file('src'))?.logical).toBe(
+      fixture.path('linked/src'),
+    );
+  });
+
+  it('resets discovery at a registered package link even when its child links to another package', async () => {
+    const fixture = await createFixture({
+      'physical/package.json': privateManifest('linked'),
+      'other/package.json': privateManifest('other'),
+    });
+    await mkdir(fixture.path('.git'));
+    await mkdir(fixture.path('physical/.limina'));
+    await symlink(
+      fixture.path('physical'),
+      fixture.path('.git/linked'),
+      'junction',
+    );
+    for (const alias of [
+      'physical/to-other',
+      'physical/.limina/to-other',
+      '.git/ordinary',
+    ]) {
+      await symlink(fixture.path('other'), fixture.path(alias), 'junction');
+    }
+    const context = await validateFixture(fixture, [
+      ['.git/linked', 'linked'],
+      ['other', 'other'],
+    ]);
+    expectRegionMembership(context, fixture.rootDir, {
+      '.git/linked/to-other/new.ts': true,
+      '.git/linked/.limina/to-other/new.ts': false,
+      '.git/ordinary/new.ts': false,
+      'other/new.ts': true,
+    });
+    const scope = new WorkspaceWatchScope(
+      context,
+      new WorkspaceRegionPathIndex(context),
+    );
+    const target = fixture.path('other/new.ts');
+    expect(
+      scope.classifyEvent(target, fixture.path('.git/linked/to-other/new.ts')),
+    ).toBe('member');
+    expect(
+      scope.classifyEvent(
+        target,
+        fixture.path('.git/linked/.LIMINA/to-other/new.ts'),
+      ),
+    ).toBe(process.platform === 'linux' ? 'member' : 'ignored');
+    expect(
+      scope.classifyEvent(target, fixture.path('.git/ordinary/new.ts')),
+    ).toBe('ignored');
+  });
+
   it('blocks lexical package aliases with the same canonical identity', async () => {
     const fixture = await createAliasedPackageFixture();
 
@@ -381,6 +640,264 @@ describe('validated workspace context', () => {
     },
   );
 
+  it('keeps hidden configs out of region inputs and output authority until selected', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/tsconfig.json': json({
+        compilerOptions: { outDir: 'generated' },
+      }),
+      'packages/app/.tools/tsconfig.json': outputsTsconfig('../generated'),
+      'packages/app/.tools/.cache/tsconfig.json': outputsTsconfig('../..'),
+      'packages/app/.cache/tsconfig.build.json': outputsTsconfig('..'),
+      'packages/app/generated/tsconfig.json': '{}',
+    });
+    const automatic = await validateFixture(fixture);
+    expect(automatic.sourceConfigPaths).toEqual([
+      fixture.path('packages/app/generated/tsconfig.json'),
+      fixture.path('packages/app/tsconfig.json'),
+    ]);
+    expect(automatic.outputRoots).toEqual([]);
+    expect(automatic.outputMutationAuthorities?.size).toBe(0);
+    const app = fixture.path('packages/app');
+    expectRegionMembership(automatic, app, { 'generated/new.ts': true });
+
+    fixture.config.regions = {
+      checkers: { tsc: { include: ['packages/app/*.tools/**/tsconfig.json'] } },
+    };
+    const selected = await validateFixture(fixture);
+    expect(selected.sourceConfigPaths).toEqual([
+      fixture.path('packages/app/.tools/tsconfig.json'),
+      fixture.path('packages/app/tsconfig.json'),
+    ]);
+    expect(selected.outputRoots).toEqual([
+      fixture.path('packages/app/generated'),
+    ]);
+    expectRegionMembership(selected, app, {
+      'generated/new.ts': false,
+      'dist/new.ts': true,
+      'src/generated/new.ts': true,
+    });
+    expect(
+      selected.outputMutationAuthorities?.has(
+        fixture.path('packages/app/.tools/tsconfig.json'),
+      ),
+    ).toBe(true);
+
+    fixture.config.regions = {};
+    setPackageOutput(fixture.config, 'packages/app/dist');
+    expectRegionMembership(await validateFixture(fixture), app, {
+      'generated/new.ts': true,
+      'dist/new.ts': false,
+      'src/dist/new.ts': true,
+    });
+  });
+
+  it('allows transitive solution references into dot directories without admitting siblings', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/tsconfig.json': json({
+        files: [],
+        references: [{ path: './.tools' }],
+      }),
+      'packages/app/.tools/tsconfig.json': json({
+        files: [],
+        references: [{ path: './.inner/tsconfig.lib.json' }],
+      }),
+      'packages/app/.tools/.inner/tsconfig.lib.json': outputsTsconfig('dist'),
+      'packages/app/.tools/.inner/tsconfig.other.json':
+        outputsTsconfig('../../..'),
+    });
+    const context = await validateFixture(fixture);
+    expect(context.sourceConfigPaths).toEqual([
+      fixture.path('packages/app/.tools/.inner/tsconfig.lib.json'),
+      fixture.path('packages/app/.tools/tsconfig.json'),
+      fixture.path('packages/app/tsconfig.json'),
+    ]);
+    expect(context.outputRoots).toEqual([
+      fixture.path('packages/app/.tools/.inner/dist'),
+    ]);
+    fixture.config.regions = {
+      checkers: { auto: { exclude: ['packages/app/tsconfig.json'] } },
+    };
+    expect((await validateFixture(fixture)).outputRoots).toEqual([]);
+  });
+
+  it('separates visible descriptors from output declarations of active projects', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/tsconfig.json': outputsTsconfig('dist'),
+      'packages/app/tools/tsconfig.json': outputsTsconfig('../generated'),
+      'packages/app/tsconfig.unused.json': outputsTsconfig('..'),
+      'packages/app/generated/tsconfig.json': '{}',
+    });
+    const producer = 'packages/app/tools/tsconfig.json';
+    const auto = { exclude: [producer] };
+    fixture.config.regions = { checkers: { auto } };
+    const skipped = await validateFixture(fixture);
+    expect(skipped.sourceConfigPaths).toContain(fixture.path(producer));
+    expect(skipped.sourceConfigPaths).toContain(
+      fixture.path('packages/app/generated/tsconfig.json'),
+    );
+    expect(skipped.outputRoots).toEqual([fixture.path('packages/app/dist')]);
+    expect(skipped.outputMutationAuthorities?.has(fixture.path(producer))).toBe(
+      false,
+    );
+    fixture.config.regions = {
+      checkers: { auto, tsc: { include: [producer] } },
+    };
+    const named = await validateFixture(fixture);
+    expect(named.outputRoots).toEqual([
+      fixture.path('packages/app/dist'),
+      fixture.path('packages/app/generated'),
+    ]);
+    expect(named.outputMutationAuthorities?.has(fixture.path(producer))).toBe(
+      true,
+    );
+    expect(named.sourceConfigPaths).not.toContain(
+      fixture.path('packages/app/generated/tsconfig.json'),
+    );
+  });
+
+  it('admits a solution member by physical identity but never through an output path', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/tsconfig.json': json({
+        files: [],
+        references: [{ path: './alias/tsconfig.lib.json' }],
+      }),
+      'packages/app/real/tsconfig.lib.json': outputsTsconfig('../product'),
+    });
+    const alias = fixture.path('packages/app/alias');
+    const member = fixture.path('packages/app/alias/tsconfig.lib.json');
+    await symlink(fixture.path('packages/app/real'), alias, 'junction');
+    const context = await validateFixture(fixture);
+    expect(
+      new WorkspaceRegionPathIndex(context).isSourceConfigPath(member),
+    ).toBe(true);
+    expect(context.outputRoots).toEqual([fixture.path('packages/app/product')]);
+    expect(context.outputMutationAuthorities?.has(member)).toBe(true);
+
+    setPackageOutput(fixture.config, 'packages/app/generated');
+    await mkdir(fixture.path('packages/app/generated'));
+    await symlink(
+      fixture.path('packages/app/real'),
+      fixture.path('packages/app/generated/alias'),
+      'junction',
+    );
+    await writeText(
+      fixture.path('packages/app/tsconfig.json'),
+      json({
+        files: [],
+        references: [{ path: './generated/alias/tsconfig.lib.json' }],
+      }),
+    );
+    const excluded = await validateFixture(fixture);
+    expect(excluded.outputRoots).toEqual([
+      fixture.path('packages/app/generated'),
+    ]);
+    expect(
+      new WorkspaceRegionPathIndex(excluded).isSourceConfigPath(
+        fixture.path('packages/app/generated/alias/tsconfig.lib.json'),
+      ),
+    ).toBe(false);
+  });
+
+  it('keeps a shared output cut while switching write authority to the remaining producer', async () => {
+    const first = 'packages/app/a/tsconfig.json';
+    const second = 'packages/app/b/tsconfig.json';
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      [first]: outputsTsconfig('../product'),
+      [second]: outputsTsconfig('../product'),
+    });
+    const product = fixture.path('packages/app/product');
+    const both = await validateFixture(fixture);
+    expect(both.outputRoots).toEqual([product]);
+    expect(both.outputMutationAuthorities?.size).toBe(2);
+    for (const [excluded, active] of [
+      [first, second],
+      [second, first],
+    ] as const) {
+      fixture.config.regions = { checkers: { auto: { exclude: [excluded] } } };
+      const current = await validateFixture(fixture);
+      expect(current.outputRoots).toEqual([product]);
+      expect(current.outputMutationAuthorities?.keys().toArray()).toEqual([
+        fixture.path(active),
+      ]);
+      const index = new WorkspaceRegionPathIndex(current);
+      expect(
+        index.classifyPath(fixture.path('packages/app/product/entry.ts')).output
+          ?.declaredBy,
+      ).toEqual([fixture.path(active)]);
+    }
+  });
+
+  it('follows only solution references, including when the root inherits its inputs', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/tsconfig.json': json({
+        extends: './base.json',
+        references: [{ path: './tools' }],
+      }),
+      'packages/app/base.json': json({ include: ['src/*.ts'] }),
+      'packages/app/src/main.ts': 'export {};',
+      'packages/app/tools/tsconfig.json': outputsTsconfig('../product'),
+    });
+    const producer = 'packages/app/tools/tsconfig.json';
+    fixture.config.regions = { checkers: { auto: { exclude: [producer] } } };
+    expect((await validateFixture(fixture)).outputRoots).toEqual([]);
+    await writeText(
+      fixture.path('packages/app/base.json'),
+      json({ files: [] }),
+    );
+    const selected = await validateFixture(fixture);
+    expect(selected.outputRoots).toEqual([
+      fixture.path('packages/app/product'),
+    ]);
+    expect(
+      selected.outputMutationAuthorities?.has(fixture.path(producer)),
+    ).toBe(true);
+  });
+
+  it('only reports unsafe declarations that survive output visibility changes', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/tsconfig.json': outputsTsconfig('generated'),
+      'packages/app/generated/tsconfig.json': outputsTsconfig('..'),
+    });
+    const selected = await validateFixture(fixture);
+    expect(selected.outputRoots).toEqual([
+      fixture.path('packages/app/generated'),
+    ]);
+    fixture.config.regions = {
+      checkers: { auto: { exclude: ['packages/app/tsconfig.json'] } },
+    };
+    await expectValidationIssue(validateFixture(fixture), {
+      code: 'LIMINA_WORKSPACE_OUTPUT_ROOT_INVALID',
+    });
+  });
+
+  it('withdraws hidden output authority when another output removes the referring solution', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/tsconfig.json': outputsTsconfig('generated'),
+      'packages/app/generated/tsconfig.json': json({
+        files: [],
+        references: [{ path: '../.tools' }],
+      }),
+      'packages/app/.tools/tsconfig.json': outputsTsconfig('../real'),
+      'packages/app/real/tsconfig.json': '{}',
+    });
+    const context = await validateFixture(fixture);
+    expect(context.outputRoots).toEqual([
+      fixture.path('packages/app/generated'),
+    ]);
+    expect(context.sourceConfigPaths).toEqual([
+      fixture.path('packages/app/real/tsconfig.json'),
+      fixture.path('packages/app/tsconfig.json'),
+    ]);
+  });
+
   it('allows an output at an excluded overlap boundary without an active descendant', async () => {
     const fixture = await createExcludedOverlapOutputFixture();
     const context = await validateFixture(fixture, [
@@ -498,6 +1015,28 @@ describe('validated workspace context', () => {
         rootDir: fixture.path('packages/app/fixture'),
       }),
     ]);
+  });
+
+  it('respects native Unicode case folding when projecting sibling output roots', async () => {
+    const fixture = await createFixture({
+      ...privateAppFiles,
+      'packages/app/Straße/tsconfig.json': '{}',
+      'packages/app/src/tsconfig.json': '{}',
+    });
+    fixture.config.package = {
+      entries: ['a', 'b', 'strasse'].map((name) => ({
+        checks: [],
+        name: `@fixture/${name}`,
+        outDir: `packages/app/${name}`,
+      })),
+    };
+    const context = await validateFixture(fixture);
+    const source = fixture.path('packages/app/src/tsconfig.json');
+    expect(context.sourceConfigPaths).toEqual(
+      existsSync(fixture.path('packages/app/strasse'))
+        ? [source]
+        : [fixture.path('packages/app/Straße/tsconfig.json'), source],
+    );
   });
 
   it('never reads tsconfig output declarations inside unconditional package output', async () => {
@@ -640,6 +1179,42 @@ describe('validated workspace context', () => {
     );
   });
 
+  it('shares package identities across output declarations for one projection and refreshes them on re-entry', async () => {
+    const fixture = await createFixture({
+      'a/package.json': privateManifest('a'),
+      'b/package.json': privateManifest('b'),
+      'a/tsconfig.json': outputsTsconfig('dist'),
+      'b/tsconfig.json': outputsTsconfig('dist'),
+      'member/package.json': privateManifest('member'),
+    });
+    const linked = fixture.path('linked');
+    await symlink(fixture.path('member'), linked, 'junction');
+    const packages: PackageEntry[] = [
+      ['a', 'a'],
+      ['b', 'b'],
+      ['linked', 'member'],
+    ];
+    const project = vi.spyOn(workspacePaths, 'canonicalProjectedPath');
+    try {
+      const context = await validateFixture(fixture, packages);
+      expect(context.outputRoots).toEqual([
+        fixture.path('a/dist'),
+        fixture.path('b/dist'),
+      ]);
+      expect(
+        project.mock.calls.filter(([file]) => file === linked),
+      ).toHaveLength(1);
+      await rm(linked);
+      await mkdir(fixture.path('b/dist'), { recursive: true });
+      await symlink(fixture.path('b/dist'), linked, 'junction');
+      await expectValidationIssue(validateFixture(fixture, packages), {
+        code: 'LIMINA_WORKSPACE_OUTPUT_ROOT_INVALID',
+      });
+    } finally {
+      project.mockRestore();
+    }
+  });
+
   it('applies cross-island outputs in one workspace-global fixed point', async () => {
     const fixture = await createFixture({
       'packages/a/package.json': privateManifest('@fixture/a'),
@@ -680,8 +1255,212 @@ describe('validated workspace context', () => {
   ])('reports a %s visibility cycle', async (_kind, files) => {
     const fixture = await createFixture({ ...privateAppFiles, ...files });
 
+    const declarations = Object.keys(files).map((file) =>
+      expect.stringContaining(file),
+    );
     await expectValidationIssue(validateFixture(fixture), {
       code: 'LIMINA_WORKSPACE_OUTPUT_CYCLE',
+      evidence: [
+        expect.objectContaining({
+          lines: expect.arrayContaining(declarations),
+        }),
+      ],
     });
   });
+});
+
+it('checks execution ancestors independently of another target and of full publication', async () => {
+  const fixture = await createFixture({
+    'src/used.ts': 'export {}',
+    'src/tsconfig.json': '{}',
+    'empty/placeholder.txt': '',
+  });
+  const context = await validateFixture(fixture, [['.', 'fixture-root']]);
+  bindWorkspaceSelection(context);
+  const inputs = new EpochInputs();
+  await inputs.collect(() =>
+    getBuildGraphWorkspace({
+      config: fixture.config,
+      workspaceContext: context,
+    }),
+  );
+  const used = inputs.select(new Set([fixture.path('src/used.ts')]));
+  const sibling = inputs.select(
+    new Set([fixture.path('empty/placeholder.txt')]),
+  );
+  // A tool-created root entry can change the directory stamp after binding.
+  // A full replay accepts the same package topology. Both selected guards
+  // must then use that verified baseline without widening their scope.
+  await writeText(fixture.path('tool-output.txt'), 'tool output');
+  await inputs.assertStable();
+  await writeText(fixture.path('empty/package.json'), privateManifest('other'));
+  const replay = new EpochInputReplay();
+  await expect(used.assertStable(undefined, replay)).resolves.toBeUndefined();
+  await expect(sibling.assertStable(undefined, replay)).rejects.toThrow(
+    'Analysis input changed',
+  );
+  await expect(inputs.assertStable(undefined, replay)).rejects.toThrow(
+    'Analysis input changed',
+  );
+  await rm(fixture.path('empty/package.json'));
+  await writeText(fixture.path('src/package.json'), privateManifest('new-cut'));
+  await expect(used.assertStable()).rejects.toThrow('Analysis input changed');
+});
+
+it('keeps a replayed member listing behind its parent package cut', async () => {
+  const fixture = await createFixture({
+    ...privateAppFiles,
+    'packages/app/tsconfig.json': '{}',
+    'packages/app/src/index.ts': 'export {}',
+  });
+  const options = {
+    config: fixture.config,
+    rawPackages: [
+      workspacePackage(fixture.rootDir, 'fixture-root'),
+      workspacePackage(fixture.path('packages/app'), '@fixture/app'),
+    ],
+  };
+  const replay: DirectoryReplay = { current: new Map() };
+  const initial = await collectValidatedWorkspaceContext({
+    ...options,
+    replay,
+  });
+  const scope = new WorkspaceWatchScope(
+    initial,
+    new WorkspaceRegionPathIndex(initial),
+  );
+  const second = await collectValidatedWorkspaceContext({
+    ...options,
+    replay: {
+      previous: replay.current,
+      current: new Map(),
+      coveredDirectory: (directory) => scope.directory(directory),
+    },
+  });
+  expect(second.sourceConfigPaths).toEqual([
+    fixture.path('packages/app/tsconfig.json'),
+  ]);
+  expect(second.boundaries).toEqual(initial.boundaries);
+  expect(second.descriptorCandidates).toEqual(initial.descriptorCandidates);
+});
+
+it('verifies every sibling output chain under a shared trusted base and refreshes on re-entry', async () => {
+  const external = await createManagedDirectory('limina-output-escape-target-');
+  const fixture = await createFixture({
+    'packages/a/package.json': privateManifest('@fixture/a'),
+    'packages/b/package.json': privateManifest('@fixture/b'),
+    'artifacts/out-0/placeholder.txt': 'ok\n',
+    'artifacts/out-1/placeholder.txt': 'ok\n',
+  });
+  fixture.config.package = {
+    entries: [
+      { checks: [], name: '@fixture/out-0', outDir: 'artifacts/out-0' },
+      { checks: [], name: '@fixture/out-1', outDir: 'artifacts/out-1' },
+      { checks: [], name: '@fixture/out-2', outDir: 'artifacts/out-2' },
+    ],
+  };
+  const packages: PackageEntry[] = [
+    ['packages/a', '@fixture/a'],
+    ['packages/b', '@fixture/b'],
+  ];
+
+  const initial = await validateFixture(fixture, packages);
+  expect([...(initial.outputMutationAuthorities?.keys() ?? [])]).toEqual([
+    `${fixture.path('limina.config.mjs')}#package.entries[0].outDir`,
+    `${fixture.path('limina.config.mjs')}#package.entries[1].outDir`,
+    `${fixture.path('limina.config.mjs')}#package.entries[2].outDir`,
+  ]);
+
+  // Swap one sibling output into a symlink escaping the shared trusted base.
+  // A fresh validation pass must reject it instead of reusing prior pass state.
+  await rm(fixture.path('artifacts/out-1'), { force: true, recursive: true });
+  await symlink(external, fixture.path('artifacts/out-1'), 'junction');
+  await expectValidationIssue(validateFixture(fixture, packages), {
+    code: 'LIMINA_WORKSPACE_OUTPUT_ROOT_INVALID',
+  });
+});
+
+it('preserves symlinked descriptors, cut-and-reentry order, and inventory-backed expected source files', async () => {
+  const externalRoot = await createManagedDirectory(
+    'limina-island-external-pkg-',
+  );
+  const externalPath = createFixturePathResolver(externalRoot);
+  await writeFiles(externalRoot, {
+    'manifest.json': privateManifest('@fixture/symlinked-boundary'),
+    'linked-pkg/package.json': privateManifest('@fixture/linked'),
+    'linked-pkg/src/entry.ts': 'export const linked = 1;\n',
+    'linked-pkg/tsconfig.json': outputsTsconfig('out'),
+    'linked-pkg/out/generated.d.ts': 'export declare const linked: number;\n',
+  });
+  const fixture = await createFixture({
+    'packages/a/package.json': privateManifest('@fixture/a'),
+    'packages/a/tsconfig.json': outputsTsconfig('dist'),
+    'packages/a/src/z/z.ts': 'export const z = 1;\n',
+    'packages/a/src/a/a.ts': 'export const a = 1;\n',
+    'packages/a/dist/out.d.ts': 'export declare const a: number;\n',
+    'packages/a/cut-b/package.json': privateManifest('@fixture/cut-b'),
+    'packages/a/cut-b/src/hidden.ts': 'export const hidden = 1;\n',
+    'packages/a/cut-b/active-c/package.json': privateManifest('@fixture/c'),
+    'packages/a/cut-b/active-c/tsconfig.json': outputsTsconfig('build'),
+    'packages/a/cut-b/active-c/src/c.ts': 'export const c = 1;\n',
+    'packages/a/cut-b/active-c/build/c.d.ts': 'export {};\n',
+    'packages/a/cut-b/active-c/cut-d/package.json':
+      privateManifest('@fixture/cut-d'),
+    'packages/a/cut-b/active-c/cut-d/src/d.ts': 'export const d = 1;\n',
+  });
+  await mkdir(fixture.path('packages/a/sym-nested'), { recursive: true });
+  await symlink(
+    externalPath('manifest.json'),
+    fixture.path('packages/a/sym-nested/package.json'),
+    'file',
+  );
+  await symlink(
+    externalPath('linked-pkg'),
+    fixture.path('packages/linked'),
+    'junction',
+  );
+
+  const context = await validateFixture(fixture, [
+    ['packages/a', '@fixture/a'],
+    ['packages/a/cut-b/active-c', '@fixture/c'],
+    ['packages/linked', '@fixture/linked'],
+  ]);
+
+  const symlinkedBoundaryDescriptor = context.descriptorCandidates.find(
+    (candidate) =>
+      candidate.path === fixture.path('packages/a/sym-nested/package.json'),
+  );
+  expect(symlinkedBoundaryDescriptor?.canonicalPath).toBe(
+    externalPath('manifest.json'),
+  );
+
+  const linkedTsconfigDescriptor = context.descriptorCandidates.find(
+    (candidate) =>
+      candidate.path === fixture.path('packages/linked/tsconfig.json'),
+  );
+  expect(linkedTsconfigDescriptor?.canonicalPath).toBe(
+    externalPath('linked-pkg/tsconfig.json'),
+  );
+
+  const pathIndex = new WorkspaceRegionPathIndex(context);
+  const expectedFiles = await collectExpectedSourceFiles(
+    fixture.config,
+    undefined,
+    context,
+    { pathIndex },
+  );
+  expect([...expectedFiles].sort(compareCodeUnits)).toEqual([
+    fixture.path('packages/a/cut-b/active-c/src/c.ts'),
+    fixture.path('packages/a/src/a/a.ts'),
+    fixture.path('packages/a/src/z/z.ts'),
+    fixture.path('packages/linked/src/entry.ts'),
+  ]);
+  expect(
+    pathIndex.classifyPath(fixture.path('packages/a/dist/out.d.ts')).output
+      ?.rootDir,
+  ).toBe(fixture.path('packages/a/dist'));
+  expect(
+    pathIndex.classifyPath(fixture.path('packages/linked/out/generated.d.ts'))
+      .output?.rootDir,
+  ).toBe(fixture.path('packages/linked/out'));
 });

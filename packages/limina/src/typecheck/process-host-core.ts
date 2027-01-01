@@ -3,6 +3,7 @@ import {
   type CheckerHostResponse,
   type CheckerHostSpawnMeasurement,
   type CheckerHostSpawnSpec,
+  type CheckerOutput,
   createCancelledCheckerMeasurement,
   isCheckerHostResponse,
   spawnAndMeasure,
@@ -34,11 +35,12 @@ type HostResult = Extract<CheckerHostResponse, { type: 'result' }>;
 type HostPhase =
   | 'awaiting-ready'
   | 'ready'
-  | 'dispatched'
+  | 'dispatch-started'
   | 'settling'
   | 'settled';
 
 export interface CheckerHostOptions {
+  onOutput?: CheckerOutput;
   onChild?: (child: ChildProcess) => void;
   onProtocolMessage?: (message: unknown) => void;
   signal?: AbortSignal;
@@ -81,7 +83,7 @@ export class CheckerProcessHost {
     return new Promise((resolve) => {
       const finish = async (error?: Error): Promise<void> => {
         if (phase === 'settling' || phase === 'settled') return;
-        const hasDispatched = phase === 'dispatched';
+        const hasStartedDispatch = phase === 'dispatch-started';
         phase = 'settling';
         clearTimeout(cleanupTimer);
         // An unused supervisor has no command to shut down gracefully.
@@ -110,7 +112,7 @@ export class CheckerProcessHost {
               commandDurationMs: result.commandDurationMs,
             }),
           };
-        } else if (!hasDispatched && this.#request !== undefined) {
+        } else if (!hasStartedDispatch && this.#request !== undefined) {
           try {
             notifyCheckerHostDegraded(
               `${error?.message ?? 'checker supervisor unavailable'} — executing directly before dispatch`,
@@ -120,6 +122,7 @@ export class CheckerProcessHost {
             measurement = await spawnAndMeasure(this.#request.spec, {
               signal,
               onChild: options.onChild,
+              onOutput: options.onOutput,
             });
           } catch (error) {
             measurement = {
@@ -166,10 +169,17 @@ export class CheckerProcessHost {
       };
       this.#dispatch = () => {
         if (phase !== 'ready' || this.#request === undefined) return;
-        // Even a thrown send can follow partial transport delivery. Never replay.
-        phase = 'dispatched';
+        phase = 'dispatch-started';
+        const { beforeDispatch, ...request } = this.#request.spec;
         try {
-          child.send({ ...this.#request.spec, type: 'spawn' }, (error) => {
+          beforeDispatch?.(child.pid!);
+        } catch (error) {
+          finish(error instanceof Error ? error : new Error(String(error)));
+          return;
+        }
+        if (signal.aborted) return;
+        try {
+          child.send({ ...request, type: 'spawn' }, (error) => {
             if (error !== null)
               fail(
                 `Checker supervisor launch transport failed: ${error.message}`,
@@ -188,7 +198,7 @@ export class CheckerProcessHost {
           phase = 'ready';
           this.#dispatch?.();
         } else if (
-          phase === 'dispatched' &&
+          phase === 'dispatch-started' &&
           result === undefined &&
           message.type === 'result'
         ) {

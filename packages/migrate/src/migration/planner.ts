@@ -1,8 +1,4 @@
-import type {
-  RegionExcludeConfig,
-  RegionsConfig,
-  ResolvedLiminaInputs,
-} from 'limina/internal/config/runner';
+import type { ResolvedLiminaInputs } from 'limina/internal/config/runner';
 import { configContextPath } from 'limina/internal/config/runner';
 import {
   type InputTopologyResult,
@@ -10,7 +6,11 @@ import {
 } from 'limina/internal/core/build-graph/input-topology';
 import type { LiminaArtifactNamespace } from 'limina/internal/domain/artifacts/namespace';
 import { MigrationLogger } from 'limina/internal/logger';
-import path from 'pathe';
+import {
+  isolationProblem,
+  planIsolation,
+  rejectIsolation,
+} from './automatic-isolation';
 import { MigrationInputError, type MigrationRecord } from './declarations';
 import { discover } from './discovery';
 import { inventory } from './inventory';
@@ -69,41 +69,6 @@ export interface FrozenMigrationPlan {
   targetCount: number;
 }
 
-function existingExclusions(regions: RegionsConfig | undefined) {
-  return regions?.exclude ?? [];
-}
-
-function planExclusions(state: MigrationPlanningState): void {
-  const exclusions = [...state.isolated].map(([file, reason]) => ({
-    kind: 'tsconfig' as const,
-    include: [path.relative(state.config.rootDir, file)],
-    reason: `Migration isolated an unreadable config: ${reason}`,
-  }));
-  for (const [file, message] of state.isolated)
-    state.records.push({ configPath: file, kind: 'isolated', message });
-  if (exclusions.length === 0) return;
-  applyPlannedExclusions(state, exclusions);
-}
-
-function applyPlannedExclusions(
-  state: MigrationPlanningState,
-  exclusions: RegionExcludeConfig[],
-): void {
-  state.candidateConfig = {
-    ...state.config,
-    scope: {
-      ...state.config.scope,
-      regions: {
-        ...state.config.scope?.regions,
-        exclude: [
-          ...existingExclusions(state.config.scope?.regions),
-          ...exclusions,
-        ],
-      },
-    },
-  };
-}
-
 function planMembership(
   state: MigrationPlanningState,
   splitSolutions: ReadonlySet<string>,
@@ -135,13 +100,15 @@ export async function createFrozenMigrationPlan(
   config: ResolvedLiminaInputs,
   artifactNamespace: LiminaArtifactNamespace,
 ): Promise<FrozenMigrationPlan> {
-  const state = createPlanningState(config, []);
+  const state = createPlanningState(config);
   try {
-    state.paths = await planningPhase(state, 'discovery', () =>
+    const owners = await planningPhase(state, 'discovery', () =>
       discover(config),
     );
-    await planningPhase(state, 'inventory', () => inventory(state));
-    planExclusions(state);
+    const entries = await planningPhase(state, 'inventory', () =>
+      inventory(state, owners),
+    );
+    const exclusions = await planIsolation(state, entries);
     const splitSolutions = await planningPhase(state, 'split-mixed', () =>
       splitMixedSources(state),
     );
@@ -155,8 +122,17 @@ export async function createFrozenMigrationPlan(
     const topology = await planningPhase(state, 'input-topology', () =>
       readInputTopology(planningView(state)),
     );
+    const problem =
+      exclusions.length > 0
+        ? isolationProblem(state, entries, topology, splitSolutions)
+        : undefined;
     const groups = await planningPhase(state, 'patches', () =>
-      freezePatches(state, topology, membershipChanges),
+      freezePatches(
+        state,
+        topology,
+        membershipChanges,
+        problem ? rejectIsolation(state, problem) : exclusions,
+      ),
     );
     return {
       inputs: new Map([...state.snapshot, ...state.discoveryInputs]),

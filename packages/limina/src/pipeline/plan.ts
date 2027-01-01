@@ -16,10 +16,11 @@ import {
 } from './execution-tasks';
 import {
   defaultCheckPipeline,
+  expandPipelineSteps,
   getPipelineSteps,
   normalizePipelineStep,
 } from './steps';
-import type { NormalizedPipelineStep, RunPipelineOptions } from './types';
+import type { ExecutablePipelineStep, RunPipelineOptions } from './types';
 
 interface TaskSegment {
   command: ExecutionTask | undefined;
@@ -28,7 +29,7 @@ interface TaskSegment {
   tasks: ExecutionTask[];
 }
 
-function createStepTaskId(step: NormalizedPipelineStep, index: number): TaskId {
+function createStepTaskId(step: ExecutablePipelineStep, index: number): TaskId {
   const suffix = step.type === 'command' ? 'command' : `task:${step.name}`;
   return taskId(`step:${index}:${suffix}`);
 }
@@ -38,7 +39,7 @@ function createUserTask(options: {
   generation: number;
   index: number;
   pipelineOptions: RunPipelineOptions;
-  step: NormalizedPipelineStep;
+  step: ExecutablePipelineStep;
 }): ExecutionTask {
   const id = createStepTaskId(options.step, options.index);
   if (options.step.type === 'task') {
@@ -62,30 +63,80 @@ function createUserTask(options: {
 function applyOrderedDependency(options: {
   dependencyMode: 'independent' | 'ordered';
   previous: ExecutionTask | undefined;
+  step: ExecutablePipelineStep;
   task: ExecutionTask;
 }): void {
   if (options.dependencyMode !== 'ordered' || options.previous === undefined)
     return;
   options.task.after = [options.previous.id];
+  if (
+    options.step.type === 'task' &&
+    options.step.requiresPreviousSuccess === true
+  ) {
+    options.task.requiresSuccessOfWhen = {
+      tasks: [options.previous.id],
+      test: (preflight) =>
+        preflight.requiresPostBuildGraphFinalization() ||
+        hasTypecheckTargets(preflight),
+      waitOnlyWhenMatched: true,
+    };
+  }
 }
 
 function createUserTasks(options: {
   config: ResolvedLiminaConfig;
   dependencyMode: 'independent' | 'ordered';
   pipelineOptions: RunPipelineOptions;
-  steps: readonly NormalizedPipelineStep[];
+  steps: readonly ExecutablePipelineStep[];
 }): ExecutionTask[] {
   const tasks: ExecutionTask[] = [];
   let generation = 0;
-  for (const [index, step] of options.steps.entries()) {
-    const task = createUserTask({ ...options, generation, index, step });
-    applyOrderedDependency({
-      dependencyMode: options.dependencyMode,
-      previous: tasks.at(-1),
-      task,
-    });
-    tasks.push(task);
-    if (step.type === 'command') generation += 1;
+  let segmentStart = 0;
+  for (let index = 0; index <= options.steps.length; index++) {
+    const step = options.steps[index];
+    if (step !== undefined && step.type !== 'command') continue;
+    const segmentSteps = options.steps.slice(segmentStart, index);
+    const hasGraphCheck = segmentSteps.some(
+      (entry) => entry.type === 'task' && entry.name === 'graph:check',
+    );
+    const segmentOptions: RunPipelineOptions =
+      hasGraphCheck &&
+      options.pipelineOptions.enforceReferencePolicy === undefined
+        ? { ...options.pipelineOptions, enforceReferencePolicy: false }
+        : options.pipelineOptions;
+    for (const [offset, segmentStep] of segmentSteps.entries()) {
+      const task = createUserTask({
+        ...options,
+        generation,
+        index: segmentStart + offset,
+        pipelineOptions: segmentOptions,
+        step: segmentStep!,
+      });
+      applyOrderedDependency({
+        dependencyMode: options.dependencyMode,
+        previous: tasks.at(-1),
+        step: segmentStep!,
+        task,
+      });
+      tasks.push(task);
+    }
+    if (step !== undefined) {
+      const commandTask = createUserTask({
+        ...options,
+        generation,
+        index,
+        step,
+      });
+      applyOrderedDependency({
+        dependencyMode: options.dependencyMode,
+        previous: tasks.at(-1),
+        step,
+        task: commandTask,
+      });
+      tasks.push(commandTask);
+      generation += 1;
+    }
+    segmentStart = index + 1;
   }
   return tasks;
 }
@@ -198,9 +249,24 @@ function appendDefaultTasks(options: {
   const builds = options.segment.tasks.filter(
     (task) => task.issueTask === 'checker:build',
   );
-  const checks = options.segment.tasks.filter(
-    (task) => task.issueTask !== 'checker:build',
+  const typechecks = options.segment.tasks.filter(
+    (task) => task.issueTask === 'checker:typecheck',
   );
+  const nonCheckerChecks = options.segment.tasks.filter(
+    (task) =>
+      task.issueTask !== 'checker:build' &&
+      task.issueTask !== 'checker:typecheck',
+  );
+  const checks = [...nonCheckerChecks, ...typechecks];
+  if (builds.length > 0 && typechecks.length > 0) {
+    const flowGroup = {
+      id: `checker-check:g${options.segment.generation}:s${options.segment.index}`,
+      label: 'checker check',
+    };
+    for (const task of [...builds, ...typechecks]) {
+      task.flowGroup = flowGroup;
+    }
+  }
   const coreAnalysis = createCoreAnalysisTask({
     config: options.config,
     generation: options.segment.generation,
@@ -227,7 +293,13 @@ function appendDefaultTasks(options: {
       };
     }
   }
-  options.output.push(coreAnalysis, materialization, ...builds, ...checks);
+  options.output.push(
+    coreAnalysis,
+    materialization,
+    ...nonCheckerChecks,
+    ...builds,
+    ...typechecks,
+  );
 }
 
 function appendBuiltinTasks(options: {
@@ -272,7 +344,7 @@ function buildExecutionPlan(options: {
   config: ResolvedLiminaConfig;
   dependencyMode: 'independent' | 'ordered';
   pipelineOptions: RunPipelineOptions;
-  steps: readonly NormalizedPipelineStep[];
+  steps: readonly ExecutablePipelineStep[];
 }): ExecutionPlan {
   const userTasks = createUserTasks(options);
   const tasks: ExecutionTask[] = [];
@@ -299,7 +371,9 @@ export function createExecutionPlan(
     config,
     dependencyMode: 'ordered',
     pipelineOptions: options,
-    steps: getPipelineSteps(config, pipelineName).map(normalizePipelineStep),
+    steps: expandPipelineSteps(
+      getPipelineSteps(config, pipelineName).map(normalizePipelineStep),
+    ),
   });
 }
 
@@ -311,6 +385,6 @@ export function createDefaultExecutionPlan(
     config,
     dependencyMode: 'independent',
     pipelineOptions: options,
-    steps: defaultCheckPipeline.map(normalizePipelineStep),
+    steps: expandPipelineSteps(defaultCheckPipeline.map(normalizePipelineStep)),
   });
 }

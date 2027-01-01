@@ -8,12 +8,14 @@ import {
   matrices,
   requirements,
   stepName,
+  unitMatrix,
 } from './contract.ts';
 import type { Tuple } from './types.ts';
 
 interface Step {
   id?: string;
   name?: string;
+  env?: Record<string, string>;
   run?: string;
   uses?: string;
   if?: string;
@@ -22,10 +24,11 @@ interface Step {
 }
 interface Job {
   name: string;
+  env?: Record<string, string>;
   'runs-on'?: string;
   needs?: string[];
   if?: string;
-  strategy?: { 'fail-fast': boolean; matrix: string };
+  strategy?: { 'fail-fast': boolean; 'max-parallel'?: string; matrix: string };
   steps: Step[];
 }
 interface Workflow {
@@ -62,7 +65,36 @@ it('routes every planned execution to a real Job/Step and preserves independent 
         assert.notEqual(matches[0]!['continue-on-error'], true);
       }
     }
+  const unit = value.jobs['limina-unit']!.steps.find(
+    (step) => step.id === 'limina_unit',
+  )!;
+  assert.equal(
+    unit.env?.VITEST_MAX_WORKERS,
+    "${{ matrix.os == 'macos-15-intel' && '4' || '2' }}",
+  );
+  assert.equal(
+    value.jobs['limina-unit']!.steps.find((step) => step.id === 'migrate_unit')
+      ?.env?.VITEST_MAX_WORKERS,
+    '2',
+  );
   const validation = value.jobs.validation!;
+  assert.ok(validation.name.includes('matrix.shard'));
+  assert.equal(validation.env?.CI_SHARD, '${{ matrix.shard }}');
+  const integration = validation.steps.find(
+    (step) => step.id === 'limina_integration',
+  )!;
+  assert.ok(
+    integration.run?.includes(
+      "--maxWorkers=${{ matrix.os == 'macos-15-intel' && '4' || '3' }} ",
+    ),
+  );
+  const units = value.jobs['limina-unit-mac-intel']!;
+  assert.ok(units.if?.includes("needs.plan.outputs.migrate_unit == 'true'"));
+  assert.ok(!value.jobs['limina-unit']!.if?.includes('migrate_unit'));
+  assert.deepEqual(
+    units.steps.find((step) => step.id === 'migrate_unit'),
+    validation.steps.find((step) => step.id === 'migrate_unit'),
+  );
   for (const key of [
     'core_checker',
     'package_validation',
@@ -83,22 +115,92 @@ it('routes every planned execution to a real Job/Step and preserves independent 
   assert.equal(new Set(conditions).size, 1);
   assert.deepEqual(value.jobs['repository-gates']!.needs, ['plan']);
   assert.deepEqual(value.jobs['native-build']!.needs, ['plan']);
-  assert.deepEqual(value.jobs['native-build-linux22']!.needs, [
-    'plan',
-    'repository-gates',
-  ]);
+  assert.deepEqual(value.jobs['native-build-mac-arm']!.needs, ['plan']);
+  assert.ok(
+    value.jobs['native-build-mac-arm']!.if?.includes(
+      "needs.plan.outputs.mac_arm == 'true'",
+    ),
+  );
+  assert.deepEqual(value.jobs['native-build-mac-intel']!.needs, ['plan']);
+  assert.ok(
+    value.jobs['native-build-mac-intel']!.if?.includes(
+      "needs.plan.outputs.mac_intel == 'true'",
+    ),
+  );
+  assert.deepEqual(units.needs, ['plan', 'native-build-mac-intel']);
+  assert.ok(
+    units.if?.includes(
+      "!cancelled() && needs.native-build-mac-intel.result == 'success'",
+    ),
+  );
+  assert.deepEqual(value.jobs['validation-mac-intel']!.needs, ['plan']);
+  assert.equal(
+    validation.steps.find((step) => step.id === 'select_artifact')?.run,
+    'node packages/gates/src/ci/cli.ts artifact-select native',
+  );
+  assert.ok(
+    value.jobs['validation-mac-intel']!.if?.includes(
+      "needs.plan.outputs.mac_intel_validation == 'true'",
+    ),
+  );
+  for (const [name, suffix] of [
+    ['native-build', '-mac-arm'],
+    ['native-build', '-mac-intel'],
+    ['limina-unit', '-mac-intel'],
+    ['validation', '-mac-intel'],
+  ] as const) {
+    const standalone = value.jobs[name + suffix]!;
+    const standard = value.jobs[name]!;
+    assert.equal(standalone.name, standard.name);
+    assert.deepEqual(standalone.env, standard.env);
+    assert.deepEqual(standalone.steps, standard.steps);
+  }
+  assert.ok(
+    value.jobs['native-build']!.if?.includes(
+      "needs.plan.outputs.native == 'true'",
+    ),
+  );
   for (const name of [
     'limina-unit',
     'validation',
     'platform-smoke',
     'windows-behavior',
+    'vue-compatibility',
+    'docs',
   ]) {
-    assert.ok(value.jobs[name]!.needs?.includes('native-build'));
+    assert.deepEqual(value.jobs[name]!.needs, ['plan', 'native-build']);
     assert.ok(value.jobs[name]!.if?.includes('!cancelled()'));
+    assert.ok(!value.jobs[name]!.if?.includes('needs.repository-gates'));
     assert.ok(
       !value.jobs[name]!.if?.includes("needs.native-build.result == 'success'"),
     );
   }
+});
+it('smokes the uploaded Arm artifact before collecting the producer receipt', () => {
+  const { jobs } = workflow();
+  const arm = jobs['native-build-mac-arm']!.steps;
+  const smoke = jobs['platform-smoke']!.steps;
+  const start = arm.findIndex((step) => step.id === 'upload_artifact');
+  const steps = arm.slice(start + 1, start + 5);
+  assert.deepEqual(
+    steps.map((step) => step.id),
+    ['select_artifact', 'download_native', 'restore', 'smoke'],
+  );
+  assert.equal(arm[start + 5]?.id, 'collect_receipt');
+  assert.deepEqual(steps[0]!.env, {
+    CI_UPLOADED_ID: '${{ steps.upload_artifact.outputs.artifact-id }}',
+    CI_UPLOADED_NAME: '${{ steps.manifest.outputs.artifact_name }}',
+  });
+  for (const step of steps) {
+    assert.equal(
+      step.if,
+      "${{ success() && steps.admit.outputs.run_smoke == 'true' }}",
+    );
+    if (step.id === 'select_artifact') continue;
+    const original = smoke.find((other) => other.id === step.id);
+    assert.deepEqual(step, { ...original, if: step.if });
+  }
+  assert.ok(!jobs['platform-smoke-mac-arm']);
 });
 it('never removes CI from the trigger, keeps Status stable and fails matrix expansion safely', () => {
   const value = workflow();
@@ -143,9 +245,26 @@ it('never removes CI from the trigger, keeps Status stable and fails matrix expa
   );
   const output = matrices(plan);
   assert.equal(JSON.parse(output.validation_matrix!).include.length, 6);
-  assert.equal(JSON.parse(output.unit_matrix!).include.length, 10);
-  assert.equal(JSON.parse(output.smoke_matrix!).include.length, 5);
-  assert.equal(JSON.parse(output.native_matrix!).include.length, 7);
+  assert.equal(JSON.parse(output.unit_matrix!).include.length, 12);
+  assert.equal(JSON.parse(output.smoke_matrix!).include.length, 4);
+  assert.equal(JSON.parse(output.native_matrix!).include.length, 6);
+  assert.equal(output.mac_arm, 'true');
+  assert.equal(output.mac_intel, 'true');
+  assert.equal(output.mac_intel_validation, 'true');
+  for (const [name, limit, width] of [
+    ['limina-unit', 6, 12],
+    ['platform-smoke', 1, 4],
+    ['windows-behavior', 1, 2],
+  ] as const) {
+    assert.equal(
+      value.jobs[name]!.strategy?.['max-parallel'],
+      "${{ needs.plan.outputs.mode == 'full' && " +
+        limit +
+        ' || ' +
+        width +
+        ' }}',
+    );
+  }
   const macNode22: Tuple = {
     key: 'darwin-22.22.3',
     platform: 'darwin',
@@ -159,20 +278,37 @@ it('never removes CI from the trigger, keeps Status stable and fails matrix expa
     os: 'macos-15',
   };
   for (const [jobId, outputName, expected] of [
-    ['native-build', 'native_matrix', [macNode22, macNode24]],
+    ['native-build', 'native_matrix', []],
+    ['native-build-mac-intel', 'mac_intel_matrix', [macNode22]],
+    ['native-build-mac-arm', 'mac_arm_matrix', [macNode24]],
+    ['limina-unit', 'unit_matrix', []],
+    ['validation', 'validation_matrix', []],
     [
-      'limina-unit',
-      'unit_matrix',
+      'limina-unit-mac-intel',
+      'mac_intel_unit_matrix',
       [
-        { ...macNode22, shard: '1-2' },
-        { ...macNode22, shard: '2-2' },
+        { ...macNode22, shard: '1-3' },
+        { ...macNode22, shard: '2-3' },
+        { ...macNode22, shard: '3-3' },
       ],
     ],
-    ['validation', 'validation_matrix', [macNode22]],
-    ['platform-smoke', 'smoke_matrix', [macNode24]],
+    [
+      'validation-mac-intel',
+      'mac_intel_validation_matrix',
+      [
+        { ...macNode22, shard: 'checks' },
+        { ...macNode22, shard: 'integration' },
+      ],
+    ],
+    ['platform-smoke', 'smoke_matrix', []],
   ] as const) {
     const job = value.jobs[jobId]!;
     assert.equal(job['runs-on'], '${{ matrix.os }}');
+    if (jobId.includes('-mac-'))
+      assert.equal(job.strategy?.['max-parallel'], undefined);
+    assert.ok(
+      job.strategy?.matrix.includes(`needs.plan.outputs.${outputName} `),
+    );
     const matrixSources = {
       plan: output[outputName],
       fallback: /\|\| '([^']+)'\)/u.exec(job.strategy?.matrix ?? '')?.[1],
@@ -181,6 +317,29 @@ it('never removes CI from the trigger, keeps Status stable and fails matrix expa
       const label = `${jobId} ${source} matrix`;
       assert.ok(json, label);
       const matrix = JSON.parse(json) as { include: Tuple[] };
+      if (outputName === 'mac_arm_matrix')
+        assert.deepEqual(matrix.include, [macNode24], label);
+      if (jobId.endsWith('-mac-intel'))
+        assert.deepEqual(matrix.include, expected, label);
+      if (jobId === 'limina-unit' && source === 'fallback')
+        assert.deepEqual(
+          matrix.include,
+          unitMatrix('24.15.0').filter(({ platform }) => platform !== 'darwin'),
+          label,
+        );
+      if (jobId === 'native-build')
+        assert.deepEqual(
+          matrix.include.filter(({ key }) => key === 'linux-22.22.3'),
+          [
+            {
+              key: 'linux-22.22.3',
+              platform: 'linux',
+              node: '22.22.3',
+              os: 'ubuntu-latest',
+            },
+          ],
+          label,
+        );
       assert.deepEqual(
         matrix.include.filter(({ platform }) => platform === 'darwin'),
         expected,

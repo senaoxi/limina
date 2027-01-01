@@ -3,6 +3,7 @@ import {
   readAnalysisFileDigest,
   readAnalysisInput,
 } from '#utils/analysis-input';
+import { compareCodeUnits } from '#utils/collections';
 import {
   availableEvidenceMemoryBytes,
   EvidenceBudgetError,
@@ -13,24 +14,30 @@ import {
   hasActivePathBindingReplay,
   PathBindingReplay,
 } from '#utils/path-binding';
+import { requestSignal, requireCallerEnvironment } from '#utils/request-signal';
 import { isPlainRecord } from '#utils/values';
 import { spawn, spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { z } from 'zod';
-import {
-  type AnalysisObserver,
-  currentProfile,
-  type ProfileScope,
-} from '../../application/analysis/observability';
+import { currentIncrementalTrace } from '../../application/analysis/incremental-trace';
+import { currentProfile } from '../../application/analysis/observability';
 import { resolveVueSemanticToolchain } from '../../checker/vue-semantic-toolchain';
 import type { NativeFileIdentity } from '../../domain/analysis/native-coverage';
-import type { EpochInputs } from '../analysis-cache/epoch-inputs';
+import { isPublishedNativeData } from '../../domain/analysis/native-evidence-freeze';
+import {
+  type EpochInputReplay,
+  EpochInputs,
+} from '../analysis-cache/epoch-inputs';
 import {
   DirectoryChildrenReplay,
   hasActiveDirectoryChildrenReplay,
 } from '../analysis-cache/negative-probe';
+import {
+  type VueCandidateCache,
+  vueCandidateHistory,
+} from '../analysis-cache/vue-candidate';
 import {
   observeAsyncWork,
   observeWork,
@@ -56,7 +63,11 @@ import {
   pluginResolutionsSchema,
   retainVuePluginResolutions,
 } from './candidate-plugin-modules';
-import { vueCandidateWorker } from './candidate-worker';
+import { runPooledVueCandidateJob } from './candidate-pool';
+import {
+  vueCandidateWorkerBootstrap,
+  vueCandidateWorkerRequest,
+} from './candidate-worker';
 
 const text = z.string();
 const readSchema = z.tuple([text, text]);
@@ -78,6 +89,7 @@ const checkSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 const observationSchema = z.object({
+  overlayReads: z.array(text).optional(),
   checks: z.array(checkSchema),
   pluginResolutions: pluginResolutionsSchema,
   reads: z.array(readSchema),
@@ -97,17 +109,33 @@ const programWorkSchema = z
   .refine(({ attempts, created, failed }) => attempts === created + failed);
 
 function recordCandidateProgramWork(
-  observer: AnalysisObserver,
-  scope: ProfileScope,
-  stderr: string,
+  config: string,
+  prepared: ReturnType<typeof prepareVueCompilerContext>,
+  result: VueWorkerProcessResult,
+  durationMs: number,
 ): void {
+  const { observer, purpose } = prepared;
+  const trace = currentIncrementalTrace();
+  if (!trace && !observer) return;
   let decoded: unknown;
   try {
-    decoded = JSON.parse(stderr);
+    decoded = JSON.parse(result.stderr);
   } catch {
     decoded = undefined;
   }
   const work = programWorkSchema.safeParse(decoded);
+  // A worker can attempt zero, one or several Programs. The process timer
+  // includes compiler time. Never derive a Program count from a launch.
+  trace?.emit({
+    kind: 'vue-worker',
+    config: trace.path(config),
+    purpose,
+    outcome: result.error || result.status !== 0 ? 'failed' : 'completed',
+    durationUs: Math.round(durationMs * 1000),
+    programs: work.success ? work.data : null,
+  });
+  if (!observer) return;
+  const scope = prepared.scope ?? observer.currentScope;
   if (!work.success) {
     observer.metric(
       'vue-declaration-candidate-program-observation-unavailable',
@@ -200,15 +228,21 @@ type VueCompilerInput = Pick<
   | 'metrics'
 >;
 
-export function observeVueProducerOutputMappings(
+export async function observeVueProducerOutputMappings(
   input: Omit<VueCompilerInput, 'executionIdentity' | 'metrics'> & {
     referenceInputs: readonly string[];
   },
-): DeclarationCandidateObservation['mappings'] {
-  return observeVueCompiler(
+  cache?: VueCandidateCache,
+): Promise<DeclarationCandidateObservation['mappings']> {
+  // Only pre-build planning can supply a qualified history. Receipt issue
+  // after the checker runs always observes a new compiler mapping.
+  const job = prepareVueCompilerJob(
     { ...input, declarations: [], requiresDelegationProof: false },
     'producer-output-mapping',
-  ).data.mappings;
+    undefined,
+    cache,
+  );
+  return job.finalize(await job.runProcess()).data.mappings;
 }
 
 type VueCompilerRequestInput = VueCompilerInput &
@@ -240,7 +274,10 @@ interface ObservedVueCompilerResult {
 
 export interface VueCandidateProcessJob<TResult> {
   runProcess(): Promise<VueWorkerProcessResult>;
-  finalize(result: VueWorkerProcessResult): TResult;
+  finalize(
+    result: VueWorkerProcessResult,
+    members?: VueMemberBindingReplay,
+  ): TResult;
 }
 
 const VUE_CANDIDATE_MAX_BUFFER = 32 * 1024 * 1024;
@@ -248,16 +285,21 @@ const VUE_CANDIDATE_MAX_BUFFER = 32 * 1024 * 1024;
 export function prepareVueDeclarationCandidateJob(
   input: DeclarationCandidateInput,
   executionInputs?: EpochInputs,
+  cache?: VueCandidateCache,
 ): VueCandidateProcessJob<DeclarationCandidateObservation> {
   const job = prepareVueCompilerJob(
     input,
     'declaration-candidate',
     executionInputs,
+    cache,
   );
   return {
     runProcess: job.runProcess,
-    finalize: (result) =>
-      buildDeclarationCandidateObservation(input, job.finalize(result)),
+    finalize: (result, members) =>
+      buildDeclarationCandidateObservation(
+        input,
+        job.finalize(result, members),
+      ),
   };
 }
 
@@ -272,8 +314,8 @@ export function prepareVueGeneratedExecutionInputsJob(
   );
   return {
     runProcess: job.runProcess,
-    finalize: (result) => {
-      job.finalize(result);
+    finalize: (result, members) => {
+      job.finalize(result, members);
     },
   };
 }
@@ -286,7 +328,11 @@ function vueCandidateConcurrency(jobCount: number): number {
   const budgetSlots = Math.floor(
     availableEvidenceMemoryBytes() / (256 * 1024 ** 2),
   );
-  return Math.max(1, Math.min(3, jobCount, budgetSlots));
+  // A warm pooled worker completes each follow-up job in ~60-150ms while a
+  // second cold worker pays ~2s+ of Node/vue-tsc/lib.dom startup cost. Keep
+  // moderate batches on one warm worker and scale to two for larger batches.
+  const targetWorkers = jobCount > 12 ? 2 : 1;
+  return Math.max(1, Math.min(targetWorkers, jobCount, budgetSlots));
 }
 
 export async function runVueCandidateJobsConcurrently(
@@ -294,12 +340,15 @@ export async function runVueCandidateJobsConcurrently(
 ): Promise<VueWorkerOutcome[]> {
   const results: VueWorkerOutcome[] = Array.from({ length: jobs.length });
   if (jobs.length === 0) return results;
+  const signal = requestSignal();
+  signal?.throwIfAborted();
   const maxConcurrency = vueCandidateConcurrency(jobs.length);
   let nextIndex = 0;
   let inFlight = 0;
   const retrySequential: number[] = [];
   const worker = async () => {
     while (nextIndex < jobs.length) {
+      if (signal?.aborted) break;
       const index = nextIndex;
       nextIndex += 1;
       inFlight += 1;
@@ -309,7 +358,11 @@ export async function runVueCandidateJobsConcurrently(
           value: await jobs[index]!.runProcess(),
         };
       } catch (error) {
-        if (error instanceof EvidenceBudgetError && inFlight > 1) {
+        if (
+          !signal?.aborted &&
+          error instanceof EvidenceBudgetError &&
+          inFlight > 1
+        ) {
           retrySequential.push(index);
         } else {
           results[index] = { kind: 'error', error };
@@ -320,7 +373,9 @@ export async function runVueCandidateJobsConcurrently(
     }
   };
   await Promise.all(Array.from({ length: maxConcurrency }, () => worker()));
+  signal?.throwIfAborted();
   for (const index of retrySequential) {
+    signal?.throwIfAborted();
     try {
       results[index] = {
         kind: 'ok',
@@ -330,7 +385,14 @@ export async function runVueCandidateJobsConcurrently(
       results[index] = { kind: 'error', error };
     }
   }
+  signal?.throwIfAborted();
   return results;
+}
+
+function toAbortError(reason: unknown): Error {
+  return reason instanceof Error
+    ? reason
+    : new Error(String(reason ?? 'Aborted'));
 }
 
 function spawnVueCandidateProcessAsync(options: {
@@ -338,8 +400,17 @@ function spawnVueCandidateProcessAsync(options: {
   payload: string;
   maxBuffer: number;
 }): Promise<VueWorkerProcessResult> {
+  const signal = requestSignal();
+  if (signal?.aborted) {
+    return Promise.resolve({
+      stdout: '',
+      stderr: '',
+      status: null,
+      error: toAbortError(signal.reason),
+    });
+  }
   return new Promise((resolve) => {
-    const child = spawn(process.execPath, ['-e', vueCandidateWorker], {
+    const child = spawn(process.execPath, ['-e', vueCandidateWorkerBootstrap], {
       cwd: options.cwd,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -350,9 +421,19 @@ function spawnVueCandidateProcessAsync(options: {
     let failure: Error | undefined;
     let isSettled = false;
 
+    const fail = (error: Error) => {
+      failure ??= error;
+      if (!child.killed) child.kill();
+    };
+
+    const onAbort = () => {
+      fail(toAbortError(signal?.reason));
+    };
+
     const finish = (status: number | null) => {
       if (isSettled) return;
       isSettled = true;
+      signal?.removeEventListener('abort', onAbort);
       resolve({
         stdout: Buffer.concat(stdoutChunks).toString('utf8'),
         stderr: Buffer.concat(stderrChunks).toString('utf8'),
@@ -361,10 +442,7 @@ function spawnVueCandidateProcessAsync(options: {
       });
     };
 
-    const fail = (error: Error) => {
-      failure ??= error;
-      if (!child.killed) child.kill();
-    };
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     child.stdout.on('data', (chunk: Buffer) => {
       stdoutBytes += chunk.length;
@@ -392,7 +470,7 @@ function spawnVueCandidateProcessAsync(options: {
     child.on('close', (code) => {
       finish(code);
     });
-    child.stdin.end(options.payload, 'utf8');
+    child.stdin.end(vueCandidateWorkerRequest(options.payload), 'utf8');
   });
 }
 
@@ -412,6 +490,7 @@ function prepareVueCompilerContext(
     input.executionIdentity === undefined
       ? []
       : configuredPluginRequests(input.executionIdentity);
+  if (plugins.length > 0) requireCallerEnvironment();
   const referenceInputs = input.referenceInputs ?? [];
   const isMappingOnly =
     input.declarations.length === 0 &&
@@ -431,9 +510,10 @@ function prepareVueCompilerContext(
           provider: 'vue',
           role: purpose,
         });
-  const payload = JSON.stringify({
+  const isTrackOverlay = purpose === 'producer-output-mapping' && isMappingOnly;
+  const cacheRequest = {
+    trackOverlay: isTrackOverlay,
     vueTsc: toolchain.paths.vueTsc,
-    profile: observer !== undefined,
     pluginRequests: plugins,
     expectPlugin:
       isPlainRecord(input.executionIdentity?.vueOptions) &&
@@ -442,21 +522,52 @@ function prepareVueCompilerContext(
     generatedConfig: input.generatedConfig,
     sourceConfig: input.sourceConfig,
     buildInfoFile: input.parsed.options.tsBuildInfoFile,
-    files: [...input.files],
+    // Parallel staging may finish in a different order for identical files.
+    // Stabilize only the overlay. Reference and root order remain significant.
+    files:
+      (purpose === 'declaration-candidate' ||
+        purpose === 'producer-output-mapping') &&
+      plugins.length === 0
+        ? [...input.files].sort(([a], [b]) => compareCodeUnits(a, b))
+        : [...input.files],
     declarations: input.declarations,
     admissibleDeclarations: input.admissibleDeclarations,
     referenceInputs,
-    configs: input.configs,
+    configs:
+      purpose === 'producer-output-mapping'
+        ? [...input.configs].sort(compareCodeUnits)
+        : input.configs,
     // The mapping-only Program reads configurations. The parent still
     // rechecks member bindings at the observation handoff.
     coverage: isMappingOnly ? undefined : input.coverage,
-  });
+  };
+  // `profile` only toggles stderr program-timing output and never changes the
+  // worker's compiler observation on stdout; keep it out of the cache identity.
+  const request = {
+    ...cacheRequest,
+    profile: observer !== undefined || currentIncrementalTrace() !== undefined,
+  };
   return {
+    canPool:
+      !cacheRequest.expectPlugin && cacheRequest.pluginRequests.length === 0,
     cwd: path.dirname(input.sourceConfig),
     executionEntry,
+    identityPayload: JSON.stringify(cacheRequest),
     isMappingOnly,
     observer,
-    payload,
+    payload: JSON.stringify(request),
+    purpose,
+    // The mapping worker observes the whole namespace, but reads only
+    // some of its contents. The manifest carries a new receipt every run.
+    overlay: isTrackOverlay
+      ? {
+          files: input.files,
+          namespace: JSON.stringify({
+            ...cacheRequest,
+            files: cacheRequest.files.map(([file]) => file),
+          }),
+        }
+      : undefined,
     scope,
     toolchain,
   };
@@ -467,6 +578,9 @@ function finalizeVueCompilerObservation(
   prepared: ReturnType<typeof prepareVueCompilerContext>,
   result: VueWorkerProcessResult,
   executionInputs?: EpochInputs,
+  workerReads?: EpochInputs,
+  replay?: EpochInputReplay,
+  members?: VueMemberBindingReplay,
 ): ObservedVueCompilerResult {
   const { executionEntry, toolchain } = prepared;
   let decoded: unknown;
@@ -494,9 +608,10 @@ function finalizeVueCompilerObservation(
       parsed.data.pluginResolutions,
     );
   }
-  const verifyObservations = () => {
+  const verifyWorker = () => {
     for (const [file, expected] of parsed.data.reads) {
-      const read = () => readAnalysisFileDigest(file);
+      const read = () =>
+        replay?.observeVerifiedDigest(file) ?? readAnalysisFileDigest(file);
       const digest =
         executionInputs === undefined ? read() : executionInputs.collect(read);
       if (digest !== expected)
@@ -539,7 +654,14 @@ function finalizeVueCompilerObservation(
           `Vue candidate lookup changed: ${check.file}`,
         );
     }
-    assertCurrentMemberBindings(input.coverage);
+  };
+  const verifyObservations = () => {
+    if (workerReads) workerReads.collect(verifyWorker);
+    else verifyWorker();
+    // The current member inventory is checked for each handoff. It is not
+    // input to the worker replay and can cover thousands of unrelated roots.
+    if (members) members.verify(input.coverage);
+    else assertCurrentMemberBindings(input.coverage);
   };
   const inBindings = () =>
     hasActivePathBindingReplay(true)
@@ -558,17 +680,14 @@ function recordVueWorkerResult(
   result: VueWorkerProcessResult,
   start: number,
 ): VueWorkerProcessResult {
-  if (prepared.observer !== undefined)
-    recordCandidateProgramWork(
-      prepared.observer,
-      prepared.scope ?? prepared.observer.currentScope,
-      result.stderr,
-    );
+  const durationMs = performance.now() - start;
+  recordCandidateProgramWork(input.sourceConfig, prepared, result, durationMs);
   input.metrics?.record({
     name: 'bounded-program-create',
     count: 1,
-    durationMs: performance.now() - start,
+    durationMs,
   });
+  requestSignal()?.throwIfAborted();
   if (result.error || result.status !== 0)
     throw new DeclarationObservationUnavailable(
       `Vue declaration candidate failed: ${result.error?.message ?? result.stdout ?? result.stderr}`,
@@ -580,10 +699,30 @@ function prepareVueCompilerJob(
   input: VueCompilerRequestInput,
   purpose: VueCompilerPurpose,
   executionInputs?: EpochInputs,
+  cache?: VueCandidateCache,
 ): VueCandidateProcessJob<ObservedVueCompilerResult> {
   const prepared = prepareVueCompilerContext(input, purpose, executionInputs);
+  const history =
+    cache &&
+    ((purpose === 'producer-output-mapping' && prepared.isMappingOnly) ||
+      (input.executionIdentity &&
+        !hasVueCandidatePlugins(input.executionIdentity)))
+      ? vueCandidateHistory(cache, prepared, input.generatedConfig)
+      : undefined;
+  let isReused = false;
   return {
     async runProcess() {
+      const stdout =
+        history &&
+        observeWork(
+          prepared.observer,
+          purpose === 'producer-output-mapping'
+            ? 'vue-producer-output-mapping-replay'
+            : 'vue-declaration-candidate-replay',
+          () => history.read(),
+        );
+      isReused = stdout !== undefined;
+      if (stdout !== undefined) return { stdout, stderr: '', status: 0 };
       const start = performance.now();
       const program = reserveProgram(
         input.parsed.fileNames,
@@ -604,11 +743,18 @@ function prepareVueCompilerJob(
             recordVueWorkerResult(
               input,
               prepared,
-              await spawnVueCandidateProcessAsync({
-                cwd: prepared.cwd,
-                payload: prepared.payload,
-                maxBuffer: VUE_CANDIDATE_MAX_BUFFER,
-              }),
+              await (prepared.canPool
+                ? runPooledVueCandidateJob({
+                    vueTscPath: prepared.toolchain.paths.vueTsc,
+                    cwd: prepared.cwd,
+                    payload: prepared.payload,
+                    maxBuffer: VUE_CANDIDATE_MAX_BUFFER,
+                  })
+                : spawnVueCandidateProcessAsync({
+                    cwd: prepared.cwd,
+                    payload: prepared.payload,
+                    maxBuffer: VUE_CANDIDATE_MAX_BUFFER,
+                  })),
               start,
             ),
           undefined,
@@ -622,13 +768,20 @@ function prepareVueCompilerJob(
         program?.release();
       }
     },
-    finalize(result) {
-      return finalizeVueCompilerObservation(
+    finalize(result, members) {
+      const reads = history && !isReused ? new EpochInputs() : undefined;
+      const observed = finalizeVueCompilerObservation(
         input,
         prepared,
         result,
         executionInputs,
+        reads,
+        isReused ? cache?.replay : undefined,
+        members,
       );
+      if (reads && observed.data.pluginResolutions.length === 0)
+        history?.retain(result.stdout, reads, observed.data.overlayReads);
+      return observed;
     },
   };
 }
@@ -658,10 +811,10 @@ function observeVueCompiler(
       () => {
         const spawned = spawnSync(
           process.execPath,
-          ['-e', vueCandidateWorker],
+          ['-e', vueCandidateWorkerBootstrap],
           {
             cwd: prepared.cwd,
-            input: prepared.payload,
+            input: vueCandidateWorkerRequest(prepared.payload),
             encoding: 'utf8',
             maxBuffer: VUE_CANDIDATE_MAX_BUFFER,
           },
@@ -681,6 +834,30 @@ function observeVueCompiler(
     output?.release();
     worker?.release();
     program?.release();
+  }
+}
+
+// One synchronous batch of completed workers can share an immutable Coverage
+// inventory. Each candidate still receives the complete set of physical reads.
+export class VueMemberBindingReplay {
+  readonly #verified = new WeakMap<
+    DeclarationCandidateInput['coverage'],
+    EpochInputs
+  >();
+
+  verify(coverage: DeclarationCandidateInput['coverage']): void {
+    if (!isPublishedNativeData(coverage)) {
+      assertCurrentMemberBindings(coverage);
+      return;
+    }
+    const previous = this.#verified.get(coverage);
+    if (previous) {
+      previous.publish();
+      return;
+    }
+    const reads = new EpochInputs();
+    reads.collect(() => assertCurrentMemberBindings(coverage));
+    this.#verified.set(coverage, reads);
   }
 }
 

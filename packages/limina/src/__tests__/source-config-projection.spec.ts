@@ -307,3 +307,95 @@ test('keeps provider switches and virtual overlays on the live parse path', asyn
   expect(overlay.cache.metrics.resolvedConfigParses).toBe(1);
   expect(overlay.project.parsed.options.strict).toBe(false);
 });
+
+test('shares strict base-config reads across sibling projection restores while still detecting base edits', async () => {
+  const f = await fixture({
+    'packages/a/tsconfig.json': JSON.stringify({
+      extends: '../../base.json',
+      include: ['src/**/*.ts'],
+    }),
+    'packages/a/src/index.ts': 'export const a = 1;',
+    'packages/b/tsconfig.json': JSON.stringify({
+      extends: '../../base.json',
+      include: ['src/**/*.ts'],
+    }),
+    'packages/b/src/index.ts': 'export const b = 2;',
+  });
+  const configA = f.path('packages/a/tsconfig.json');
+  const configB = f.path('packages/b/tsconfig.json');
+  const basePath = f.path('base.json');
+  const config = withFixtureGovernanceRoot({
+    configPath: f.path('limina.config.mjs'),
+    rootDir: f.root,
+  });
+
+  async function runPair(previous?: AnalysisSnapshot) {
+    const cache = new NativeAnalysisCache('source-config-shared', previous, {
+      configVersion: 'fixture',
+      previousOrigin: 'prior-disk',
+    });
+    const projects = await cache.configReads.run(() =>
+      cache.epoch.run(async () => {
+        const context = await collectValidatedWorkspaceContext({
+          config,
+          rawPackages: [
+            {
+              directory: f.root,
+              name: 'source-config-projection',
+              manifest: { name: 'source-config-projection', private: true },
+            },
+          ],
+        });
+        cache.observePackageScopes(
+          new WorkspaceRegionPathIndex(context),
+          [configA, configB],
+          [],
+        );
+        for (const configPath of [configA, configB]) {
+          cache.recordBundledSourceConfigAuthority({
+            configPath,
+            family: 'typescript',
+            source: 'baseline',
+          });
+        }
+        return [configA, configB].map((configPath) =>
+          parseTypeScriptCommandLine({
+            parseOptions: { configPath, projectRootDir: f.root },
+          }),
+        );
+      }),
+    );
+    await cache.epoch.assertStable();
+    return { cache, projects };
+  }
+
+  const cold = await runPair();
+  expect(cold.cache.metrics.resolvedConfigParses).toBe(2);
+  const persisted = parseAnalysisSnapshot(
+    roundTripAnalysisSnapshot(cold.cache.snapshot()),
+    'source-config-shared',
+    'fixture',
+  )!;
+
+  const warm = await runPair(persisted);
+  expect(warm.cache.metrics.resolvedConfigProjectionHits).toBe(2);
+  expect(warm.cache.metrics.resolvedConfigParses).toBe(0);
+  expect(warm.projects.map((item) => item.parsed.options.strict)).toEqual([
+    true,
+    true,
+  ]);
+
+  const before = await stat(basePath);
+  await writeFile(
+    basePath,
+    JSON.stringify({ compilerOptions: { strict: false } }),
+  );
+  await utimes(basePath, before.atime, before.mtime);
+  const edited = await runPair(persisted);
+  expect(edited.cache.metrics.resolvedConfigProjectionHits).toBe(0);
+  expect(edited.cache.metrics.resolvedConfigParses).toBe(2);
+  expect(edited.projects.map((item) => item.parsed.options.strict)).toEqual([
+    false,
+    false,
+  ]);
+});
