@@ -56,14 +56,6 @@ function plan(from: string, to: string) {
   });
 }
 
-function planWithTag(tag: string) {
-  return createReleasePlanFromVersionSelection(
-    releaseConfig('1.2.3-beta.1'),
-    { mode: 'prerelease' },
-    { explicitNpmTag: tag },
-  );
-}
-
 it('admits bounded publication timeouts with explicit, environment and default precedence', () => {
   const names = [
     'LIMINA_RELEASE_METADATA_TIMEOUT_MS',
@@ -195,19 +187,6 @@ describe('release version precedence', () => {
       /use --version/u,
     );
   });
-  it('rejects invalid explicit channels during planning and retains valid overrides', () => {
-    for (const tag of [
-      '1.2.3-beta.2',
-      '>=1.2',
-      '1',
-      '',
-      'beta next',
-      ' beta',
-      '--beta',
-    ])
-      assert.throws(() => planWithTag(tag), /Invalid npm tag/u);
-    assert.equal(planWithTag('canary').npmTag, 'canary');
-  });
   it('compares numeric prerelease identifiers numerically at every depth', () => {
     for (const [before, after] of [
       ['1.0.0-beta.9', '1.0.0-beta.10'],
@@ -270,8 +249,16 @@ describe('release version precedence', () => {
     );
   });
   it('retains the existing input format and tag construction', () => {
-    assert.equal(isValidVersion('v1.0.0'), false);
-    assert.equal(isValidVersion('1.0.0+metadata'), false);
+    for (const invalid of [
+      'v1.0.0',
+      '1.0.0+metadata',
+      '01.0.0',
+      '1.0.0-01',
+      '1.0.0-beta..1',
+      '1.0.0-',
+      '1.0.0 ',
+    ])
+      assert.equal(isValidVersion(invalid), false, invalid);
     assert.throws(
       () => compareVersions('v1.0.0', '1.0.0'),
       /Invalid version format/u,

@@ -96,7 +96,7 @@ Examples illustrate message layout; include only details supported by the actual
 ## Reverts and release messages
 
 - For a revert, use `revert: <original commit header>` as required by the convention, and identify the reverted commit and reason in the body using the same `- ` format. Do not substitute `revert(scope): ...`.
-- The release tool generates `release: limina@<version>, migrate@<version>` in `packages/gates/src/release/release.ts`. This is a tooling-specific exception, not an additional type for ordinary hand-written commits or release-maintenance work. Preserve generated release messages and imported historical messages; do not rewrite history to normalize them.
+- The [release preparation workflow](workflows/prepare-release.yml) generates `release: limina@<version>, migrate@<version>` for the release commit and PR title. Squash with that title. GitHub may append the PR number to the squash subject. This is a tooling-specific exception, not an additional type for ordinary hand-written commits or release-maintenance work. Preserve generated release messages and imported historical messages; do not rewrite history to normalize them.
 
 Examples of ordinary titles:
 

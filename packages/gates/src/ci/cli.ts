@@ -21,13 +21,9 @@ import {
   writeJson,
 } from './io.ts';
 import { finalize, identity, prepare } from './planner.ts';
-import { status, validatePublication } from './status.ts';
-import type {
-  ApiRun,
-  ArtifactManifest,
-  JobReceipt,
-  StepState,
-} from './types.ts';
+import { admitRelease } from './release.ts';
+import { status } from './status.ts';
+import type { ArtifactManifest, JobReceipt, StepState } from './types.ts';
 
 async function main(): Promise<void> {
   const [command, ...arguments_] = process.argv.slice(2);
@@ -74,12 +70,13 @@ async function main(): Promise<void> {
     return;
   }
   if (command === 'publish') {
-    const response = readJson<{ workflow_runs: ApiRun[] }>(arguments_[0]!);
-    invariant(response.workflow_runs[0], 'No release CI Run');
-    await validatePublication(
-      response.workflow_runs[0],
-      requiredEnvironment('RELEASE_SHA'),
+    const [phase] = arguments_;
+    invariant(
+      arguments_.length === 0 ||
+        (arguments_.length === 1 && phase === 'approved'),
+      'Unexpected publication arguments',
     );
+    outputs({ tag: await admitRelease(phase === 'approved') });
     return;
   }
   if (command === 'status') {

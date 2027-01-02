@@ -66,6 +66,7 @@ export interface Identity {
   targetSha: string;
   prHeadSha?: string;
   baseHistorySha?: string;
+  testedCommit?: string;
   ancestryTrusted: boolean;
   forced: boolean;
 }

@@ -1,127 +1,128 @@
 name: Publish Limina
 "on":
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: Approved new limina/v<version> tag for both packages
-        required: true
-        type: string
-      metadata_timeout_ms:
-        description: Per-package metadata visibility timeout in milliseconds (default 30 minutes)
-        required: true
-        type: number
-        default: 1800000
-      registry_query_timeout_ms:
-        description: Timeout for each npm metadata or channel query in milliseconds (default 30 seconds)
-        required: true
-        type: number
-        default: 30000
+  push:
+    branches:
+      - main
 permissions:
   contents: read
-concurrency:
-  group: publish-limina
-  cancel-in-progress: false
+  actions: read
+  pull-requests: read
 jobs:
-  publish:
-    if: github.repository == 'senaoxi/limina'
+  preflight:
+    if: github.repository == 'senaoxi/limina' && startsWith(github.event.head_commit.message, 'release:')
     runs-on: ubuntu-latest
-    environment: Release
-    permissions:
-      contents: write
-      actions: read
-      id-token: write
-    env:
-      RELEASE_TAG: ${{ inputs.tag }}
-      VITEST_MAX_WORKERS: "2"
+    outputs:
+      tag: ${{ steps.admit.outputs.tag }}
     steps:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Check merged release PR and required evidence
+        id: admit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node packages/gates/src/ci/cli.ts publish
+  publish:
+    needs: preflight
+    if: needs.preflight.outputs.tag != ''
+    runs-on: ubuntu-latest
+    environment: Release
+    concurrency:
+      group: publish-limina
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      actions: read
+      pull-requests: read
+      id-token: write
+    env:
+      RELEASE_TAG: ${{ needs.preflight.outputs.tag }}
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
       - uses: ./.github/actions/setup-env
         with:
-          node-version: 24.15.0
+          node-version: 24.22.1
       - name: Install npm with trusted publication and dist-tag support
         run: npm install --global npm@11.21.0
-      - name: Build private release tools
-        run: pnpm run build:tools
-      - name: Reject historical tags and require the tagged commit on main
-        run: |
-          git fetch --no-tags origin main:refs/remotes/origin/main
-          pnpm run release:check-tag
-      - name: Build and run read-only quality gates
-        uses: ./.github/actions/build-and-check
-      - run: pnpm run test && pnpm run test:smoke && pnpm run typecheck && pnpm run check && pnpm run lint:packages
+      - name: Build both distribution packages and release tools
+        run: pnpm run build
       - name: Audit dependencies before publication
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p .reports/security
           pnpm audit --audit-level high | tee .reports/security/audit.txt
-      - name: Require successful main workflows for the exact tagged commit
-        shell: bash
+      - name: Recheck PR evidence and deployment approval before publishing
+        id: revalidate
         env:
           GH_TOKEN: ${{ github.token }}
+        run: node packages/gates/src/ci/cli.ts publish approved
+      - name: Reject changed release targets before uploading
+        shell: bash
+        env:
+          REVALIDATED_TAG: ${{ steps.revalidate.outputs.tag }}
         run: |
           set -euo pipefail
-          mkdir -p .reports/release
-          release_commit="$(git rev-parse HEAD)"
-          printf '%s\n' "$release_commit" > .reports/release/commit.txt
-          if [[ "$GITHUB_SHA" != "$release_commit" ]]; then
-            echo "Dispatch the workflow at the release commit so npm provenance identifies the actual source." >&2
+          if [[ -z "$RELEASE_TAG" || "$RELEASE_TAG" != "$REVALIDATED_TAG" ]]; then
+            echo "Release tag changed since preflight." >&2
             exit 1
           fi
-          for workflow in ci.yml security.yml codeql.yml; do
-            report=".reports/release/${workflow%.yml}.json"
-            gh api --method GET "repos/${GITHUB_REPOSITORY}/actions/workflows/${workflow}/runs" \
-              -f "head_sha=${release_commit}" -f branch=main -f event=push -f per_page=1 > "$report"
-            if ! jq -e --arg sha "$release_commit" '
-              .workflow_runs | length == 1 and
-              .[0].head_sha == $sha and .[0].head_branch == "main" and .[0].event == "push" and
-              .[0].status == "completed" and .[0].conclusion == "success"
-            ' "$report" > /dev/null; then
-              echo "${workflow} has no successful completed main push run at ${release_commit}." >&2
-              exit 1
-            fi
-          done
-      - name: Validate Affected CI execution receipt
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_SHA: ${{ github.sha }}
-        run: node packages/gates/src/ci/cli.ts publish .reports/release/ci.json
+          ref="refs/tags/$RELEASE_TAG"
+          git fetch --no-tags origin 'refs/tags/*:refs/tags/*'
+          if git show-ref --verify --quiet "$ref" && [[ "$(git rev-parse "$ref^{commit}")" != "$GITHUB_SHA" ]]; then
+            echo "$ref already points to a different commit." >&2
+            exit 1
+          fi
       - name: Publish the approved same-version group with provenance
         env:
-          LIMINA_RELEASE_METADATA_TIMEOUT_MS: ${{ inputs.metadata_timeout_ms }}
-          LIMINA_RELEASE_REGISTRY_QUERY_TIMEOUT_MS: ${{ inputs.registry_query_timeout_ms }}
+          LIMINA_RELEASE_METADATA_TIMEOUT_MS: ${{ vars.LIMINA_RELEASE_METADATA_TIMEOUT_MS || '1800000' }}
+          LIMINA_RELEASE_REGISTRY_QUERY_TIMEOUT_MS: ${{ vars.LIMINA_RELEASE_REGISTRY_QUERY_TIMEOUT_MS || '30000' }}
         run: pnpm exec tsx scripts/release/publish-approved.ts
-      - name: Create GitHub release after both npm packages are available
+      - name: Tag the published commit and create its GitHub release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          ref="refs/tags/$RELEASE_TAG"
+          if ! git show-ref --verify --quiet "$ref"; then
+            git tag "$RELEASE_TAG" "$GITHUB_SHA"
+          fi
+          [[ "$(git rev-parse "$ref^{commit}")" == "$GITHUB_SHA" ]]
+          git push origin "$ref:$ref"
+
           mkdir -p .reports/release
-          endpoint="repos/${GITHUB_REPOSITORY}/releases/tags/${RELEASE_TAG//\//%2F}"
-          if gh api "$endpoint" > .reports/release/release.json 2> .reports/release/lookup.log; then
-            jq -e '.tag_name == env.RELEASE_TAG and .draft == false' .reports/release/release.json > /dev/null
-          else
-            if [[ "$(cat .reports/release/lookup.log)" != *"(HTTP 404)"* ]]; then
-              echo "GitHub release lookup failed." >&2
-              exit 1
-            fi
-            release_commit="$(git rev-parse HEAD)"
-            body="See the [shared changelog for Limina and limina-migrate](https://github.com/${GITHUB_REPOSITORY}/blob/${release_commit}/packages/limina/CHANGELOG.md)."
-            args=("${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --verify-tag --title "${RELEASE_TAG}" --notes "$body")
-            if [[ "${RELEASE_TAG#limina/v}" == *-* ]]; then
-              args+=(--prerelease)
-            fi
-            gh release create "${args[@]}"
+          body="See the [shared changelog for Limina and limina-migrate](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_SHA}/packages/limina/CHANGELOG.md)."
+          prerelease=false
+          if [[ "${RELEASE_TAG#limina/v}" == *-* ]]; then
+            prerelease=true
+          fi
+          # The by-tag endpoint omits drafts. Never create a second release over one.
+          gh api --paginate --slurp "repos/${GITHUB_REPOSITORY}/releases?per_page=100" |
+            jq -e --arg body "$body" --argjson prerelease "$prerelease" '
+              [.[][] | select(.tag_name == env.RELEASE_TAG)] |
+              if length == 0 then {create: true}
+              elif length == 1 and .[0].draft == false and .[0].prerelease == $prerelease and .[0].body == $body
+              then {create: false, url: .[0].html_url}
+              else error("A draft or conflicting GitHub release already exists.") end
+            ' > .reports/release/release.json
+          if jq -e '.create' .reports/release/release.json > /dev/null; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --target "$GITHUB_SHA" --title "$RELEASE_TAG" --notes "$body" --prerelease="$prerelease"
           fi
       - name: Retain release evidence even if an external step fails
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: approved-release-evidence
+          name: approved-release-evidence-${{ github.run_attempt }}
           path: .reports/**
           include-hidden-files: true
           retention-days: 30

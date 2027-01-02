@@ -197,9 +197,6 @@ export function collectCommitLinesSinceTag(
 export function createReleasePlanFromVersionSelection(
   config: ResolvedReleasePackageConfig,
   selection: PromptVersionSelection,
-  options: {
-    explicitNpmTag?: string;
-  } = {},
 ): ReleasePlan {
   const currentVersion = config.manifest.version;
   if (!currentVersion) {
@@ -218,7 +215,7 @@ export function createReleasePlanFromVersionSelection(
     currentVersion,
     newVersion,
     gitTag: createGitTag(config, newVersion),
-    npmTag: resolveDefaultNpmTag(newVersion, options.explicitNpmTag),
+    npmTag: resolveDefaultNpmTag(newVersion),
   };
 }
 

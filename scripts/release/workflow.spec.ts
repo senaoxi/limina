@@ -11,114 +11,146 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { it } from 'node:test';
+import { it, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 
-it('allows manual publication in the owning repository without an activation variable', () => {
-  const workflow = parse(
-    readFileSync(
-      new URL('../../.github/workflows/publish-npm.yml', import.meta.url),
-      'utf8',
-    ),
-  ) as {
-    on: { workflow_dispatch?: unknown };
-    jobs: { publish: { if: string; environment: string } };
-  };
-  assert.ok(workflow.on.workflow_dispatch);
+interface WorkflowStep {
+  id?: string;
+  run?: string;
+  uses?: string;
+  with?: Record<string, string | number>;
+  env?: Record<string, string>;
+}
+
+interface WorkflowJob {
+  if: string;
+  needs?: string;
+  environment?: string;
+  outputs?: Record<string, string>;
+  permissions?: Record<string, string>;
+  concurrency?: { group: string; 'cancel-in-progress': boolean };
+  env?: Record<string, string>;
+  steps: WorkflowStep[];
+}
+
+const workflow = parse(
+  readFileSync(
+    new URL('../../.github/workflows/publish-npm.yml', import.meta.url),
+    'utf8',
+  ),
+) as {
+  on: unknown;
+  permissions: Record<string, string>;
+  jobs: { preflight: WorkflowJob; publish: WorkflowJob };
+};
+const { preflight, publish } = workflow.jobs;
+
+it('admits release pushes read-only before requesting the Release environment', () => {
+  assert.deepEqual(workflow.on, { push: { branches: ['main'] } });
   assert.equal(
-    workflow.jobs.publish.if,
-    "github.repository == 'senaoxi/limina'",
+    preflight.if,
+    "github.repository == 'senaoxi/limina' && startsWith(github.event.head_commit.message, 'release:')",
   );
-  assert.equal(workflow.jobs.publish.environment, 'Release');
+  assert.deepEqual(preflight.permissions ?? workflow.permissions, {
+    contents: 'read',
+    actions: 'read',
+    'pull-requests': 'read',
+  });
+  assert.equal(preflight.environment, undefined);
+  const admission = preflight.steps.find(
+    (step) => step.run === 'node packages/gates/src/ci/cli.ts publish',
+  );
+  assert.ok(admission?.id);
+  assert.equal(admission.env?.GH_TOKEN, '${{ github.token }}');
+  assert.equal(
+    preflight.outputs?.tag,
+    '${{ steps.' + admission.id + '.outputs.tag }}',
+  );
+  assert.equal(publish.needs, 'preflight');
+  assert.equal(publish.if, "needs.preflight.outputs.tag != ''");
+  assert.equal(publish.environment, 'Release');
+  assert.deepEqual(publish.permissions, {
+    contents: 'write',
+    actions: 'read',
+    'pull-requests': 'read',
+    'id-token': 'write',
+  });
+  assert.deepEqual(publish.concurrency, {
+    group: 'publish-limina',
+    'cancel-in-progress': false,
+  });
+  assert.equal(publish.env?.RELEASE_TAG, '${{ needs.preflight.outputs.tag }}');
+  for (const job of [preflight, publish]) {
+    const checkout = job.steps.find((step) =>
+      step.uses?.startsWith('actions/checkout@'),
+    );
+    assert.equal(checkout?.with?.ref, '${{ github.sha }}');
+    assert.equal(checkout?.with?.['fetch-depth'], 0);
+  }
 });
 
-it('exposes numeric publication budgets only to the npm publisher', () => {
-  const workflow = parse(
-    readFileSync(
-      new URL('../../.github/workflows/publish-npm.yml', import.meta.url),
-      'utf8',
-    ),
-  ) as {
-    on: {
-      workflow_dispatch: {
-        inputs: Record<string, { type: string; default?: number }>;
-      };
-    };
-    jobs: {
-      publish: {
-        env?: Record<string, string>;
-        steps: { run?: string; env?: Record<string, string> }[];
-      };
-    };
-  };
-  const inputs = workflow.on.workflow_dispatch.inputs;
-  for (const [name, milliseconds] of [
-    ['metadata_timeout_ms', 1_800_000],
-    ['registry_query_timeout_ms', 30_000],
-  ] as const) {
-    assert.equal(inputs[name]?.type, 'number');
-    assert.equal(inputs[name]?.default, milliseconds);
-  }
-  const job = workflow.jobs.publish;
-  const publisher = job.steps.find((step) =>
+it('builds and audits the pair with publication budgets scoped to npm', () => {
+  const publisher = publish.steps.find((step) =>
     step.run?.includes('scripts/release/publish-approved.ts'),
   );
   assert.ok(publisher);
+  const preparation = publish.steps.slice(0, publish.steps.indexOf(publisher));
+  assert.ok(preparation.some((step) => step.run === 'pnpm run build'));
+  assert.ok(
+    preparation.some((step) =>
+      step.run?.includes('pnpm audit --audit-level high'),
+    ),
+  );
+  const recheck = preparation.find(
+    (step) => step.run === 'node packages/gates/src/ci/cli.ts publish approved',
+  );
+  assert.ok(recheck?.id);
+  assert.equal(recheck.env?.GH_TOKEN, '${{ github.token }}');
+  const guard = preparation.find((step) => step.env?.REVALIDATED_TAG);
+  assert.ok(guard && preparation.indexOf(guard) > preparation.indexOf(recheck));
+  assert.equal(
+    guard.env?.REVALIDATED_TAG,
+    '${{ steps.' + recheck.id + '.outputs.tag }}',
+  );
   const budgets = {
-    LIMINA_RELEASE_METADATA_TIMEOUT_MS: '${{ inputs.metadata_timeout_ms }}',
-    LIMINA_RELEASE_REGISTRY_QUERY_TIMEOUT_MS:
-      '${{ inputs.registry_query_timeout_ms }}',
+    LIMINA_RELEASE_METADATA_TIMEOUT_MS: '1800000',
+    LIMINA_RELEASE_REGISTRY_QUERY_TIMEOUT_MS: '30000',
   };
-  for (const [name, expression] of Object.entries(budgets)) {
-    assert.equal(publisher.env?.[name], expression);
-    assert.equal(job.env?.[name], undefined);
-    for (const step of job.steps)
+  for (const [name, milliseconds] of Object.entries(budgets)) {
+    assert.equal(
+      publisher.env?.[name],
+      '${{ vars.' + name + " || '" + milliseconds + "' }}",
+    );
+    assert.equal(publish.env?.[name], undefined);
+    for (const step of publish.steps)
       if (step !== publisher) assert.equal(step.env?.[name], undefined);
   }
 });
 
-for (const workflowFile of ['publish-npm.yml', 'deploy-docs.yml'])
-  it(`bootstraps private tools before checking a cold ${workflowFile} checkout`, () => {
-    const workflow = parse(
-      readFileSync(
-        new URL(`../../.github/workflows/${workflowFile}`, import.meta.url),
-        'utf8',
-      ),
-    ) as { jobs: Record<string, { steps: { run?: string }[] }> };
-    const steps = Object.values(workflow.jobs)[0]!.steps;
-    const tagCheck = steps.findIndex((step) =>
-      step.run?.includes('pnpm run release:check-tag'),
-    );
-    const bootstrap = steps.findIndex((step) =>
-      step.run?.includes('pnpm run build:tools'),
-    );
-    assert.ok(tagCheck !== -1, 'publication must check the release tag');
-    assert.ok(
-      bootstrap !== -1 && bootstrap < tagCheck,
-      'the tag CLI needs the private logger compiled before package resolution',
-    );
-  });
+const deploymentWorkflow = parse(
+  readFileSync(
+    new URL('../../.github/workflows/deploy-docs.yml', import.meta.url),
+    'utf8',
+  ),
+) as { jobs: { deploy: WorkflowJob } };
+it('bootstraps private tools before checking a cold deploy-docs.yml checkout', () => {
+  const steps = deploymentWorkflow.jobs.deploy.steps;
+  const tagCheck = steps.findIndex((step) =>
+    step.run?.includes('pnpm run release:check-tag'),
+  );
+  const bootstrap = steps.findIndex((step) =>
+    step.run?.includes('pnpm run build:tools'),
+  );
+  assert.ok(tagCheck !== -1, 'deployment must check the release tag');
+  assert.ok(
+    bootstrap !== -1 && bootstrap < tagCheck,
+    'the tag CLI needs the private logger compiled before package resolution',
+  );
+});
 
 it('keeps docs deployment on patched Node and governed JavaScript builders', () => {
-  const workflow = parse(
-    readFileSync(
-      new URL('../../.github/workflows/deploy-docs.yml', import.meta.url),
-      'utf8',
-    ),
-  ) as {
-    jobs: {
-      deploy: {
-        steps: {
-          uses?: string;
-          run?: string;
-          with?: Record<string, string>;
-          env?: Record<string, string>;
-        }[];
-      };
-    };
-  };
-  const steps = workflow.jobs.deploy.steps;
+  const steps = deploymentWorkflow.jobs.deploy.steps;
   const setup = steps.find(
     (step) => step.uses === './.github/actions/setup-env',
   );
@@ -177,120 +209,6 @@ it('keeps docs deployment on patched Node and governed JavaScript builders', () 
 });
 
 it(
-  'requires successful main push workflows at the checked-out release SHA',
-  { skip: process.platform === 'win32' },
-  () => {
-    const temporary = mkdtempSync(path.join(tmpdir(), 'limina release CI '));
-    const root = realpathSync(temporary);
-    try {
-      const workflow = parse(
-        readFileSync(
-          new URL('../../.github/workflows/publish-npm.yml', import.meta.url),
-          'utf8',
-        ),
-      ) as { jobs: { publish: { steps: { run?: string }[] } } };
-      const step = workflow.jobs.publish.steps.find((entry) =>
-        entry.run?.includes('actions/workflows/'),
-      );
-      assert.ok(step?.run, 'publication must check the remote workflow runs');
-      execFileSync('git', ['init', '--quiet'], { cwd: root });
-      execFileSync(
-        'git',
-        [
-          '-c',
-          'user.name=Fixture',
-          '-c',
-          'user.email=fixture@example.invalid',
-          '-c',
-          'commit.gpgsign=false',
-          'commit',
-          '--quiet',
-          '--allow-empty',
-          '-m',
-          'release',
-        ],
-        { cwd: root },
-      );
-      const sha = execFileSync('git', ['rev-parse', 'HEAD'], {
-        cwd: root,
-        encoding: 'utf8',
-      }).trim();
-      const bin = path.join(root, 'bin');
-      mkdirSync(bin);
-      const gh = path.join(bin, 'gh');
-      writeFileSync(
-        gh,
-        `#!/usr/bin/env node
-const fs = require('node:fs');
-const args = process.argv.slice(2);
-fs.appendFileSync(process.env.CAPTURE, JSON.stringify(args) + '\\n');
-if (process.env.CASE === 'lookup-error') process.exit(1);
-const run = { head_sha: process.env.RELEASE_SHA, head_branch: 'main', event: 'push', status: 'completed', conclusion: 'success', html_url: 'https://github.com/senaoxi/limina/actions/runs/1' };
-if (args.some(arg => arg.includes('security.yml'))) {
-  if (process.env.CASE === 'wrong-sha') run.head_sha = 'f'.repeat(40);
-  if (process.env.CASE === 'wrong-branch') run.head_branch = 'other';
-  if (process.env.CASE === 'pull-request') run.event = 'pull_request';
-  if (process.env.CASE === 'pending') run.status = 'in_progress';
-  if (['failure', 'cancelled', 'skipped'].includes(process.env.CASE)) run.conclusion = process.env.CASE;
-}
-process.stdout.write(process.env.CASE === 'missing' ? '{"workflow_runs":[]}' : JSON.stringify({workflow_runs:[run]}));
-`,
-      );
-      chmodSync(gh, 0o755);
-      const script = path.join(root, 'check-ci.sh');
-      writeFileSync(script, step.run);
-      const capture = path.join(root, 'calls.jsonl');
-      const run = (scenario: string) =>
-        execFileSync('bash', [script], {
-          cwd: root,
-          env: {
-            ...process.env,
-            PATH: `${bin}${path.delimiter}${process.env.PATH}`,
-            CAPTURE: capture,
-            CASE: scenario,
-            RELEASE_SHA: sha,
-            GITHUB_SHA: scenario === 'dispatch-sha' ? '0'.repeat(40) : sha,
-            GITHUB_REPOSITORY: 'senaoxi/limina',
-          },
-          stdio: 'pipe',
-        });
-      writeFileSync(capture, '');
-      run('success');
-      const calls = readFileSync(capture, 'utf8')
-        .trim()
-        .split('\n')
-        .map((line) => JSON.parse(line) as string[]);
-      assert.equal(calls.length, 3);
-      for (const file of ['ci.yml', 'security.yml', 'codeql.yml']) {
-        const call = calls.find((arguments_) =>
-          arguments_.some((argument) =>
-            argument.includes(`actions/workflows/${file}/runs`),
-          ),
-        );
-        assert.ok(call, file);
-        for (const filter of [`head_sha=${sha}`, 'branch=main', 'event=push'])
-          assert.ok(call.includes(filter), filter);
-      }
-      for (const scenario of [
-        'wrong-sha',
-        'wrong-branch',
-        'pull-request',
-        'pending',
-        'failure',
-        'cancelled',
-        'skipped',
-        'missing',
-        'lookup-error',
-        'dispatch-sha',
-      ])
-        assert.throws(() => run(scenario), /Command failed/u, scenario);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  },
-);
-
-it(
   'rejects npm versions without trusted dist-tag support before package operations',
   { skip: process.platform === 'win32' },
   () => {
@@ -319,7 +237,7 @@ process.stdout.write(process.env.FIXTURE_NPM_VERSION + '\\n');
               ...process.env,
               PATH: `${root}${path.delimiter}${process.env.PATH}`,
               FIXTURE_NPM_VERSION: version,
-              RELEASE_TAG: 'fixture-invalid-tag',
+              RELEASE_TAG: 'limina/v999.0.0-rejected.1',
             },
             stdio: 'pipe',
           },
@@ -337,94 +255,190 @@ process.stdout.write(process.env.FIXTURE_NPM_VERSION + '\\n');
   },
 );
 
-it(
-  'links GitHub releases to the shared changelog at the approved checkout',
-  // The publication workflow runs Bash on Ubuntu; Windows does not own it.
-  { skip: process.platform === 'win32' },
-  () => {
-    const temporary = mkdtempSync(path.join(tmpdir(), 'limina release notes '));
-    const root = realpathSync(temporary);
-    const git = (...arguments_: string[]) =>
-      execFileSync('git', arguments_, { cwd: root, encoding: 'utf8' }).trim();
-    try {
-      const workflow = parse(
-        readFileSync(
-          new URL('../../.github/workflows/publish-npm.yml', import.meta.url),
-          'utf8',
-        ),
-      ) as { jobs: { publish: { steps: { run?: string }[] } } };
-      const step = workflow.jobs.publish.steps.find((entry) =>
-        entry.run?.includes('gh release create'),
-      );
-      assert.ok(step?.run);
-      const changelog = path.join(root, 'packages/limina/CHANGELOG.md');
-      mkdirSync(path.dirname(changelog), { recursive: true });
-      writeFileSync(changelog, '# Shared release changelog\n');
-      git('init', '--quiet');
-      git('config', 'user.email', 'fixture@example.invalid');
-      git('config', 'user.name', 'Release notes fixture');
-      git('config', 'commit.gpgsign', 'false');
-      git('config', 'tag.gpgsign', 'false');
-      git('add', 'packages');
-      git('commit', '--quiet', '-m', 'approved changelog');
-      const commit = git('rev-parse', 'HEAD');
-      const script = path.join(root, 'release.sh');
-      writeFileSync(script, step.run);
-      const bin = path.join(root, 'bin');
-      mkdirSync(bin);
-      const gh = path.join(bin, 'gh');
-      writeFileSync(
-        gh,
-        `#!/usr/bin/env node
+function releaseFixture(context: TestContext) {
+  const temporary = mkdtempSync(path.join(tmpdir(), 'limina release '));
+  const root = realpathSync.native(temporary);
+  context.after(() => rmSync(root, { recursive: true, force: true }));
+  const git = (...arguments_: string[]) =>
+    execFileSync('git', arguments_, { cwd: root, encoding: 'utf8' }).trim();
+  git('init', '--quiet', '--initial-branch=main');
+  git('init', '--quiet', '--bare', 'remote.git');
+  git('remote', 'add', 'origin', path.join(root, 'remote.git'));
+  git('config', 'user.email', 'fixture@example.invalid');
+  git('config', 'user.name', 'Release fixture');
+  git('config', 'commit.gpgsign', 'false');
+  git('config', 'tag.gpgsign', 'false');
+  git('commit', '--quiet', '--allow-empty', '-m', 'base');
+  const base = git('rev-parse', 'HEAD');
+  const changelog = path.join(root, 'packages/limina/CHANGELOG.md');
+  mkdirSync(path.dirname(changelog), { recursive: true });
+  writeFileSync(changelog, '# Shared release changelog\n');
+  git('add', 'packages');
+  git('commit', '--quiet', '-m', 'release: approved changelog');
+  const commit = git('rev-parse', 'HEAD');
+  git('push', '--quiet', 'origin', 'main');
+
+  const capture = path.join(root, 'calls.jsonl');
+  const bin = path.join(root, 'bin');
+  mkdirSync(bin);
+  writeFileSync(path.join(bin, 'package.json'), '{"type":"commonjs"}');
+  for (const tool of ['pnpm', 'gh']) {
+    const executable = path.join(bin, tool);
+    writeFileSync(
+      executable,
+      `#!/usr/bin/env node
 const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
 const args = process.argv.slice(2);
-fs.appendFileSync(process.env.CAPTURE, JSON.stringify(args) + '\\n');
-if (args[0] === 'api') {
-  process.stderr.write('gh: Not Found (HTTP 404)');
-  process.exit(1);
+const tool = ${JSON.stringify(tool)};
+const env = process.env;
+fs.appendFileSync(env.CAPTURE, JSON.stringify([tool, ...args]) + '\\n');
+if (tool === 'pnpm') {
+  if (env.FAIL_NPM) process.exit(1);
+  if (env.RACE_SHA) execFileSync('git', ['push', 'origin', env.RACE_SHA + ':refs/tags/' + env.RELEASE_TAG]);
+} else if (args[0] === 'api') {
+  if (env.FAIL_LOOKUP) process.exit(1);
+  process.stdout.write(env.RELEASES);
+} else {
+  const remote = execFileSync('git', ['ls-remote', '--refs', 'origin', 'refs/tags/' + args[2]], { encoding: 'utf8' });
+  if (!remote.startsWith(env.GITHUB_SHA + '\\t')) process.exit(1);
+  if (env.FAIL_CREATE) process.exit(1);
 }
 `,
-      );
-      chmodSync(gh, 0o755);
-      for (const tag of ['limina/v1.2.3', 'limina/v1.2.3-beta.1']) {
-        git('tag', tag);
-        const capture = path.join(root, 'calls.jsonl');
-        writeFileSync(capture, '');
-        execFileSync('bash', [script], {
-          cwd: root,
-          env: {
-            ...process.env,
-            PATH: `${bin}${path.delimiter}${process.env.PATH}`,
-            CAPTURE: capture,
-            GH_TOKEN: 'fixture-only',
-            GITHUB_REPOSITORY: 'senaoxi/limina',
-            GITHUB_SHA: '1'.repeat(40),
-            RELEASE_TAG: tag,
-          },
-          encoding: 'utf8',
-        });
-        const calls = readFileSync(capture, 'utf8')
-          .trim()
-          .split('\n')
-          .map((line) => JSON.parse(line) as string[]);
-        const create = calls.find((call) => call[0] === 'release');
-        assert.ok(create);
-        assert.deepEqual(create.slice(0, 3), ['release', 'create', tag]);
-        const notes = create[create.indexOf('--notes') + 1]!;
-        const links = notes
-          .matchAll(
-            /https:\/\/github\.com\/senaoxi\/limina\/blob\/([a-f0-9]{40})\/([^\s)]+)/gu,
-          )
-          .toArray();
-        assert.equal(links.length, 1, notes);
-        const [, linkedCommit, relativePath] = links[0]!;
-        assert.equal(linkedCommit, commit);
-        assert.match(relativePath!, /CHANGELOG\.md$/u);
-        git('cat-file', '-e', `${linkedCommit}:${relativePath}`);
-        assert.equal(create.includes('--prerelease'), tag.includes('-beta.'));
-      }
-    } finally {
-      rmSync(root, { recursive: true, force: true });
+    );
+    chmodSync(executable, 0o755);
+  }
+
+  const guard = publish.steps.findIndex((step) => step.env?.REVALIDATED_TAG);
+  const publisher = publish.steps.findIndex((step) =>
+    step.run?.includes('scripts/release/publish-approved.ts'),
+  );
+  const release = publish.steps.findIndex((step) =>
+    step.run?.includes('gh release create'),
+  );
+  assert.ok(guard > 0 && guard < publisher && publisher < release);
+  const steps = publish.steps.slice(guard, release + 1);
+  const run = (tag: string, overrides: Record<string, string> = {}) => {
+    writeFileSync(capture, '');
+    for (const step of steps) {
+      assert.ok(step.run);
+      execFileSync('bash', ['-e', '-c', step.run], {
+        cwd: root,
+        env: {
+          ...process.env,
+          PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+          CAPTURE: capture,
+          GH_TOKEN: 'fixture-only',
+          GITHUB_REPOSITORY: 'senaoxi/limina',
+          GITHUB_SHA: commit,
+          RELEASE_TAG: tag,
+          REVALIDATED_TAG: tag,
+          RELEASES: '[[]]',
+          ...overrides,
+        },
+        stdio: 'pipe',
+      });
     }
+  };
+  const calls = () =>
+    readFileSync(capture, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line) as string[]);
+  const remote = (tag: string) =>
+    git('ls-remote', '--refs', 'origin', 'refs/tags/' + tag).split('\t', 1)[0];
+  return { git, commit, base, run, calls, remote };
+}
+
+it(
+  'rejects tag drift before npm and never overwrites a competing tag',
+  { skip: process.platform === 'win32' },
+  (context) => {
+    const { git, base, run, calls, remote } = releaseFixture(context);
+    const tag = 'limina/v1.2.3';
+    assert.throws(
+      () => run(tag, { REVALIDATED_TAG: 'limina/v2.0.0' }),
+      /changed since preflight/u,
+    );
+    assert.deepEqual(calls(), []);
+    git('push', '--quiet', 'origin', base + ':refs/tags/' + tag);
+    assert.throws(() => run(tag), /different commit/u);
+    assert.deepEqual(calls(), []);
+    assert.equal(remote(tag), base);
+
+    const racingTag = 'limina/v1.2.4';
+    assert.throws(() => run(racingTag, { RACE_SHA: base }), /Command failed/u);
+    assert.deepEqual(
+      calls().map(([tool]) => tool),
+      ['pnpm'],
+    );
+    assert.equal(remote(racingTag), base);
+  },
+);
+
+it(
+  'creates no tag on npm failure and retries a failed GitHub release at the published SHA',
+  { skip: process.platform === 'win32' },
+  (context) => {
+    const { git, commit, run, calls, remote } = releaseFixture(context);
+    const tag = 'limina/v1.2.3';
+    assert.throws(() => run(tag, { FAIL_NPM: '1' }), /Command failed/u);
+    assert.equal(remote(tag), '');
+    assert.deepEqual(
+      calls().map(([tool]) => tool),
+      ['pnpm'],
+    );
+    assert.throws(() => run(tag, { FAIL_CREATE: '1' }), /Command failed/u);
+    assert.equal(remote(tag), commit);
+
+    for (const current of [tag, 'limina/v1.2.3-beta.1']) {
+      run(current);
+      assert.equal(remote(current), commit);
+      const create = calls().find(([, command]) => command === 'release');
+      assert.ok(create);
+      assert.deepEqual(create.slice(0, 4), [
+        'gh',
+        'release',
+        'create',
+        current,
+      ]);
+      assert.ok(create.includes('--verify-tag'));
+      assert.equal(create[create.indexOf('--target') + 1], commit);
+      const notes = create[create.indexOf('--notes') + 1]!;
+      const changelog = 'packages/limina/CHANGELOG.md';
+      assert.ok(
+        notes.includes(
+          `https://github.com/senaoxi/limina/blob/${commit}/${changelog}`,
+        ),
+      );
+      git('cat-file', '-e', `${commit}:${changelog}`);
+      const isPrerelease = current.includes('-beta.');
+      assert.ok(create.includes('--prerelease=' + String(isPrerelease)));
+
+      const published = {
+        tag_name: current,
+        draft: false,
+        prerelease: isPrerelease,
+        body: notes,
+      };
+      run(current, { RELEASES: JSON.stringify([[], [published]]) });
+      assert.ok(calls().every(([, command]) => command !== 'release'));
+      for (const conflict of [
+        { draft: true },
+        { body: 'unrelated notes' },
+        { prerelease: !isPrerelease },
+      ]) {
+        assert.throws(
+          () =>
+            run(current, {
+              RELEASES: JSON.stringify([[{ ...published, ...conflict }]]),
+            }),
+          /conflicting GitHub release/u,
+        );
+        assert.ok(calls().every(([, command]) => command !== 'release'));
+      }
+    }
+    assert.throws(() => run(tag, { FAIL_LOOKUP: '1' }), /Command failed/u);
+    assert.ok(calls().every(([, command]) => command !== 'release'));
   },
 );

@@ -349,7 +349,7 @@ it('never removes CI from the trigger, keeps Status stable and fails matrix expa
   }
   assert.ok(value.env.AFFECTED_CI?.includes("|| 'shadow'"));
 });
-it('pins local Git classification, isolates recovery concurrency and checks release receipts', () => {
+it('pins local Git classification, isolates recovery concurrency and identifies release PR checks', () => {
   const value = workflow();
   const filters = value.jobs.plan!.steps.filter((step) =>
     step.uses?.startsWith('dorny/paths-filter@'),
@@ -386,23 +386,20 @@ it('pins local Git classification, isolates recovery concurrency and checks rele
       "!startsWith(github.event.head_commit.message, 'release:')",
     ),
   );
-  const publication = parse(
-    readFileSync(
-      new URL('../../../../.github/workflows/publish-npm.yml', import.meta.url),
-      'utf8',
-    ),
-  ) as { jobs: { publish: Job } };
-  const steps = publication.jobs.publish.steps;
-  const gate = steps.findIndex((step) =>
-    step.run?.includes('cli.ts publish .reports/release/ci.json'),
-  );
-  const publish = steps.findIndex((step) =>
-    step.run?.includes('scripts/release/publish-approved.ts'),
-  );
-  assert.ok(gate > 0 && gate < publish);
-  assert.ok(
-    steps.some((step) =>
-      step.run?.includes('-f branch=main -f event=push -f per_page=1'),
-    ),
-  );
+  for (const name of ['ci', 'security', 'codeql']) {
+    const check = parse(
+      readFileSync(
+        new URL(
+          '../../../../.github/workflows/' + name + '.yml',
+          import.meta.url,
+        ),
+        'utf8',
+      ),
+    ) as { 'run-name': string };
+    assert.ok(
+      check['run-name'].includes(
+        "format('Release PR #{0} at {1}', github.event.pull_request.number, github.sha)",
+      ),
+    );
+  }
 });
