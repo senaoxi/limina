@@ -6,6 +6,55 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+## [0.6.1] - 2027-01-02
+
+### Features
+
+- feat!: add daemon-backed incremental governance (#10) ([0545466a](https://github.com/senaoxi/limina/commit/0545466a))
+- feat: bound declaration traversal and speed up checks (#7) ([ca65999a](https://github.com/senaoxi/limina/commit/ca65999a))
+- feat!: harden project workflows, checker execution, and analysis caching (#6) ([ba63d071](https://github.com/senaoxi/limina/commit/ba63d071))
+- feat(profile): time the final stages of graph preparation ([c743dd9a](https://github.com/senaoxi/limina/commit/c743dd9a))
+- feat(bench): measure Vue warm checks and host preparation ([bf19d48f](https://github.com/senaoxi/limina/commit/bf19d48f))
+- feat!: narrow the public API and flatten check output ([4c0dcbb9](https://github.com/senaoxi/limina/commit/4c0dcbb9))
+
+### Bug Fixes
+
+- fix: let CI jobs bound test and compiler runtimes ([41cd680a](https://github.com/senaoxi/limina/commit/41cd680a))
+- fix(cache): retry transient analysis block I/O failures ([059c309e](https://github.com/senaoxi/limina/commit/059c309e))
+- fix(core): retry transient spool writer lease cleanup ([a9540d35](https://github.com/senaoxi/limina/commit/a9540d35))
+- fix(bench): reuse pinned pnpm in the offline Vue fixture ([e6d5f57b](https://github.com/senaoxi/limina/commit/e6d5f57b))
+- fix(bench): verify cold and warm CLI samples ([3eb7e821](https://github.com/senaoxi/limina/commit/3eb7e821))
+- fix(core): resolve subscribed runtime imports by checker ([510c7bbe](https://github.com/senaoxi/limina/commit/510c7bbe))
+- fix: preserve per-import modes in Astro and Svelte ([aa52e718](https://github.com/senaoxi/limina/commit/aa52e718))
+- fix(checker): reject Svelte root drift at launch ([c0f36022](https://github.com/senaoxi/limina/commit/c0f36022))
+- fix(checker): retain discovery inputs for admission ([eba9c176](https://github.com/senaoxi/limina/commit/eba9c176))
+
+### Maintenance
+
+- ci(release)!: publish from merged release PRs after approval (#18) ([4014bf57](https://github.com/senaoxi/limina/commit/4014bf57))
+- ci(ecosystem): pin fixtures compatible with regions (#17) ([684870f2](https://github.com/senaoxi/limina/commit/684870f2))
+- ci(bench): pin benchmark fixtures and the Limina 0.6.0 base ([cfeb1051](https://github.com/senaoxi/limina/commit/cfeb1051))
+- ci(bench): track Vue CLI walltime with CodSpeed ([4456b7ef](https://github.com/senaoxi/limina/commit/4456b7ef))
+- test(bench): migrate CLI benchmarks to TypeScript ([4665121b](https://github.com/senaoxi/limina/commit/4665121b))
+- test(bench): measure Vue graph updates after a source edit ([d39f741a](https://github.com/senaoxi/limina/commit/d39f741a))
+- ci: validate built CLI baselines and benchmark changes ([3696c341](https://github.com/senaoxi/limina/commit/3696c341))
+- test(formal): align reviewed maps with current graph inference ([2a048b30](https://github.com/senaoxi/limina/commit/2a048b30))
+- ci: measure Limina CPU work with CodSpeed ([a4730267](https://github.com/senaoxi/limina/commit/a4730267))
+- refactor: simplify validation and graph preparation ([a00ed40a](https://github.com/senaoxi/limina/commit/a00ed40a))
+- refactor(core): enforce stage and entry point boundaries ([66cb82a3](https://github.com/senaoxi/limina/commit/66cb82a3))
+- test(formal): cover discovery admission and scoped cache reuse ([c386db90](https://github.com/senaoxi/limina/commit/c386db90))
+- refactor: break the top-level runtime dependency cycle ([ac752255](https://github.com/senaoxi/limina/commit/ac752255))
+- test: cover source resource errors in the default check ([846ec543](https://github.com/senaoxi/limina/commit/846ec543))
+- test: cover reference graph resolution and cache replay ([244910e9](https://github.com/senaoxi/limina/commit/244910e9))
+
+### Other Changes
+
+- release: limina@0.6.0, migrate@0.6.0 ([959fb6b7](https://github.com/senaoxi/limina/commit/959fb6b7))
+- perf: reduce repeated import scans in host preparation ([c8e77563](https://github.com/senaoxi/limina/commit/c8e77563))
+- perf: reduce graph analysis and Checker build overhead ([fb44722a](https://github.com/senaoxi/limina/commit/fb44722a))
+- perf: reuse Native runtime queries after importer edits ([2dab9202](https://github.com/senaoxi/limina/commit/2dab9202))
+- perf: reuse config, module and Astro parse results ([0f8d41a6](https://github.com/senaoxi/limina/commit/0f8d41a6))
+
 ## [0.6.0] - 2026-12-13
 
 Run `limina check` after upgrading. `limina check --issues` cannot read reports saved by 0.5.0.
