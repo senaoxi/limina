@@ -8,7 +8,7 @@ on:
         options: [all, vue, pnpm, astro, xyflow, typescript]
         default: all
       baseline:
-        description: Optional full BASE commit SHA (defaults to 0545466 for external suites and Limina 0.6.0 for Vue)
+        description: Optional full BASE commit SHA (defaults to Limina 0.7.0 for external suites and Limina 0.6.0 for Vue)
         type: string
       profile:
         description: Also collect process and Vue phase profiles

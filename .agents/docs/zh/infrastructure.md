@@ -132,7 +132,7 @@ GitHub 从默认分支运行 [issue_comment](https://docs.github.com/en/actions/
 
 执行 `pnpm run build` 后运行 `pnpm run ecosystem-ci --project xyflow`。用 `--fixture LOCAL_GIT_REPO` 从本地仓库获取固定提交，用 `--output OUTPUT` 指定检出目录外尚不存在的结果目录。[执行脚本](../../../packages/ecosystem-ci/src/run.ts)在临时检出的副本中运行。指定 `--track` 时，脚本获取分支最新提交，并记录实际解析到的提交。
 
-各下游仓库在 `benchmark/limina` 分支维护自己的配置。为使用 `regions` 配置，夹具固定到提交 `0545466` 的 [Limina 预览包](https://pkg.pr.new/senaoxi/limina@0545466)。预览包和 npm 发布版的版本号均为 `0.6.0`，用预览包的精确地址和锁文件中的完整性摘要区分二者。
+各下游仓库在 `benchmark/limina` 分支维护配置，将 `limina` 固定到 npm 正式版 `0.7.0`。pnpm 和 TypeScript 还将 `limina-migrate` 固定到 `0.7.0`。
 
 脚本打包 `packages/limina/dist`。[安装程序](../../../packages/ecosystem-ci/src/install.ts)仅替换夹具中 Limina 的依赖声明和锁文件条目，再用夹具锁定的包管理器安装，禁用生命周期脚本。它核对压缩包完整性、安装文件、包入口和可执行文件。图准备直接调用安装后的命令。检查和构建先核对下游包脚本的命令，再执行这些脚本。
 
@@ -142,12 +142,12 @@ GitHub 从默认分支运行 [issue_comment](https://docs.github.com/en/actions/
 
 - pnpm 运行冷、热图准备、检查与构建，另测叶子文件编辑。[产物合规测试](../../../packages/limina/integration/tests/pnpm-output-compliance.spec.ts)复用已安装候选包的构建结果。使用 `--config.enable-global-virtual-store=false` 将虚拟存储留在夹具内。配对驱动把夹具复制到更深的目录时，指向全局存储的相对链接可能失效。
 - xyflow 构建 `@xyflow/system`，并为 `@xyflow/svelte` 运行 `svelte-kit sync`。场景覆盖冷、热图准备和检查，以及 Svelte 叶子文件和共享生产者编辑。Ecosystem CI 还运行 `@xyflow/system` 的测试，在生产者中[引入类型错误](../../../packages/ecosystem-ci/src/xyflow.ts)，要求新报告显示 tsc 失败，恢复文件后检查必须通过且没有问题。
-- TypeScript 运行冷、热图准备，分别用 `tsc` 和 `tsgo` 运行冷、热检查与叶子编辑后的检查。其 npm 夹具锁定了 Knip 5，而 Limina 0.6.0 声明可选的 Knip 6 支持，因此用 `--legacy-peer-deps` 安装。编译器检查不调用 Knip。仓库自身的冻结安装仍执行严格的 peer 校验。
+- TypeScript 运行冷、热图准备，分别用 `tsc` 和 `tsgo` 运行冷、热检查与叶子编辑后的检查。其 npm 夹具锁定了 Knip 5，而 Limina 0.7.0 声明可选的 Knip 6 支持，因此用 `--legacy-peer-deps` 安装。编译器检查不调用 Knip。仓库自身的冻结安装仍执行严格的 peer 校验。
 - Astro 使用 Node 24.15.0，运行 `build:ci`，再按拓扑顺序执行 `tsc -b tsconfig.build.json`。[Astro 驱动](../../../packages/limina/bench/astro/run.ts)隔离夹具的包管理器，设置 `--max-old-space-size=8192`。冷启动、热启动与叶子编辑后均运行 `check astro-pilot`，允许警告。[受管声明交付](../../../packages/limina/src/preflight/manager.ts)可能刷新执行视图，使检查结束时没有可发布的缓存。此时驱动将修订号记为 `null`。
 
 ### 手动比较 CLI 耗时
 
-[CLI 性能工作流](../../../.github/workflows/performance.yml)仅手动触发，可选择 Vue、任一外部项目或全部五个套件。[配对作业](../../../.github/actions/paired-walltime/action.yml)对外部夹具默认使用提交 `0545466` 作为 BASE，Vue 沿用 Limina 0.6.0 发布提交，可通过 `baseline` 传入完整提交 SHA。HEAD 为选定的工作流提交。两个版本分别冻结安装并构建。
+[CLI 性能工作流](../../../.github/workflows/performance.yml)仅手动触发，可选择 Vue、任一外部项目或全部五个套件。[配对作业](../../../.github/actions/paired-walltime/action.yml)对外部夹具默认使用 Limina 0.7.0 发布提交作为 BASE，Vue 沿用 Limina 0.6.0 发布提交，可通过 `baseline` 传入完整提交 SHA。HEAD 为选定的工作流提交。两个版本分别冻结安装并构建。
 
 对外部项目，`--prepare` 安装夹具锁定的基线包，保留夹具原有的依赖声明。HEAD 的驱动在同一台机器上直接调用两个版本构建出的 CLI。不同机器的 CPU 型号与负载可能不同。评估 CLI 耗时应使用[配对测量](./startup-performance.md#cli-配对测量)。耗时变化只供参考。驱动错误、不可比较的样本和正确性检查失败都会使作业失败。启用 `profile` 会另行运行 `cli-baseline` 作业。Actions 将 `comparison.json`、环境、样本、可用的失败诊断及按需采集的 profile 保留 14 天。
 

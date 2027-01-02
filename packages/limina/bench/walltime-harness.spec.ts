@@ -273,7 +273,7 @@ test('paired CLI runs use a compatible base for each suite and accept only full 
   }
   assert.equal(
     readFileSync(output, 'utf8'),
-    `sha=0545466add540b173ac76465d09b145473716954\nsha=b9566b76713a556d48787b3620e9dd927367979d\nsha=${override}\n`,
+    `sha=4f9baef6b7548a35cd4ffc32eb95301ad08c9da7\nsha=b9566b76713a556d48787b3620e9dd927367979d\nsha=${override}\n`,
   );
 });
 

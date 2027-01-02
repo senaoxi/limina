@@ -109,9 +109,7 @@ export function prepareFixture(
       ? /^npm@\d+\.\d+\.\d+(\+sha\d+\.[\da-f]+)?$/u
       : /^pnpm@\d+\.\d+\.\d+(\+sha\d+\.[\da-f]+)?$/u,
   );
-  const pin = manifest.devDependencies.limina;
-  const release =
-    pin === 'https://pkg.pr.new/senaoxi/limina@0545466' ? '0.6.0' : pin;
+  const release = manifest.devDependencies.limina;
   assert.match(release, /^\d+\.\d+\.\d+$/u, 'Expected a pinned Limina version');
   const lockPath = path.join(
     root,
