@@ -97,9 +97,7 @@ async function resolveReleasePlans(
   } else if (canPrompt) {
     selection = await promptForVersionSelection(configs[0]!);
   } else {
-    throw new Error(
-      'Missing version information. Specify --type or --version.',
-    );
+    selection = { mode: 'next' };
   }
 
   return configs.map((config) =>

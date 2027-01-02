@@ -162,6 +162,21 @@ syncBuiltinESMExports();
   };
 }
 
+it('defaults to next on a prerelease and keeps explicit patch available', (t) => {
+  const { prepare } = releaseFixture(t);
+  for (const flags of [[], ['--type', 'next']]) {
+    const output = prepare(['limina', '--yes', '--dry-run', ...flags]);
+    assert.equal(
+      output.match(/1\.2\.3-beta\.1 -> 1\.2\.3-beta\.2/gu)?.length,
+      2,
+    );
+  }
+  assert.match(
+    prepare(['limina', '--type', 'patch', '--dry-run']),
+    /1\.2\.3-beta\.1 -> 1\.2\.4/u,
+  );
+});
+
 it('previews both packages without changing files and rejects retired publication options', (t) => {
   const { prepare, git, calls, environment } = releaseFixture(t);
   environment.LIMINA_RELEASE_METADATA_TIMEOUT_MS = 'bad';

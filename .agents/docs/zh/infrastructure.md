@@ -187,7 +187,7 @@ Vercel 65.4.0 保持未打补丁状态。已删除内嵌 Zod 版本及超限容�
 
 审阅版本和变更日志。若 main 有新提交，先更新 PR，再等必需检查通过。用生成的标题 squash 合入 `main`，标题可附加 ` (#N)`。合并确定发布内容并触发 [Publish Limina](../../../.github/workflows/publish-npm.yml)，无需等待 main CI。只读任务检查关联 PR、发布差异和 PR 检查证据。须在 GitHub 配置分支保护，并在 `Release` 环境指定必需的审批人。维护者还须单独批准部署。仓库不规定审批人能否兼任合并者。串行发布任务构建 push SHA 对应的产物，使 npm provenance 指向该提交，执行 `pnpm audit --audit-level high`，上传前再次检查证据、批准记录和 main 当前版本。缺少必需审批人或本次运行的批准记录都会阻止发布。
 
-[版本规划](../../../packages/gates/src/release/shared.ts)在未指定 preid 时沿用已有预发布标识，稳定版默认使用 alpha；显式标识参与 SemVer 递增，降级仍会拒绝。交互提示显示当前标识；完整版本号需使用 `--version`。默认 npm 渠道根据最终版本的首个预发布标识选择；数字或 SemVer range 形状的标识使用 `next`。发布前校验目标渠道。
+[版本规划](../../../packages/gates/src/release/shared.ts)在准备工作流、发布命令和变更日志命令中默认使用 `next`。稳定版递增补丁号（`0.6.0` → `0.6.1`），预发布版继续递增（`0.7.0-beta.2` → `0.7.0-beta.3`）。要将该 beta 转为正式版，填写精确版本 `0.7.0`。显式选择 `prerelease` 且未指定 preid 时沿用已有预发布标识，稳定版默认使用 alpha。显式标识参与 SemVer 递增，降级仍会拒绝。交互提示显示当前标识；完整版本号需使用 `--version`。默认 npm 渠道根据最终版本的首个预发布标识选择；数字或 SemVer range 形状的标识使用 `next`。发布前校验目标渠道。
 
 [整仓检查](../../../packages/gates/src/release/release.ts)按发布组执行一次 build、unit、tooling、integration 和所需 smoke，然后分别检查两包的版本、产物、发布一致性与 pack。直接运行 test:\* 脚本避免 test／smoke 包装器再次构建。`--skip-tests` 只跳过测试；`--skip-build` 复用既有产物并跳过构建及逐包检查，不再隐式重建；未跳过的测试仍执行，上传边界校验仍生效。这些是外部发布编排契约，不改变 I01–I12 的产品 authority／generation／namespace 规则。
 

@@ -325,7 +325,7 @@ async function resolveChangelogPlans(
 
   const selection = process.stdin.isTTY
     ? await promptForVersionSelection(sortedConfigs[0]!)
-    : ({ mode: 'patch' } satisfies PromptVersionSelection);
+    : ({ mode: 'next' } satisfies PromptVersionSelection);
   for (const config of sortedConfigs) {
     plans.push(createReleasePlanFromVersionSelection(config, selection));
   }

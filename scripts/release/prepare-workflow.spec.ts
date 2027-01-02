@@ -30,7 +30,10 @@ const workflow = parse(
 ) as {
   on: {
     workflow_dispatch: {
-      inputs: { type: { options: string[] }; version: { required: boolean } };
+      inputs: {
+        type: { options: string[]; default: string };
+        version: { required: boolean };
+      };
     };
   };
   permissions: Record<string, string>;
@@ -42,7 +45,9 @@ const bash = { skip: process.platform === 'win32' };
 it('restricts release preparation to manual dispatch on the owning main branch', () => {
   assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch']);
   const { inputs } = workflow.on.workflow_dispatch;
+  assert.equal(inputs.type.default, 'next');
   assert.deepEqual(inputs.type.options, [
+    'next',
     'patch',
     'minor',
     'major',
@@ -105,7 +110,7 @@ for (const scenario of [
       GITHUB_REPOSITORY: 'senaoxi/limina',
       GITHUB_RUN_ID: '42',
       GITHUB_RUN_ATTEMPT: '2',
-      TYPE: 'minor',
+      TYPE: workflow.on.workflow_dispatch.inputs.type.default,
       VERSION: scenario === 'explicit' ? '2.0.0-beta.1' : '',
       SCENARIO: scenario,
       CAPTURE: root,
@@ -143,7 +148,7 @@ for (const scenario of [
       `#!/bin/bash
 set -eu
 printf '%s\\n' "$@" > "$CAPTURE/cli"
-version=1.1.0
+version=1.0.1
 if [[ "$3" == --version ]]; then version="$4"; fi
 printf '{"version":"%s"}\\n' "$version" > packages/limina/package.json
 cp packages/limina/package.json packages/migrate/package.json
@@ -200,11 +205,11 @@ cat > "$CAPTURE/body"
       'limina',
       ...(environment.VERSION
         ? ['--version', environment.VERSION]
-        : ['--type', 'minor']),
+        : ['--type', 'next']),
       '--yes',
       '--skip-tests',
     ]);
-    const version = environment.VERSION || '1.1.0';
+    const version = environment.VERSION || '1.0.1';
     const branch = `release/limina-v${version}-42-2`;
     const title = `release: limina@${version}, migrate@${version}`;
     const commit = git('rev-parse', 'HEAD');

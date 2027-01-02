@@ -76,7 +76,7 @@ export const REPO_ROOT = fileURLToPath(
 );
 export const REPOSITORY_URL = 'https://github.com/senaoxi/limina';
 
-export type ReleaseType = 'patch' | 'minor' | 'major' | 'prerelease';
+export type ReleaseType = 'next' | 'patch' | 'minor' | 'major' | 'prerelease';
 export type VersionSelectionMode = ReleaseType | 'custom';
 
 export interface ReleasePackageManifest {
@@ -434,7 +434,7 @@ export function isValidVersion(version: string): boolean {
 }
 
 export function isReleaseType(value: string): value is ReleaseType {
-  return ['patch', 'minor', 'major', 'prerelease'].includes(value);
+  return ['next', 'patch', 'minor', 'major', 'prerelease'].includes(value);
 }
 
 export function compareVersions(a: string, b: string): number {
@@ -451,6 +451,14 @@ export function incrementVersion(
   const parsed = parseVersion(version);
 
   switch (type) {
+    case 'next': {
+      const next = semver.inc(
+        version,
+        parsed.prerelease ? 'prerelease' : 'patch',
+      );
+      if (!next) throw new Error(`Cannot increment version: ${version}`);
+      return next;
+    }
     case 'patch':
       parsed.patch++;
       parsed.prerelease = undefined;
@@ -709,12 +717,15 @@ export async function promptForVersionSelection(
           '  3. major',
           '  4. prerelease',
           '  5. custom version',
+          '  6. next (continue prerelease or bump patch)',
         ].join('\n') + '\n',
       );
       const answer = (
-        await rl.question('Select an option (default: 1): ')
+        await rl.question('Select an option (default: 6): ')
       ).trim();
-      const normalized = answer || '1';
+      const normalized = answer || '6';
+
+      if (normalized === '6') return { mode: 'next' };
 
       if (normalized === '1') {
         return { mode: 'patch' };

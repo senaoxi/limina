@@ -85,7 +85,7 @@ function normalizeReleaseType(
   }
   if (!isReleaseType(normalized)) {
     throw new Error(
-      `Invalid --type value: ${normalized}. Expected patch, minor, major, or prerelease`,
+      `Invalid --type value: ${normalized}. Expected next, patch, minor, major, or prerelease`,
     );
   }
   return normalized;
@@ -138,7 +138,7 @@ function createReleaseCli() {
     )
     .option(
       '--type <type>',
-      'Version increment type (patch|minor|major|prerelease)',
+      'Version increment type (next|patch|minor|major|prerelease, default: next)',
     )
     .option('--version <version>', 'Specific version to release')
     .option('--preid <id>', 'Prerelease identifier (alpha|beta|rc)')
@@ -178,7 +178,7 @@ function createChangelogCli() {
     )
     .option(
       '--type <type>',
-      'Version increment type (patch|minor|major|prerelease)',
+      'Version increment type (next|patch|minor|major|prerelease, default: next)',
     )
     .option('--version <version>', 'Specific version to document')
     .option('--preid <id>', 'Prerelease identifier (alpha|beta|rc)')

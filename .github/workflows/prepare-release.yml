@@ -3,10 +3,10 @@ on:
   workflow_dispatch:
     inputs:
       type:
-        description: Version increment
+        description: Version increment (next advances the current prerelease or bumps the patch)
         type: choice
-        options: [patch, minor, major, prerelease]
-        default: patch
+        options: [next, patch, minor, major, prerelease]
+        default: next
         required: true
       version:
         description: Exact version (overrides the increment)

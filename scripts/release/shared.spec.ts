@@ -149,6 +149,23 @@ it('renders nonempty changelogs without migration maps and preserves historical 
 });
 
 describe('release version precedence', () => {
+  it('advances stable patches and keeps next on the current prerelease channel', () => {
+    for (const [from, to, tag] of [
+      ['0.6.0', '0.6.1', undefined],
+      ['1.2.3-alpha.0', '1.2.3-alpha.1', 'alpha'],
+      ['1.2.3-beta.9', '1.2.3-beta.10', 'beta'],
+      ['1.2.3-rc.1', '1.2.3-rc.2', 'rc'],
+      ['1.2.3-0', '1.2.3-1', 'next'],
+    ] as const) {
+      const result = createReleasePlanFromVersionSelection(
+        releaseConfig(from),
+        { mode: 'next' },
+      );
+      assert.equal(result.newVersion, to);
+      assert.equal(result.npmTag, tag);
+    }
+  });
+
   it('uses the selected prerelease identifier and derives the channel from the resulting version', () => {
     for (const [from, preId, to, tag] of [
       ['1.2.3-beta.1', 'rc', '1.2.3-rc.0', 'rc'],
