@@ -64,6 +64,7 @@ export const policy: Record<string, Domain[]> = {
   repository_docs: ['docs'],
 };
 export const fixedNode = '22.22.3';
+export const maxTestedCommitBytes = 64 * 1024;
 export const nativeJob = 'native-build';
 export const controller = 'node packages/gates/src/ci/cli.ts';
 export const files = {

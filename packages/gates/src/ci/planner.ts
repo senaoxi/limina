@@ -4,6 +4,7 @@ import {
   files,
   fullPlan,
   matrices,
+  maxTestedCommitBytes,
   requiredNative,
   seal,
 } from './contract.ts';
@@ -74,7 +75,7 @@ export function identity(): Identity {
     const payload = readJson<{
       action: string;
       pull_request: {
-        head: { sha: string };
+        head: { sha: string; ref: string };
         base: { sha: string; ref: string; repo: { full_name: string } };
       };
     }>(requiredEnvironment('GITHUB_EVENT_PATH'));
@@ -91,8 +92,22 @@ export function identity(): Identity {
       payload.pull_request.base.sha,
     );
     value.ancestryTrusted = Boolean(value.baseHistorySha);
+    if (payload.pull_request.head.ref.startsWith('release/limina-v')) {
+      invariant(
+        value.ancestryTrusted,
+        'Release PR merge parents do not match the event',
+      );
+      // The temporary merge object can disappear before publication.
+      const commit = git(['cat-file', 'commit', 'HEAD']);
+      invariant(
+        commit.length <= maxTestedCommitBytes,
+        'PR merge commit too large',
+      );
+      value.testedCommit = commit.toString('base64');
+    }
   }
   value.forced =
+    value.testedCommit !== undefined ||
     value.originAttempt > 1 ||
     event === 'schedule' ||
     event === 'workflow_dispatch' ||
@@ -123,7 +138,7 @@ export async function prepare(): Promise<void> {
         run.run_attempt === id.originAttempt,
       'Current Run identity mismatch',
     );
-    plan.workflowId = run.workflow_id;
+    plan.workflowId = positiveInteger(run.workflow_id, 'Workflow ID');
     if (id.event === 'push' && !id.forced) {
       const current = await api.get<{ object: { sha: string } }>(
         '/git/ref/heads/main',
@@ -163,6 +178,7 @@ export async function prepare(): Promise<void> {
           ? 'Incremental scheduling disabled'
           : 'Untrusted baseline identity';
   } catch (error) {
+    if (id.testedCommit) throw error;
     plan = { ...plan, mode: 'full', reason: message(error) };
     preparation.slots = [];
     delete preparation.checkpoints;

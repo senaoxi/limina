@@ -1,0 +1,84 @@
+name: Prepare Limina release
+on:
+  workflow_dispatch:
+    inputs:
+      type:
+        description: Version increment (next advances the current prerelease or bumps the patch)
+        type: choice
+        options: [next, patch, minor, major, prerelease]
+        default: next
+        required: true
+      version:
+        description: Exact version (overrides the increment)
+        type: string
+        required: false
+permissions:
+  contents: write
+  pull-requests: write
+jobs:
+  prepare:
+    if: github.repository == 'senaoxi/limina' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/setup-env
+        with:
+          node-version: 24.22.1
+      - run: pnpm run build:tools
+      - name: Prepare the release files
+        shell: bash
+        env:
+          TYPE: ${{ inputs.type }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          status="$(git status --porcelain --untracked-files=all)"
+          if [[ -n "$status" ]]; then
+            echo "Release preparation requires a clean checkout." >&2
+            exit 1
+          fi
+          if [[ -n "$VERSION" ]]; then
+            pnpm release limina --version "$VERSION" --yes --skip-tests
+          else
+            pnpm release limina --type "$TYPE" --yes --skip-tests
+          fi
+      - name: Open the release pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          files=(packages/limina/CHANGELOG.md packages/limina/package.json packages/migrate/package.json)
+          if ! git diff --quiet HEAD -- pnpm-lock.yaml; then
+            files+=(pnpm-lock.yaml)
+          fi
+          git add -- "${files[@]}"
+          status="$(git status --porcelain --untracked-files=all --no-renames)"
+          if [[ "$status" != "$(printf 'M  %s\n' "${files[@]}")" ]]; then
+            echo "Expected changes to both manifests, the shared changelog and optionally the lockfile." >&2
+            printf '%s\n' "$status" >&2
+            exit 1
+          fi
+          version="$(jq -er '.version' packages/limina/package.json)"
+          jq -e --arg version "$version" '.version == $version' packages/migrate/package.json
+          title="release: limina@${version}, migrate@${version}"
+          branch="release/limina-v${version}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          git switch -c "$branch"
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "$title"
+          git push origin "$branch"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --title "$title" --body-file - <<EOF
+          ## Why
+          Prepare Limina and limina-migrate ${version} for publication.
+
+          ## What changed
+          Review both package versions and the [shared changelog](https://github.com/${GITHUB_REPOSITORY}/blob/$(git rev-parse HEAD)/packages/limina/CHANGELOG.md).
+
+          ## Verification
+          If GitHub displays an approval banner, approve the Actions runs.
+          After the required checks pass, squash and merge with the title \`${title}\`. GitHub may append \`(#N)\`.
+          Approve deployment in the Release environment to publish both packages.
+          EOF

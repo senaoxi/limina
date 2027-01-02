@@ -74,13 +74,9 @@ export const ChangelogLogger = createScriptLogger(
 export const REPO_ROOT = fileURLToPath(
   new URL('../../../../', import.meta.url),
 );
-export const WORKSPACE_CONFIG_PATH = path.join(
-  REPO_ROOT,
-  'pnpm-workspace.yaml',
-);
 export const REPOSITORY_URL = 'https://github.com/senaoxi/limina';
 
-export type ReleaseType = 'patch' | 'minor' | 'major' | 'prerelease';
+export type ReleaseType = 'next' | 'patch' | 'minor' | 'major' | 'prerelease';
 export type VersionSelectionMode = ReleaseType | 'custom';
 
 export interface ReleasePackageManifest {
@@ -155,13 +151,13 @@ export function resolvePublicationTimeouts(
 ): PublicationTimeouts {
   return {
     metadataTimeoutMs: normalizePublicationTimeout(
-      '--metadata-timeout / LIMINA_RELEASE_METADATA_TIMEOUT_MS',
+      'LIMINA_RELEASE_METADATA_TIMEOUT_MS',
       options.metadataTimeoutMs ??
         process.env.LIMINA_RELEASE_METADATA_TIMEOUT_MS ??
         DEFAULT_METADATA_TIMEOUT_MS,
     ),
     registryQueryTimeoutMs: normalizePublicationTimeout(
-      '--registry-query-timeout / LIMINA_RELEASE_REGISTRY_QUERY_TIMEOUT_MS',
+      'LIMINA_RELEASE_REGISTRY_QUERY_TIMEOUT_MS',
       options.registryQueryTimeoutMs ??
         process.env.LIMINA_RELEASE_REGISTRY_QUERY_TIMEOUT_MS ??
         DEFAULT_REGISTRY_QUERY_TIMEOUT_MS,
@@ -169,35 +165,10 @@ export function resolvePublicationTimeouts(
   };
 }
 
-export interface ReleaseCliOptions extends Partial<PublicationTimeouts> {
-  packageSelectors: string[];
-  type?: ReleaseType;
-  version?: string;
-  preId?: string;
-  dryRun: boolean;
+export interface ReleaseCliOptions extends ChangelogCliOptions {
   yes: boolean;
   skipTests: boolean;
   skipBuild: boolean;
-  skipChangelog: boolean;
-  skipNpmPublish: boolean;
-  skipPush: boolean;
-  fromTag?: string;
-  registry?: string;
-  npmTag?: string;
-  provenance: boolean;
-  help: boolean;
-}
-
-export interface PublishCliOptions extends Partial<PublicationTimeouts> {
-  packageSelectors: string[];
-  dryRun: boolean;
-  skipTests: boolean;
-  skipBuild: boolean;
-  registry?: string;
-  npmTag?: string;
-  provenance: boolean;
-  evidenceDirectory?: string;
-  help: boolean;
 }
 
 export interface ChangelogCliOptions {
@@ -207,7 +178,6 @@ export interface ChangelogCliOptions {
   preId?: string;
   dryRun: boolean;
   fromTag?: string;
-  help: boolean;
 }
 
 export interface VersionParts {
@@ -237,7 +207,6 @@ export interface CommandOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   stdio?: 'inherit' | 'pipe';
-  allowFailure?: boolean;
   logger?: LoggerFacade;
 }
 
@@ -461,11 +430,11 @@ export function parseVersion(version: string): VersionParts {
 }
 
 export function isValidVersion(version: string): boolean {
-  return /^\d+\.\d+\.\d+(?:-[\dA-Za-z.-]+)?$/.test(version);
+  return semver.valid(version) === version;
 }
 
 export function isReleaseType(value: string): value is ReleaseType {
-  return ['patch', 'minor', 'major', 'prerelease'].includes(value);
+  return ['next', 'patch', 'minor', 'major', 'prerelease'].includes(value);
 }
 
 export function compareVersions(a: string, b: string): number {
@@ -482,6 +451,14 @@ export function incrementVersion(
   const parsed = parseVersion(version);
 
   switch (type) {
+    case 'next': {
+      const next = semver.inc(
+        version,
+        parsed.prerelease ? 'prerelease' : 'patch',
+      );
+      if (!next) throw new Error(`Cannot increment version: ${version}`);
+      return next;
+    }
     case 'patch':
       parsed.patch++;
       parsed.prerelease = undefined;
@@ -536,15 +513,7 @@ export function resolveNextVersion(
   return incrementVersion(currentVersion, selection.mode, selection.preId);
 }
 
-export function resolveDefaultNpmTag(
-  version: string,
-  explicitTag?: string,
-): string | undefined {
-  if (explicitTag !== undefined) {
-    assertValidNpmTag(explicitTag);
-    return explicitTag;
-  }
-
+export function resolveDefaultNpmTag(version: string): string | undefined {
   const parsed = parseVersion(version);
   if (!parsed.prerelease) {
     return undefined;
@@ -577,13 +546,12 @@ export function createGitTag(
   return `${config.tagPrefix}/v${version}`;
 }
 
-export function readPublishBranch(): string {
-  const source = readFileSync(WORKSPACE_CONFIG_PATH, 'utf8');
-  const match = /^publishBranch:\s*(.+)$/m.exec(source);
-  if (!match) {
-    return 'main';
+export function ensureWorkingTreeIsClean(): void {
+  if (runCommand(getGitCommand(), ['status', '--porcelain']).trim()) {
+    throw new Error(
+      'Working directory is not clean. Commit or stash changes first.',
+    );
   }
-  return match[1].trim();
 }
 
 export function runCommand(
@@ -595,7 +563,6 @@ export function runCommand(
     cwd = REPO_ROOT,
     env,
     stdio = 'pipe',
-    allowFailure = false,
     logger = ReleaseLogger,
   } = options;
   const commandText = [command, ...arguments_].join(' ');
@@ -610,9 +577,6 @@ export function runCommand(
       encoding: 'utf8',
     });
   } catch (error) {
-    if (allowFailure) {
-      return '';
-    }
     logger.error(
       `command failed: ${commandText}\nreason: ${formatErrorMessage(error)}`,
       commandElapsed(),
@@ -753,12 +717,15 @@ export async function promptForVersionSelection(
           '  3. major',
           '  4. prerelease',
           '  5. custom version',
+          '  6. next (continue prerelease or bump patch)',
         ].join('\n') + '\n',
       );
       const answer = (
-        await rl.question('Select an option (default: 1): ')
+        await rl.question('Select an option (default: 6): ')
       ).trim();
-      const normalized = answer || '1';
+      const normalized = answer || '6';
+
+      if (normalized === '6') return { mode: 'next' };
 
       if (normalized === '1') {
         return { mode: 'patch' };
@@ -804,14 +771,16 @@ export async function promptForExecutionMode(): Promise<{
 
   try {
     const modeAnswer = (
-      await rl.question('Run mode: 1) dry-run  2) publish (default: 1): ')
+      await rl.question(
+        'Run mode: 1) dry-run  2) prepare release PR files (default: 1): ',
+      )
     ).trim();
     const isDryRun = modeAnswer !== '2';
     const confirmAnswer = (
       await rl.question(
         isDryRun
           ? 'Preview this release plan? [Y/n]: '
-          : 'Proceed with publish? [y/N]: ',
+          : 'Prepare the release PR files? [y/N]: ',
       )
     ).trim();
     const isConfirmed = isDryRun
@@ -826,12 +795,6 @@ export async function promptForExecutionMode(): Promise<{
 export async function promptForChangelogReview(
   plans: ReleasePlan[],
 ): Promise<void> {
-  if (!process.stdin.isTTY) {
-    throw new Error(
-      'Changelog generation requires manual review in an interactive terminal. Run release in a TTY, or update the changelog first and pass --skip-changelog.',
-    );
-  }
-
   const changelogPaths = [
     ...new Set(
       plans.map((plan) => path.relative(REPO_ROOT, plan.config.changelogPath)),
@@ -840,7 +803,7 @@ export async function promptForChangelogReview(
 
   ReleaseLogger.warn(
     [
-      'Generated changelog entries need a human review before release continues.',
+      'Review the generated changelog before running release checks.',
       'Please edit these file(s) now if needed:',
       ...changelogPaths.map((changelogPath) => `  - ${changelogPath}`),
     ].join('\n'),
@@ -853,11 +816,11 @@ export async function promptForChangelogReview(
       message: 'Continue after changelog review?',
       choices: [
         {
-          title: 'Continue release',
+          title: 'Continue preparation',
           value: 'continue',
         },
         {
-          title: 'Abort release',
+          title: 'Abort preparation',
           value: 'abort',
         },
       ],

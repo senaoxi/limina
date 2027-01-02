@@ -216,7 +216,7 @@ function registryOutput(
   return output;
 }
 
-function registryIntegrity(
+export function registryIntegrity(
   plan: ReleasePlan,
   options: RegistryQueryOptions,
 ): string | undefined {

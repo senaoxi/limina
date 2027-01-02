@@ -1,4 +1,6 @@
 name: CodeQL
+run-name: >-
+  ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/limina-v') && format('Release PR #{0} at {1}', github.event.pull_request.number, github.sha) || '' }}
 on:
   push:
     branches: [main]

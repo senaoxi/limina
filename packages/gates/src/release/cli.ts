@@ -2,17 +2,13 @@ import { cac } from 'cac';
 import { createElapsedTimer, formatErrorMessage } from 'logaria/helper';
 import process from 'node:process';
 import { runChangelogCommand } from './changelog.ts';
-import { runPublishCommand, runReleaseCommand } from './release.ts';
+import { runReleaseCommand } from './release.ts';
 import {
   ChangelogLogger,
-  DEFAULT_METADATA_TIMEOUT_MS,
-  DEFAULT_REGISTRY_QUERY_TIMEOUT_MS,
   ReleaseLogger,
   isReleaseType,
-  resolvePublicationTimeouts,
   splitCsvValues,
   type ChangelogCliOptions,
-  type PublishCliOptions,
   type ReleaseCliOptions,
   type ReleaseType,
 } from './shared.ts';
@@ -20,44 +16,13 @@ import {
 type RepeatableStringOption = string | string[] | undefined;
 type PositionalArguments = string | string[] | undefined;
 
-interface BaseCliFlags {
-  '--'?: string[];
-  help?: boolean;
-}
-
-interface ReleaseCommandFlags extends BaseCliFlags {
-  package?: RepeatableStringOption;
-  type?: string;
-  version?: string;
-  preid?: string;
-  dryRun?: boolean;
+interface ReleaseCommandFlags extends ChangelogCommandFlags {
   yes?: boolean;
   skipTests?: boolean;
   skipBuild?: boolean;
-  skipChangelog?: boolean;
-  skipNpmPublish?: boolean;
-  skipPush?: boolean;
-  fromTag?: string;
-  registry?: string;
-  metadataTimeout?: string;
-  registryQueryTimeout?: string;
-  npmTag?: string;
-  provenance?: boolean;
 }
 
-interface PublishCommandFlags extends BaseCliFlags {
-  package?: RepeatableStringOption;
-  dryRun?: boolean;
-  skipTests?: boolean;
-  skipBuild?: boolean;
-  registry?: string;
-  metadataTimeout?: string;
-  registryQueryTimeout?: string;
-  npmTag?: string;
-  provenance?: boolean;
-}
-
-interface ChangelogCommandFlags extends BaseCliFlags {
+interface ChangelogCommandFlags {
   package?: RepeatableStringOption;
   type?: string;
   version?: string;
@@ -120,7 +85,7 @@ function normalizeReleaseType(
   }
   if (!isReleaseType(normalized)) {
     throw new Error(
-      `Invalid --type value: ${normalized}. Expected patch, minor, major, or prerelease`,
+      `Invalid --type value: ${normalized}. Expected next, patch, minor, major, or prerelease`,
     );
   }
   return normalized;
@@ -131,52 +96,10 @@ function createReleaseCliOptions(
   flags: ReleaseCommandFlags,
 ): ReleaseCliOptions {
   return {
-    packageSelectors: [
-      ...normalizePositionals(positionals),
-      ...normalizeRepeatableOption('--package', flags.package),
-    ],
-    type: normalizeReleaseType(flags.type),
-    version: normalizeOptionalString('--version', flags.version),
-    preId: normalizeOptionalString('--preid', flags.preid),
-    dryRun: Boolean(flags.dryRun),
+    ...createChangelogCliOptions(positionals, flags),
     yes: Boolean(flags.yes),
     skipTests: Boolean(flags.skipTests),
     skipBuild: Boolean(flags.skipBuild),
-    skipChangelog: Boolean(flags.skipChangelog),
-    skipNpmPublish: Boolean(flags.skipNpmPublish),
-    skipPush: Boolean(flags.skipPush),
-    fromTag: normalizeOptionalString('--from-tag', flags.fromTag),
-    registry: normalizeOptionalString('--registry', flags.registry),
-    ...resolvePublicationTimeouts({
-      metadataTimeoutMs: flags.metadataTimeout,
-      registryQueryTimeoutMs: flags.registryQueryTimeout,
-    }),
-    npmTag: normalizeOptionalString('--npm-tag', flags.npmTag),
-    provenance: flags.provenance !== false,
-    help: Boolean(flags.help),
-  };
-}
-
-function createPublishCliOptions(
-  positionals: PositionalArguments,
-  flags: PublishCommandFlags,
-): PublishCliOptions {
-  return {
-    packageSelectors: [
-      ...normalizePositionals(positionals),
-      ...normalizeRepeatableOption('--package', flags.package),
-    ],
-    dryRun: Boolean(flags.dryRun),
-    skipTests: Boolean(flags.skipTests),
-    skipBuild: Boolean(flags.skipBuild),
-    registry: normalizeOptionalString('--registry', flags.registry),
-    ...resolvePublicationTimeouts({
-      metadataTimeoutMs: flags.metadataTimeout,
-      registryQueryTimeoutMs: flags.registryQueryTimeout,
-    }),
-    npmTag: normalizeOptionalString('--npm-tag', flags.npmTag),
-    provenance: flags.provenance !== false,
-    help: Boolean(flags.help),
   };
 }
 
@@ -194,7 +117,6 @@ function createChangelogCliOptions(
     preId: normalizeOptionalString('--preid', flags.preid),
     dryRun: Boolean(flags.dryRun),
     fromTag: normalizeOptionalString('--from-tag', flags.fromTag),
-    help: Boolean(flags.help),
   };
 }
 
@@ -204,8 +126,8 @@ function createReleaseCli() {
 
   cli
     .command(
-      'publish [...packages]',
-      'Publish current public package versions to npm',
+      '[...packages]',
+      'Prepare versions and the shared changelog for a release PR',
       {
         ignoreOptionDefaultValue: true,
       },
@@ -214,69 +136,23 @@ function createReleaseCli() {
       '-p, --package <name>',
       'Package key or full package name (repeatable or comma-separated)',
     )
-    .option('--dry-run', 'Preview the publish plan without publishing')
-    .option('--skip-tests', 'Skip workspace test steps')
-    .option(
-      '--skip-build',
-      'Reuse built artifacts; skip build and package verification',
-    )
-    .option('--registry <url>', 'Custom npm registry')
-    .option(
-      '--metadata-timeout <ms>',
-      `Maximum metadata visibility wait per package (default: ${DEFAULT_METADATA_TIMEOUT_MS}ms; LIMINA_RELEASE_METADATA_TIMEOUT_MS)`,
-    )
-    .option(
-      '--registry-query-timeout <ms>',
-      `Maximum time per npm registry query (default: ${DEFAULT_REGISTRY_QUERY_TIMEOUT_MS}ms; LIMINA_RELEASE_REGISTRY_QUERY_TIMEOUT_MS)`,
-    )
-    .option('--npm-tag <tag>', 'Override the npm dist-tag')
-    .option('--no-provenance', 'Publish without npm provenance attestations')
-    .action(async (packages: string[], flags: PublishCommandFlags) => {
-      await runPublishCommand(createPublishCliOptions(packages, flags));
-    });
-
-  cli
-    .command('[...packages]', 'Release selected public packages', {
-      ignoreOptionDefaultValue: true,
-    })
-    .option(
-      '-p, --package <name>',
-      'Package key or full package name (repeatable or comma-separated)',
-    )
     .option(
       '--type <type>',
-      'Version increment type (patch|minor|major|prerelease)',
+      'Version increment type (next|patch|minor|major|prerelease, default: next)',
     )
     .option('--version <version>', 'Specific version to release')
     .option('--preid <id>', 'Prerelease identifier (alpha|beta|rc)')
     .option('--dry-run', 'Preview the release plan without modifying files')
-    .option('-y, --yes', 'Skip initial interactive confirmation prompts')
+    .option(
+      '-y, --yes',
+      'Prepare without interactive prompts or changelog review',
+    )
     .option('--skip-tests', 'Skip workspace test steps')
-    .option(
-      '--skip-build',
-      'Reuse built artifacts; skip build and package verification',
-    )
-    .option('--skip-changelog', 'Skip changelog generation')
-    .option(
-      '--skip-npm-publish',
-      'Skip npm publishing after creating the release commit and tags',
-    )
-    .option('--skip-push', 'Skip pushing commits and tags')
+    .option('--skip-build', 'Skip the build and package verification')
     .option(
       '--from-tag <tag>',
       'Override the starting git tag for changelog collection',
     )
-    .option('--registry <url>', 'Custom npm registry')
-    .option(
-      '--metadata-timeout <ms>',
-      `Maximum metadata visibility wait per package (default: ${DEFAULT_METADATA_TIMEOUT_MS}ms; LIMINA_RELEASE_METADATA_TIMEOUT_MS)`,
-    )
-    .option(
-      '--registry-query-timeout <ms>',
-      `Maximum time per npm registry query (default: ${DEFAULT_REGISTRY_QUERY_TIMEOUT_MS}ms; LIMINA_RELEASE_REGISTRY_QUERY_TIMEOUT_MS)`,
-    )
-    .option('--npm-tag <tag>', 'Override the npm dist-tag')
-    .option('--no-provenance', 'Publish without npm provenance attestations')
     .action(async (packages: string[], flags: ReleaseCommandFlags) => {
       await runReleaseCommand(createReleaseCliOptions(packages, flags));
     });
@@ -302,7 +178,7 @@ function createChangelogCli() {
     )
     .option(
       '--type <type>',
-      'Version increment type (patch|minor|major|prerelease)',
+      'Version increment type (next|patch|minor|major|prerelease, default: next)',
     )
     .option('--version <version>', 'Specific version to document')
     .option('--preid <id>', 'Prerelease identifier (alpha|beta|rc)')

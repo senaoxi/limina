@@ -5,12 +5,20 @@ import {
   domains,
   files,
   jobName,
+  maxTestedCommitBytes,
   plannedExecutions,
 } from './contract.ts';
 import { audit, executionOrigin } from './evidence.ts';
-import { assertHead, contractHash, diff, isAncestor } from './git.ts';
-import { GitHub, oneArtifact } from './github.ts';
-import { History } from './history.ts';
+import {
+  assertHead,
+  contractHash,
+  diff,
+  git,
+  gitText,
+  isAncestor,
+} from './git.ts';
+import { GitHub } from './github.ts';
+import { History, readRunView } from './history.ts';
 import {
   hashObject,
   invariant,
@@ -18,6 +26,7 @@ import {
   positiveInteger,
   readJson,
   requiredEnvironment,
+  sha,
   writeJson,
 } from './io.ts';
 import type { ApiJob, ApiRun, JobReceipt, Plan, Receipt } from './types.ts';
@@ -166,95 +175,99 @@ export async function status(): Promise<void> {
   writeJson(files.audit, receipt);
   invariant(receipt.state === 'candidate', receipt.errors.join('\n'));
 }
+export interface PublicationSource {
+  number: number;
+  headSha: string;
+  baseSha: string;
+  testedSha: string;
+  releaseSha: string;
+}
+function validateTestedCommit(
+  encoded: unknown,
+  source: PublicationSource,
+): void {
+  invariant(
+    typeof encoded === 'string' &&
+      encoded.length > 0 &&
+      encoded.length <= Math.ceil(maxTestedCommitBytes / 3) * 4,
+    'Missing or oversized PR merge commit',
+  );
+  const commit = Buffer.from(encoded, 'base64');
+  invariant(
+    commit.length <= maxTestedCommitBytes &&
+      commit.toString('base64') === encoded,
+    'Invalid PR merge commit encoding',
+  );
+  const tested = git(
+    ['hash-object', '-t', 'commit', '--stdin'],
+    undefined,
+    commit,
+  );
+  invariant(
+    tested.toString('utf8').trim() === source.testedSha,
+    'Tested merge SHA mismatch',
+  );
+  const end = commit.indexOf('\n\n');
+  invariant(end > 0, 'Missing PR merge commit headers');
+  const headers = commit.toString('utf8', 0, end).split('\n');
+  const parents = headers.filter((line) => line.startsWith('parent '));
+  invariant(
+    parents.length === 2 &&
+      parents[0] === 'parent ' + source.baseSha &&
+      parents[1] === 'parent ' + source.headSha,
+    'Tested merge parents mismatch',
+  );
+  invariant(
+    headers[0] ===
+      'tree ' + gitText(['rev-parse', sha(source.releaseSha) + '^{tree}']),
+    'Release tree differs from tested merge',
+  );
+}
 export async function validatePublication(
+  api: GitHub,
   run: ApiRun,
-  target: string,
+  source: PublicationSource,
 ): Promise<void> {
-  const api = new GitHub(requiredEnvironment('GITHUB_REPOSITORY'), 180_000);
+  const view = await readRunView(api, run);
+  const { plan, audit: receipt } = view;
   invariant(
-    run.head_sha === target &&
-      run.event === 'push' &&
-      run.head_branch === 'main' &&
-      run.path === '.github/workflows/ci.yml' &&
-      run.status === 'completed' &&
-      run.conclusion === 'success' &&
-      run.repository.full_name === api.repository,
-    'Release requires successful exact main push SHA',
-  );
-  const latest = await api.get<{ workflow_runs: ApiRun[] }>(
-    '/actions/workflows/ci.yml/runs?' +
-      new URLSearchParams({
-        head_sha: target,
-        event: 'push',
-        branch: 'main',
-        per_page: '1',
-      }),
+    plan.workflowId === positiveInteger(run.workflow_id, 'Workflow ID') &&
+      plan.event === 'pull_request' &&
+      plan.ref === 'refs/pull/' + source.number + '/merge' &&
+      plan.targetSha === source.testedSha &&
+      plan.prHeadSha === sha(source.headSha) &&
+      plan.baseHistorySha === sha(source.baseSha),
+    'Release PR identity mismatch',
   );
   invariant(
-    latest.workflow_runs[0]?.id === run.id &&
-      latest.workflow_runs[0]?.run_attempt === run.run_attempt &&
-      latest.workflow_runs[0]?.conclusion === 'success',
-    'Release gate Run changed',
-  );
-  const artifacts = await api.artifacts(run.id);
-  const receipt = await api.jsonArtifact<Receipt>(
-    oneArtifact(artifacts, artifactName('audit', run.run_attempt)),
-    'audit.json',
-  );
-  invariant(
-    receipt.schema === 1 &&
+    plan.mode === 'full' &&
       receipt.state === 'candidate' &&
-      receipt.errors.length === 0 &&
-      receipt.runId === run.id &&
-      receipt.viewAttempt === run.run_attempt &&
-      receipt.targetSha === target &&
-      receipt.workflowId === run.workflow_id &&
-      receipt.repositoryId === run.repository.id &&
-      receipt.repository === api.repository &&
-      receipt.event === 'push' &&
-      receipt.ref === 'refs/heads/main',
-    'Release receipt identity mismatch',
+      Array.isArray(receipt.errors) &&
+      receipt.errors.length === 0,
+    'Release requires successful full PR validation',
   );
+  const age = Date.now() - Date.parse(receipt.createdAt);
+  invariant(age >= 0 && age <= 30 * 86_400_000, 'Release receipt expired');
+  const statusJobs = view.jobs.filter((job) => job.name === 'CI Status');
+  const statusJob = statusJobs[0];
   invariant(
-    Date.now() - Date.parse(receipt.createdAt) <= 30 * 86_400_000 &&
-      Date.parse(receipt.createdAt) <= Date.now(),
-    'Release receipt expired',
+    statusJobs.length === 1 &&
+      statusJob?.run_id === run.id &&
+      statusJob.run_attempt === run.run_attempt &&
+      statusJob.status === 'completed' &&
+      statusJob.conclusion === 'success' &&
+      executionOrigin(statusJob, view.attempts).attempt === run.run_attempt,
+    'CI Status did not succeed in the selected attempt',
   );
-  const planCandidates = artifacts.filter(
-    (artifact) =>
-      /^ci-plan-a\d+-all-all$/.test(artifact.name) && !artifact.expired,
-  );
-  let plan: Plan | undefined;
-  for (const artifact of planCandidates) {
-    const candidate = admitPlan(
-      await api.jsonArtifact<Plan>(artifact, 'plan.json'),
-    );
-    if (candidate.planHash !== receipt.planHash) {
-      continue;
-    }
-
-    invariant(!plan, 'Ambiguous release Plan');
-    plan = candidate;
-  }
+  validateTestedCommit(plan.testedCommit, source);
   invariant(
-    plan &&
-      plan.targetSha === target &&
-      plan.runId === run.id &&
-      plan.contractHash === receipt.contractHash &&
-      contractHash(target, plan.rollingNode) === receipt.contractHash,
+    contractHash(source.releaseSha, plan.rollingNode) === plan.contractHash,
     'Release contract mismatch',
   );
-  const view = await new History(api, plan).view(run);
   const actual = audit(plan, view, run.run_attempt);
   invariant(
     actual.state === 'candidate' &&
       hashObject(actual.domains) === hashObject(receipt.domains),
     'Release execution inventory mismatch',
   );
-  const statusJobs = view.jobs.filter((job) => job.name === 'CI Status');
-  invariant(
-    statusJobs.length === 1 && statusJobs[0]!.conclusion === 'success',
-    'CI Status is not successful',
-  );
-  await revalidateUnaffected(plan);
 }

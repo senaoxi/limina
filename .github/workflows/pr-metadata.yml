@@ -12,6 +12,21 @@ jobs:
     timeout-minutes: 5
     steps:
       # Metadata only: never check out or execute pull request code in this workflow.
+      - name: Check the generated release title
+        if: startsWith(github.event.pull_request.title, 'release:')
+        env:
+          TITLE: ${{ github.event.pull_request.title }}
+        run: |
+          node <<'NODE'
+          const pair = /^release: limina@((\d+\.\d+\.\d+)(?:-([0-9A-Za-z.-]+))?), migrate@\1$/u.exec(process.env.TITLE)
+          if (!pair) throw new Error('Expected the same release version for limina and migrate.')
+          const [, , core, prerelease] = pair
+          const identifiers = [...core.split('.'), ...(prerelease?.split('.') ?? [])]
+          if (identifiers.some(id => !id || /^0\d+$/u.test(id))) {
+            throw new Error('Empty or zero-padded numeric version identifiers are invalid.')
+          }
+          NODE
       - uses: amannn/action-semantic-pull-request@48f256284bd46cdaab1048c3721360e808335d50
+        if: ${{ !startsWith(github.event.pull_request.title, 'release:') }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

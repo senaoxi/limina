@@ -16,6 +16,72 @@ import type {
 
 const COMMIT_QUERY_BATCH_SIZE = 4;
 
+export async function readRunView(api: GitHub, run: ApiRun): Promise<RunView> {
+  const firstAttempt = Math.max(1, run.run_attempt - 29);
+  const attemptNumbers = Array.from(
+    { length: run.run_attempt - firstAttempt + 1 },
+    (_, index) => firstAttempt + index,
+  );
+  const [attemptEntries, artifacts] = await Promise.all([
+    Promise.all(
+      attemptNumbers.map(
+        async (attempt) => [attempt, await api.jobs(run.id, attempt)] as const,
+      ),
+    ),
+    api.artifacts(run.id),
+  ]);
+  const attempts = new Map<number, ApiJob[]>(attemptEntries);
+  const jobs = attempts.get(run.run_attempt)!;
+  const planners = jobs.filter((job) => job.name === 'Plan');
+  invariant(
+    planners.length === 1 && planners[0]!.conclusion === 'success',
+    'No completed frozen plan; rerun all jobs',
+  );
+  const origin = executionOrigin(planners[0]!, attempts);
+  const planArtifact = oneArtifact(
+    artifacts,
+    artifactName('plan', origin.attempt),
+  );
+  const auditArtifact = oneArtifact(
+    artifacts,
+    artifactName('audit', run.run_attempt),
+  );
+  const [rawPlan, audit] = await Promise.all([
+    api.jsonArtifact<Plan>(planArtifact, 'plan.json'),
+    api.jsonArtifact<Receipt>(auditArtifact, 'audit.json'),
+  ]);
+  const plan = admitPlan(rawPlan);
+  invariant(
+    plan.runId === run.id &&
+      plan.originAttempt === origin.attempt &&
+      plan.repository === run.repository.full_name &&
+      plan.repositoryId === run.repository.id &&
+      plan.repository === api.repository &&
+      plan.event === run.event,
+    'CI plan identity mismatch',
+  );
+  invariant(
+    plan.workflowId === run.workflow_id ||
+      (plan.workflowId === 0 && plan.mode === 'full'),
+    'CI Workflow identity mismatch',
+  );
+  invariant(
+    audit.schema === 1 &&
+      audit.runId === run.id &&
+      audit.repository === plan.repository &&
+      audit.workflowId === run.workflow_id &&
+      audit.event === plan.event &&
+      audit.ref === plan.ref &&
+      audit.viewAttempt === run.run_attempt &&
+      audit.planHash === plan.planHash &&
+      audit.contractHash === plan.contractHash &&
+      audit.targetSha === plan.targetSha &&
+      audit.repositoryId === plan.repositoryId,
+    'CI audit identity mismatch',
+  );
+  return { run, plan, jobs, attempts, receipts: audit.jobs, audit };
+}
+
 export class History {
   private views = new Map<number, RunView>();
   private contracts = new Map<string, string>();
@@ -45,67 +111,14 @@ export class History {
   }
   async view(run: ApiRun): Promise<RunView> {
     if (this.views.has(run.id)) return this.views.get(run.id)!;
-    const firstAttempt = Math.max(1, run.run_attempt - 29);
-    const attemptNumbers = Array.from(
-      { length: run.run_attempt - firstAttempt + 1 },
-      (_, index) => firstAttempt + index,
-    );
-    const [attemptEntries, artifacts] = await Promise.all([
-      Promise.all(
-        attemptNumbers.map(
-          async (attempt) =>
-            [attempt, await this.api.jobs(run.id, attempt)] as const,
-        ),
-      ),
-      this.api.artifacts(run.id),
-    ]);
-    const attempts = new Map<number, ApiJob[]>(attemptEntries);
-    const jobs = attempts.get(run.run_attempt)!;
-    const planners = jobs.filter((job) => job.name === 'Plan');
+    const view = await readRunView(this.api, run);
     invariant(
-      planners.length === 1 && planners[0]!.conclusion === 'success',
-      'No completed frozen plan; rerun all jobs',
-    );
-    const origin = executionOrigin(planners[0]!, attempts);
-    const planArtifact = oneArtifact(
-      artifacts,
-      artifactName('plan', origin.attempt),
-    );
-    const auditArtifact = oneArtifact(
-      artifacts,
-      artifactName('audit', run.run_attempt),
-    );
-    const [rawPlan, audit] = await Promise.all([
-      this.api.jsonArtifact<Plan>(planArtifact, 'plan.json'),
-      this.api.jsonArtifact<Receipt>(auditArtifact, 'audit.json'),
-    ]);
-    const plan = admitPlan(rawPlan);
-    invariant(
-      plan.runId === run.id &&
-        plan.originAttempt === origin.attempt &&
-        plan.repository === run.repository.full_name &&
-        plan.repositoryId === run.repository.id &&
-        plan.targetSha === run.head_sha &&
-        plan.contractHash === this.plan.contractHash &&
-        plan.event === 'push' &&
-        plan.ref === 'refs/heads/main',
+      view.plan.targetSha === run.head_sha &&
+        view.plan.contractHash === this.plan.contractHash &&
+        view.plan.event === 'push' &&
+        view.plan.ref === 'refs/heads/main',
       'Historical plan identity mismatch',
     );
-    invariant(
-      plan.workflowId === run.workflow_id ||
-        (plan.workflowId === 0 && plan.mode === 'full'),
-      'Historical Workflow identity mismatch',
-    );
-    invariant(
-      audit.runId === run.id &&
-        audit.viewAttempt === run.run_attempt &&
-        audit.planHash === plan.planHash &&
-        audit.contractHash === plan.contractHash &&
-        audit.targetSha === plan.targetSha &&
-        audit.repositoryId === plan.repositoryId,
-      'Historical audit identity mismatch',
-    );
-    const view = { run, plan, jobs, attempts, receipts: audit.jobs, audit };
     this.views.set(run.id, view);
     return view;
   }

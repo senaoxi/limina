@@ -11,7 +11,7 @@ import {
 } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { it } from 'node:test';
+import { it, type TestContext } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
@@ -59,6 +59,7 @@ import { GitHub } from './github.ts';
 import { History } from './history.ts';
 import { digest, hashObject } from './io.ts';
 import { finalize, prepare } from './planner.ts';
+import { admitRelease } from './release.ts';
 import { currentAudit, validatePublication } from './status.ts';
 import type {
   ApiJob,
@@ -1323,7 +1324,7 @@ it('retries transient API pagination drift with fresh pages and still fails clos
   }
 });
 
-it('requires the gate-selected successful push attempt and its complete publication receipt', async (context) => {
+it('binds current CI Status to its workflow and reads execution receipts in bounded batches', async (context) => {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'affected-release-'));
   const previous = process.cwd();
   const token = process.env.GH_TOKEN;
@@ -1363,54 +1364,26 @@ it('requires the gate-selected successful push attempt and its complete publicat
       { ...source, id: 500, name: 'Plan' },
       { ...source, id: 501, name: 'CI Status' },
     );
-    const firstReceiptId = 3;
-    const artifacts = [
-      {
-        id: 1,
-        name: 'ci-plan-a1-all-all',
-        expired: false,
-        created_at: value.createdAt,
-      },
-      {
-        id: 2,
-        name: 'ci-audit-a1-all-all',
-        expired: false,
-        created_at: value.createdAt,
-      },
-      ...view.receipts.map((item, index) => ({
-        id: index + firstReceiptId,
-        name: artifactName(
-          'receipt',
-          1,
-          item.job + '-' + item.tuple,
-          item.shard,
-        ),
-        expired: false,
-        created_at: value.createdAt,
-      })),
-    ];
-    let selectedRun = view.run;
-    let receipt = view.audit;
+    const artifacts = view.receipts.map((item, index) => ({
+      id: index + 1,
+      name: artifactName('receipt', 1, item.job + '-' + item.tuple, item.shard),
+      expired: false,
+      created_at: value.createdAt,
+    }));
     let active = 0;
     let peak = 0;
     context.mock.method(GitHub.prototype, 'run', async () => view.run);
-    context.mock.method(GitHub.prototype, 'get', async () => ({
-      workflow_runs: [selectedRun],
-    }));
     context.mock.method(GitHub.prototype, 'artifacts', async () => artifacts);
     context.mock.method(GitHub.prototype, 'jobs', async () => view.jobs);
     context.mock.method(
       GitHub.prototype,
       'jsonArtifact',
       async ({ id }: { id: number }) => {
-        if (id === 1) return value;
-        if (id === 2) return receipt;
         peak = Math.max(peak, ++active);
-        if (id === firstReceiptId)
-          await new Promise<void>((done) => setImmediate(done));
+        if (id === 1) await new Promise<void>((done) => setImmediate(done));
         else await Promise.resolve();
         active--;
-        return view.receipts[id - firstReceiptId];
+        return view.receipts[id - 1];
       },
     );
     await assert.rejects(
@@ -1421,45 +1394,11 @@ it('requires the gate-selected successful push attempt and its complete publicat
     view.run.workflow_id = 0;
     await assert.rejects(currentAudit(value), /Invalid Workflow ID/);
     view.run.workflow_id = workflowId;
-    receipt = await currentAudit(value);
+    const receipt = await currentAudit(value);
     assert.equal(receipt.workflowId, workflowId);
     assert.equal(receipt.viewAttempt, 1);
     assert.ok(peak > 1 && peak <= 4, 'Expected bounded parallel receipt reads');
     assert.deepEqual(receipt.jobs, view.receipts);
-    await validatePublication(view.run, targetSha);
-    selectedRun = { ...view.run, id: 99, conclusion: 'cancelled' };
-    await assert.rejects(
-      validatePublication(view.run, targetSha),
-      /Run changed/,
-    );
-    selectedRun = view.run;
-    await assert.rejects(
-      validatePublication(
-        { ...view.run, event: 'workflow_dispatch' },
-        targetSha,
-      ),
-      /main push/,
-    );
-    for (const changed of [
-      { viewAttempt: 2 },
-      { contractHash: '0'.repeat(64) },
-      { createdAt: '2000-01-01T00:00:00Z' },
-    ]) {
-      receipt = { ...view.audit, ...changed };
-      await assert.rejects(
-        validatePublication(view.run, targetSha),
-        /mismatch|expired/,
-      );
-    }
-    receipt = view.audit;
-    artifacts[1]!.expired = true;
-    await assert.rejects(validatePublication(view.run, targetSha), /Missing/);
-    artifacts[1]!.expired = false;
-    fail(view, 'limina_unit', 'cancelled');
-    await assert.rejects(
-      validatePublication(view.run, targetSha),
-      /inventory mismatch/,
-    );
   } finally {
     process.chdir(previous);
     if (token === undefined) delete process.env.GH_TOKEN;
@@ -1470,6 +1409,406 @@ it('requires the gate-selected successful push attempt and its complete publicat
     else process.env.GITHUB_RUN_ATTEMPT = attempt;
     rmSync(directory, { recursive: true, force: true });
   }
+});
+
+async function releaseFixture(context: TestContext) {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'affected-release-pr-'));
+  const previous = process.cwd();
+  const event = path.join(directory, 'event.json');
+  const environment = {
+    GITHUB_EVENT_NAME: 'pull_request',
+    GITHUB_EVENT_PATH: event,
+    GITHUB_REF: 'refs/pull/42/merge',
+    GITHUB_SHA: '',
+    GITHUB_REPOSITORY: identity.repository,
+    GITHUB_REPOSITORY_ID: String(identity.repositoryId),
+    GITHUB_RUN_ID: String(identity.runId),
+    GITHUB_RUN_ATTEMPT: '1',
+    GITHUB_WORKFLOW_REF:
+      identity.repository + '/.github/workflows/ci.yml@refs/pull/42/merge',
+    GITHUB_OUTPUT: path.join(directory, 'outputs'),
+    GH_TOKEN: 'local-fixture',
+    ROLLING_NODE: '24.22.1',
+    AFFECTED_CI: 'enabled',
+  };
+  const before = Object.fromEntries(
+    Object.keys(environment).map((key) => [key, process.env[key]]),
+  );
+  context.after(() => {
+    process.chdir(previous);
+    for (const [key, value] of Object.entries(before)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(directory, { recursive: true, force: true });
+  });
+  process.chdir(directory);
+  const tree = (version: string) => {
+    for (const name of ['limina', 'migrate']) {
+      const folder = path.join('packages', name);
+      mkdirSync(folder, { recursive: true });
+      writeFileSync(
+        path.join(folder, 'package.json'),
+        JSON.stringify({ name, version }),
+      );
+    }
+    writeFileSync('packages/limina/CHANGELOG.md', 'Release ' + version);
+    gitText(['add', 'packages']);
+    return gitText(['write-tree']);
+  };
+  const commit = (tree: string, subject: string, ...parents: string[]) =>
+    gitText([
+      '-c',
+      'user.name=CI Test',
+      '-c',
+      'user.email=ci@example.invalid',
+      'commit-tree',
+      tree,
+      '-m',
+      subject,
+      ...parents.flatMap((parent) => ['-p', parent]),
+    ]);
+  gitText(['init', '-q']);
+  const branch = 'release/limina-v1.0.0-123-1';
+  const title = 'release: limina@1.0.0, migrate@1.0.0';
+  const baseSha = commit(tree('0.9.0'), 'base');
+  const releaseTree = tree('1.0.0');
+  const releaseSha = commit(releaseTree, title + ' (#42)', baseSha);
+  gitText(['update-ref', 'HEAD', releaseSha]);
+  // Publication cannot rely on the temporary merge or deleted PR branch.
+  gitText(['clone', '--quiet', '--no-local', '.', 'publication']);
+  const headSha = commit(releaseTree, title, baseSha);
+  const testedSha = commit(releaseTree, 'test merge', baseSha, headSha);
+  gitText(['update-ref', 'HEAD', testedSha]);
+  const source = { number: 42, baseSha, headSha, testedSha, releaseSha };
+
+  Object.assign(process.env, environment, { GITHUB_SHA: testedSha });
+  const run = {
+    ...successfulView().run,
+    head_sha: headSha,
+    head_branch: branch,
+    event: 'pull_request',
+  };
+  const getRun = context.mock.method(GitHub.prototype, 'run', async () => run);
+  const history = context.mock.method(
+    History.prototype,
+    'resolve',
+    async () => {
+      throw new Error('No checkpoints');
+    },
+  );
+  const freeze = async (reference: string) => {
+    writeFileSync(
+      event,
+      JSON.stringify({
+        action: 'synchronize',
+        pull_request: {
+          head: { sha: headSha, ref: reference },
+          base: {
+            sha: baseSha,
+            ref: 'main',
+            repo: { full_name: identity.repository },
+          },
+        },
+      }),
+    );
+    await prepare();
+    finalize();
+    return admitPlan(JSON.parse(readFileSync('.reports/ci/plan.json', 'utf8')));
+  };
+  const ordinary = await freeze('feature/release/limina-v1');
+  assert.equal(ordinary.testedCommit, undefined);
+  assert.equal(history.mock.callCount(), 1);
+  getRun.mock.mockImplementationOnce(async () => {
+    throw new Error('Run unavailable');
+  });
+  await assert.rejects(freeze(branch), /Run unavailable/);
+  const value = await freeze(branch);
+  assert.equal(history.mock.callCount(), 1);
+  assert.equal(value.mode, 'full');
+  assert.equal(value.forced, true);
+  assert.equal(
+    value.testedCommit,
+    execFileSync('git', ['cat-file', 'commit', 'HEAD']).toString('base64'),
+  );
+  getRun.mock.restore();
+  history.mock.restore();
+
+  const view = successfulView(value);
+  view.run = run;
+  const job = view.jobs[0]!;
+  view.jobs.push(
+    { ...job, id: 500, name: 'Plan' },
+    { ...job, id: 501, name: 'CI Status' },
+  );
+  const artifacts = [
+    {
+      id: 1,
+      name: artifactName('plan', 1),
+      expired: false,
+      created_at: value.createdAt,
+    },
+    {
+      id: 2,
+      name: artifactName('audit', 1),
+      expired: false,
+      created_at: value.createdAt,
+    },
+  ];
+  context.mock.method(GitHub.prototype, 'artifacts', async () => artifacts);
+  context.mock.method(
+    GitHub.prototype,
+    'jobs',
+    async (_id: number, attempt: number) => view.attempts.get(attempt) ?? [],
+  );
+  context.mock.method(
+    GitHub.prototype,
+    'jsonArtifact',
+    async ({ id }: { id: number }) => (id === 1 ? view.plan : view.audit),
+  );
+  process.chdir('publication');
+  assert.throws(() => gitText(['cat-file', '-e', testedSha]));
+  Object.assign(process.env, {
+    GITHUB_EVENT_NAME: 'push',
+    GITHUB_REF: 'refs/heads/main',
+    GITHUB_SHA: releaseSha,
+  });
+  writeFileSync(
+    event,
+    JSON.stringify({ before: baseSha, after: releaseSha, forced: false }),
+  );
+  return { source, view, branch, title, artifacts };
+}
+
+it('admits only a checked release PR with a separate Release approval before npm', async (context) => {
+  const { source, view, branch, title } = await releaseFixture(context);
+  const repo = view.run.repository;
+  const pull = {
+    number: source.number,
+    title,
+    merged_at: '2026-12-01T12:00:00Z',
+    merge_commit_sha: source.releaseSha,
+    base: { ref: 'main', repo },
+    head: { sha: source.headSha, ref: branch, repo },
+  };
+  const rule = { type: 'required_reviewers', reviewers: [{ type: 'User' }] };
+  const approval = { state: 'approved', environments: [{ id: 55 }] };
+  const routes = {
+    pulls: [pull],
+    rules: [rule],
+    reviews: [approval],
+    version: '1.0.0',
+    security: {} as Partial<ApiRun>,
+    codeqlMerge: source.testedSha,
+  };
+  context.mock.method(GitHub.prototype, 'get', async (path: string) => {
+    if (path === '/commits/' + source.releaseSha + '/pulls')
+      return routes.pulls;
+    if (path === '/environments/Release')
+      return { id: 55, protection_rules: routes.rules };
+    if (path === '/actions/runs/' + identity.runId + '/approvals')
+      return routes.reviews;
+    if (path === '/contents/packages/limina/package.json?ref=main')
+      return {
+        content: Buffer.from(
+          JSON.stringify({ version: routes.version }),
+        ).toString('base64'),
+      };
+    const url = new URL(path, 'https://api.github.com');
+    const workflow =
+      /^\/actions\/workflows\/(ci|security|codeql)\.yml\/runs$/u.exec(
+        url.pathname,
+      )?.[1];
+    assert.ok(workflow, path);
+    assert.equal(url.searchParams.get('event'), 'pull_request');
+    assert.equal(url.searchParams.get('head_sha'), source.headSha);
+    assert.equal(url.searchParams.has('status'), false);
+    const tested =
+      workflow === 'codeql' ? routes.codeqlMerge : source.testedSha;
+    return {
+      workflow_runs: [
+        {
+          ...view.run,
+          head_repository: repo,
+          path: '.github/workflows/' + workflow + '.yml',
+          display_title: 'Release PR #42 at ' + tested,
+          ...(workflow === 'security' && routes.security),
+        },
+      ],
+    };
+  });
+  routes.rules = [];
+  await assert.rejects(admitRelease(false), /required reviewers/);
+  routes.rules = [rule];
+  routes.reviews = [];
+  assert.equal(await admitRelease(false), 'limina/v1.0.0');
+  await assert.rejects(admitRelease(true), /Missing Release approval/);
+  routes.reviews = [{ ...approval, environments: [{ id: 56 }] }];
+  await assert.rejects(admitRelease(true), /Missing Release approval/);
+  routes.reviews = [approval];
+  assert.equal(await admitRelease(true), 'limina/v1.0.0');
+  routes.version = '1.1.0';
+  await assert.rejects(admitRelease(true), /superseded/);
+  routes.version = '1.0.0';
+  routes.codeqlMerge = source.headSha;
+  await assert.rejects(admitRelease(true), /disagree/);
+  routes.codeqlMerge = source.testedSha;
+  for (const bad of [
+    { conclusion: 'failure' },
+    { status: 'in_progress' },
+    { event: 'push' },
+    { head_sha: source.releaseSha },
+    { head_branch: 'main' },
+  ]) {
+    routes.security = bad;
+    await assert.rejects(admitRelease(true), /security.yml/);
+  }
+  let attempt = 0;
+  routes.security = {
+    get run_attempt() {
+      return ++attempt;
+    },
+  };
+  await assert.rejects(admitRelease(true), /checks changed/);
+  routes.security = {};
+  for (const pulls of [
+    [],
+    [pull, pull],
+    [{ ...pull, merge_commit_sha: source.headSha }],
+    [{ ...pull, head: { ...pull.head, ref: 'feature' } }],
+  ]) {
+    routes.pulls = pulls;
+    await assert.rejects(admitRelease(false), /one merged release PR/);
+  }
+});
+
+it('forces full CI for release PRs and binds the tested merge to the squash tree', async (context) => {
+  const { source, view } = await releaseFixture(context);
+  const api = new GitHub();
+  await validatePublication(api, view.run, source);
+  await assert.rejects(
+    new History(api, view.plan).view({
+      ...view.run,
+      head_sha: source.testedSha,
+    }),
+    /Historical plan identity/,
+  );
+  for (const change of [
+    { number: 43 },
+    { baseSha: source.releaseSha },
+    { headSha: source.baseSha },
+    { testedSha: source.headSha },
+  ]) {
+    await assert.rejects(
+      validatePublication(api, view.run, { ...source, ...change }),
+      /PR identity/,
+    );
+  }
+  await assert.rejects(
+    validatePublication(api, view.run, {
+      ...source,
+      releaseSha: source.baseSha,
+    }),
+    /tree differs/,
+  );
+  const original = view.plan;
+  const changePlan = (changes: Partial<Plan>) => {
+    view.plan = seal({ ...original, ...changes });
+    view.audit = successfulView(view.plan).audit;
+  };
+  changePlan({ baseHistorySha: source.releaseSha });
+  await assert.rejects(
+    validatePublication(api, view.run, {
+      ...source,
+      baseSha: source.releaseSha,
+    }),
+    /merge parents/,
+  );
+  changePlan({
+    testedCommit: Buffer.concat([
+      Buffer.from(original.testedCommit!, 'base64'),
+      Buffer.from('changed'),
+    ]).toString('base64'),
+  });
+  await assert.rejects(validatePublication(api, view.run, source), /merge SHA/);
+  changePlan({ testedCommit: 'A'.repeat(100_000) });
+  await assert.rejects(validatePublication(api, view.run, source), /oversized/);
+  changePlan({ testedCommit: original.testedCommit + '!' });
+  await assert.rejects(validatePublication(api, view.run, source), /encoding/);
+  changePlan({ mode: 'incremental' });
+  await assert.rejects(
+    validatePublication(api, view.run, source),
+    /full PR validation/,
+  );
+  changePlan({ contractHash: '0'.repeat(64) });
+  await assert.rejects(
+    validatePublication(api, view.run, source),
+    /contract mismatch/,
+  );
+  changePlan({ workflowId: 0 });
+  view.audit.workflowId = view.run.workflow_id;
+  await assert.rejects(
+    validatePublication(api, view.run, source),
+    /PR identity/,
+  );
+});
+
+it('requires the selected PR attempt, complete audit and successful CI Status', async (context) => {
+  const { source, view, artifacts } = await releaseFixture(context);
+  const api = new GitHub();
+  const validate = () => validatePublication(api, view.run, source);
+  const receipt = view.audit;
+  for (const changed of [
+    { viewAttempt: 2 },
+    { contractHash: '0'.repeat(64) },
+    { workflowId: 9 },
+    { repositoryId: 9 },
+    { ref: 'refs/heads/main' },
+    { event: 'push' },
+    { createdAt: '2000-01-01T00:00:00Z' },
+    { createdAt: '2999-01-01T00:00:00Z' },
+  ]) {
+    view.audit = { ...receipt, ...changed };
+    await assert.rejects(validate(), /mismatch|expired/);
+  }
+  view.audit = receipt;
+  artifacts[1]!.expired = true;
+  await assert.rejects(validate(), /Missing/);
+  artifacts[1]!.expired = false;
+  const status = view.jobs.find((job) => job.name === 'CI Status')!;
+  status.run_attempt = 2;
+  await assert.rejects(validate(), /CI Status/);
+  status.run_attempt = 1;
+  status.conclusion = 'cancelled';
+  await assert.rejects(validate(), /CI Status/);
+  status.conclusion = 'success';
+  view.audit = { ...receipt, jobs: receipt.jobs.slice(1) };
+  await assert.rejects(validate(), /inventory mismatch/);
+  view.audit = structuredClone(receipt);
+  view.audit.domains.smoke.executions.pop();
+  await assert.rejects(validate(), /inventory mismatch/);
+  view.audit = receipt;
+  fail(view, 'limina_unit', 'cancelled');
+  await assert.rejects(validate(), /inventory mismatch/);
+});
+
+it('accepts retained PR jobs only after CI Status runs again on the selected attempt', async (context) => {
+  const { source, view, artifacts } = await releaseFixture(context);
+  const api = new GitHub();
+  const rerun = view.jobs.map((job) => ({
+    ...job,
+    id: job.id + 1000,
+    run_attempt: 2,
+  }));
+  view.attempts.set(2, rerun);
+  view.run.run_attempt = 2;
+  view.audit.viewAttempt = 2;
+  artifacts[1]!.name = artifactName('audit', 2);
+  await assert.rejects(validatePublication(api, view.run, source), /CI Status/);
+  const status = rerun.find((job) => job.name === 'CI Status')!;
+  status.started_at = '2026-11-10T02:00:00Z';
+  status.completed_at = '2026-11-10T02:02:00Z';
+  await validatePublication(api, view.run, source);
 });
 
 it('loads the frozen plan from both single-artifact and multi-artifact download layouts', () => {
